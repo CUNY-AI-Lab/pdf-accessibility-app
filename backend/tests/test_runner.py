@@ -1974,3 +1974,48 @@ async def test_failure_report_retries_after_the_deadline(monkeypatch):
     await client.fail(_task(deadline=int((time.time() - 5) * 1000)), "too slow")
     await client.close()
     assert len(requests) == 2
+
+
+async def test_runner_stops_with_an_error_when_a_task_leaves_a_thread_running(
+    tmp_path, monkeypatch
+):
+    # Python can't stop a thread, so a slot whose thread won't finish is only
+    # recovered by restarting the process.
+    from app.services.thread_work import ThreadsOverran
+
+    settings = _settings(tmp_path)
+    settings.runner_drain_seconds = 0.05
+    started = asyncio.Event()
+    signals: list = []
+    client = _one_task_then_stop(signals, started)
+    runner_main, _ = _lifecycle_main(monkeypatch, settings, client, signals)
+
+    async def run(_client, _task, _settings):
+        started.set()
+        raise ThreadsOverran("1 thread(s) still running")
+
+    monkeypatch.setattr(runner_main, "run_task", run)
+    with pytest.raises(SystemExit) as exited:
+        await asyncio.wait_for(runner_main.main(), 2)
+    assert exited.value.code != 0
+    assert "thread" in str(exited.value.code)
+    assert client.closed
+
+
+async def test_run_task_bounds_the_thread_join(tmp_path, monkeypatch):
+    seen = {}
+    real = runner_tasks.owned_thread_work
+
+    def owned(**kwargs):
+        seen.update(kwargs)
+        return real(**kwargs)
+
+    async def run(self):
+        return None
+
+    settings = _settings(tmp_path)
+    settings.runner_thread_join_seconds = 7.0
+    monkeypatch.setattr(runner_tasks, "owned_thread_work", owned)
+    monkeypatch.setattr(runner_tasks.ClaimedTaskExecution, "run", run)
+    await runner_tasks.run_task(FakeWorker().client(), _task(), settings)
+    assert seen == {"join_timeout": 7.0}
