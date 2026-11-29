@@ -7,8 +7,11 @@ strips ``Authorization`` on the way in, so neither travels there.
 
 import asyncio
 import logging
+import shutil
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -17,6 +20,7 @@ from typing import Any
 import httpx
 
 from app.services.llm_client import ModelEndpoint
+from app.services.thread_work import owned_thread_work, to_thread
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +129,7 @@ class WorkerClient:
         self, base_url: str, token: str, *, transport: httpx.AsyncBaseTransport | None = None
     ):
         self.base_url = base_url.rstrip("/")
+        self.alive_file: Path | None = None
         self._token = token
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
@@ -146,7 +151,9 @@ class WorkerClient:
         )
 
     async def claim(self, runner_id: str) -> Task | None:
-        response = await self._client.post("/claim", json={"runner": runner_id})
+        response = await self._client.post(
+            "/claim", json={"runner": runner_id, "review_actions": ["batch_edit", "check_repair"]},
+        )
         if response.status_code == 204:
             return None
         response.raise_for_status()
@@ -171,26 +178,50 @@ class WorkerClient:
 
         await self._transfer(task, f"Download of {what}", receive)
 
+    async def release(self, task: Task) -> None:
+        response = await self._client.post(f"/tasks/{task.job_id}/release",
+                                           headers=self._task_headers(task), timeout=5.0)
+        if response.status_code not in {404, 409}:
+            response.raise_for_status()
+
     async def progress(self, task: Task, event: dict[str, Any]) -> None:
         """Report a step event; an empty event only renews the lease."""
         response = await self._client.post(
-            f"/tasks/{task.job_id}/progress", json=event, headers=self._task_headers(task)
+            f"/tasks/{task.job_id}/progress", json=event, headers=self._task_headers(task), timeout=15.0
         )
         _raise_for_task(response)
 
     async def upload(self, task: Task, name: str, body: bytes | Path, content_type: str) -> None:
-        # Every retry sends exactly the same bytes, even if a caller's file changes.
-        content = body.read_bytes() if isinstance(body, Path) else body
+        with ExitStack() as stack:
+            async with owned_thread_work():
+                snapshot = None
+                if isinstance(body, Path):
+                    snapshot = stack.enter_context(tempfile.TemporaryFile())
+                    def copy_input(path, target):
+                        with path.open("rb") as source:
+                            shutil.copyfileobj(source, target, 1024 * 1024)
 
-        async def send() -> None:
-            response = await self._client.put(
-                f"/tasks/{task.job_id}/files/{name}",
-                content=content,
-                headers={**self._task_headers(task), "content-type": content_type},
-            )
-            _raise_for_task(response)
+                    await to_thread(copy_input, body, snapshot)
+                    size = snapshot.tell()
+                else:
+                    size = len(body)
 
-        await self._transfer(task, f"Upload of {name}", send)
+                async def chunks():
+                    assert snapshot is not None
+                    snapshot.seek(0)
+                    while chunk := await to_thread(snapshot.read, 1024 * 1024):
+                        yield chunk
+
+                async def send() -> None:
+                    response = await self._client.put(
+                        f"/tasks/{task.job_id}/files/{name}",
+                        content=body if isinstance(body, bytes) else chunks(),
+                        headers={**self._task_headers(task), "content-type": content_type,
+                                 "content-length": str(size)},
+                    )
+                    _raise_for_task(response)
+
+                await self._transfer(task, f"Upload of {name}", send)
 
     async def _transfer(
         self, task: Task, label: str, attempt_once: Callable[[], Awaitable[None]]

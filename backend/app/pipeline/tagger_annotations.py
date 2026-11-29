@@ -210,12 +210,7 @@ def _tag_link_annotations(
             except Exception:
                 continue
 
-        parent_element = _best_annotation_source_element(
-            annotation,
-            page_elements,
-            allowed_types=LINK_TEXT_ELEMENT_TYPES,
-        )
-        parent_struct = builder.source_element_struct(parent_element)
+        parent_struct = _annotation_parent(annotation, page_elements, builder)
         if builder.add_link_annotation(page_ref, annotation, parent=parent_struct):
             tagged += 1
 
@@ -276,6 +271,18 @@ def _prepare_link_targets(page: pikepdf.Page, builder: StructTreeBuilder, elemen
             if box:
                 boxes.append(box)
         parent.setdefault("_link_targets", []).extend((annotation, box) for box in boxes)
+
+
+def _annotation_parent(annotation, elements, builder):
+    source = _best_annotation_source_element(
+        annotation, elements, allowed_types=LINK_TEXT_ELEMENT_TYPES | {"table"},
+    )
+    if source is None or source.get("type") != "table":
+        return builder.source_element_struct(source)
+    cells = builder._fragmented_table_cache.get(id(source), {})
+    cell = _best_bbox_match(_rect_array_to_bbox(annotation.get("/Rect")),
+                           [dict(c, bbox=_table_cell_bbox(source, c)) for c in source.get("cells", [])])
+    return cells.get((cell.get("row"), cell.get("col"))) if cell else None
 
 
 def _widget_label_order(annotation: pikepdf.Object, elements: list[dict]) -> float | None:
@@ -347,7 +354,7 @@ def _tag_widget_annotations(
                 continue
 
         with builder.at_reading_order(_widget_label_order(annotation, page_elements or [])):
-            if builder.add_widget_annotation(page_ref, annotation):
+            if builder.add_widget_annotation(page_ref, annotation, parent=_annotation_parent(annotation, page_elements, builder)):
                 tagged += 1
 
     return tagged

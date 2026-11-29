@@ -70,12 +70,11 @@ def pretag_llm_fallback_operation_timeout_seconds(settings: Settings) -> float:
 
 
 def make_pretag_llm_client(settings: Settings) -> LlmClient:
+    retries = getattr(settings, "llm_pretag_max_retries", None)
     return make_llm_client_with_overrides(
         settings,
         timeout=int(getattr(settings, "llm_pretag_timeout", settings.llm_timeout) or settings.llm_timeout),
-        max_retries=int(
-            getattr(settings, "llm_pretag_max_retries", settings.llm_max_retries) or settings.llm_max_retries
-        ),
+        max_retries=settings.llm_max_retries if retries is None else retries,
     )
 
 

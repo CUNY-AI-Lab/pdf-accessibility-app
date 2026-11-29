@@ -27,12 +27,15 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+from jsonschema import Draft202012Validator
 
 from app.config import get_settings
 from app.models import Job
+from app.services.figure_decisions import normalize_figure_decision
 from app.services.llm_client import LlmClient, make_llm_client
 from app.services.path_safety import PathAccessError, validate_path_within_allowed_roots
 from app.services.pdf_preview import render_page_jpeg_data_url
+from app.services.thread_work import to_thread
 
 logger = logging.getLogger(__name__)
 
@@ -311,6 +314,32 @@ def _with_schema_instruction(
     return [*earlier, {**last, "content": [*parts, instruction]}]
 
 
+def _validate_reply(parsed: dict, schema: dict, name: str | None) -> dict:
+    # Canonicalize historical Gateway shapes before checking the local contract.
+    properties = schema.get("properties", {})
+    if name == "figure_batch_intelligence" and isinstance(parsed.get("figure_index"), int):
+        parsed = {"decisions": [parsed]}
+    if name == "figure_description" or (name == "semantic_unit_adjudication" and
+            properties.get("unit_type", {}).get("enum") == ["figure"]):
+        parsed = normalize_figure_decision(parsed)
+        for alias in ("action", "decision", "set_alt_text", "resolved_alt_text", "resolved_text", "mark_decorative"):
+            if alias not in properties:
+                parsed.pop(alias, None)
+    if name == "semantic_unit_adjudication":
+        for key, alternatives in (("suggested_action", ("action", "decision")), ("reason", ("explanation", "justification"))):
+            for alias in alternatives:
+                if alias in parsed:
+                    parsed.setdefault(key, parsed.pop(alias))
+    for key in ("task_type", "unit_type", "unit_id"):
+        choices = properties.get(key, {}).get("enum", [])
+        if key not in parsed and len(choices) == 1:
+            parsed[key] = choices[0]
+    error = next(Draft202012Validator(schema).iter_errors(parsed), None)
+    if error:
+        raise ValueError(f"Invalid model response at {error.json_path} ({error.validator})")
+    return parsed
+
+
 async def request_llm_json(
     *,
     llm_client: LlmClient,
@@ -404,7 +433,8 @@ async def request_llm_json_with_response(
                     ),
                 },
             ]
-        prepared_content = apply_cache_breakpoint(request_content, cache_breakpoint_index)
+        prepared_content = (apply_cache_breakpoint(request_content, cache_breakpoint_index)
+                            if getattr(llm_client, "cache_breakpoints", False) else request_content)
         try:
             response = await _request_once(prepared_content)
         except BaseException:
@@ -417,6 +447,8 @@ async def request_llm_json_with_response(
         except (KeyError, IndexError, TypeError) as exc:
             attempt = transition_json_attempt(attempt, JsonAttempt.FAILED)
             raise ValueError(f"Unexpected LLM response format: {exc}") from exc
+        if choice.get("finish_reason") == "content_filter" or (isinstance(message, dict) and message.get("refusal")):
+            raise ValueError("The model declined to provide a decision.")
         if isinstance(choice, dict) and choice.get("finish_reason") == "length":
             # Whatever parses from a cut-off answer is not the model's decision,
             # and asking again with the same cap would run on the same way.
@@ -424,6 +456,8 @@ async def request_llm_json_with_response(
             raise ModelOutputCutOff(f"The model's answer reached the {max_tokens}-token output cap")
         try:
             parsed = extract_message_json(message)
+            if response_schema:
+                parsed = _validate_reply(parsed, response_schema, schema_name)
         except ValueError as exc:
             if attempt is JsonAttempt.REPAIR:
                 attempt = transition_json_attempt(attempt, JsonAttempt.FAILED)
@@ -439,6 +473,7 @@ async def request_llm_json_with_response(
 async def request_pdf_pages_json(
     *,
     pdf_path: str | Path,
+    llm_client: LlmClient | None = None,
     page_numbers: list[int],
     prompt: str,
     context_payload: Any | None = None,
@@ -452,11 +487,11 @@ async def request_pdf_pages_json(
     job = SimpleNamespace(id=None, output_path=None, input_path=str(pdf_path))
     content: list[dict[str, Any]] = [
         {"type": "text", "text": prompt},
-        *page_preview_parts(job, page_numbers),
+        *(await to_thread(page_preview_parts, job, page_numbers)),
     ]
     if context_payload is not None:
         content.append(context_json_part(context_payload))
-    client = make_llm_client(get_settings())
+    client = llm_client or make_llm_client(get_settings())
     try:
         return await request_llm_json(
             llm_client=client,
@@ -467,4 +502,5 @@ async def request_pdf_pages_json(
             max_tokens=max_tokens,
         )
     finally:
-        await client.close()
+        if llm_client is None:
+            await client.close()

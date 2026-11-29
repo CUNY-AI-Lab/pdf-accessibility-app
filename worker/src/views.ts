@@ -56,6 +56,8 @@ export function jobResponse(job: JobRecord, includeStepResults: boolean): JsonVa
     error: job.error,
     notice: job.notice,
     validation_compliant: job.validationCompliant,
+    has_repair_check: job.files.includes("repair.pdf") && job.files.includes("repair-check.json"),
+    has_review_state: job.files.includes("state.tar.gz"),
     has_html: OUTPUT_READY_STATUSES.includes(job.status) && job.files.includes(DOCUMENT_HTML_FILE),
     created_at: new Date(job.createdAt).toISOString(),
     updated_at: new Date(job.updatedAt).toISOString(),

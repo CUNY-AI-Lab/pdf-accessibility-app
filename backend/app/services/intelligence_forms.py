@@ -15,6 +15,7 @@ from app.services.intelligence_normalize import confidence_label, confidence_sco
 from app.services.intelligence_semantics import adjudicate_semantic_unit
 from app.services.llm_client import LlmClient
 from app.services.semantic_units import SemanticUnit
+from app.services.thread_work import to_thread
 
 FORM_BATCH_PROMPT = """You are a PDF accessibility form-label assistant.
 
@@ -180,7 +181,7 @@ async def _request_form_intelligence_batch(
     }
     content = [
         {"type": "text", "text": FORM_BATCH_PROMPT},
-        *page_preview_parts(job, [page_number]),
+        *(await to_thread(page_preview_parts, job, [page_number])),
         context_json_part(payload),
     ]
     parsed, _response = await request_llm_json_with_response(

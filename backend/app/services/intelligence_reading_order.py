@@ -11,6 +11,7 @@ from app.services.intelligence_llm_utils import (
 )
 from app.services.intelligence_normalize import confidence_label, confidence_score
 from app.services.llm_client import LlmClient
+from app.services.thread_work import to_thread
 
 READING_ORDER_INTELLIGENCE_PROMPT = """You are a PDF accessibility reading-order assistant.
 
@@ -132,7 +133,7 @@ async def generate_reading_order_intelligence(
                 f"{READING_ORDER_INTELLIGENCE_PROMPT}\n\nEvidence order: one PDF page input only."
             ),
         },
-        *page_preview_parts(job, [page_number]),
+        *(await to_thread(page_preview_parts, job, [page_number])),
         context_json_part(payload),
     ]
 

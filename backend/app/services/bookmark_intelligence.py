@@ -12,6 +12,7 @@ from app.services.intelligence_llm_utils import (
     request_llm_json,
 )
 from app.services.llm_client import LlmClient
+from app.services.thread_work import to_thread
 
 BOOKMARK_DOCUMENT_CANDIDATE_PLAN_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -389,7 +390,7 @@ async def _request_bookmark_json(
     job = _bookmark_job_for_preview(pdf_path, original_filename)
     content = [
         {"type": "text", "text": prompt},
-        *page_preview_parts(job, preview_pages or [1]),
+        *(await to_thread(page_preview_parts, job, preview_pages or [1])),
         context_json_part(context_payload),
     ]
     return await request_llm_json(

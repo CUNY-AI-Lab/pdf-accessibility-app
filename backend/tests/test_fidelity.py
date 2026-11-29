@@ -322,7 +322,7 @@ def test_extract_font_review_targets_from_xobject_context_without_named_object()
     assert targets[0]["operator_index"] == 136
 
 
-def test_extract_pdf_text_sample_suppresses_pdfminer_fontbbox_warning(monkeypatch, caplog):
+def test_extract_pdf_text_sample_suppresses_pdfminer_fontbbox_warning(monkeypatch, caplog, tmp_path):
     pdfminer_logger = logging.getLogger("pdfminer.pdffont")
 
     def _fake_extract_text(*args, **kwargs):
@@ -335,7 +335,7 @@ def test_extract_pdf_text_sample_suppresses_pdfminer_fontbbox_warning(monkeypatc
     monkeypatch.setattr(fidelity, "extract_text", _fake_extract_text)
 
     with caplog.at_level(logging.WARNING):
-        result = fidelity._extract_pdf_text_sample(Path("sample.pdf"))
+        result = fidelity._extract_pdf_text_sample(_text_pdf(tmp_path / "sample.pdf"))
 
     assert result == "sample body text"
     messages = [record.getMessage() for record in caplog.records]
@@ -1738,7 +1738,7 @@ def test_page_twelve_without_tags_is_held_even_when_overall_coverage_exceeds_thr
     ("tagged", "hidden", "status", "blocking"),
     [(85, 15, "warning", False), (90, 10, "warning", False), (190, 10, "warning", False),
      (390, 10, "pass", False), (0, 49, "warning", False), (0, 50, "fail", True),
-     (49, 50, "fail", True), (50, 50, "warning", False),
+     (49, 50, "fail", True), (50, 50, "fail", True), (149, 50, "fail", True), (150, 50, "warning", False),
      (97, 3, "pass", False), (96, 4, "warning", False)],
 )
 def test_tagged_coverage_uses_word_multiplicity_and_threshold_bands(
@@ -1870,8 +1870,8 @@ def test_tiny_overall_losses_are_advisory(tmp_path, tagged, hidden):
     assert task["metadata"]["pages_to_check"] == [1]
 
 
-@pytest.mark.parametrize(("words", "status"), [(99, "warning"), (100, "fail")])
-def test_page_blocking_requires_one_hundred_eligible_words(tmp_path, words, status):
+@pytest.mark.parametrize(("words", "status"), [(49, "warning"), (50, "fail"), (99, "fail")])
+def test_page_blocking_starts_at_fifty_eligible_words(tmp_path, words, status):
     path = tagged_text_pages(tmp_path / "short-page.pdf", pages=12, untagged_page=12, tagged_words=words)
     report, _ = _assess_real(path, path)
     check = _check(report, "tagged_text_coverage")

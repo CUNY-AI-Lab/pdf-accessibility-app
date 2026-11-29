@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import logging
 from typing import Any
 
+from app.config import get_settings
 from app.models import Job
 from app.services.figure_decisions import normalize_figure_decision
 from app.services.intelligence_llm_utils import (
@@ -18,10 +20,11 @@ from app.services.llm_client import LlmClient
 from app.services.pdf_preview import render_bbox_preview_png_data_url
 from app.services.semantic_units import SemanticDecision, SemanticUnit
 from app.services.table_decisions import TABLE_REGION_KINDS, table_action
+from app.services.thread_work import to_thread
 
 logger = logging.getLogger(__name__)
 
-SEMANTIC_ADJUDICATION_PROMPT = f"""You are a PDF accessibility semantic adjudication assistant.
+SEMANTIC_ADJUDICATION_PROMPT = """You are a PDF accessibility semantic adjudication assistant.
 
 You will receive exactly one semantic unit from a PDF. The semantic unit type will be one of:
 - text_block
@@ -61,7 +64,10 @@ Cross-type rule:
 - Prefer reclassification over forcing a misleading within-type fix.
 - Only reclassify when the visible evidence is strong. Otherwise use manual_only.
 
-Text-block rules:
+"""
+
+_UNIT_RULES = {
+    "text_block": """Text-block rules:
 - Use confirm_current_text when the native/current semantic text is already acceptable for assistive technology.
 - Use set_resolved_text when a corrected local reading is clearly supported.
 - Use reclassify_region when the current text-block candidate is clearly the wrong kind of content entirely, such as a caption, instructions, or a code block.
@@ -71,9 +77,8 @@ Text-block rules:
 - Use spacing_only when the meaning is clear but spacing is broken.
 - Use encoding_problem when characters are materially wrong or garbled.
 - For code blocks, preserve visible line breaks and indentation in resolved_text.
-- When using reclassify_region from a text block candidate, prefer resolved_kind values like code_block, caption, or instructions.
-
-Table rules:
+- When using reclassify_region from a text block candidate, prefer resolved_kind values like code_block, caption, or instructions.""",
+    "table": f"""Table rules:
 - Use confirm_current_headers when the current header_rows and row_header_columns already provide an acceptable accessible reading.
 - Use set_table_headers when simple header rows and row-header columns clearly improve assistive-tech understanding.
 - Use manual_only only when simple header rows and row-header columns would still clearly misrepresent the table.
@@ -83,9 +88,8 @@ Table rules:
 - Prefer a faithful first-pass accessible reading over visual perfection.
 - If semantic_unit.metadata.confirm_existing is true, treat the current headers as the default and only change them when a different simple assignment is clearly better.
 - If semantic_unit.metadata.aggressive is true, prefer set_table_headers over manual_only whenever a plausible simple accessible reading is still faithful.
-- When using reclassify_region from a table candidate, set resolved_kind to one of: {', '.join(TABLE_REGION_KINDS)}. Any other kind of region, such as an org chart or a decorative block, is manual_only.
-
-Form-field rules:
+- When using reclassify_region from a table candidate, set resolved_kind to one of: {', '.join(TABLE_REGION_KINDS)}. Any other kind of region, such as an org chart or a decorative block, is manual_only.""",
+    "form_field": """Form-field rules:
 - Use confirm_current_label when the current accessible label is already good.
 - Use set_field_label when one faithful accessible label is clearly supported by the visible label and nearby context.
 - If the current accessible label is missing, cryptic, or technical, prefer set_field_label when the visible nearby text supports a better label.
@@ -96,9 +100,8 @@ Form-field rules:
 - When a checkbox or radio button is paired with a long instruction paragraph, prefer a short label that preserves the control's meaning instead of copying the full paragraph verbatim.
 - Preserve short visible action cues when they are clearly supported by the control type and nearby text.
 - Use manual_only when the field is ambiguous or depends on context you cannot infer confidently.
-- Keep form labels concise and factual, but not at the cost of losing disambiguating context or meaning. Do not add help text unless it is part of the visible label.
-
-Figure rules:
+- Keep form labels concise and factual, but not at the cost of losing disambiguating context or meaning. Do not add help text unless it is part of the visible label.""",
+    "figure": """Figure rules:
 - Use set_alt_text when one concise meaningful description is clearly supported by the image and local context.
 - Use mark_decorative only when the image is purely decorative or redundant and should be hidden from assistive technology.
 - Use reclassify_region when the current figure candidate is clearly not a standalone figure at all, but rather another content type such as a table, form region, or redundant page region.
@@ -107,9 +110,8 @@ Figure rules:
 - Use manual_only when the image purpose is unclear or needs a richer human decision.
 - Keep alt_text concise and factual. Do not begin with "Image of" or "Picture of".
 - When using reclassify_region, set resolved_kind to one of: table, form_region, artifact.
-- Do not use a vague catch-all type. If the correct replacement type is not clear enough, use manual_only instead of reclassify_region.
-
-TOC-group rules:
+- Do not use a vague catch-all type. If the correct replacement type is not clear enough, use manual_only instead of reclassify_region.""",
+    "toc_group": """TOC-group rules:
 - Use confirm_toc when the candidate group is clearly a table of contents and the current candidate elements already look right as TOC entries.
 - Use set_toc_entries when the candidate group is clearly a table of contents and you can identify which candidate element indexes are true TOC entries.
 - Use manual_only when it is not clearly a TOC or when the visible relationships are too ambiguous.
@@ -119,8 +121,9 @@ TOC-group rules:
 - Use toc_item for heading, paragraph, or list-style entries.
 - When the visible TOC text is clear, provide entry_text_overrides for affected candidate indexes using short visible entry labels.
 - entry_text_overrides should remove leader dots and trailing page numbers, preserve visible numbering or appendix labels, and avoid paragraph spill.
-- Use caption_text_override only when the visible caption text should be normalized without changing its meaning.
-"""
+- Use caption_text_override only when the visible caption text should be normalized without changing its meaning.""",
+}
+
 
 SEMANTIC_DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -204,10 +207,19 @@ SEMANTIC_DECISION_SCHEMA: dict[str, Any] = {
 def semantic_decision_schema(unit_type: str) -> dict[str, Any]:
     """The decision schema for a unit of ``unit_type``. A table is offered
     only the kinds the tagger can reclassify it as (table_decisions)."""
-    if unit_type != "table":
-        return SEMANTIC_DECISION_SCHEMA
+    optional = {
+        "text_block": {"resolved_text", "chosen_source", "issue_type", "should_block_accessibility"},
+        "table": {"header_rows", "row_header_columns"},
+        "form_field": {"accessible_label"},
+        "figure": {"alt_text", "is_decorative"},
+        "toc_group": {"is_toc", "entry_indexes", "entry_types", "entry_text_overrides", "caption_text_override"},
+    }
     schema = copy.deepcopy(SEMANTIC_DECISION_SCHEMA)
-    schema["properties"]["resolved_kind"]["enum"] = list(TABLE_REGION_KINDS)
+    fields = set(schema["required"]) | optional[unit_type] | {"resolved_kind"}
+    schema["properties"] = {key: value for key, value in schema["properties"].items() if key in fields}
+    schema["properties"]["unit_type"]["enum"] = [unit_type]
+    if unit_type == "table":
+        schema["properties"]["resolved_kind"]["enum"] = list(TABLE_REGION_KINDS)
     return schema
 
 
@@ -299,14 +311,14 @@ async def adjudicate_semantic_unit(
         page_numbers.extend(
             page_number for page_number in extra_pages if isinstance(page_number, int)
         )
-    page_images = page_preview_parts(job, page_numbers)
+    page_images = (await to_thread(page_preview_parts, job, page_numbers))
     try:
         if job is not None and unit.bbox:
             from app.services.intelligence_llm_utils import job_pdf_path
 
             pdf_path = job_pdf_path(job)
             try:
-                preview_url = render_bbox_preview_png_data_url(pdf_path, unit.page, unit.bbox)
+                preview_url = (await to_thread(render_bbox_preview_png_data_url, pdf_path, unit.page, unit.bbox))
             except Exception:
                 preview_url = None
             if preview_url:
@@ -327,7 +339,8 @@ async def adjudicate_semantic_unit(
         "semantic_unit": unit.to_prompt_dict(),
     }
     prompt_text = (
-        f"{SEMANTIC_ADJUDICATION_PROMPT}\n\n"
+        f"{SEMANTIC_ADJUDICATION_PROMPT}\n{_UNIT_RULES[unit.unit_type]}\n\n"
+        "Write descriptions and field labels in the language of the document. "
         "Evidence order: PDF page input first, followed by the crop preview for this semantic unit "
         "if available, then any unit-specific image previews."
     )
@@ -339,6 +352,7 @@ async def adjudicate_semantic_unit(
     ]
     cache_breakpoint_index = preferred_cache_breakpoint_index(content)
     schema = semantic_decision_schema(unit.unit_type)
+    schema["properties"]["unit_id"]["enum"] = [unit.unit_id]
 
     parsed = await request_llm_json(
         llm_client=llm_client,
@@ -396,7 +410,11 @@ async def adjudicate_semantic_units(
     units: list[SemanticUnit],
     llm_client: LlmClient,
 ) -> list[SemanticDecision]:
+    concurrency = max(1, get_settings().llm_max_concurrency)
     decisions: list[SemanticDecision] = []
-    for unit in units:
-        decisions.append(await adjudicate_semantic_unit(job=job, unit=unit, llm_client=llm_client))
+    for start in range(0, len(units), concurrency):
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(adjudicate_semantic_unit(job=job, unit=unit, llm_client=llm_client))
+                     for unit in units[start:start + concurrency]]
+        decisions.extend(task.result() for task in tasks)
     return decisions

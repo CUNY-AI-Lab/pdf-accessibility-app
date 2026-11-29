@@ -1,5 +1,5 @@
 import type { ReviewTask } from "../types";
-import { pagePreviewUrl, previewPagesForTask } from "../pages/reviewHelpers";
+import { pagePreviewUrl, previewHighlights, previewPagesForTask } from "../pages/reviewHelpers";
 import { pluralize } from "../utils/format";
 import PreviewImage from "./PreviewImage";
 
@@ -77,13 +77,14 @@ export default function ReviewTaskCard({ jobId, task }: ReviewTaskCardProps) {
 
       {previewPages.length > 0 && (
         <div className="mt-4">
-          {previewPages.slice(0, 1).map((page) => {
+          {previewPages.map((page) => {
             const previewUrl = pagePreviewUrl(jobId, page);
             return (
               <PreviewImage
                 key={`${task.id}-preview-${page}`}
                 src={previewUrl}
                 href={previewUrl}
+                highlights={previewHighlights(task, page)}
                 alt={`Preview of page ${page}`}
                 title={`Page ${page}`}
               />

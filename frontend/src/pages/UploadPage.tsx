@@ -71,9 +71,9 @@ export default function UploadPage() {
         {/* Selected files list */}
         {state.items.length > 0 && (
           <div className="mt-6 space-y-2 animate-slide-up">
-            <h3 className="text-sm font-semibold text-ink-light mb-3">
+            <h2 className="text-sm font-semibold text-ink-light mb-3">
               Selected files ({state.items.length})
-            </h3>
+            </h2>
             {state.items.map(({ id, file, outcome }) => (
               <div
                 key={id}
@@ -95,6 +95,7 @@ export default function UploadPage() {
                     </p>
                     <p className="text-xs text-ink-muted">
                       {formatBytes(file.size)} · {outcome.status}
+                      {outcome.status === "failed" && outcome.signIn && <a className="underline" href="/launch/pdf-accessibility"> Sign in again</a>}
                       {(outcome.status === "failed" || outcome.status === "refused") && <span role="alert">: {outcome.error}</span>}
                     </p>
                   </div>

@@ -25,7 +25,8 @@ export function projectJobView(job: Job | undefined, loading: boolean, error: Er
   if (outputReady(job)) return { status: "output_ready", job };
   return { status: status === "failed" ? "failed" : "unknown", job };
 }
-export function jobPollInterval(job?: Job): number {
+export function jobPollInterval(job?: Job): number | false {
+  if (outputReady(job) || job?.status === "failed") return false;
   return job?.status === "queued" || job?.status === "processing" ? 3000 : 30000;
 }
 export function jobProgress(job: Job) {

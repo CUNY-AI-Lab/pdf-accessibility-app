@@ -56,19 +56,20 @@ def test_default_fallback_bound_lets_the_longest_table_answer_finish():
     assert 1.5 * longest_answer <= fallback < pretag_llm_operation_timeout_seconds(settings)
 
 
-def test_make_pretag_llm_client_applies_pretag_overrides():
+@pytest.mark.parametrize("retries", [0, 1])
+def test_make_pretag_llm_client_applies_pretag_overrides(retries):
     client = make_pretag_llm_client(
         _settings(
             llm_timeout=120,
             llm_max_retries=4,
             llm_pretag_timeout=17,
-            llm_pretag_max_retries=1,
+            llm_pretag_max_retries=retries,
         )
     )
 
     try:
         assert client.client.timeout.connect == 17
-        assert client.max_retries == 1
+        assert client.max_retries == retries
     finally:
         asyncio.run(client.close())
 

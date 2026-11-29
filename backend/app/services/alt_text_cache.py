@@ -167,7 +167,6 @@ class AltTextCache:
         try:
             with _CACHE_LOCK, closing(self._connect()) as connection, connection:
                 now = time.time_ns()
-                self._prune_expired(connection, now)
                 key = (image_hash, model, prompt_version, input_hash)
                 row = connection.execute(
                     "SELECT description FROM descriptions "
@@ -187,7 +186,6 @@ class AltTextCache:
         try:
             with _CACHE_LOCK, closing(self._connect()) as connection, connection:
                 now = time.time_ns()
-                self._prune_expired(connection, now)
                 key = (image_hash, model, prompt_version, input_hash)
                 self._write_entry(connection, key, CacheEntryState.FRESH, now, text=text)
                 evicted = connection.execute(

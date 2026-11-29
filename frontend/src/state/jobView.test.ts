@@ -20,8 +20,9 @@ describe("remote job projections", () => {
     expect(downloadCapabilities({ ...job(status), has_html: true })).toEqual({ pdf: ready, report: ready, html: ready });
     expect(knownJobStatus(status)).toBe(status === "future" ? "unknown" : status);
   });
-  it("rechecks terminal, unknown and failed initial requests; detects external rerun and expiry", () => {
-    for (const status of JOB_STATUSES) expect(jobPollInterval(job(status))).toBeGreaterThan(0);
+  it("polls active and unknown states and stops after terminal results", () => {
+    for (const status of TERMINAL_JOB_STATUSES) expect(jobPollInterval(job(status))).toBe(false);
+    expect(jobPollInterval(job("processing"))).toBe(3000);
     expect(jobPollInterval()).toBe(30000);
     expect(jobPollInterval(job("future"))).toBe(30000);
     expect(projectJobView(undefined, true, null)).toEqual({ status: "loading" });

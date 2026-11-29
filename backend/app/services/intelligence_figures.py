@@ -27,8 +27,9 @@ from app.services.intelligence_llm_utils import (
 )
 from app.services.intelligence_normalize import confidence_label, confidence_score
 from app.services.intelligence_semantics import adjudicate_semantic_unit
-from app.services.llm_client import LlmClient, model_service_failure
+from app.services.llm_client import LlmClient, model_service_failure, raise_if_model_access_refused
 from app.services.semantic_units import SemanticUnit
+from app.services.thread_work import to_thread
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +224,7 @@ class _CachedFigureRequest:
     """
 
     def __init__(
-        self, client: LlmClient, cache: AltTextCache, figure: FigureInfo, prompt_version: str,
+        self, client: LlmClient, cache: AltTextCache, figure: FigureInfo | list[FigureInfo], prompt_version: str,
     ):
         self.client = client
         self.model = client.model
@@ -232,34 +233,40 @@ class _CachedFigureRequest:
         self.capability_scope = getattr(client, "capability_scope", "")
         self.json_schema = getattr(client, "json_schema", True)
         self.cache = cache
-        self.figure_index = figure.index
-        with figure.path.open("rb") as image:
-            self.image_hash = hashlib.file_digest(image, "sha256").hexdigest()
+        self.cache_breakpoints = getattr(client, "cache_breakpoints", False)
+        self.image_hashes = {}
+        for item in figure if isinstance(figure, list) else [figure]:
+            with item.path.open("rb") as image:
+                self.image_hashes[item.index] = hashlib.file_digest(image, "sha256").hexdigest()
         self.prompt_version = prompt_version
         self.input_hash: str | None = None
         self.request_count = 0
         self.cached = False
 
+    def _entry_hash(self, request_hash: str, index: int) -> str:
+        if len(self.image_hashes) == 1:
+            return request_hash
+        return hashlib.sha256(f"{request_hash}:{index}".encode()).hexdigest()
+
     async def chat_completion(self, messages: list[dict], **kwargs) -> dict:
         self.request_count += 1
         request = await self.client.prepare_request(messages, **kwargs)
         request.pop("model")
-        self.input_hash = request_input_hash(request)
-        description = self.cache.get(
-            self.image_hash, self.model, self.prompt_version, self.input_hash,
-        ) if self.input_hash else None
-        if description:
-            self.cached = True
-            decision = {
-                "figure_index": self.figure_index,
-                "suggested_action": "set_alt_text", "alt_text": description,
-                "confidence": "medium",
-                "summary": "Reused a description with identical model inputs.",
-                "reason": "Image, request payload, model and prompt version match the cache.",
-            }
-            return {"choices": [{"message": {
-                "content": json.dumps({"decisions": [decision]}),
-            }}]}
+        self.input_hash = await to_thread(request_input_hash, request)
+        if self.input_hash:
+            decisions = []
+            for index, digest in self.image_hashes.items():
+                description = await to_thread(self.cache.get, digest, self.model, self.prompt_version, self._entry_hash(self.input_hash, index))
+                if not description:
+                    break
+                decisions.append({
+                    "figure_index": index, "suggested_action": "set_alt_text", "alt_text": description,
+                    "confidence": "medium", "summary": "Reused a description with identical model inputs.",
+                    "reason": "Image, request payload, model and prompt version match the cache.",
+                })
+            if len(decisions) == len(self.image_hashes):
+                self.cached = True
+                return {"choices": [{"message": {"content": json.dumps({"task_type": "figure_batch_intelligence", "decisions": decisions})}}]}
         return await self.client.chat_completion(**request)
 
     def store(self, decision: dict[str, object]) -> None:
@@ -270,7 +277,11 @@ class _CachedFigureRequest:
             and decision.get("confidence") == "high" and not decision.get("is_decorative")
             and usable_description(text)
         ):
-            self.cache.put(self.image_hash, self.model, self.prompt_version, self.input_hash, text)
+            index = decision.get("figure_index")
+            if index is None and len(self.image_hashes) == 1:
+                index = next(iter(self.image_hashes))
+            if isinstance(index, int) and index in self.image_hashes:
+                self.cache.put(self.image_hashes[index], self.model, self.prompt_version, self._entry_hash(self.input_hash, index), text)
 
 
 def _bbox_area(bbox: dict[str, Any] | None) -> float:
@@ -510,6 +521,7 @@ async def generate_figure_intelligence(
                 return _normalize_figure_result(figure_index=figure.index, raw=raw)
             decision = await adjudicate_semantic_unit(job=job, unit=unit, llm_client=llm_client)
     except Exception as exc:
+        raise_if_model_access_refused()
         logger.warning("Figure %s semantics failed: %s", figure.index, exc)
         failure = model_service_failure(exc)
         if failure is not None:
@@ -558,6 +570,13 @@ async def generate_figures_intelligence(
     semaphore = asyncio.Semaphore(_alt_text_max_concurrency())
     job_filename = getattr(job, "original_filename", original_filename) if job is not None else original_filename
 
+    language = None
+    if job is not None and isinstance(getattr(job, "structure_json", None), str):
+        try:
+            language = json.loads(job.structure_json).get("language")
+        except (ValueError, AttributeError):
+            pass
+
     async def _generate_page_results(page: int) -> dict[int, dict[str, object]]:
         async with semaphore, _alt_text_global_slot():
             page_results: dict[int, dict[str, object]] = {}
@@ -567,6 +586,7 @@ async def generate_figures_intelligence(
                 chunk = page_figures[start : start + MAX_FIGURES_PER_BATCH]
                 context_payload = {
                     "job_filename": job_filename,
+                    "description_language": language or "Use the language of the document.",
                     "page": page,
                     "candidates": [
                         {
@@ -581,7 +601,7 @@ async def generate_figures_intelligence(
                         for figure in chunk
                     ],
                 }
-                page_images: list[dict[str, Any]] = page_preview_parts(job, [page])
+                page_images = await to_thread(page_preview_parts, job, [page])
                 content: list[dict[str, Any]] = [
                     {"type": "text", "text": FIGURE_BATCH_PROMPT},
                     *page_images,
@@ -598,10 +618,10 @@ async def generate_figures_intelligence(
                 # A multi-candidate batch exposes every candidate to all the
                 # others, so its context cannot be separated per figure.
                 cached_request = None
-                if description_cache is not None and len(chunk) == 1:
+                if description_cache is not None:
                     try:
-                        cached_request = _CachedFigureRequest(
-                            llm_client, description_cache, chunk[0], prompt_version,
+                        cached_request = await to_thread(
+                            _CachedFigureRequest, llm_client, description_cache, chunk, prompt_version,
                         )
                     except OSError:
                         pass
@@ -615,6 +635,7 @@ async def generate_figures_intelligence(
                         cache_breakpoint_index=len(page_images) if page_images else 0,
                     )
                 except Exception as exc:
+                    raise_if_model_access_refused()
                     logger.warning("Figure batch on page %s failed: %s", page, exc)
                     parsed = None
 
@@ -647,8 +668,9 @@ async def generate_figures_intelligence(
                     page_results[figure_index] = finalized
                     seen.add(figure_index)
 
-                if cached_request is not None and chunk[0].index in seen:
-                    cached_request.store(page_results[chunk[0].index])
+                if cached_request is not None:
+                    for index in seen:
+                        await to_thread(cached_request.store, page_results[index])
                 for figure in chunk:
                     if figure.index in seen:
                         continue

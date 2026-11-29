@@ -8,14 +8,16 @@ services:
     image: ghcr.io/cuny-ai-lab/pdf-accessibility-app:${RUNNER_IMAGE_TAG:?set RUNNER_IMAGE_TAG to a published commit}
     command: ["python", "-m", "app.runner"]
     restart: unless-stopped
-    # Host networking reaches docling-serve on 127.0.0.1:5001.
-    network_mode: host
+    networks:
+      - docling
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     env_file:
       - runner.env
     environment:
       RUNNER_WORKER_URL: https://tools.ailab.gc.cuny.edu/pdf-accessibility/runner
       RUNNER_ALIVE_FILE: /tmp/runner-alive
-      DOCLING_SERVE_URL: http://127.0.0.1:5001
+      DOCLING_SERVE_URL: http://docling:5001
       UPLOAD_DIR: /app/data/uploads
       PROCESSING_DIR: /app/data/processing
       OUTPUT_DIR: /app/data/output
@@ -35,3 +37,8 @@ services:
 volumes:
   runner_data:
   runner_cache:
+
+networks:
+  docling:
+    external: true
+    name: pdf-docling

@@ -123,6 +123,7 @@ def test_apply_cache_breakpoint_marks_only_requested_content_item():
 
 
 class _CacheBreakpointLlm:
+    cache_breakpoints = True
     model = "test-model"
 
     def __init__(self):
@@ -437,10 +438,11 @@ class _RecordingSchemaFallbackLlm(_SchemaFallbackLlm):
 
     async def chat_completion(self, messages, **kwargs):
         self.messages.append(messages)
-        if not self.reject_schema:
+        if self.reject_schema:
+            await super().chat_completion(messages, **kwargs)
+        else:
             self.calls.append(kwargs)
-            return {"choices": [{"message": {"content": '{"summary":"ok"}'}}]}
-        return await super().chat_completion(messages, **kwargs)
+        return {"choices": [{"message": {"content": '{"decisions":[]}'}}]}
 
 
 def _stated_schema(message):

@@ -1,4 +1,5 @@
-import { Link, NavLink, Outlet } from "react-router-dom";
+import { useEffect, useRef } from "react";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 
 const navLinkClass = ({ isActive }: { isActive: boolean }) =>
   `px-3 py-1.5 rounded-lg text-sm font-medium transition-all duration-200 no-underline ${
@@ -8,8 +9,18 @@ const navLinkClass = ({ isActive }: { isActive: boolean }) =>
   }`;
 
 export default function Layout() {
+  const { pathname } = useLocation();
+  const main = useRef<HTMLElement>(null);
+  const previousPath = useRef(pathname);
+  useEffect(() => {
+    const title = pathname === "/" ? "Upload" : pathname === "/dashboard" ? "Dashboard" : pathname.endsWith("/review") ? "Review" : pathname.startsWith("/jobs/") ? "Job details" : "Page not found";
+    document.title = `${title} · PDF Accessibility`;
+    if (previousPath.current !== pathname) main.current?.focus();
+    previousPath.current = pathname;
+  }, [pathname]);
   return (
     <div className="min-h-screen flex flex-col">
+      <a className="sr-only focus:not-sr-only" href="#main-content">Skip to main content</a>
       {/* Beta banner */}
       <div className="bg-amber-100 text-amber-900 text-center text-sm py-1.5 px-4 font-medium">
         This tool is currently in beta. Results may vary — please review output carefully.
@@ -30,7 +41,7 @@ export default function Layout() {
             </span>
           </Link>
 
-          <nav className="flex items-center gap-1">
+          <nav aria-label="Primary" className="flex items-center gap-1">
             <NavLink to="/" end className={navLinkClass}>
               Upload
             </NavLink>
@@ -45,7 +56,7 @@ export default function Layout() {
       </header>
 
       {/* Main content */}
-      <main className="flex-1">
+      <main ref={main} id="main-content" tabIndex={-1} className="flex-1">
         <div className="max-w-6xl mx-auto px-6 py-10">
           <Outlet />
         </div>

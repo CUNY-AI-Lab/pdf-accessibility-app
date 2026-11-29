@@ -17,13 +17,13 @@
   --color-accent-glow: #fffbeb;
 
   /* Status colors */
-  --color-success: #059669;
+  --color-success: #166534;
   --color-success-light: #d1fae5;
-  --color-error: #dc2626;
+  --color-error: #991b1b;
   --color-error-light: #fee2e2;
-  --color-warning: #d97706;
+  --color-warning: #92400e;
   --color-warning-light: #fef3c7;
-  --color-info: #2563eb;
+  --color-info: #1e40af;
   --color-info-light: #dbeafe;
 
   /* Typography */
@@ -128,3 +128,11 @@ h1, h2, h3 {
 .stagger > *:nth-child(6) { animation-delay: 300ms; }
 .stagger > *:nth-child(7) { animation-delay: 360ms; }
 .stagger > *:nth-child(8) { animation-delay: 420ms; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

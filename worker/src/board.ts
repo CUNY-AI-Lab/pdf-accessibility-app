@@ -201,6 +201,7 @@ export interface Lease {
   rev: number;
   nextRev: number;
   hasState: boolean;
+  repairUpload: string | null;
 }
 
 export type QueueResult = { ok: true } | { ok: false; status: number; detail: string };
@@ -387,6 +388,12 @@ export class JobBoard extends DurableObject<Env> {
     )`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS upload_writes (id TEXT PRIMARY KEY, prefix TEXT NOT NULL)`);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, expires INTEGER NOT NULL, state TEXT NOT NULL)`);
+    if (!this.sql.exec("PRAGMA table_info(upload_writes)").toArray().some(column => column["name"] === "expires")) {
+      this.sql.exec("ALTER TABLE upload_writes ADD COLUMN expires INTEGER");
+      this.sql.exec("UPDATE upload_writes SET expires = ? WHERE id NOT IN (SELECT id FROM uploads)", Date.now() + LIMITS.jobMaxMs);
+    }
+    if (!this.sql.exec("PRAGMA table_info(uploads)").toArray().some(column => column["name"] === "owner")) this.sql.exec("ALTER TABLE uploads ADD COLUMN owner TEXT");
+    if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "relay_calls")) this.sql.exec("ALTER TABLE jobs ADD COLUMN relay_calls INTEGER NOT NULL DEFAULT 0");
     this.sql.exec("CREATE INDEX IF NOT EXISTS jobs_owner ON jobs (owner, created_at)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS jobs_queue ON jobs (task_state, task_queued_at)");
   }
@@ -491,13 +498,13 @@ export class JobBoard extends DurableObject<Env> {
   }
 
   async deleteJob(owner: string, id: string): Promise<boolean> {
-    if (this.owned(owner, id) === null) return false;
+    if (!this.sql.exec("SELECT id FROM jobs WHERE id = ? AND owner = ?", id, owner).toArray().length) return false;
     await this.keepSweeping(Date.now());
     this.requestCleanup(`jobs/${id}/`, Date.now());
     this.sql.exec("DELETE FROM completions WHERE job_id = ?", id);
     this.sql.exec("DELETE FROM jobs WHERE id = ?", id);
     this.sql.exec("DELETE FROM artifact_attempts WHERE job_id = ?", id);
-    await this.cleanFiles(Date.now());
+    await this.cleanFiles(Date.now(), `jobs/${id}/`);
     return true;
   }
 
@@ -526,6 +533,7 @@ export class JobBoard extends DurableObject<Env> {
   async queueReview(owner: string, id: string, action: ReviewAction, gatewayJwt: string, gatewayExpiresAt: number, now: number): Promise<QueueResult> {
     const row = this.owned(owner, id);
     if (row === null) return { ok: false, status: 404, detail: "Job not found" };
+    if ((action.type === "batch_edit" || action.type === "check_repair") && new Date(row.updated_at).toISOString() !== action.updated_at) return { ok: false, status: 409, detail: "The output changed while you edited. Review the latest output." };
     if (!OUTPUT_READY_STATUSES.includes(row.status) || row.task_kind === "process" || row.task_kind === "review" || row.pending_review_json !== null) {
       return {
         ok: false,
@@ -538,6 +546,15 @@ export class JobBoard extends DurableObject<Env> {
       return { ok: false, status: 409, detail: "This PDF can no longer be changed in the app. Upload it again." };
     }
 
+    if (action.type === "check_repair") {
+      const prefix = `jobs/${id}/repairs/${action.upload_id}/`;
+      const stored = this.sql.exec(`SELECT u.id FROM uploads u JOIN upload_writes w ON u.id = w.id
+        WHERE u.id = ? AND u.owner = ? AND u.state = 'stored' AND u.expires > ? AND w.prefix = ?`,
+        action.upload_id, owner, now, prefix).toArray();
+      if (!stored.length) return { ok: false, status: 409, detail: "Repair upload expired" };
+      this.sql.exec("DELETE FROM uploads WHERE id = ?", action.upload_id);
+      this.sql.exec("DELETE FROM upload_writes WHERE id = ?", action.upload_id);
+    }
     guardJobTransition(row, "processing");
     const steps = parseSteps(row.steps_json);
     const prior = JSON.stringify({ status: row.status, steps });
@@ -585,6 +602,8 @@ export class JobBoard extends DurableObject<Env> {
     const current = this.row(id);
     if (current === null) throw new Error("Cannot end a missing task");
     guardTaskTransition(current, "end");
+    const action = current.task_action_json && reviewActionSchema.parse(JSON.parse(current.task_action_json));
+    if (action && action.type === "check_repair") this.requestCleanup(`jobs/${id}/repairs/${action.upload_id}/`, now);
     const artifact = this.sql.exec("SELECT state FROM artifact_attempts WHERE job_id = ? AND rev = ?", id, current.next_rev).toArray()[0];
     if (artifact?.["state"] === "staging") {
       this.artifactTransition(id, current.next_rev, "abandoned");
@@ -622,16 +641,20 @@ export class JobBoard extends DurableObject<Env> {
    * fewest tasks running, oldest first. One person's batch cannot hold every
    * slot while someone else's upload waits behind it.
    */
-  async claim(now: number): Promise<ClaimedTask | null> {
+  async claim(now: number, reviewActions: string[] = []): Promise<ClaimedTask | null> {
     const lease = randomToken();
     const leaseHash = await sha256Hex(lease);
     for (;;) {
       const row = this.rows(
         `SELECT * FROM jobs AS queued WHERE queued.task_state = 'queued'
+           AND (COALESCE(json_extract(queued.task_action_json, '$.type'), '') NOT IN ('batch_edit', 'check_repair')
+             OR json_extract(queued.task_action_json, '$.type') IN (SELECT value FROM json_each(?)))
+           AND (? OR NOT EXISTS (SELECT 1 FROM json_each(queued.files_json) WHERE value = 'repair.pdf'))
            ORDER BY queued.task_kind = 'process',
              (SELECT COUNT(*) FROM jobs AS running WHERE running.owner = queued.owner AND running.task_state = 'claimed'),
              queued.task_queued_at
            LIMIT 1`,
+        JSON.stringify(reviewActions), Number(reviewActions.includes("check_repair")),
       )[0];
       if (row === undefined) return null;
       const kind = row.task_kind ?? "process";
@@ -702,7 +725,9 @@ export class JobBoard extends DurableObject<Env> {
     if (row === null) return null;
     guardTaskTransition(row, "renew");
     if (renew) this.sql.exec("UPDATE jobs SET lease_expires = ?, updated_at = ? WHERE id = ?", now + LIMITS.leaseMs, now, id);
+    const action = row.task_action_json && reviewActionSchema.parse(JSON.parse(row.task_action_json));
     return {
+      repairUpload: action && action.type === "check_repair" ? action.upload_id : null,
       jobId: id,
       kind: row.task_kind ?? "process",
       rev: row.rev,
@@ -712,12 +737,35 @@ export class JobBoard extends DurableObject<Env> {
   }
 
   /** The person's Gateway leg, for a model call the job's runner makes. */
-  async relayCredential(id: string, lease: string, now: number): Promise<string | null> {
-    const leaseHash = await sha256Hex(lease);
-    const row = this.heldRow(id, leaseHash, now);
-    if (row === null || row.task_kind === "sync" || row.gateway_jwt === null) return null;
-    if (!["queue_eligible", "claim_eligible", "relay_only"].includes(credentialEligibility(row.task_kind ?? "process", row.gateway_jwt, row.gateway_exp, now))) return null;
-    return row.gateway_jwt;
+  private gatewayToken(id: string, leaseHash: string, now: number): string | null {
+    const row = this.sql.exec<{ task_kind: string; gateway_jwt: string; gateway_exp: number | null }>(
+      `SELECT task_kind, gateway_jwt, gateway_exp FROM jobs WHERE id = ? AND task_state = 'claimed'
+        AND lease_hash = ? AND lease_expires > ? AND deadline > ? AND task_kind != 'sync' AND gateway_jwt IS NOT NULL`,
+      id, leaseHash, now, now,
+    ).toArray()[0];
+    if (!row) return null;
+    const eligibility = credentialEligibility(row.task_kind ?? "process", row.gateway_jwt, row.gateway_exp, now);
+    if (eligibility === "queue_eligible" || eligibility === "claim_eligible" || eligibility === "relay_only") return row.gateway_jwt;
+    return null;
+  }
+
+  async canRelay(id: string, lease: string, now: number): Promise<boolean> {
+    return this.gatewayToken(id, await sha256Hex(lease), now) !== null;
+  }
+
+  async authorizeRelay(id: string, lease: string, now: number): Promise<{ jwt: string } | { status: 409 | 429 }> {
+    const jwt = this.gatewayToken(id, await sha256Hex(lease), now);
+    if (jwt === null) return { status: 409 };
+    const result = this.sql.exec("UPDATE jobs SET relay_calls = relay_calls + 1 WHERE id = ? AND relay_calls < 4096", id);
+    return result.rowsWritten > 0 ? { jwt } : { status: 429 };
+  }
+
+  async release(id: string, lease: string, now: number): Promise<boolean> {
+    const row = this.heldRow(id, await sha256Hex(lease), now);
+    if (row === null) return false;
+    this.requeue(row, now);
+    this.sql.exec("UPDATE jobs SET attempt = MAX(0, attempt - 1) WHERE id = ?", id);
+    return true;
   }
 
   async progress(id: string, lease: string, eventJson: string, now: number): Promise<QueueResult> {
@@ -784,8 +832,15 @@ export class JobBoard extends DurableObject<Env> {
     }
     if (files.some((name) => !isRunnerFileName(name))) return { ok: false, status: 422, detail: "Invalid artifact manifest" };
     const prefix = `jobs/${id}/r${row.next_rev ?? row.rev + 1}/`;
-    const objects = await Promise.all(files.map((name) => this.env.FILES.head(`${prefix}${name}`)));
-    if (objects.some((object) => object === null)) return { ok: false, status: 422, detail: "Artifact manifest is incomplete" };
+    const missing = new Set(files.map(name => prefix + name));
+    let cursor: string | undefined;
+    while (missing.size > 0) {
+      const page = await this.env.FILES.list(cursor === undefined ? { prefix } : { prefix, cursor });
+      for (const object of page.objects) missing.delete(object.key);
+      if (!page.truncated) break;
+      cursor = page.cursor;
+    }
+    if (missing.size > 0) return { ok: false, status: 422, detail: "Artifact manifest is incomplete" };
     // Re-read ownership after R2 I/O. Publication below has no await until the pointer and receipt are committed.
     const current = this.heldRow(id, leaseHash, Math.max(now, Date.now()));
     const racedReceipt = this.sql.exec("SELECT result_json FROM completions WHERE job_id = ? AND lease_hash = ?", id, leaseHash).toArray()[0];
@@ -814,6 +869,10 @@ export class JobBoard extends DurableObject<Env> {
       now,
       id,
     );
+    if (OUTPUT_READY_STATUSES.includes(result.job.status) && !result.has_state) {
+      this.sql.exec("UPDATE jobs SET notice = ? WHERE id = ?", "Downloads are available. The saved workspace exceeded the review limit, so this output cannot be edited in the app.", id);
+    }
+    if (result.review_restored) this.sql.exec("UPDATE jobs SET notice = ? WHERE id = ?", MESSAGES.reviewNotApplied, id);
     this.artifactTransition(id, row.next_rev, "published");
     this.recordCompletion(id, leaseHash, canonical);
     this.endTask(id, now);
@@ -836,18 +895,19 @@ export class JobBoard extends DurableObject<Env> {
     const attempt = this.sql.exec("SELECT state FROM artifact_attempts WHERE job_id = ? AND rev = ?", id, row.next_rev).toArray()[0];
     if (attempt !== undefined && attempt["state"] !== "staging") return null;
     const write = randomToken();
-    this.sql.exec("INSERT INTO upload_writes VALUES (?, ?)", write, `jobs/${id}/r${row.next_rev}/`);
+    this.sql.exec("INSERT INTO upload_writes (id, prefix, expires) VALUES (?, ?, ?)", write, `jobs/${id}/r${row.next_rev}/`, row.deadline);
     return write;
   }
 
-  async endArtifactUpload(write: string, id: string, lease: string, now: number): Promise<void> {
+  async endArtifactUpload(write: string, id: string, lease: string, now: number, revision?: number): Promise<void> {
     const hash = await sha256Hex(lease);
     const entry = this.sql.exec("SELECT prefix FROM upload_writes WHERE id = ?", write).toArray()[0];
     this.sql.exec("DELETE FROM upload_writes WHERE id = ?", write);
-    if (entry !== undefined && this.heldRow(id, hash, now) === null) {
+    const prefix = entry === undefined ? (revision === undefined ? null : `jobs/${id}/r${revision}/`) : z.object({ prefix: z.string() }).parse(entry).prefix;
+    if (prefix !== null && this.heldRow(id, hash, now) === null) {
       const receipt = this.sql.exec("SELECT job_id FROM completions WHERE job_id = ? AND lease_hash = ?", id, hash).toArray()[0];
       if (receipt === undefined) {
-        this.requestCleanup(z.object({ prefix: z.string() }).parse(entry).prefix, now);
+        this.requestCleanup(prefix, now);
         await this.keepSweeping(now);
       }
     }
@@ -869,10 +929,18 @@ export class JobBoard extends DurableObject<Env> {
     this.sql.exec("INSERT INTO cleanup VALUES (?, 'deletion_requested', ?)", prefix, notBefore);
   }
 
-  async reserveUpload(id: string, now: number): Promise<void> {
+  async reserveUpload(id: string, now: number, owner?: string, gatewayExpiresAt?: number, repairJob?: string): Promise<Admission> {
     await this.keepSweeping(now);
-    this.sql.exec("INSERT INTO uploads VALUES (?, ?, 'receiving')", id, now + LIMITS.leaseMs);
-    this.sql.exec("INSERT INTO upload_writes VALUES (?, ?)", id, `jobs/${id}/`);
+    if (owner !== undefined) {
+      const admission = this.admit(owner, gatewayExpiresAt ?? 0, now);
+      if (!admission.ok) return admission;
+      const reservations = this.sql.exec("SELECT COUNT(*) AS total, COUNT(CASE WHEN owner = ? THEN 1 END) AS personal FROM uploads WHERE expires > ?", owner, now).one();
+      if (Number(reservations["personal"]) + this.activeCount(owner) >= LIMITS.activePerPerson) return { ok: false, reason: "per_person" };
+      if (Number(reservations["total"]) + this.activeCount(null) >= LIMITS.activeGlobal) return { ok: false, reason: "global" };
+    }
+    this.sql.exec("INSERT INTO uploads (id, expires, state, owner) VALUES (?, ?, 'receiving', ?)", id, now + LIMITS.leaseMs, owner ?? null);
+    this.sql.exec("INSERT INTO upload_writes (id, prefix) VALUES (?, ?)", id, repairJob ? `jobs/${repairJob}/repairs/${id}/` : `jobs/${id}/`);
+    return { ok: true };
   }
 
   /**
@@ -894,23 +962,35 @@ export class JobBoard extends DurableObject<Env> {
     return { ok: true };
   }
 
-  async abandonUpload(id: string, now: number): Promise<void> {
+  async abandonUpload(id: string, now: number, repairJob?: string): Promise<void> {
     // An RPC acknowledgement can be lost after createJob committed. The input
     // now belongs to that admitted job, even if the upload request saw an error.
-    if (this.row(id) !== null) return;
+    if (this.sql.exec("SELECT id FROM jobs WHERE id = ?", id).toArray().length) return;
+    if (repairJob && this.sql.exec(
+      `SELECT id FROM jobs WHERE id = ? AND (json_extract(task_action_json, '$.upload_id') = ?
+        OR json_extract(pending_review_json, '$.action.upload_id') = ?)`, repairJob, id, id,
+    ).toArray().length) return;
     const row = this.sql.exec("SELECT state FROM uploads WHERE id = ?", id).toArray()[0];
     if (row !== undefined) {
       guardUploadTransition(z.object({ state: z.string() }).parse(row).state, "abandoned");
     }
+    const prefix = repairJob ? `jobs/${repairJob}/repairs/${id}/` : this.uploadPrefix(id);
     this.sql.exec("DELETE FROM uploads WHERE id = ?", id);
     this.sql.exec("DELETE FROM upload_writes WHERE id = ?", id);
-    this.requestCleanup(`jobs/${id}/`, now);
+    this.requestCleanup(prefix, now);
     await this.keepSweeping(now);
-    await this.cleanFiles(now);
+    await this.cleanFiles(now, prefix);
   }
 
-  private async cleanFiles(now: number): Promise<void> {
-    const pending = this.sql.exec("SELECT prefix, state FROM cleanup WHERE not_before <= ?", now).toArray();
+  private uploadPrefix(id: string): string {
+    const write = this.sql.exec("SELECT prefix FROM upload_writes WHERE id = ?", id).toArray()[0];
+    return write ? z.string().parse(write["prefix"]) : `jobs/${id}/`;
+  }
+
+  private async cleanFiles(now: number, prefix?: string): Promise<void> {
+    const pending = prefix === undefined
+      ? this.sql.exec("SELECT prefix, state FROM cleanup WHERE not_before <= ?", now).toArray()
+      : this.sql.exec("SELECT prefix, state FROM cleanup WHERE not_before <= ? AND prefix = ?", now, prefix).toArray();
     for (const item of pending) {
       const entry = z.object({ prefix: z.string(), state: z.string() }).parse(item);
       guardRetentionTransition(entry.state, "deleting");
@@ -1054,7 +1134,11 @@ export class JobBoard extends DurableObject<Env> {
   }
 
   async sweep(now: number): Promise<void> {
-    for (const row of this.rows("SELECT * FROM jobs WHERE task_state = 'claimed'")) {
+    this.sql.exec("DELETE FROM upload_writes WHERE expires <= ?", now);
+    for (const row of this.rows("SELECT * FROM jobs WHERE task_state = 'queued' AND task_kind != 'sync' AND (gateway_exp IS NULL OR gateway_exp < ?)", now + LIMITS.claimMinimumMs)) {
+      this.failRow(row, MESSAGES.signInEnding, "sign_in_ending", now);
+    }
+    for (const row of this.rows("SELECT * FROM jobs WHERE task_state = 'claimed' AND (deadline IS NULL OR deadline <= ? OR lease_expires IS NULL OR lease_expires <= ?)", now, now)) {
       if ((row.deadline ?? 0) <= now) {
         if (row.task_kind === "sync") this.stopSync(row, now);
         else this.failRow(row, MESSAGES.deadline, "deadline", now);
@@ -1069,14 +1153,14 @@ export class JobBoard extends DurableObject<Env> {
       const id = z.object({ id: z.string() }).parse(upload).id;
       const state = this.sql.exec("SELECT state FROM uploads WHERE id = ?", id).toArray()[0];
       guardUploadTransition(z.object({ state: z.string() }).parse(state).state, "abandoned");
-      this.requestCleanup(`jobs/${id}/`, now);
+      this.requestCleanup(this.uploadPrefix(id), now);
       this.sql.exec("DELETE FROM uploads WHERE id = ?", id);
       // An upload renews its reservation while bytes arrive, so an expired
       // one has no live writer. Its write marker would otherwise hold this
       // cleanup, and the alarm that retries it, open for good.
       this.sql.exec("DELETE FROM upload_writes WHERE id = ?", id);
     }
-    for (const row of this.rows("SELECT * FROM jobs WHERE updated_at <= ?", now - LIMITS.retentionMs)) {
+    for (const row of this.sql.exec<{ id: string }>("SELECT id FROM jobs WHERE updated_at <= ?", now - LIMITS.retentionMs).toArray()) {
       this.requestCleanup(`jobs/${row.id}/`, now);
       this.sql.exec("DELETE FROM completions WHERE job_id = ?", row.id);
       this.sql.exec("DELETE FROM jobs WHERE id = ?", row.id);

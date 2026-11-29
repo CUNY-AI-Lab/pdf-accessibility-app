@@ -9,7 +9,7 @@ export type UploadOutcome =
   | { status: "refused"; error: string }
   | { status: "uploading"; requestId: string }
   | { status: "accepted"; jobs: Job[] }
-  | { status: "failed"; error: string };
+  | { status: "failed"; error: string; signIn?: boolean };
 export type UploadItem = { id: string; file: File; outcome: UploadOutcome };
 export type UploadState = { items: UploadItem[]; requestId: string | null };
 export const emptyUpload: UploadState = { items: [], requestId: null };
@@ -19,7 +19,7 @@ export type UploadEvent =
   | { type: "start"; requestId: string }
   | { type: "begin"; id: string; requestId: string }
   | { type: "accepted"; id: string; requestId: string; jobs: Job[] }
-  | { type: "failed"; id: string; requestId: string; error: string }
+  | { type: "failed"; id: string; requestId: string; error: string; signIn?: boolean }
   | { type: "finish"; requestId: string };
 
 export function uploadKey(file: File): string {
@@ -66,7 +66,7 @@ export function uploadTransition(state: UploadState, event: UploadEvent): Upload
     outcome = { status: "uploading", requestId: event.requestId };
   } else {
     if (item.outcome.status !== "uploading" || item.outcome.requestId !== event.requestId) throw illegal();
-    outcome = event.type === "accepted" ? { status: "accepted", jobs: event.jobs } : { status: "failed", error: event.error };
+    outcome = event.type === "accepted" ? { status: "accepted", jobs: event.jobs } : { status: "failed", error: event.error, ...(event.signIn && { signIn: true }) };
   }
   return { ...state, items: state.items.map((entry) => entry.id === item.id ? { ...entry, outcome } : entry) };
 }
@@ -86,7 +86,7 @@ export async function runUploadBatch(
       const result = await create(item.file);
       send({ type: "accepted", id: item.id, requestId, jobs: result.jobs });
     } catch (error) {
-      send({ type: "failed", id: item.id, requestId, error: error instanceof Error ? error.message : "Upload failed" });
+      send({ type: "failed", id: item.id, requestId, error: error instanceof Error ? error.message : "Upload failed", signIn: error instanceof Error && "status" in error && error.status === 401 });
     }
   }
   return send({ type: "finish", requestId });

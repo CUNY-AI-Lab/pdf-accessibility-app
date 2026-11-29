@@ -35,9 +35,15 @@ def _client(handler) -> LlmClient:
     return llm
 
 
-def _reply(decision: dict) -> httpx.Response:
-    # One payload that every figure prompt (batch, single, description) can read.
-    payload = {**decision, "figure_index": 0, "decisions": [{**decision, "figure_index": 0}]}
+def _reply(request: httpx.Request, decision: dict) -> httpx.Response:
+    messages = json.loads(request.content)["messages"]
+    prompt = str(messages[-1]["content"][0]["text"])
+    if "Describe this retained figure" in prompt:
+        payload = {key: decision[key] for key in ("suggested_action", "alt_text", "confidence", "reason")}
+    elif "multiple figure candidates" in prompt:
+        payload = {"decisions": [{**decision, "figure_index": 0}]}
+    else:
+        payload = decision
     return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}]})
 
 
@@ -105,7 +111,7 @@ async def test_outage_is_recorded_per_figure_and_keeps_the_hold(tmp_path, outage
 
 @pytest.mark.asyncio
 async def test_a_model_that_answers_but_cannot_describe_is_not_a_service_failure(tmp_path):
-    figure, result = await _describe(tmp_path, lambda request: _reply(CANNOT_DESCRIBE))
+    figure, result = await _describe(tmp_path, lambda request: _reply(request, CANNOT_DESCRIBE))
 
     assert result.status == "pending_review"
     assert result.service_failure is None
@@ -126,7 +132,7 @@ async def test_an_answer_in_recovery_clears_the_initial_failure(tmp_path, recove
         # The batch and single requests fail; the recovery request is answered.
         if len(requests) <= 2:
             return httpx.Response(503, request=request)
-        return _reply(recovery)
+        return _reply(request, recovery)
 
     _, result = await _describe(tmp_path, handler)
 

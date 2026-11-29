@@ -63,10 +63,9 @@ export default function JobCard({ job }: JobCardProps) {
 
   return (
     <>
-      <Link
-        to={linkTo}
+      <article
         className="
-          group block rounded-xl bg-cream border border-ink/6
+          group relative block rounded-xl bg-cream border border-ink/6
           p-5 no-underline
           transition-all duration-200 ease-out
           hover:shadow-card hover:border-ink/10 hover:-translate-y-0.5
@@ -76,9 +75,11 @@ export default function JobCard({ job }: JobCardProps) {
         {/* Top row: filename + status */}
         <div className="flex items-start justify-between gap-3 mb-3">
           <div className="min-w-0 flex-1">
-            <h3 className="font-medium text-ink text-sm truncate">
-              {job.original_filename}
-            </h3>
+            <h2 className="font-medium text-ink text-sm truncate">
+              <Link to={linkTo} className="after:absolute after:inset-0 after:rounded-xl focus-visible:after:outline">
+                {job.original_filename}
+              </Link>
+            </h2>
             <div className="flex items-center gap-2 mt-1 text-xs text-ink-muted">
               {job.file_size_bytes && (
                 <span>{formatBytes(job.file_size_bytes)}</span>
@@ -128,7 +129,7 @@ export default function JobCard({ job }: JobCardProps) {
         {job.status === "complete" && isCompliant === true && (
           <p className="text-xs text-success font-medium mb-3 flex items-center gap-1.5">
             <CheckIcon size={12} />
-            Fully compliant
+            Passed PDF/UA validation
           </p>
         )}
         {job.status === "complete" && isCompliant === false && (
@@ -166,7 +167,7 @@ export default function JobCard({ job }: JobCardProps) {
               type="button"
               onClick={handleDelete}
               className="
-                text-xs text-ink-muted/0 group-hover:text-ink-muted
+                relative text-xs text-ink-muted focus-visible:outline
                 hover:!text-error transition-all p-1 rounded
               "
               aria-label={`Delete ${job.original_filename}`}
@@ -176,12 +177,12 @@ export default function JobCard({ job }: JobCardProps) {
                 <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
               </svg>
             </button>
-            <span className="text-xs text-accent font-medium opacity-0 group-hover:opacity-100 transition-opacity">
+            <span className="text-xs text-accent font-medium ">
               View &rarr;
             </span>
           </div>
         </div>
-      </Link>
+      </article>
       <ConfirmDialog
         open={deletion.open}
         title="Delete Job"

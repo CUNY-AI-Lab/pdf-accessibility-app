@@ -15,8 +15,8 @@ an element's text from the words inside its boxes this way.
 from __future__ import annotations
 
 import ctypes
-import io
 import math
+import tempfile
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -28,6 +28,7 @@ import pypdfium2.raw as pdfium_c
 
 from app.pdfium_guard import PDFIUM_LOCK
 from app.pipeline.page_glyphs import StreamKey
+from app.services.pdf_inspection import inspection_pdf, inspection_pdfium
 from app.services.pdf_objects import pdf_named_resource
 
 # pdfium's code for a hyphen that breaks a word at a line end.
@@ -105,14 +106,15 @@ class PdfiumText:
     """The words pdfium extracts inside boxes on a document's pages."""
 
     def __init__(self, pdf_path: Path) -> None:
-        self.document = pdfium.PdfDocument(pdf_path)
+        self._handle = inspection_pdfium(pdf_path)
+        self.document = self._handle.__enter__()
         self.pages: dict[int, tuple[PageText, list[Word]]] = {}
 
     def __enter__(self) -> PdfiumText:
         return self
 
     def __exit__(self, *_exc) -> None:
-        self.document.close()
+        self._handle.__exit__(None, None, None)
 
     def words(
         self, page_index: int, *, excluded_indices: set[int] | None = None
@@ -123,7 +125,8 @@ class PdfiumText:
         happens before word assembly, including line-end hyphen joining.
         """
         if page_index not in self.pages:
-            self.pages[page_index] = _page_words(self.document[page_index])
+            with closing(self.document[page_index]) as page:
+                self.pages[page_index] = _page_words(page)
         page, words = self.pages[page_index]
         result: list[tuple[str, Box]] = []
         previous_end: int | None = None
@@ -148,31 +151,32 @@ class PdfiumText:
         marked counterpart. Only the unmarked copy is omitted. Equal words
         elsewhere and two unmarked copies remain eligible.
         """
-        textpage = self.document[page_index].get_textpage()
-        buckets: dict[tuple[str, int, int], list[tuple[int, Box]]] = defaultdict(list)
-        duplicates: set[int] = set()
-        try:
-            for index in range(textpage.count_chars()):
-                char = chr(pdfium_c.FPDFText_GetUnicode(textpage.raw, index))
-                if char.isspace() or pdfium_c.FPDFText_IsGenerated(textpage.raw, index):
-                    continue
-                box = textpage.get_charbox(index)
-                x, y = round(box[0] * 2), round(box[1] * 2)
-                for dx in (-1, 0, 1):
-                    for dy in (-1, 0, 1):
-                        for previous, previous_box in buckets.get((char, x + dx, y + dy), ()):
-                            if (index in preferred_indices) == (previous in preferred_indices):
-                                continue
-                            if previous not in duplicates and all(
-                                abs(a - b) <= 0.5 for a, b in zip(box, previous_box, strict=True)
-                            ):
-                                if index in preferred_indices:
-                                    duplicates.add(previous)
-                                else:
-                                    duplicates.add(index)
-                buckets[(char, x, y)].append((index, box))
-        finally:
-            textpage.close()
+        with PDFIUM_LOCK, closing(self.document[page_index]) as page:
+            textpage = page.get_textpage()
+            buckets: dict[tuple[str, int, int], list[tuple[int, Box]]] = defaultdict(list)
+            duplicates: set[int] = set()
+            try:
+                for index in range(textpage.count_chars()):
+                    char = chr(pdfium_c.FPDFText_GetUnicode(textpage.raw, index))
+                    if char.isspace() or pdfium_c.FPDFText_IsGenerated(textpage.raw, index):
+                        continue
+                    box = textpage.get_charbox(index)
+                    x, y = round(box[0] * 2), round(box[1] * 2)
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            for previous, previous_box in buckets.get((char, x + dx, y + dy), ()):
+                                if (index in preferred_indices) == (previous in preferred_indices):
+                                    continue
+                                if previous not in duplicates and all(
+                                    abs(a - b) <= 0.5 for a, b in zip(box, previous_box, strict=True)
+                                ):
+                                    if index in preferred_indices:
+                                        duplicates.add(previous)
+                                    else:
+                                        duplicates.add(index)
+                    buckets[(char, x, y)].append((index, box))
+            finally:
+                textpage.close()
         return duplicates
 
     def spatial_exclusions(
@@ -182,10 +186,12 @@ class PdfiumText:
         at least 60% inside a tagged Figure's bounds. Partial visible words
         and non-Artifact text remain eligible under these rules."""
         if page_index not in self.pages:
-            self.pages[page_index] = _page_words(self.document[page_index])
+            with closing(self.document[page_index]) as page:
+                self.pages[page_index] = _page_words(page)
         page, words = self.pages[page_index]
-        visible = self.document[page_index].get_bbox()
-        artifacts = _artifact_indices(self.document[page_index]) if figure_boxes else set()
+        with PDFIUM_LOCK, closing(self.document[page_index]) as native_page:
+            visible = native_page.get_bbox()
+            artifacts = _artifact_indices(native_page) if figure_boxes else set()
         outside: set[int] = set()
         in_figures: set[int] = set()
         for word in words:
@@ -205,34 +211,35 @@ class PdfiumText:
         """Painted MCID bounds in page coordinates, with Form transforms
         and clip paths. A clipped full-page image supplies its clipped
         bounds, not a rectangle that could exempt the rest of the page."""
-        page = self.document[page_index]
-        references = _object_marked_refs(page, _form_paths_in_order(owner))
-        matrices: dict[int, pdfium.PdfMatrix] = {}
-        clips: dict[int, Box | None] = {}
-        result: dict[tuple[StreamKey, int], list[Box]] = defaultdict(list)
-        for obj in page.get_objects(max_depth=15):
-            parent = matrices[obj.level - 1] if obj.level else pdfium.PdfMatrix()
-            clip = clips.get(obj.level - 1) if obj.level else None
-            local_clip = _object_clip_bounds(obj.raw)
-            if local_clip is not None:
-                local_clip = parent.on_rect(*local_clip)
-                clip = _intersect_boxes(clip, local_clip) if clip is not None else local_clip
-            if pdfium_c.FPDFPageObj_GetType(obj.raw) == pdfium_c.FPDF_PAGEOBJ_FORM:
-                matrices[obj.level] = obj.get_matrix().multiply(parent)
-                clips[obj.level] = clip
-                continue
-            refs = references.get(_address(obj.raw), ())
-            if not refs:
-                continue
-            bounds = parent.on_rect(*obj.get_bounds())
-            if not all(math.isfinite(value) for value in bounds):
-                raise ValueError("Could not locate finite Figure content bounds")
-            if clip is not None:
-                bounds = _intersect_boxes(bounds, clip)
-            if bounds[0] < bounds[2] and bounds[1] < bounds[3]:
-                for ref in refs:
-                    result[ref].append(bounds)
-        return result
+        form_paths = _form_paths_in_order(owner)
+        with PDFIUM_LOCK, closing(self.document[page_index]) as page:
+            references = _object_marked_refs(page, form_paths)
+            matrices: dict[int, pdfium.PdfMatrix] = {}
+            clips: dict[int, Box | None] = {}
+            result: dict[tuple[StreamKey, int], list[Box]] = defaultdict(list)
+            for obj in page.get_objects(max_depth=15):
+                parent = matrices[obj.level - 1] if obj.level else pdfium.PdfMatrix()
+                clip = clips.get(obj.level - 1) if obj.level else None
+                local_clip = _object_clip_bounds(obj.raw)
+                if local_clip is not None:
+                    local_clip = parent.on_rect(*local_clip)
+                    clip = _intersect_boxes(clip, local_clip) if clip is not None else local_clip
+                if pdfium_c.FPDFPageObj_GetType(obj.raw) == pdfium_c.FPDF_PAGEOBJ_FORM:
+                    matrices[obj.level] = obj.get_matrix().multiply(parent)
+                    clips[obj.level] = clip
+                    continue
+                refs = references.get(_address(obj.raw), ())
+                if not refs:
+                    continue
+                bounds = parent.on_rect(*obj.get_bounds())
+                if not all(math.isfinite(value) for value in bounds):
+                    raise ValueError("Could not locate finite Figure content bounds")
+                if clip is not None:
+                    bounds = _intersect_boxes(bounds, clip)
+                if bounds[0] < bounds[2] and bounds[1] < bounds[3]:
+                    for ref in refs:
+                        result[ref].append(bounds)
+            return result
 
     def in_boxes(self, page_index: int, boxes: list[dict[str, float]]) -> str:
         """The text of the words inside these boxes (left, bottom, right, top
@@ -243,7 +250,8 @@ class PdfiumText:
         still holds the word, while one that grazes the next line does not
         take its words."""
         if page_index not in self.pages:
-            self.pages[page_index] = _page_words(self.document[page_index])
+            with closing(self.document[page_index]) as page:
+                self.pages[page_index] = _page_words(page)
         page, words = self.pages[page_index]
         texts = []
         for box in boxes:
@@ -308,13 +316,10 @@ def _textpage_words(textpage: pdfium.PdfTextPage) -> tuple[PageText, list[Word]]
 def read_page_text(pdf_path: Path) -> list[PageText]:
     """Each page's characters, with the marked content that drew them."""
     pages: list[PageText] = []
-    document = pdfium.PdfDocument(pdf_path)
-    try:
-        with pikepdf.open(pdf_path) as pdf:
-            for page_index, page in enumerate(document):
+    with inspection_pdfium(pdf_path) as document, inspection_pdf(pdf_path) as pdf:
+        for page_index, page in enumerate(document):
+            with closing(page):
                 pages.append(_page_text(page, _form_paths_in_order(pdf.pages[page_index].obj)))
-    finally:
-        document.close()
     return pages
 
 
@@ -404,7 +409,7 @@ def _object_marked_refs(
     return streams
 
 
-def _form_paths_in_order(owner: pikepdf.Object, prefix: StreamKey = ()) -> list[StreamKey]:
+def _form_paths_in_order(owner: pikepdf.Object, prefix: StreamKey = (), ancestors: frozenset = frozenset()) -> list[StreamKey]:
     """The name path of each Form XObject the content draws, in drawing
     order, depth first."""
     resources = owner.get("/Resources")
@@ -424,7 +429,8 @@ def _form_paths_in_order(owner: pikepdf.Object, prefix: StreamKey = ()) -> list[
         if isinstance(xobject, pikepdf.Stream) and xobject.get("/Subtype") == "/Form":
             path = (*prefix, str(name).lstrip("/"))
             paths.append(path)
-            paths.extend(_form_paths_in_order(xobject, path))
+            if xobject.objgen not in ancestors and len(path) < 64:
+                paths.extend(_form_paths_in_order(xobject, path, ancestors | {xobject.objgen}))
     return paths
 
 
@@ -476,10 +482,15 @@ def pagination_artifact_indices(pdf_path: Path) -> list[set[int]]:
                 changed = True
         if not changed:
             return [set() for _ in pdf.pages]
-        buffer = io.BytesIO()
-        pdf.save(buffer)
-    with pdfium.PdfDocument(buffer.getvalue()) as document:
-        return [_pagination_page_indices(page) for page in document]
+        with tempfile.TemporaryFile() as buffer:
+            pdf.save(buffer)
+            buffer.seek(0)
+            with pdfium.PdfDocument(buffer) as document:
+                indices = []
+                for page in document:
+                    with PDFIUM_LOCK, closing(page):
+                        indices.append(_pagination_page_indices(page))
+                return indices
 
 
 def _mark_string(mark, key: bytes | None = None) -> str:

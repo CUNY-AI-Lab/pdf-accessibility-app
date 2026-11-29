@@ -14,7 +14,7 @@ import json
 import logging
 import time
 from collections.abc import Coroutine
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any
 
@@ -25,6 +25,7 @@ from app.config import Settings, task_settings
 from app.models import AppliedChange, Job, JobStep, ReviewTask
 from app.pipeline.orchestrator import run_pipeline, run_tagging_and_validation
 from app.pipeline.steps import PIPELINE_STEPS
+from app.pipeline.validator import validate_pdf
 from app.runner.client import LeaseLost, Task, WorkerClient
 from app.runner.state import (
     attempt_workspace,
@@ -38,6 +39,7 @@ from app.runner.views import OUTPUT_READY_STATUSES, RenderedViews, render_views
 from app.services.job_state import clear_terminal_artifacts, reset_rerun_steps
 from app.services.llm_client import job_model_access
 from app.services.pdf_preflight import PdfUploadPreflightError, preflight_pdf_upload
+from app.services.pdf_preview import cached_page_previews
 from app.services.review_actions import apply_review_action
 from app.services.review_errors import ReviewRefusal
 from app.services.review_revisions import (
@@ -76,6 +78,7 @@ class Outcome:
     views: RenderedViews | None = None
     failed: str | None = None
     review_refused: str | None = None
+    review_restored: bool = False
 
     def __post_init__(self) -> None:
         if sum(value is not None for value in (self.views, self.failed, self.review_refused)) != 1:
@@ -189,7 +192,7 @@ class ClaimedTaskExecution:
 async def run_task(client: WorkerClient, task: Task, settings: Settings) -> None:
     # The OS lock lets startup distinguish crashed attempts from another live
     # runner using the same volume. Hold it until all owned work has joined.
-    with attempt_workspace(settings, task.lease) as isolated, task_settings(isolated):
+    with attempt_workspace(settings, task.lease) as isolated, task_settings(isolated), cached_page_previews():
         execution = ClaimedTaskExecution(client, task, isolated)
         execution.archive_root = data_root(settings)
         async with owned_thread_work():
@@ -207,6 +210,8 @@ async def _forward_progress(
             event = {}
         try:
             await client.progress(task, event)
+            if (alive_file := client.alive_file) is not None:
+                alive_file.touch()
         except LeaseLost:
             raise
         except httpx.HTTPError as exc:
@@ -260,6 +265,7 @@ async def _revisit(
 ) -> Outcome:
     archive = input_path(settings, task.job_id).with_suffix(".state.tar.gz")
     await client.download(task, "state", archive)
+    restored = False
     unpack_state(settings, task.job_id, archive)
     archive.unlink()
 
@@ -267,20 +273,38 @@ async def _revisit(
     try:
         async with session_maker() as db:
             job = await db.get(Job, task.job_id)
-            if task.kind == "review":
+            if task.kind == "review" and task.action and task.action.get("type") == "check_repair":
+                directory = settings.processing_dir / task.job_id / "external-repair"
+                path = directory / "repair.pdf"
+                await client.download(task, "repair", path)
+                try:
+                    checked = await to_thread(preflight_pdf_upload, path, settings=settings)
+                except PdfUploadPreflightError as exc:
+                    return Outcome(review_refused=exc.detail)
+                result = await validate_pdf(path, settings.verapdf_path, settings.verapdf_flavour,
+                                            settings.subprocess_timeout_validation)
+                if result.error:
+                    return Outcome(review_refused="The validator could not check the repaired file. Try again.")
+                report = {"validator": "veraPDF", "profile": settings.verapdf_flavour,
+                          "compliant": result.compliant, "page_count": checked.page_count,
+                          "violations": [asdict(item) for item in result.violations]}
+                (directory / "repair-check.json").write_text(json.dumps(report))
+                await apply_overrides(db, task.job_id, task.overrides)
+                await db.commit()
+            elif task.kind == "review":
                 await apply_overrides(db, task.job_id, task.overrides)
                 action = task.action or {}
                 revision = None
                 try:
                     revision = await prepare_review(db, job, action)
-                    await apply_review_action(
-                        job=job,
-                        db=db,
-                        action=str(action.get("type")),
-                        change_id=int(action.get("change_id", 0)),
-                        feedback=action.get("feedback"),
-                        text=action.get("text"),
-                    )
+                    actions = ([{"type": "edit", **edit} for edit in action["edits"]]
+                               if action.get("type") == "batch_edit" else [action])
+                    for item in actions:
+                        await apply_review_action(
+                            job=job, db=db, action=str(item.get("type")),
+                            change_id=int(item.get("change_id", 0)),
+                            feedback=item.get("feedback"), text=item.get("text"),
+                        )
                 except ReviewRefusal as exc:
                     await db.rollback()
                     return Outcome(review_refused=str(exc.detail))
@@ -295,6 +319,7 @@ async def _revisit(
                     await finish_review(db, job, revision)
                 except Exception as exc:
                     await fail_review(db, task.job_id, revision_number, str(exc))
+                    restored = True
             else:
                 revision = await prepare_review(db, job, {
                     "type": "sync", "overrides": task.overrides,
@@ -307,7 +332,7 @@ async def _revisit(
                     await db.commit()
                     await finish_review(db, job, revision)
         async with session_maker() as db:
-            return Outcome(views=await render_views(db, task.job_id))
+            return Outcome(views=await render_views(db, task.job_id), review_restored=restored)
     finally:
         await engine.dispose()
 
@@ -344,7 +369,9 @@ async def _finish(
     if has_state:
         archive = input_path(settings, task.job_id).with_suffix(".state.tar.gz")
         await to_thread(pack_state, settings, task.job_id, archive, canonical_root=archive_root)
-        await client.upload(task, "state.tar.gz", archive, "application/gzip")
+        has_state = archive.stat().st_size <= 500 * 1024 * 1024
+        if has_state:
+            await client.upload(task, "state.tar.gz", archive, "application/gzip")
     await client.complete(
         task,
         {
@@ -353,6 +380,7 @@ async def _finish(
             "previews": views.previews,
             "files": [rendered.name for rendered in views.files],
             "has_state": has_state,
+            **({"review_restored": True} if outcome.review_restored else {}),
             "overrides_version": task.overrides_version,
         },
     )

@@ -181,6 +181,7 @@ async def enhance_document_title_and_front_matter_with_intelligence(
         "front_matter_pages": front_matter_pages,
     }
     parsed = await request_pdf_pages_json(
+        llm_client=llm_client,
         schema_name="early_pages_decision",
         pdf_path=pdf_path,
         page_numbers=preview_pages,

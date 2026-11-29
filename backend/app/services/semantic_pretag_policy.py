@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from pathlib import Path
 
 from app.services.document_intelligence import (
@@ -23,12 +22,6 @@ PRETAG_FORM_ALLOWED_TYPES = frozenset({
     "combo_box",
     "list_box",
 })
-
-def suspicious_widget_candidates(fields: list[dict[str, object]]) -> list[dict[str, object]]:
-    # Disable heuristic auto-rationalization of widgets. Static text widgets now
-    # require stronger document evidence or manual review instead of rule-based suspicion.
-    return []
-
 
 def table_page_structure_fragments(
     structure_json: dict[str, object],
@@ -134,6 +127,7 @@ def should_retry_table_intelligence_aggressively(
         return False
     allowed = {
         "merged cells or spans present",
+        "merged_cells_present",
         "large table matrix",
         "very dense table",
         "multi-level header pattern",
@@ -166,6 +160,7 @@ def should_retry_table_intelligence_confirm_existing(
         return False
     allowed = {
         "merged cells or spans present",
+        "merged_cells_present",
         "large table matrix",
         "very dense table",
         "multi-level header pattern",
@@ -288,83 +283,8 @@ def widget_targets_for_rationalization(
     working_pdf: Path,
     structure_json: dict[str, object],
 ) -> list[dict[str, object]]:
-    document = build_document_model(structure_json=structure_json, pdf_path=working_pdf)
-    raw_fields: list[dict[str, object]] = []
-    page_figure_counts: Counter[int] = Counter()
-    page_table_counts: Counter[int] = Counter()
-    elements = structure_json.get("elements")
-    if isinstance(elements, list):
-        for element in elements:
-            if not isinstance(element, dict):
-                continue
-            page_raw = element.get("page")
-            if not isinstance(page_raw, int) or page_raw < 0:
-                continue
-            page_number = page_raw + 1
-            if element.get("type") == "figure":
-                page_figure_counts[page_number] += 1
-            elif element.get("type") == "table":
-                page_table_counts[page_number] += 1
-
-    for page in document.pages:
-        for field in page.fields:
-            raw_fields.append(
-                {
-                    "field_review_id": field.field_review_id,
-                    "page": page.page_number,
-                    "order": field.order,
-                    "field_type": field.field_type,
-                    "field_name": field.field_name,
-                    "accessible_name": field.accessible_name,
-                    "label_quality": field.label_quality,
-                    "value_text": field.value_text,
-                    "bbox": field.bbox.to_dict() if field.bbox else None,
-                }
-            )
-
-    candidate_by_id = {
-        str(candidate.get("field_review_id") or "").strip(): candidate
-        for candidate in suspicious_widget_candidates(raw_fields)
-        if str(candidate.get("field_review_id") or "").strip()
-    }
-    if not candidate_by_id:
-        return []
-
-    targets: list[dict[str, object]] = []
-    for page in document.pages:
-        for field in page.fields:
-            review_id = str(field.field_review_id or "").strip()
-            candidate = candidate_by_id.get(review_id)
-            if not candidate:
-                continue
-            field_bbox = field.bbox.to_dict() if field.bbox else None
-            page_figure_like_count = int(page_figure_counts.get(page.page_number, 0))
-            page_table_count = int(page_table_counts.get(page.page_number, 0))
-            suspicion_reasons = {
-                str(reason).strip()
-                for reason in candidate.get("suspicion_reasons", [])
-                if str(reason).strip()
-            }
-            if (
-                suspicion_reasons == {"natural_language_static_text"}
-                and page_figure_like_count <= 0
-                and page_table_count <= 0
-            ):
-                continue
-            targets.append(
-                {
-                    **candidate,
-                    "nearby_blocks": collect_nearby_blocks(
-                        document,
-                        page_number=page.page_number,
-                        bbox=field_bbox,
-                        limit=6,
-                    ),
-                    "page_figure_like_count": page_figure_like_count,
-                    "page_table_count": page_table_count,
-                }
-            )
-    return targets
+    # Visual resemblance to static text is insufficient evidence to remove a field.
+    return []
 
 
 def should_auto_apply_form_intelligence(item: dict[str, object]) -> bool:

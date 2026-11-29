@@ -15,7 +15,7 @@ live under `~/services/` in WSL.
 ## docling-serve
 
 `~/services/docling/compose.yml` is `docling.compose.yml` from this
-directory. To change the version, edit both, then on the host:
+directory. Set the same secret `DOCLING_SERVE_TOKEN` in the Docling Compose environment, the runner’s `runner.env`, and authenticated development clients. Start Docling first so Compose creates the shared `pdf-docling` network. Docling accepts its key in `X-Api-Key`. To change the version, edit both, then on the host:
 
 ```bash
 cd ~/services/docling
@@ -48,7 +48,7 @@ First install:
 ```bash
 mkdir -p ~/services/pdf-accessibility && cd ~/services/pdf-accessibility
 # copy compose.yml and runner.env.example from this directory
-cp runner.env.example runner.env   # set RUNNER_TOKEN (the Worker's secret)
+cp runner.env.example runner.env   # set RUNNER_TOKEN and DOCLING_SERVE_TOKEN
 chmod 600 runner.env
 RUNNER_IMAGE_TAG=<published commit SHA> docker compose up -d
 docker compose logs -f runner      # "Runner actual-dell taking work from ..."
@@ -56,8 +56,8 @@ docker compose logs -f runner      # "Runner actual-dell taking work from ..."
 
 The image is the app's GHCR image (`Publish container` workflow), published
 for a commit on main. To update, run the same `up -d` with the new tag; a
-task in progress is lost and retried once by the Worker when its lease
-lapses (three minutes).
+runner shutting down releases its tasks for immediate retry. If it cannot
+reach the Worker, the lease expires after three minutes.
 
 The runner removes each job's working files after its task. A shared cache
 keeps generated figure descriptions keyed by hashes of the image and exact
@@ -84,8 +84,7 @@ runner; tasks claimed under the old token fail their next call and retry.
 
 ## Checks
 
-- `docker compose ps` shows the runner healthy (it touches a file every 30
-  seconds).
+- `docker compose ps` shows the runner healthy after the runner has successfully contacted the Worker within the last three minutes.
 - A job uploaded at `/pdf-accessibility/` moves from queued to processing
   within a few seconds while the runner is up.
 - The runner's log names each task it takes; model calls appear as

@@ -22,6 +22,15 @@ function pagesFromEntries(task: ReviewTask, key: string): number[] {
     .filter((item): item is number => typeof item === "number" && Number.isFinite(item) && item > 0);
 }
 
+export function previewHighlights(task: ReviewTask, page: number): number[][] {
+  const pages = task.metadata?.preview_highlights;
+  if (!pages || typeof pages !== "object" || Array.isArray(pages)) return [];
+  const boxes = (pages as Record<string, unknown>)[page];
+  return Array.isArray(boxes) ? boxes.filter((box): box is number[] =>
+    Array.isArray(box) && box.length === 4 && box.every(n => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1)
+  ) : [];
+}
+
 export function pagePreviewUrl(jobId: string, pageNumber: number): string {
   return apiUrl(`/jobs/${jobId}/pages/${pageNumber}/preview`);
 }

@@ -1,10 +1,12 @@
+import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { editorTransition, type EditorState } from "../state/editor";
 import { showToastGlobal } from "../hooks/useToast";
 import { useMachine } from "../hooks/useMachine";
 import { actionLeavesReview, reviewActionTransition, type ReviewAction, type ReviewOperation } from "../state/reviewAction";
 import { downloadCapabilities, jobRevision, outputReady, projectJobView } from "../state/jobView";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { apiUrl } from "../api/client";
+import { apiFetch, apiUrl } from "../api/client";
 import {
   useEditAppliedChange,
   useJob,
@@ -97,6 +99,14 @@ export default function ReviewPage() {
 
 function ReviewJob({ id }: { id: string }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [batch, setBatch] = useState<{ updated: string; edits: Record<number, string> } | null>(null);
+  const [tab, setTab] = useState<"pdf" | "html">("pdf");
+  const batchFull = batch !== null && Object.keys(batch.edits).length >= 256;
+  const [batchError, setBatchError] = useState("");
+  const [applying, setApplying] = useState(false);
+  const [repairFile, setRepairFile] = useState<File | null>(null);
+  const [repairError, setRepairError] = useState("");
   const {
     data: job,
     isLoading: jobLoading,
@@ -119,7 +129,7 @@ function ReviewJob({ id }: { id: string }) {
   const actions = useMachine<ReviewAction, Parameters<typeof reviewActionTransition>[1]>({ status: "idle" }, reviewActionTransition);
   const editor = useMachine<EditorState, Parameters<typeof editorTransition>[1]>({ status: "viewing" }, editorTransition);
   const draftOwner = editor.state.status === "viewing" ? null : editor.state.target;
-  const busy = actions.state.status === "pending";
+  const busy = applying || actions.state.status === "pending";
   const isLoading = view.status === "loading" || context.status === "loading";
   const isManualRemediation = job?.status === "manual_remediation";
   const reviewContextError = context.status === "unavailable" ? context.error : null;
@@ -179,7 +189,14 @@ function ReviewJob({ id }: { id: string }) {
   const handleKeepAppliedChange = (change: AppliedChange) => runAction("keep", change.id, change.reviewable, () => keepAppliedChange.mutateAsync({ changeId: change.id }));
   const handleUndoAppliedChange = (change: AppliedChange) => runAction("undo", change.id, change.reviewable, () => undoAppliedChange.mutateAsync({ changeId: change.id }));
   const handleReviseAppliedChange = (change: AppliedChange, feedback?: string) => runAction("revise", change.id, change.reviewable, () => reviseAppliedChange.mutateAsync({ changeId: change.id, feedback }));
-  const handleEditAppliedChange = (change: AppliedChange, text: string) => runAction("edit", change.id, change.reviewable, () => editAppliedChange.mutateAsync({ changeId: change.id, text }));
+  const handleEditAppliedChange = (change: AppliedChange, text: string) => {
+    if (batch) {
+      setBatch({ ...batch, edits: { ...batch.edits, [change.id]: text } });
+      return;
+    }
+    const permitted = change.reviewable || (change.change_type === "figure_semantics" && change.review_status === "kept");
+    return runAction("edit", change.id, permitted, () => editAppliedChange.mutateAsync({ changeId: change.id, text }));
+  };
   const handleResolveTask = (taskId: number) => runAction("resolve", taskId, canInspectOutput, () => resolveReviewTask.mutateAsync({ taskId }));
 
   if (isLoading) {
@@ -250,6 +267,78 @@ function ReviewJob({ id }: { id: string }) {
         </div>
       </div>
 
+      {capabilities.html && <div role="tablist" aria-label="Document review" className="flex gap-4 mb-4">
+        {(["pdf", "html"] as const).map(view => (
+          <button type="button" key={view} id={`tab-${view}`} role="tab" aria-controls={`panel-${view}`}
+            aria-selected={tab === view} tabIndex={tab === view ? 0 : -1}
+            className="px-2 py-2 text-accent aria-selected:border-b-2 aria-selected:font-semibold"
+            onClick={() => setTab(view)}
+            onKeyDown={event => {
+              if (!["Home", "End", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
+              event.preventDefault();
+              const next = event.key === "Home" ? "pdf" : event.key === "End" || view === "pdf" ? "html" : "pdf";
+              setTab(next);
+              document.getElementById(`tab-${next}`)?.focus();
+            }}>
+            {view === "pdf" ? "PDF review" : "Screen-reader preview"}
+          </button>
+        ))}
+      </div>}
+      {capabilities.html && <div role="tabpanel" id="panel-html" aria-labelledby="tab-html" hidden={tab !== "html"}>
+        {tab === "html" && <iframe title="Accessible document HTML" sandbox="" src={apiUrl(`/jobs/${id}/preview/document.html`)} className="w-full h-96 border" />}
+      </div>}
+      <div role={capabilities.html ? "tabpanel" : undefined} id="panel-pdf"
+        aria-labelledby={capabilities.html ? "tab-pdf" : undefined} hidden={capabilities.html && tab !== "pdf"}>
+      {isManualRemediation && job.has_review_state !== false && <section className="mb-6 rounded-xl border border-ink/10 p-5">
+        <h2 className="text-lg">Check an externally repaired PDF</h2>
+        <p className="mb-3 text-sm">Run veraPDF on your edited file and keep its result alongside the original output.</p>
+        <label className="block" htmlFor="repair-file">Repaired PDF</label>
+        <input type="file" id="repair-file" accept=".pdf,application/pdf" disabled={busy}
+          onChange={event => setRepairFile(event.target.files?.[0] ?? null)} />
+        <button type="button" className="mt-2 block text-accent underline" disabled={!repairFile || busy || batch !== null || draftOwner !== null}
+          onClick={async () => {
+            if (!repairFile) return;
+            setApplying(true);
+            setRepairError("");
+            try {
+              await apiFetch(`/jobs/${id}/check-repair?filename=${encodeURIComponent(repairFile.name)}&updated_at=${encodeURIComponent(job.updated_at)}`, {
+                method: "POST", body: repairFile,
+                headers: { "Content-Type": "application/pdf" },
+              });
+              await queryClient.invalidateQueries({ queryKey: ["jobs"] });
+              navigate(`/jobs/${id}`);
+            } catch (error) { setRepairError(error instanceof Error ? error.message : "Repair check failed"); }
+            finally { setApplying(false); }
+          }}>Check repaired PDF</button>
+        {repairError && <p role="alert">{repairError}</p>}
+      </section>}
+      {job.has_repair_check && context.status === "ready" && context.data.repair && <section className="mb-6">
+        <h2 className="text-lg">External repair result</h2>
+        <p>{context.data.repair.compliant ? "Passed PDF/UA validation" : "Needs fixes"} · {context.data.repair.page_count} pages</p>
+        <a className="mr-4 text-accent underline" href={apiUrl(`/jobs/${id}/download/repair.pdf`)}>Download checked PDF</a>
+        <a className="text-accent underline" href={apiUrl(`/jobs/${id}/download/repair-check.json`)}>Download veraPDF findings</a>
+      </section>}
+
+      {hasFigureCards && job.has_review_state !== false && <section className="mb-6">
+        {batch === null ? <button type="button" className="underline" disabled={busy || draftOwner !== null} onClick={() => { setBatchError(""); setBatch({ updated: job.updated_at, edits: {} }); }}>Edit multiple figure descriptions</button> : <>
+          <p role="status">{Object.keys(batch.edits).length} draft descriptions. Apply them together to run validation once.</p>
+          {batchFull && <p role="status">This batch has reached 256 descriptions. Apply it before editing more figures.</p>}
+          <ul>{Object.entries(batch.edits).map(([key, value]) => <li key={key}>{figureChanges?.find(change => change.id === Number(key))?.title}: {value}</li>)}</ul>
+          <button type="button" className="underline mr-4" disabled={applying || !Object.keys(batch.edits).length || editor.state.status !== "viewing" || job.updated_at !== batch.updated} onClick={async () => {
+            setApplying(true);
+            try {
+              await apiFetch(`/jobs/${id}/figure-edits`, { method: "POST", body: JSON.stringify({ type: "batch_edit", updated_at: batch.updated,
+                edits: Object.entries(batch.edits).map(([key, text]) => ({ change_id: Number(key), text })) }) });
+              setBatch(null);
+              await queryClient.invalidateQueries({ queryKey: ["jobs"] });
+            } catch (error) { setBatchError(error instanceof Error ? error.message : "Could not apply edits"); }
+            finally { setApplying(false); }
+          }}>Apply all descriptions</button>
+          <button type="button" disabled={applying || draftOwner !== null} onClick={() => { setBatch(null); setBatchError(""); }}>Cancel batch</button>
+          {job.updated_at !== batch.updated && <p role="alert">The output changed. Copy your drafts before starting a new batch.</p>}
+          {batchError && <p role="alert">{batchError}</p>}
+        </>}
+      </section>}
       {editor.state.status !== "viewing" && <div className="mb-4 rounded-lg border border-ink/10 p-3 text-sm">
         A description draft is open. Finish or cancel it before another review action.
         <button type="button" className="ml-3 text-accent" disabled={editor.state.status === "saving"} onClick={() => editor.send({ type: "cancel" })}>Cancel draft</button>
@@ -301,7 +390,7 @@ function ReviewJob({ id }: { id: string }) {
               task={task}
               onResolve={handleResolveTask}
               resolving={resolvingTaskId === task.id}
-              disabled={busy || draftOwner !== null}
+              disabled={busy || draftOwner !== null || batch !== null}
             />
           ))}
         </section>
@@ -354,7 +443,9 @@ function ReviewJob({ id }: { id: string }) {
               jobId={id!}
               change={change}
               revision={jobRevision(job)}
-              disabled={busy || (draftOwner !== null && draftOwner !== change.id)}
+              disabled={job.has_review_state === false || busy || (draftOwner !== null && draftOwner !== change.id) || (batchFull && batch?.edits[change.id] === undefined)}
+              batchMode={batch !== null}
+              draftText={batch?.edits[change.id]}
               editor={editor}
               onKeep={handleKeepAppliedChange}
               onUndo={handleUndoAppliedChange}
@@ -386,7 +477,9 @@ function ReviewJob({ id }: { id: string }) {
               jobId={id!}
               change={change}
               revision={jobRevision(job)}
-              disabled={busy || (draftOwner !== null && draftOwner !== change.id)}
+              disabled={job.has_review_state === false || busy || (draftOwner !== null && draftOwner !== change.id) || (batchFull && batch?.edits[change.id] === undefined)}
+              batchMode={batch !== null}
+              draftText={batch?.edits[change.id]}
               editor={editor}
               onKeep={handleKeepAppliedChange}
               onUndo={handleUndoAppliedChange}
@@ -419,7 +512,7 @@ function ReviewJob({ id }: { id: string }) {
                   task={task}
                   onResolve={handleResolveTask}
                   resolving={resolvingTaskId === task.id}
-                  disabled={busy || draftOwner !== null}
+                  disabled={busy || draftOwner !== null || batch !== null}
                 />
               ) : (
                 <ReviewTaskCard key={task.id} jobId={id!} task={task} />
@@ -446,6 +539,7 @@ function ReviewJob({ id }: { id: string }) {
           </a>
         </div>
       )}
+      </div>
     </div>
   );
 }

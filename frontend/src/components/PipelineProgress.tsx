@@ -47,6 +47,7 @@ interface PipelineProgressProps {
 export default function PipelineProgress({ steps }: PipelineProgressProps) {
   return (
     <div className="space-y-1">
+      <p className="sr-only" role="status">{steps.filter(step => step.status === "running" || step.status === "failed").map(step => `${STEP_META[step.step_name].label}: ${step.status}`).join(", ")}</p>
       {steps.map((step, i) => {
         const meta = STEP_META[step.step_name];
         const isLast = i === steps.length - 1;

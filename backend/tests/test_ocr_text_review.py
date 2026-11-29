@@ -5,6 +5,7 @@ import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pikepdf
 import pytest
@@ -278,7 +279,7 @@ async def test_pipeline_records_force_ocrd_pages(tmp_path, monkeypatch, build, r
     source = tmp_path / "source.pdf"
     build(source)
     stored = {}
-    monkeypatch.setattr(classify, "_detect_language_from_text", lambda _: "en")
+    monkeypatch.setattr(classify, "_sample_pdf_language", AsyncMock(return_value="en"))
 
     async def recognize(input_path, output_path, language, **kwargs):
         output_path.write_bytes(input_path.read_bytes())

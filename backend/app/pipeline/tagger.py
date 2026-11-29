@@ -451,7 +451,7 @@ async def tag_pdf(
 ) -> TaggingResult:
     """Write PDF/UA structure tags into the PDF."""
 
-    def _tag(input_path: Path):
+    def _tag(input_path: Path, resources):
         tags_added = 0
         parser_doc = None
         docling_parse_word_cache: dict[int, list[dict]] = {}
@@ -464,6 +464,8 @@ async def tag_pdf(
                 str(input_path),
                 lazy=True,
             )
+            if hasattr(parser_doc, "unload"):
+                resources.callback(parser_doc.unload)
         except Exception as e:
             logger.warning(f"docling-parse unavailable for {input_path.name}: {e}")
 
@@ -942,7 +944,9 @@ async def tag_pdf(
         )
 
     def _tag_with_forms():
-        with unique_form_instances(input_path) as tagging_input:
-            return _tag(tagging_input)
+        from contextlib import ExitStack
+
+        with ExitStack() as resources, unique_form_instances(input_path) as tagging_input:
+            return _tag(tagging_input, resources)
 
     return await to_thread(_tag_with_forms)
