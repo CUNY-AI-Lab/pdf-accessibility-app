@@ -100,7 +100,7 @@ jobs:
         run: docker build --tag pdf-accessibility-app:ci .
       - name: Verify container CA trust
         run: docker run --rm pdf-accessibility-app:ci python /usr/local/libexec/check_ca_trust.py
-      # The local dummy endpoint refuses claims; this checks runner liveness only.
+      # Exercise the production health boundary with a local empty queue.
       - name: Smoke-test runner container health
         run: |
           set -euo pipefail
@@ -111,7 +111,7 @@ jobs:
           trap cleanup EXIT
 
           docker run --detach --name "$container_name" \
-            --env RUNNER_WORKER_URL=http://127.0.0.1:9 \
+            --env RUNNER_WORKER_URL=http://127.0.0.1:8099 \
             --env RUNNER_TOKEN=check-only \
             --env LLM_API_KEY=check-only \
             --env LLM_BASE_URL=http://127.0.0.1:8000/v1 \
@@ -119,6 +119,21 @@ jobs:
             --env DOCLING_SERVE_URL= \
             --env DOCLING_SERVE_TOKEN= \
             pdf-accessibility-app:ci
+
+          docker exec -i "$container_name" sh -c 'cat > /tmp/ci-queue.py' <<'PYTHON'
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+
+          class EmptyQueue(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  if self.path != "/claim" or self.headers.get("x-pdf-runner-token") != "check-only":
+                      self.send_error(403)
+                      return
+                  self.send_response(204)
+                  self.end_headers()
+
+          HTTPServer(("127.0.0.1", 8099), EmptyQueue).serve_forever()
+          PYTHON
+          docker exec --detach "$container_name" python /tmp/ci-queue.py
 
           health_ok=false
           for ((attempt = 1; attempt <= 150; attempt++)); do
