@@ -30,7 +30,7 @@ Memory: on 2026-10-27, after six days up and about 40 conversions in the
 last three, docling-serve 1.12.0 held 44 GB in its server process and 10 GB
 in 25 idle torch compile workers, of the host's 62 GB. The compose file
 limits the compile pool to one thread, shares the models between the two
-worker threads, caps the container at 24 GB, and turns on `/v1/memory`.
+worker threads, caps the container at 24 GB, and disables the management HTTP endpoints.
 Check growth with `docker stats --no-stream docling-serve` a day after a
 restart and again after a week. Right after the 1.35.0 restart on 2026-10-28
 it held 2.4 GB with no compile workers, and the host had 49 GB available.

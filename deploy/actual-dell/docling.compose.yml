@@ -20,8 +20,8 @@ services:
       TORCHINDUCTOR_COMPILE_THREADS: "1"
       # The two worker threads share one copy of the models.
       DOCLING_SERVE_ENG_LOC_SHARE_MODELS: "true"
-      # /v1/memory is available to authenticated management clients.
-      DOCLING_SERVE_ENABLE_MANAGEMENT_ENDPOINTS: "true"
+      # This version exposes management routes independently of the conversion API key.
+      DOCLING_SERVE_ENABLE_MANAGEMENT_ENDPOINTS: "false"
     # A cap, so growth cannot starve the runner or the host; if the server
     # passes it, Docker restarts it and the conversion in flight fails.
     mem_limit: 24g
