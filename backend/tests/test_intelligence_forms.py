@@ -255,6 +255,6 @@ def test_form_fields_on_a_page_are_asked_about_in_batches(monkeypatch, tmp_path)
         )
     )
 
-    assert call_sizes == [2, 2, 1]
+    assert sorted(call_sizes) == [1, 2, 2]
     assert len(result) == 5
     assert all(item["suggested_action"] == "manual_only" for item in result)

@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@cuny-ai-lab/cail-identity": "5.2.6",
+    "client-zip": "2.5.0",
     "zod": "4.6.6"
   },
   "devDependencies": {

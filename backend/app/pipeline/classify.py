@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +17,7 @@ from pdfminer.layout import LTChar, LTContainer, LTImage
 from app.pipeline.fonts.ocr import unmapped_type3_pages
 from app.pipeline.language import detect_language
 from app.pipeline.pdf_repair import pdfminer_readable
+from app.pipeline.subprocess_utils import communicate_with_timeout, subprocess_process_group_kwargs
 from app.services.pdf_preflight import (
     PdfUploadPreflightError,
     PdfUploadPreflightReport,
@@ -181,6 +183,19 @@ def _detect_language_from_text(pdf_path: Path) -> str | None:
             return detected
 
     return None
+
+
+async def _sample_pdf_language(path: Path) -> str | None:
+    # A process gives cancellation and the classification deadline ownership of pdfminer.
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "app.pipeline.classify", str(path),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        **subprocess_process_group_kwargs(),
+    )
+    output, _ = await communicate_with_timeout(process, None)
+    if process.returncode != 0:
+        return None
+    return output.decode("ascii", errors="ignore").strip() or None
 
 
 def _image_text_pages(pdf_path: Path, candidates: list[int]) -> list[int]:
@@ -377,7 +392,7 @@ async def classify_pdf(pdf_path: Path) -> ClassificationResult:
     if result.pages_with_text > 0:
         try:
             detected = await asyncio.wait_for(
-                to_thread(_detect_language_from_text, pdf_path),
+                _sample_pdf_language(pdf_path),
                 timeout=_TEXT_DETECT_TIMEOUT_SECONDS,
             )
         except TimeoutError:
@@ -421,3 +436,7 @@ async def classify_pdf(pdf_path: Path) -> ClassificationResult:
             logger.info("Probe OCR detected language for %s: %s", pdf_path.name, detected)
 
     return result
+
+
+if __name__ == "__main__":
+    print(_detect_language_from_text(Path(sys.argv[1])) or "")

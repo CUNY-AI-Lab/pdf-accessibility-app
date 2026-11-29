@@ -30,6 +30,7 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["JobBoard"] }],
   // Secrets: CAIL_IDENTITY_JWKS (Doorway's public keys) and RUNNER_TOKEN.
   "vars": {
+    "PDF_RELAY_MODELS": "qwen3-vl-235b-a22b-instruct",
     "CAIL_API_BASE": "https://tools.ailab.gc.cuny.edu",
     "CAIL_IDENTITY_ISSUER": "https://tools.ailab.gc.cuny.edu/cail-sso",
     "CAIL_CANONICAL_ORIGIN": "https://tools.ailab.gc.cuny.edu",

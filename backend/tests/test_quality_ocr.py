@@ -2,6 +2,7 @@
 
 import shutil
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pikepdf
 import pytest
@@ -51,7 +52,7 @@ async def test_outline_selection_excludes_native_text_images_and_sparse_paths(
     source = tmp_path / "input.pdf"
     outline_document(source, raster=raster, nested=nested)
     assert classify._vector_outline_pages(source) == ([] if raster else [1])
-    monkeypatch.setattr(classify, "_detect_language_from_text", lambda _: "en")
+    monkeypatch.setattr(classify, "_sample_pdf_language", AsyncMock(return_value="en"))
     result = await classify.classify_pdf(source)
     assert result.force_ocr_pages == ([] if raster else [1])
     if not raster:

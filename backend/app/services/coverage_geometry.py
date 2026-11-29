@@ -9,6 +9,7 @@ import pikepdf
 
 from app.pipeline.page_glyphs import StreamKey
 from app.pipeline.pdfium_text import Box, PdfiumText
+from app.services.pdf_inspection import inspection_pdf
 from app.services.pdf_objects import pdf_page_key
 from app.services.structure_text import _form_paths, _standard_role
 
@@ -32,7 +33,7 @@ def figure_boxes_for_coverage(pdf_path: Path, raw: PdfiumText) -> list[list[Box]
     descendant MCID bounds on each referenced page, including clipped images.
     Page and Form MCIDs remain scoped separately; an unreferenced picture
     or an extraction-layout rectangle is not a tagged Figure."""
-    with pikepdf.open(pdf_path) as pdf:
+    with inspection_pdf(pdf_path) as pdf:
         boxes: list[list[Box]] = [[] for _ in pdf.pages]
         root = pdf.Root.get("/StructTreeRoot")
         if root is None:

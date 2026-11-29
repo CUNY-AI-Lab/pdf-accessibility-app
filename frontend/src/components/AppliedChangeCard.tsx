@@ -10,6 +10,8 @@ interface AppliedChangeCardProps {
   revision: string;
   disabled: boolean;
   editor: EditorController;
+  batchMode?: boolean;
+  draftText?: string;
   onKeep: (change: AppliedChange) => Promise<void> | void;
   onUndo: (change: AppliedChange) => Promise<void> | void;
   onRevise: (change: AppliedChange, feedback?: string) => Promise<void> | void;
@@ -37,6 +39,8 @@ export default function AppliedChangeCard({
   revision,
   disabled,
   editor,
+  batchMode = false,
+  draftText,
   onKeep,
   onUndo,
   onRevise,
@@ -56,7 +60,8 @@ export default function AppliedChangeCard({
   const figureIndex = typeof change.metadata.figure_index === "number" ? change.metadata.figure_index : null;
   const altText = getAltText(change);
   const decorative = isDecorative(change);
-  const anyBusy = disabled || !change.reviewable || keeping || undoing || revising || editing;
+  const editableKeptFigure = isFigureDecision && change.review_status === "kept";
+  const anyBusy = disabled || (!change.reviewable && !editableKeptFigure) || keeping || undoing || revising || editing;
   const isPending = change.review_status === "pending_review";
 
   const severityClasses = {
@@ -68,11 +73,11 @@ export default function AppliedChangeCard({
   const keepLabel = keeping ? "Keeping..." : "Keep";
   const undoLabel = undoing ? "Undoing..." : "Undo";
   const retryLabel = revising ? "Retrying..." : "Retry";
-  const editSaveLabel = editing ? "Saving..." : "Save";
+  const editSaveLabel = editing ? "Saving..." : batchMode ? "Save draft" : "Save";
 
   const handleStartEdit = () => {
     if (anyBusy || editor.read().status !== "viewing") return;
-    editor.send({ type: "open", target: change.id, text: altText ?? "", revision });
+    editor.send({ type: "open", target: change.id, text: draftText ?? (decorative ? "" : altText ?? ""), revision });
   };
   const handleCancelEdit = () => {
     if (editor.read().status === "saving" || editor.read().status === "viewing") return;
@@ -117,13 +122,15 @@ export default function AppliedChangeCard({
       {/* Current alt text */}
       {isFigureDecision && (
         <div className="mt-4 rounded-lg border border-ink/8 bg-white/70 px-3 py-3">
-          <label className="block text-xs font-medium uppercase tracking-wide text-ink-muted mb-1.5">
+          <label htmlFor={`description-${change.id}`} className="block text-xs font-medium uppercase tracking-wide text-ink-muted mb-1.5">
             {decorative ? "Marked decorative" : "Alt text"}
           </label>
           {isEditing ? (
             <div>
               {staleDraft && <p role="alert" className="mb-2 text-warning">The output changed while this draft was open. Copy your text, then cancel and reopen the editor before saving.</p>}
               <textarea
+                id={`description-${change.id}`}
+                maxLength={4000}
                 value={editText}
                 onChange={(e) => editor.send({ type: "type", text: e.target.value })}
                 disabled={saving || anyBusy}
@@ -157,14 +164,14 @@ export default function AppliedChangeCard({
                   ? "This image is decorative and will not receive alt text."
                   : altText || <span className="italic text-ink-muted">No description generated</span>}
               </p>
-              {!decorative && (
+              {(!decorative || change.reviewable || editableKeptFigure) && (
                 <button
                   type="button"
                   onClick={handleStartEdit}
                   disabled={anyBusy || isEditing}
                   className="shrink-0 rounded-lg border border-ink/10 bg-white px-2.5 py-1 text-xs font-medium text-ink-muted hover:text-ink disabled:opacity-50"
                 >
-                  {altText ? "Edit" : "Add"}
+                  {decorative ? "Add description" : altText ? "Edit" : "Add"}
                 </button>
               )}
             </div>
@@ -182,7 +189,7 @@ export default function AppliedChangeCard({
         </details>
       )}
 
-      {isPending && (
+      {isPending && !batchMode && (
         <div className="mt-4 flex flex-wrap gap-2">
           <button
             type="button"
@@ -203,13 +210,14 @@ export default function AppliedChangeCard({
         </div>
       )}
 
-      {isPending && (
+      {isPending && !batchMode && (
         <details className="mt-4">
           <summary className="cursor-pointer text-xs font-medium text-ink-muted hover:text-ink">
             Retry with AI feedback
           </summary>
           <div className="mt-2 rounded-lg border border-ink/8 bg-white/70 p-3">
             <textarea
+              aria-label="Feedback for the revised description"
               value={feedback}
               onChange={(event) => setFeedback(event.target.value)}
               disabled={anyBusy || isEditing}
@@ -236,7 +244,7 @@ export default function AppliedChangeCard({
       )}
 
       {actionError && (
-        <div className="mt-3 rounded-lg border border-error/25 bg-error-light/40 px-3 py-2 text-sm text-error">
+        <div role="alert" className="mt-3 rounded-lg border border-error/25 bg-error-light/40 px-3 py-2 text-sm text-error">
           {actionError.message || "Action failed"}
         </div>
       )}

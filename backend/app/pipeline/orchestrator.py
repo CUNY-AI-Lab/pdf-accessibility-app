@@ -1167,6 +1167,7 @@ async def _apply_pretag_grounded_text_resolutions(
                 ),
             )
         except Exception as exc:
+            raise_if_model_access_refused()
             audit["reason"] = f"llm_failed: {exc}"
             return structure_json, audit
         finally:
@@ -1288,26 +1289,35 @@ async def _apply_pretag_table_intelligence(
 
             audit["page_batch_count"] = len(targets_by_page)
             page_items_by_id: dict[str, dict[str, object]] = {}
-            for page_number, page_targets in sorted(targets_by_page.items()):
+            page_slots = asyncio.Semaphore(max(1, settings.llm_max_concurrency))
+
+            async def table_page_items(page_number, page_targets):
                 try:
-                    page_result = await _await_llm_operation(
-                        settings=settings,
-                        label=f"table_page_intelligence[{page_number}]",
-                        timeout_seconds=pretag_timeout,
-                        awaitable=generate_table_intelligence_for_page(
-                            job=job,
-                            page_number=page_number,
-                            targets=page_targets,
-                            page_structure_fragments=page_fragments_by_page.get(page_number) or [],
-                            llm_client=llm_client,
-                        ),
-                    )
+                    async with page_slots:
+                        return await _await_llm_operation(
+                            settings=settings,
+                            label=f"table_page_intelligence[{page_number}]",
+                            timeout_seconds=pretag_timeout,
+                            awaitable=generate_table_intelligence_for_page(
+                                job=job,
+                                page_number=page_number,
+                                targets=page_targets,
+                                page_structure_fragments=page_fragments_by_page.get(page_number) or [],
+                                llm_client=llm_client,
+                            ),
+                        )
                 except Exception:
-                    audit["page_batch_failed_count"] = (
-                        int(audit.get("page_batch_failed_count", 0)) + 1
-                    )
+                    raise_if_model_access_refused()
+                    return None
+
+            async with asyncio.TaskGroup() as group:
+                batches = [group.create_task(table_page_items(page, fields))
+                           for page, fields in sorted(targets_by_page.items())]
+            for batch in batches:
+                page_items = batch.result()
+                if page_items is None:
+                    audit["page_batch_failed_count"] += 1
                     continue
-                page_items = page_result
                 for item in page_items:
                     if not isinstance(item, dict):
                         continue
@@ -1347,6 +1357,7 @@ async def _apply_pretag_table_intelligence(
                         ),
                     )
                 except Exception:
+                    raise_if_model_access_refused()
                     # One table's failed call leaves the other tables' decisions
                     # standing, as in the widget and form passes.
                     audit["individual_fallback_failed_count"] = (
@@ -1386,6 +1397,7 @@ async def _apply_pretag_table_intelligence(
                         ),
                     )
                 except Exception:
+                    raise_if_model_access_refused()
                     # The table keeps the decision it had.
                     audit["retry_failed_count"] = int(audit.get("retry_failed_count", 0)) + 1
                     continue
@@ -1423,6 +1435,7 @@ async def _apply_pretag_table_intelligence(
                         ),
                     )
                 except Exception:
+                    raise_if_model_access_refused()
                     # The table keeps the decision it had.
                     audit["retry_failed_count"] = int(audit.get("retry_failed_count", 0)) + 1
                     continue
@@ -1430,6 +1443,7 @@ async def _apply_pretag_table_intelligence(
                 confirm_existing_retried += 1
             audit["confirm_existing_retry_count"] = confirm_existing_retried
         except Exception as exc:
+            raise_if_model_access_refused()
             audit["reason"] = f"llm_failed: {exc}"
             return structure_json, audit
         finally:
@@ -1639,15 +1653,21 @@ async def _apply_pretag_widget_rationalization(
 
             intelligence_items: list[dict[str, object]] = []
             page_items_by_id: dict[str, dict[str, object]] = {}
-            for page_number, page_targets in sorted(targets_by_page.items()):
+            async def form_page_items(page: int, fields: list[dict[str, object]]):
                 try:
-                    page_result = await _generate_page(page_number, page_targets)
+                    return await _generate_page(page, fields)
                 except Exception:
-                    audit["page_batch_failed_count"] = (
-                        int(audit.get("page_batch_failed_count", 0)) + 1
-                    )
+                    raise_if_model_access_refused()
+                    return None
+
+            async with asyncio.TaskGroup() as group:
+                batches = [group.create_task(form_page_items(page, fields))
+                           for page, fields in sorted(targets_by_page.items())]
+            for batch in batches:
+                page_items = batch.result()
+                if page_items is None:
+                    audit["page_batch_failed_count"] += 1
                     continue
-                page_items = page_result
                 for item in page_items:
                     if not isinstance(item, dict):
                         continue
@@ -1689,6 +1709,7 @@ async def _apply_pretag_widget_rationalization(
                         page_items_by_id[review_id] = item
                 intelligence_items = list(page_items_by_id.values())
         except Exception as exc:
+            raise_if_model_access_refused()
             audit["reason"] = f"llm_failed: {exc}"
             return working_pdf, audit
         finally:
@@ -1709,12 +1730,14 @@ async def _apply_pretag_widget_rationalization(
         f"pretag_widget_rationalization_{job.original_filename}",
     )
     try:
-        applied_review_ids = remove_widget_fields(
+        applied_review_ids = await to_thread(
+            remove_widget_fields,
             input_pdf=working_pdf,
             output_pdf=patched_pdf,
             review_ids_to_remove=set(remove_review_ids),
         )
     except Exception as exc:
+        raise_if_model_access_refused()
         audit["reason"] = f"apply_failed: {exc}"
         return working_pdf, audit
     if not applied_review_ids:
@@ -1839,15 +1862,21 @@ async def _apply_pretag_form_intelligence(
 
             intelligence_items: list[dict[str, object]] = []
             page_items_by_id: dict[str, dict[str, object]] = {}
-            for page_number, page_targets in sorted(targets_by_page.items()):
+            async def form_page_items(page: int, fields: list[dict[str, object]]):
                 try:
-                    page_result = await _generate_page(page_number, page_targets)
+                    return await _generate_page(page, fields)
                 except Exception:
-                    audit["page_batch_failed_count"] = (
-                        int(audit.get("page_batch_failed_count", 0)) + 1
-                    )
+                    raise_if_model_access_refused()
+                    return None
+
+            async with asyncio.TaskGroup() as group:
+                batches = [group.create_task(form_page_items(page, fields))
+                           for page, fields in sorted(targets_by_page.items())]
+            for batch in batches:
+                page_items = batch.result()
+                if page_items is None:
+                    audit["page_batch_failed_count"] += 1
                     continue
-                page_items = page_result
                 for item in page_items:
                     if not isinstance(item, dict):
                         continue
@@ -1886,6 +1915,7 @@ async def _apply_pretag_form_intelligence(
                         page_items_by_id[review_id] = item
                 intelligence_items = list(page_items_by_id.values())
         except Exception as exc:
+            raise_if_model_access_refused()
             audit["reason"] = f"llm_failed: {exc}"
             return working_pdf, audit
         finally:
@@ -1915,12 +1945,14 @@ async def _apply_pretag_form_intelligence(
         f"pretag_form_intelligence_{job.original_filename}",
     )
     try:
-        applied_review_ids = apply_field_accessible_names(
+        applied_review_ids = await to_thread(
+            apply_field_accessible_names,
             input_pdf=working_pdf,
             output_pdf=patched_pdf,
             labels_by_review_id=approved_labels,
         )
     except Exception as exc:
+        raise_if_model_access_refused()
         audit["reason"] = f"apply_failed: {exc}"
         return working_pdf, audit
     if not applied_review_ids:
@@ -2697,6 +2729,7 @@ class Candidate:
     review_tasks: list[dict[str, object]] = dataclass_field(default_factory=list)
     applied_change_specs: list[dict[str, object]] = dataclass_field(default_factory=list)
     grounded_text_adjudication: dict[str, object] | None = None
+    adjudicated: bool = False
     phase: CandidatePhase = CandidatePhase.VALIDATED
 
 
@@ -2744,6 +2777,7 @@ async def _assess_candidate_fidelity(
         candidate.fidelity_report, candidate.review_tasks, compliant=candidate.validation.compliant
     )
 
+    candidate.adjudicated = adjudicate
     advance_candidate(candidate, CandidatePhase.ASSESSED)
 
 
@@ -2994,7 +3028,7 @@ async def _retry_grounded_candidate(
     if not bool(retry_audit.get("applied")) and not queued:
         return candidate
     retry = await evaluate(
-        input_path=candidate.output_path,
+        input_path=candidate.working_pdf,
         output_path=get_output_path(job.id, f"accessible_grounded_retry_{job.original_filename}"),
         structure_json=retry_structure,
         fidelity_source_pdf=candidate.fidelity_source_pdf,
@@ -3019,7 +3053,12 @@ async def _retry_grounded_candidate(
     apply_release_policy(
         retry.fidelity_report, retry.review_tasks, compliant=retry.validation.compliant
     )
-    return retry if _candidate_is_acceptable(retry, candidate, grounded_text=True) else candidate
+    retry.adjudicated = True
+    if _candidate_is_acceptable(retry, candidate, grounded_text=True):
+        return retry
+    if retry.output_path == get_output_path(job.id, f"accessible_grounded_retry_{job.original_filename}"):
+        retry.output_path.unlink(missing_ok=True)
+    return candidate
 
 
 async def _retry_structure_candidate(
@@ -3039,22 +3078,22 @@ async def _retry_structure_candidate(
         review_tasks=candidate.review_tasks,
         structure_json=candidate.structure_json,
     )
-    candidate.review_tasks = suggested_tasks
     if not applied_specs or structure == candidate.structure_json:
+        candidate.review_tasks = suggested_tasks
         return candidate
     retry = await evaluate(
-        input_path=candidate.output_path,
+        input_path=candidate.working_pdf,
         output_path=get_output_path(job.id, f"accessible_auto_review_{job.original_filename}"),
         structure_json=structure,
         fidelity_source_pdf=candidate.fidelity_source_pdf,
         applied_change_specs=[*candidate.applied_change_specs, *applied_specs],
         produced_by="auto_structure",
     )
-    return (
-        retry
-        if _candidate_is_acceptable(retry, candidate, require_improvement=has_blocking_tasks)
-        else candidate
-    )
+    if _candidate_is_acceptable(retry, candidate, require_improvement=has_blocking_tasks):
+        return retry
+    if retry.output_path == get_output_path(job.id, f"accessible_auto_review_{job.original_filename}"):
+        retry.output_path.unlink(missing_ok=True)
+    return candidate
 
 
 async def _retry_font_map_candidate(
@@ -3090,6 +3129,8 @@ async def _retry_font_map_candidate(
         )
         if _candidate_is_acceptable(retry, candidate):
             return retry, metadata_overrides
+        if output_pdf != candidate.output_path and output_pdf != candidate.working_pdf:
+            Path(output_pdf).unlink(missing_ok=True)
         rejection_reason = (
             "fidelity_regression" if retry.validation.compliant else "noncompliant_candidate"
         )
@@ -3149,7 +3190,9 @@ async def _prepare_tagging_inputs(
         working_pdf=working_pdf,
         structure_json=structure_json,
     )
-    docling_pretag_router = docling_pretag_ambiguity_router(
+    before_tables = structure_json
+    docling_pretag_router = await to_thread(
+        docling_pretag_ambiguity_router,
         working_pdf=working_pdf,
         structure_json=structure_json,
     )
@@ -3159,6 +3202,7 @@ async def _prepare_tagging_inputs(
         structure_json=structure_json,
         targets=list(docling_pretag_router.get("table_targets") or []),
     )
+    before_widgets = working_pdf
     working_pdf, pretag_widget_rationalization = await _apply_pretag_widget_rationalization(
         job=job,
         settings=settings,
@@ -3166,10 +3210,11 @@ async def _prepare_tagging_inputs(
         structure_json=structure_json,
         targets=list(docling_pretag_router.get("widget_targets") or []),
     )
-    docling_form_router = docling_pretag_ambiguity_router(
-        working_pdf=working_pdf,
-        structure_json=structure_json,
-    )
+    docling_form_router = docling_pretag_router
+    if before_widgets != working_pdf or before_tables is not structure_json:
+        docling_form_router = await to_thread(
+            docling_pretag_ambiguity_router, working_pdf=working_pdf, structure_json=structure_json,
+        )
     docling_pretag_plan = dict(docling_pretag_router.get("plan") or {})
     docling_pretag_plan["forms"] = dict((docling_form_router.get("plan") or {}).get("forms") or {})
     working_pdf, pretag_form_intelligence = await _apply_pretag_form_intelligence(
@@ -3295,14 +3340,15 @@ async def _select_font_lanes(
     selected_tagging_result = tagging_result
     selected_validation = validation
     selected_output_path = Path(tagging_result.output_path)
-    remediation_pdf_features = _inspect_pdf_features(working_pdf)
+    remediation_pdf_features = await to_thread(_inspect_pdf_features, working_pdf)
     font_remediation.document_features = remediation_pdf_features
     font_remediation.first_pass_errors = _error_count(validation)
     font_remediation.first_pass_warnings = _warning_count(validation)
     fidelity_source_pdf = Path(job.input_path)
 
     if not validation.compliant and _has_font_errors(validation.violations):
-        initial_font_diagnostics = _inspect_font_diagnostics(
+        initial_font_diagnostics = await to_thread(
+            _inspect_font_diagnostics,
             selected_output_path,
             validation.violations,
         )
@@ -3329,7 +3375,8 @@ async def _select_font_lanes(
                 and isinstance(profiles, list)
                 and int(summary.get("fonts_total", 0) or 0) > len(profiles)
             ):
-                gate_font_diagnostics = _inspect_font_diagnostics(
+                gate_font_diagnostics = await to_thread(
+                    _inspect_font_diagnostics,
                     selected_output_path,
                     validation.violations,
                     profile_limit=512,
@@ -3428,8 +3475,6 @@ async def _select_font_lanes(
                             candidate_structure_json = attempt.get("structure_json")
                             if isinstance(candidate_structure_json, dict):
                                 best_structure_json = candidate_structure_json
-                            if not requires_retag:
-                                best_working_pdf = best_tagged_pdf
                             best_output_path = str(best_tagged_pdf)
                             selected_lanes.append(lane)
 
@@ -3451,7 +3496,7 @@ async def _select_font_lanes(
                     selected_validation = best_validation
                     selected_tagging_result = best_tagging_result
                     selected_output_path = Path(best_output_path)
-                    working_pdf = best_tagged_pdf
+                    working_pdf = best_working_pdf
                     if isinstance(best_structure_json, dict):
                         structure_json = best_structure_json
                     font_remediation.selected_lane = selected_lanes[-1]
@@ -3463,7 +3508,8 @@ async def _select_font_lanes(
                 logger.exception(f"Font remediation lane evaluation failed for job {job_id}")
                 font_remediation.error = str(exc)
 
-        font_remediation.postflight_diagnostics = _inspect_font_diagnostics(
+        font_remediation.postflight_diagnostics = await to_thread(
+            _inspect_font_diagnostics,
             selected_output_path,
             selected_validation.violations,
         )
@@ -3490,7 +3536,7 @@ async def _store_candidate_result(
     """Persist only the selected PDF and the changes carried by that candidate."""
     advance_candidate(candidate, CandidatePhase.PUBLISHED)
     job_id = job.id
-    job.output_path = preserve_output(candidate.output_path)
+    job.output_path = await to_thread(preserve_output, candidate.output_path)
     job.structure_json = json.dumps(candidate.structure_json)
     validation_payload = candidate.validation_report
     fidelity_report = candidate.fidelity_report
@@ -3757,8 +3803,8 @@ async def _run_tagging_and_validation(
             font_remediation=font_remediation,
             llm_font_map_auto=llm_font_map_auto,
         )
-        # Recheck the chosen output, as before, before publishing the review surface.
-        await _assess_candidate_fidelity(candidate, job=job, settings=settings)
+        if not candidate.adjudicated:
+            await _assess_candidate_fidelity(candidate, job=job, settings=settings)
         await _store_candidate_result(
             db=db,
             job=job,

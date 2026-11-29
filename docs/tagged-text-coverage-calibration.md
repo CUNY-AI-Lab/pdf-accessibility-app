@@ -1,5 +1,11 @@
 # Tagged text coverage calibration, 2026-10-30
 
+The current gate blocks when overall or individual-page coverage falls below 75% and at least 50 eligible words are missing at that level. The per-page check requires 50 eligible words. Coverage below 97% still produces a review task. The historical calibration below used different thresholds. Its measured false-hold rates apply to the October policy.
+
+On November 28 the coverage check ran directly against the 11 tagged PDFs in the evaluation repository's `gold_rt` directory. Four passed and seven produced advisories. None triggered a coverage hold. These reference files have existing tags. Estimating how often the new rule holds newly remediated documents requires a new output sample.
+
+## October calibration
+
 Coverage has two tiers. It blocks only measured catastrophic text loss.
 Other coverage below 97% produces advisory review tasks naming affected PDF
 pages. The no-header table check remains blocking.
@@ -19,7 +25,7 @@ German checklist still blocks at 7.79% coverage. Smaller omissions remain
 advisory. The thresholds and the 60% spatial overlap rule were set in review
 before the new sample was read; none were adjusted after reading it.
 
-## Final rules
+## Rules used for the October evaluation
 
 Coverage is the multiset intersection of normalized eligible raw words and
 the tag-order reading, calculated overall and separately for every page.

@@ -134,7 +134,7 @@ Configure the app via `.env`. Key variables:
 | `OCRMYPDF_MAX_IMAGE_MPIXELS` | OCRmyPDF image decompression ceiling per image | `75` |
 | `WITH_LOCAL_DOCLING` | Include local Docling in Docker builds | `false` |
 | `DOCLING_SERVE_URL` | Remote `docling-serve` URL (falls back to local Docling when unset) | — |
-| `DOCLING_SERVE_TOKEN` | Bearer token for a protected `docling-serve` proxy | — |
+| `DOCLING_SERVE_TOKEN` | Shared Docling API key. The runner sends `X-Api-Key` and supports bearer-authenticated proxies | — |
 | `OCR_LANGUAGE` | Fallback Tesseract language code | `eng` |
 | `VERAPDF_PATH` | Path to the veraPDF binary | `verapdf` |
 | `GHOSTSCRIPT_PATH` | Path to the Ghostscript binary | `gs` |

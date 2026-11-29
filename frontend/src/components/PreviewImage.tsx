@@ -3,6 +3,7 @@ import { imageTransition, initialImage } from "../state/image";
 
 interface PreviewImageProps {
   src?: string | null;
+  highlights?: number[][];
   alt: string;
   title: string;
   href?: string | null;
@@ -12,6 +13,7 @@ interface PreviewImageProps {
 
 interface PreviewImageAssetProps {
   src?: string | null;
+  highlights?: number[][];
   alt: string;
   directHref: string | null;
   fallbackText: string;
@@ -24,6 +26,7 @@ function PreviewImageAsset({
   directHref,
   fallbackText,
   imageClassName,
+  highlights,
 }: PreviewImageAssetProps) {
   const imageState = useMachine(initialImage(src), imageTransition);
   const { status: loadState, attempt } = imageState.state;
@@ -61,6 +64,10 @@ function PreviewImageAsset({
         onError={() => imageState.send({ type: "failed", source: src, attempt })}
         className={imageClassName}
       />
+      {loadState === "loaded" && highlights?.map(([x, y, w, h], index) => (
+        <span key={index} aria-hidden="true" className="pointer-events-none absolute border-2 border-red-700 bg-yellow-300/20"
+          style={{ left: `${100*x}%`, top: `${100*y}%`, width: `${100*w}%`, height: `${100*h}%` }} />
+      ))}
     </div>
   );
 
@@ -85,6 +92,7 @@ export default function PreviewImage({
   alt,
   title,
   href,
+  highlights,
   fallbackText = "Preview unavailable right now. Open the direct preview link and try again.",
   imageClassName = "w-full rounded-md border border-ink/6 bg-paper-warm object-cover",
 }: PreviewImageProps) {
@@ -101,6 +109,7 @@ export default function PreviewImage({
         alt={alt}
         directHref={directHref}
         fallbackText={fallbackText}
+        highlights={highlights}
         imageClassName={imageClassName}
       />
     </>

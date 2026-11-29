@@ -19,6 +19,7 @@ export default defineConfig({
         bindings: {
           CAIL_IDENTITY_JWKS: JSON.stringify({ keys: [publicJwk] }),
           RUNNER_TOKEN: "runner-secret",
+          PDF_RELAY_MODELS: "qwen3-vl,budget-spent",
           TEST_PRIVATE_JWK: JSON.stringify(privateJwk),
         },
         serviceBindings: { GATEWAY: { name: "cail-pdf-accessibility", entrypoint: "GatewayDouble" } },

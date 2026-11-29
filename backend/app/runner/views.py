@@ -6,16 +6,22 @@ resolve) on top of these views; it does not re-implement them.
 
 import json
 import logging
+import math
 import mimetypes
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import pypdfium2 as pdfium
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.config import get_settings
 from app.models import AltTextEntry, AppliedChange, Job, ReviewTask
+from app.pdfium_guard import PDFIUM_LOCK
+from app.pipeline.page_frame import PageFrame
 from app.schemas import ValidationReportResponse
 from app.services.applied_changes import change_to_response_payload, list_figure_changes
 from app.services.html_export import export_html
@@ -80,6 +86,43 @@ def preview_pages_for_task(metadata: dict[str, Any]) -> list[int]:
     return sorted(pages)[:PREVIEW_PAGES_PER_TASK]
 
 
+def _add_preview_highlights(tasks: list[dict], path: Path) -> None:
+    targets: dict[int, list[tuple[dict, dict, bool]]] = {}
+    for task in tasks:
+        metadata = task["metadata"]
+        pages = preview_pages_for_task(metadata)
+        for key in PREVIEW_TARGET_KEYS:
+            entries = metadata.get(key)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict) or entry.get("page") not in pages:
+                    continue
+                box = entry.get("bbox")
+                if isinstance(box, dict) and all(isinstance(box.get(k), (float, int)) and math.isfinite(box[k]) for k in "lbrt"):
+                    targets.setdefault(entry["page"], []).append((metadata, box, "field_review_id" in entry))
+    if not targets:
+        return
+    with PDFIUM_LOCK, closing(pdfium.PdfDocument(path)) as document:
+        for number, entries in targets.items():
+            if number > len(document):
+                continue
+            with closing(document[number - 1]) as page:
+                frame = PageFrame.of(page)
+            width, height = frame.right - frame.left, frame.top - frame.bottom
+            if frame.rotation in (90, 270):
+                width, height = height, width
+            if min(width, height) <= 0:
+                continue
+            for metadata, box, user_space in entries:
+                shown = frame.to_docling(box) if user_space else box
+                left, right = max(0.0, shown["l"] / width), min(1.0, shown["r"] / width)
+                top, bottom = max(0.0, 1 - shown["t"] / height), min(1.0, 1 - shown["b"] / height)
+                if left < right and top < bottom:
+                    boxes = metadata.setdefault("preview_highlights", {}).setdefault(str(number), [])
+                    boxes.append([left, top, right - left, bottom - top])
+
+
 def _json_file(name: str, value: Any) -> RenderedFile:
     return RenderedFile(name, json.dumps(value).encode(), "application/json")
 
@@ -122,6 +165,11 @@ async def render_views(db: AsyncSession, job_id: str) -> RenderedViews:
     figure_changes = await list_figure_changes(db=db, job_id=job_id)
     visible_tasks = [task.model_dump(mode="json") for task in visible_review_tasks(review_tasks)]
 
+    preview_source = Path(job.output_path or job.input_path)
+    try:
+        await to_thread(_add_preview_highlights, visible_tasks, preview_source)
+    except (OSError, pdfium.PdfiumError):
+        logger.warning("Preview geometry unavailable for job %s", job_id)
     rendered.files += [
         _json_file("views/review-tasks.json", visible_tasks),
         _json_file(
@@ -168,6 +216,14 @@ async def render_views(db: AsyncSession, job_id: str) -> RenderedViews:
                 "error_type": type(exc).__name__,
             }))
 
+    repair_dir = get_settings().processing_dir / job_id / "external-repair"
+    repaired, check = repair_dir / "repair.pdf", repair_dir / "repair-check.json"
+    if repaired.is_file() and check.is_file():
+        rendered.files.extend([
+            RenderedFile("repair.pdf", repaired, "application/pdf"),
+            RenderedFile("repair-check.json", check, "application/json"),
+        ])
+
     for entry in alt_texts:
         image = Path(entry.image_path) if entry.image_path else None
         if image is None or not image.exists():
@@ -176,7 +232,6 @@ async def render_views(db: AsyncSession, job_id: str) -> RenderedViews:
         rendered.files.append(RenderedFile(f"figures/{entry.figure_index}", image, content_type))
         rendered.figures.append(entry.figure_index)
 
-    preview_source = Path(job.output_path or job.input_path)
     pages = sorted(
         {page for task in visible_tasks for page in preview_pages_for_task(task["metadata"])}
     )

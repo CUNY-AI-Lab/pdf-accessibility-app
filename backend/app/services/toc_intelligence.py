@@ -1,15 +1,12 @@
+import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from app.pipeline.structure import _expand_toc_item_tables
+from app.pipeline.structure import TOC_HEADING_TEXTS, _expand_toc_item_tables
 from app.services.intelligence_toc import generate_toc_group_intelligence
 from app.services.llm_client import LlmClient
 
-TOC_HEADING_TEXTS = {
-    "contents",
-    "table of contents",
-}
 MAX_TOC_GROUPS = 3
 MAX_TOC_PAGES = 3
 TOC_CHUNK_SIZE = 18
@@ -389,30 +386,34 @@ async def enhance_toc_structure_with_intelligence(
 
     groups: list[dict[str, Any]] = []
     total_chunks = 0
+    slots = asyncio.Semaphore(max(1, int(getattr(llm_client, "max_concurrency", 2))))
+
+    async def review_chunk(group):
+        async with slots:
+            return await generate_toc_group_intelligence(
+                pdf_path=pdf_path, original_filename=original_filename,
+                candidate_group=group, llm_client=llm_client,
+            )
+
     for group in candidate_groups:
         candidate_elements = group.get("candidate_elements")
         if not isinstance(candidate_elements, list) or not candidate_elements:
             continue
-        chunk_results: list[dict[str, Any]] = []
-        for chunk in _chunk_candidate_elements(candidate_elements):
-            chunk_pages = sorted({
-                int(item["page"])
-                for item in chunk
-                if isinstance(item, dict) and isinstance(item.get("page"), int) and int(item["page"]) > 0
-            })
-            chunk_group = {
-                **group,
-                "pages": chunk_pages[:MAX_TOC_PAGES] or list(group.get("pages") or [])[:MAX_TOC_PAGES],
-                "candidate_elements": chunk,
-            }
-            chunk_results.append(
-                await generate_toc_group_intelligence(
-                    pdf_path=pdf_path,
-                    original_filename=original_filename,
-                    candidate_group=chunk_group,
-                    llm_client=llm_client,
-                )
-            )
+        async with asyncio.TaskGroup() as requests:
+            pending = []
+            for chunk in _chunk_candidate_elements(candidate_elements):
+                chunk_pages = sorted({
+                    int(item["page"])
+                    for item in chunk
+                    if isinstance(item, dict) and isinstance(item.get("page"), int) and int(item["page"]) > 0
+                })
+                chunk_group = {
+                    **group,
+                    "pages": chunk_pages[:MAX_TOC_PAGES] or list(group.get("pages") or [])[:MAX_TOC_PAGES],
+                    "candidate_elements": chunk,
+                }
+                pending.append(requests.create_task(review_chunk(chunk_group)))
+        chunk_results = [task.result() for task in pending]
         total_chunks += len(chunk_results)
         groups.append(
             _merge_toc_group_intelligence(

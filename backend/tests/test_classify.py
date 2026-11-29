@@ -1,6 +1,6 @@
 import asyncio
-import time
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pikepdf
 import pytest
@@ -98,7 +98,7 @@ async def test_classify_pdf_detects_ocr_scan_with_existing_text_layer(
     async def fake_probe_ocr(_path):
         return None
 
-    monkeypatch.setattr(classify, "_detect_language_from_text", lambda _path: None)
+    monkeypatch.setattr(classify, "_sample_pdf_language", AsyncMock(return_value=None))
     monkeypatch.setattr(classify, "_probe_ocr_detect", fake_probe_ocr)
 
     result = await classify.classify_pdf(pdf_path)
@@ -121,7 +121,7 @@ async def test_classify_pdf_ocrs_pages_whose_text_is_in_their_images(monkeypatch
     async def fake_probe_ocr(_path):
         return None
 
-    monkeypatch.setattr(classify, "_detect_language_from_text", lambda _path: None)
+    monkeypatch.setattr(classify, "_sample_pdf_language", AsyncMock(return_value=None))
     monkeypatch.setattr(classify, "_probe_ocr_detect", fake_probe_ocr)
 
     result = await classify.classify_pdf(pdf_path)
@@ -143,7 +143,7 @@ async def test_classify_pdf_leaves_a_page_with_an_ocr_layer_alone(monkeypatch, t
     async def fake_probe_ocr(_path):
         return None
 
-    monkeypatch.setattr(classify, "_detect_language_from_text", lambda _path: None)
+    monkeypatch.setattr(classify, "_sample_pdf_language", AsyncMock(return_value=None))
     monkeypatch.setattr(classify, "_probe_ocr_detect", fake_probe_ocr)
 
     result = await classify.classify_pdf(pdf_path)
@@ -171,7 +171,7 @@ async def test_classify_pdf_ocrs_a_scanned_page_in_a_born_digital_document(monke
     async def fake_probe_ocr(_path):
         return None
 
-    monkeypatch.setattr(classify, "_detect_language_from_text", lambda _path: None)
+    monkeypatch.setattr(classify, "_sample_pdf_language", AsyncMock(return_value=None))
     monkeypatch.setattr(classify, "_probe_ocr_detect", fake_probe_ocr)
 
     result = await classify.classify_pdf(pdf_path)
@@ -190,7 +190,7 @@ async def test_classify_pdf_keeps_a_text_rich_page_with_a_large_image_digital(
     async def fake_probe_ocr(_path):
         return None
 
-    monkeypatch.setattr(classify, "_detect_language_from_text", lambda _path: None)
+    monkeypatch.setattr(classify, "_sample_pdf_language", AsyncMock(return_value=None))
     monkeypatch.setattr(classify, "_probe_ocr_detect", fake_probe_ocr)
 
     result = await classify.classify_pdf(pdf_path)
@@ -206,15 +206,15 @@ async def test_classify_pdf_falls_back_to_probe_ocr_after_text_detection_timeout
     pdf_path = tmp_path / "digital.pdf"
     _write_blank_pdf(pdf_path)
 
-    def slow_text_detection(_path):
-        time.sleep(0.05)
+    async def slow_text_detection(_path):
+        await asyncio.sleep(0.05)
         return "fr"
 
     async def fake_probe_ocr(_path):
         return "es"
 
     monkeypatch.setattr(classify, "_page_has_text", lambda _page: True)
-    monkeypatch.setattr(classify, "_detect_language_from_text", slow_text_detection)
+    monkeypatch.setattr(classify, "_sample_pdf_language", slow_text_detection)
     monkeypatch.setattr(classify, "_probe_ocr_detect", fake_probe_ocr)
     monkeypatch.setattr(classify, "_TEXT_DETECT_TIMEOUT_SECONDS", 0.001)
 

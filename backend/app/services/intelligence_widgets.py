@@ -12,6 +12,7 @@ from app.services.intelligence_llm_utils import (
 )
 from app.services.intelligence_normalize import confidence_label, confidence_score
 from app.services.llm_client import LlmClient
+from app.services.thread_work import to_thread
 
 WIDGET_BATCH_PROMPT = """You are a PDF accessibility widget-rationalization assistant.
 
@@ -142,7 +143,7 @@ async def generate_widget_intelligence(
     }
     content = [
         {"type": "text", "text": WIDGET_BATCH_PROMPT},
-        *page_preview_parts(job, [page_number]),
+        *(await to_thread(page_preview_parts, job, [page_number])),
         context_json_part(payload),
     ]
     parsed = await request_llm_json(
@@ -187,7 +188,7 @@ async def generate_widget_intelligence_for_page(
     }
     content = [
         {"type": "text", "text": WIDGET_BATCH_PROMPT},
-        *page_preview_parts(job, [page_number]),
+        *(await to_thread(page_preview_parts, job, [page_number])),
         context_json_part(payload),
     ]
     parsed, _response = await request_llm_json_with_response(

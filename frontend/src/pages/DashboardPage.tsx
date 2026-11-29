@@ -36,6 +36,12 @@ export default function DashboardPage() {
           </p>
         </div>
         <div className="flex items-center gap-3">
+          {data?.jobs.some(job => job.status === "complete") && (
+            <a href={apiUrl("/jobs/download/course-pack.zip")} download="course-pack.zip"
+              className="rounded-lg border border-ink/10 bg-white px-3 py-2 text-sm text-accent">
+              Download completed course pack
+            </a>
+          )}
           {hasCompletedJobs && (
             <a
               href={apiUrl("/jobs/download/batch-report.html")}
@@ -80,6 +86,7 @@ export default function DashboardPage() {
           <button
             key={f.label}
             type="button"
+            aria-pressed={filter === f.value}
             onClick={() => setFilter(f.value)}
             className={`
               px-3.5 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap
@@ -111,7 +118,7 @@ export default function DashboardPage() {
           ))}
         </div>
       ) : error ? (
-        <div className="text-center py-16">
+        <div role="alert" className="text-center py-16">
           <div className="w-12 h-12 rounded-2xl bg-error-light text-error mx-auto mb-4 flex items-center justify-center">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="10" />
@@ -132,7 +139,7 @@ export default function DashboardPage() {
               <polyline points="14 2 14 8 20 8" />
             </svg>
           </div>
-          <h3 className="font-display text-lg text-ink mb-1">No documents yet</h3>
+          <h2 className="font-display text-lg text-ink mb-1">No documents yet</h2>
           <p className="text-sm text-ink-muted mb-6">
             Upload your first PDF to get started.
           </p>

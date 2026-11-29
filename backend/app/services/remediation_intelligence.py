@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from datetime import UTC, datetime
@@ -998,9 +999,11 @@ async def generate_remediation_intelligence(
         else:
             per_table_intelligence: list[dict[str, Any]] = []
             previous_table_intelligence = _previous_table_intelligence(previous_intelligence)
-            for target in table_targets:
-                per_table_intelligence.append(
-                    await generate_table_intelligence(
+            slots = asyncio.Semaphore(max(1, int(getattr(llm_client, "max_concurrency", 2))))
+
+            async def review_table(target):
+                async with slots:
+                    return await generate_table_intelligence(
                         job=job,
                         target=target,
                         page_structure_fragments=_page_structure_fragments_from_document(
@@ -1014,7 +1017,10 @@ async def generate_remediation_intelligence(
                             {},
                         ),
                     )
-                )
+
+            async with asyncio.TaskGroup() as requests:
+                pending = [requests.create_task(review_table(target)) for target in table_targets]
+            per_table_intelligence = [task.result() for task in pending]
             intelligence = _aggregate_table_intelligence(
                 per_table_intelligence,
                 total_targets=len(table_targets),

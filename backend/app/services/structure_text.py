@@ -27,6 +27,7 @@ import pikepdf
 
 from app.pipeline.page_glyphs import MeasuredGlyph, PdfGlyphReader, StreamKey
 from app.pipeline.pdfium_text import PageText, read_page_text
+from app.services.pdf_inspection import inspection_pdf
 from app.services.pdf_objects import pdf_integer, pdf_name, pdf_page_key
 
 BLOCK_ROLES = {
@@ -205,7 +206,7 @@ def _screen_reader_text(
     pdf_path: Path, *, figure_text: bool = False, markdown: bool = False,
     exclude_figure_interiors: bool = False,
 ) -> tuple[str, list[str], list[set[int]], list[set[int]]]:
-    with PdfGlyphReader(pdf_path) as glyphs, pikepdf.open(pdf_path) as pdf:
+    with PdfGlyphReader(pdf_path) as glyphs, inspection_pdf(pdf_path) as pdf:
         page_index = {page.obj.objgen: index for index, page in enumerate(pdf.pages)}
         page_blocks: list[list[str]] = [[] for _ in pdf.pages]
         replaced: list[set[int]] = [set() for _ in pdf.pages]

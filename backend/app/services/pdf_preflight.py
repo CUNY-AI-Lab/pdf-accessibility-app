@@ -76,7 +76,9 @@ def _image_pixels(image: Any) -> int:
     return max(0, width) * max(0, height)
 
 
-def _iter_resource_image_pixels(resources: Any, *, visited: set[tuple[int, int] | int]):
+def _iter_resource_image_pixels(resources: Any, *, visited: set[tuple[int, int] | int], depth: int = 0):
+    if depth > 64:
+        raise PdfUploadPreflightError("PDF form nesting exceeds the supported depth.")
     if not hasattr(resources, "get"):
         return
 
@@ -99,7 +101,7 @@ def _iter_resource_image_pixels(resources: Any, *, visited: set[tuple[int, int] 
         elif subtype == pikepdf.Name("/Form"):
             yield from _iter_resource_image_pixels(
                 xobject.get("/Resources"),
-                visited=visited,
+                visited=visited, depth=depth + 1,
             )
 
 
@@ -127,6 +129,8 @@ def inspect_pdf_upload(path: Path, *, settings: Any) -> PdfUploadPreflightReport
 
     try:
         with pikepdf.open(str(path)) as pdf:
+            if len(pdf.objects) > 500_000:
+                raise PdfUploadPreflightError("PDF has too many indirect objects to process.")
             page_count = len(pdf.pages)
             creator = _metadata_text(pdf.docinfo, "/Creator")
             producer = _metadata_text(pdf.docinfo, "/Producer")

@@ -174,9 +174,12 @@ async def run_ocr(
         )
         if not forced.success or not remaining:
             return forced
-        return await run_ocr(
-            forced.output_path, output_path, language, mode=mode, pages=remaining, **options,
-        )
+        try:
+            return await run_ocr(
+                forced.output_path, output_path, language, mode=mode, pages=remaining, **options,
+            )
+        finally:
+            forced_output.unlink(missing_ok=True)
     logger.info(f"Running OCR on {input_path.name} (language={language}, engine={engine})")
     if engine == "gateway":
         raise_if_model_access_refused()

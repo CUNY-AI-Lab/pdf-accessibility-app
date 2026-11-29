@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     # structured output (GET /v1/models). It lists this model with vision and
     # tools only, so requests ask for json_object and state the schema instead.
     llm_json_schema: bool = False
+    llm_cache_breakpoints: bool = False
     # Requests ask about a page's form fields in batches and show bookmarks a
     # sample of page images.
     llm_page_candidate_batch_size: int = 12
@@ -130,7 +131,7 @@ class Settings(BaseSettings):
 
     # Docling-serve persistent server (preferred — zero cold start)
     docling_serve_url: str = ""
-    docling_serve_token: str = ""  # Bearer token for auth proxy
+    docling_serve_token: str = ""  # Shared Docling API key or bearer token for an auth proxy
     docling_serve_timeout: int = 300  # 5 min
     docling_serve_ocr_engine: str = "rapidocr"
 

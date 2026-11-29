@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AppliedChange, Job, ReviewTask, ValidationReport } from "../types";
@@ -20,7 +21,8 @@ vi.mock("../api/jobs", () => ({
 let host: HTMLDivElement, root: Root;
 const change = (id: number): AppliedChange => ({ id, change_type: "figure_semantics", title: `Figure ${id}`, detail: "", importance: "low", review_status: "pending_review", reviewable: true, metadata: {}, before: {}, after: { generated_text: `description ${id}` } });
 const ready = (): typeof api.context => ({ status: "ready", revision: "r1", data: { tasks: [{ id: 10, task_type: "content_fidelity", title: "Check", detail: "", severity: "high", blocking: true, status: "pending_review", source: "fidelity", metadata: {} }], changes: [change(1), change(2)], figures: [], validation: { compliant: true, violations: [], summary: {} } } });
-function render() { act(() => root.render(<MemoryRouter><ReviewPage /></MemoryRouter>)); }
+const queryClient = new QueryClient();
+function render() { act(() => root.render(<QueryClientProvider client={queryClient}><MemoryRouter><ReviewPage /></MemoryRouter></QueryClientProvider>)); }
 function buttons(name: string) { return [...host.querySelectorAll("button")].filter((node) => node.textContent?.trim() === name); }
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });

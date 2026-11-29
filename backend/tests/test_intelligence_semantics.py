@@ -13,6 +13,7 @@ from app.services.semantic_units import SemanticUnit
 
 
 class _FakeLlmClient:
+    cache_breakpoints = True
     model = "test-model"
 
     def __init__(self, payloads):

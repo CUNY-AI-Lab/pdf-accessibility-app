@@ -7,7 +7,7 @@ import logging
 from types import SimpleNamespace
 from typing import Any
 
-from app.services.llm_client import make_llm_client_with_overrides
+from app.services.llm_client import make_llm_client_with_overrides, raise_if_model_access_refused
 from app.services.remediation_intelligence import generate_remediation_intelligence
 from app.services.structure_intelligence_apply import (
     apply_reading_order_change,
@@ -113,6 +113,7 @@ async def auto_apply_structure_tasks(
                 remaining_tasks.append({**task, "metadata": task_metadata})
                 continue
             except Exception as exc:
+                raise_if_model_access_refused()
                 logger.warning(
                     "Auto structure intelligence failed for %s: %s; keeping manual review task.",
                     task_type,

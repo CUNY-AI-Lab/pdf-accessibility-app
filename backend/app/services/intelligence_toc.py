@@ -150,6 +150,7 @@ async def generate_toc_group_intelligence(
         }
 
     parsed = await request_pdf_pages_json(
+        llm_client=llm_client,
         schema_name="toc_group_decision",
         pdf_path=pdf_path,
         page_numbers=pages,

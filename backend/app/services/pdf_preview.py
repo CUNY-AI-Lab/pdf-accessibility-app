@@ -1,6 +1,9 @@
 import base64
 import subprocess
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 
@@ -52,13 +55,37 @@ def _preview_dpi(pdf_path: Path, page_number: int, dpi: float, max_width: int) -
     return min(dpi, max_width / width_inches)
 
 
-def render_page_png_bytes(
+_page_renderer: ContextVar = ContextVar("page_renderer", default=None)
+
+
+@contextmanager
+def cached_page_previews():
+    """Bound reuse to the current runner attempt, including its worker threads."""
+    cached = lru_cache(maxsize=4)(_render_page_png)
+    token = _page_renderer.set(cached)
+    try:
+        yield
+    finally:
+        _page_renderer.reset(token)
+        cached.cache_clear()
+
+
+def render_page_png_bytes(pdf_path: Path, page_number: int, *, dpi: int = RENDER_DPI,
+                          max_width: int = MAX_IMAGE_WIDTH, timeout: int = 30) -> bytes:
+    render = _page_renderer.get() or _render_page_png
+    stat = pdf_path.stat()
+    return render(pdf_path, page_number, dpi=dpi, max_width=max_width, timeout=timeout,
+                  version=(stat.st_ino, stat.st_mtime_ns, stat.st_size))
+
+
+def _render_page_png(
     pdf_path: Path,
     page_number: int,
     *,
     dpi: int = RENDER_DPI,
     max_width: int = MAX_IMAGE_WIDTH,
     timeout: int = 30,
+    version: tuple[int, int, int],
 ) -> bytes:
     if page_number < 1:
         raise ValueError("page_number must be 1 or greater")
@@ -76,6 +103,7 @@ def render_page_png_bytes(
             "-r",
             f"{_preview_dpi(pdf_path, page_number, dpi, max_width):g}",
             "-png",
+            "-cropbox",
             "-singlefile",
             str(pdf_path),
             str(output_prefix),
@@ -101,7 +129,7 @@ def render_page_png_bytes(
                     (max_width, max(1, int(rendered.height * scale))),
                     Image.Resampling.LANCZOS,
                 )
-            output_bytes = tempfile.SpooledTemporaryFile()
+            output_bytes = BytesIO()
             rendered.save(output_bytes, format="PNG")
             output_bytes.seek(0)
             return output_bytes.read()
@@ -125,7 +153,7 @@ def render_page_jpeg_bytes(
     )
     with Image.open(BytesIO(png_bytes)) as image:
         rendered = image.convert("RGB")
-        output_bytes = tempfile.SpooledTemporaryFile()
+        output_bytes = BytesIO()
         rendered.save(
             output_bytes,
             format="JPEG",

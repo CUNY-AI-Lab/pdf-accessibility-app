@@ -272,6 +272,8 @@ def _allocate_fragment_mcid(
         )
 
     builder.remember_source_element(elem, stream_owner or page_ref, mcid)
+    if elem_lang and (element := builder.source_element_struct(elem)) is not None:
+        element["/Lang"] = pikepdf.String(elem_lang)
     if actual_text and elem_type != "formula":
         # An element's text covers all of its fragments. On the first
         # fragment's marked content it would be read, and then the later

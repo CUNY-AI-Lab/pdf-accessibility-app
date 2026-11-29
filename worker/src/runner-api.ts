@@ -5,6 +5,7 @@
  * credential for that job's model relay. Lease problems answer 409 and an
  * unknown job 404, which the runner treats as a lost task.
  */
+import { z } from "zod";
 import {
   claimRequestSchema,
   completeRequestSchema,
@@ -20,11 +21,17 @@ export const JOB_TOKEN_HEADER = "x-pdf-job-token";
 const MAX_RUNNER_FILE_BYTES = 500 * 1024 * 1024;
 const RELAYED_HEADERS = ["content-type", "retry-after", "x-should-retry"];
 
-const leaseLost = (): Response => detail(409, "This task is no longer held by the runner");
+function leaseLost(): Response {
+  const response = detail(409, "This task is no longer held by the runner");
+  response.headers.set("x-pdf-runner-error", "lease_lost");
+  return response;
+}
 
 export async function handleRunner(request: Request, env: Env, path: string): Promise<Response> {
   if (!(await sameSecret(request.headers.get(RUNNER_TOKEN_HEADER) ?? "", env.RUNNER_TOKEN))) {
-    return detail(401, "Runner credential required");
+    const response = detail(401, "Runner credential required");
+    response.headers.set("x-pdf-runner-error", "runner_auth");
+    return response;
   }
   const now = Date.now();
   const board = jobBoard(env);
@@ -33,7 +40,7 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
   if (parts.length === 1 && parts[0] === "claim" && request.method === "POST") {
     const body = claimRequestSchema.safeParse(await request.json().catch(() => null));
     if (!body.success) return detail(422, "Invalid claim");
-    const task = await board.claim(now);
+    const task = await board.claim(now, body.data.review_actions ?? []);
     if (task === null) return noContent();
     console.log(JSON.stringify({ event: "task_claimed", job: task.job_id, kind: task.kind, attempt: task.attempt, attempt_id: task.attempt_id, runner: body.data.runner }));
     return new Response(JSON.stringify({ task }), {
@@ -48,13 +55,38 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
   const action = parts.slice(2).join("/");
 
   if (action === "v1/chat/completions" && request.method === "POST") {
-    const credential = await board.relayCredential(jobId, lease, now);
-    if (credential === null) return leaseLost();
+    if (!(await board.canRelay(jobId, lease, now))) return leaseLost();
+    const limit = 4 * 1024 * 1024;
+    const reader = request.body?.getReader();
+    if (!reader) return detail(400, "Missing model request");
+    const decoder = new TextDecoder();
+    let body = "";
+    let received = 0;
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      received += chunk.value.byteLength;
+      if (received > limit) {
+        await reader.cancel();
+        return detail(413, "Model request too large");
+      }
+      body += decoder.decode(chunk.value, { stream: true });
+    }
+    body += decoder.decode();
+    let parsed: unknown;
+    try { parsed = JSON.parse(body); } catch { return detail(400, "Invalid model request"); }
+    const payload = z.object({ model: z.string() }).safeParse(parsed);
+    if (!payload.success || !(env.PDF_RELAY_MODELS ?? "qwen3-vl-235b-a22b-instruct").split(",").includes(payload.data.model)) return detail(403, "Model unavailable for PDF processing");
+    const allowed = await board.authorizeRelay(jobId, lease, Date.now());
+    if ("status" in allowed) {
+      if (allowed.status === 409) return leaseLost();
+      return Response.json({ error: { code: "job_request_limit", message: "This PDF reached its model request limit." } }, { status: 429, headers: { "x-should-retry": "false" } });
+    }
     const upstream = await env.GATEWAY.fetch(
       new Request(`${env.CAIL_API_BASE}/v1/chat/completions`, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-cail-identity-jwt": credential },
-        body: request.body,
+        headers: { "content-type": "application/json", "x-cail-identity-jwt": allowed.jwt },
+        body,
       }),
     );
     const headers = new Headers({ "cache-control": "no-store" });
@@ -64,6 +96,8 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
     }
     return new Response(upstream.body, { status: upstream.status, headers });
   }
+
+  if (action === "release" && request.method === "POST") return await board.release(jobId, lease, now) ? noContent() : leaseLost();
 
   if (action === "progress" && request.method === "POST") {
     const event = progressEventSchema.safeParse(await request.json().catch(() => null));
@@ -88,6 +122,10 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
   const held = await board.checkLease(jobId, lease, now, true);
   if (held === null) return leaseLost();
 
+  if (action === "repair" && request.method === "GET" && held.repairUpload) {
+    const object = await env.FILES.get(`jobs/${jobId}/repairs/${held.repairUpload}/input.pdf`);
+    return object ? new Response(object.body) : detail(404, "Repair upload missing");
+  }
   if ((action === "input" || action === "state") && request.method === "GET") {
     const key = action === "input" ? `jobs/${jobId}/input.pdf` : `jobs/${jobId}/r${held.rev}/state.tar.gz`;
     if (action === "state" && !held.hasState) return detail(404, "This job has no saved state");
@@ -117,7 +155,7 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
         httpMetadata: { contentType: request.headers.get("content-type") ?? "application/octet-stream" },
       });
     } finally {
-      await board.endArtifactUpload(write, jobId, lease, Date.now());
+      await board.endArtifactUpload(write, jobId, lease, Date.now(), held.nextRev);
     }
     return noContent();
   }

@@ -197,7 +197,7 @@ async def test_structure_retry_preserves_selected_font_lane_output(tmp_path, mon
 
     assert job.status == "complete"
     assert json.loads(job.validation_json)["remediation"]["font_remediation"]["applied"] is True
-    assert tag_inputs[-1] in (tmp_path / "lane_preprocessed.pdf", tmp_path / "lane_tagged.pdf")
+    assert tag_inputs[-1] == tmp_path / "lane_preprocessed.pdf"
     assert fidelity_sources[-1] == tmp_path / "lane_preprocessed.pdf"
     with pikepdf.open(job.output_path) as pdf:
         assert str(pdf.docinfo.get("/FontLaneApplied", "")) == "yes"

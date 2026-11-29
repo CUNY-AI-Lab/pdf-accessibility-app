@@ -758,6 +758,61 @@ describe("attempt artifacts and durable deletion", () => {
     expect(await env.FILES.get(`jobs/${id}/r2/output.pdf`)).not.toBeNull();
   });
 
+  it("returns one revision of review data and queues its batch once", async () => {
+    const { id, task } = await start();
+    await finishProcess(task);
+    const snapshot = await (await api(`/jobs/${id}/review-context`)).json<{ revision: string; data: { changes: { id: number }[] } }>();
+    const updated = new Date((await jobBoard(env).getJob(alice, id))!.updatedAt).toISOString();
+    expect(snapshot.revision).toBe(`${id}:${updated}:manual_remediation`);
+    expect(snapshot.data.changes.map(change => change.id)).toEqual([1]);
+    const submit = (updated_at: string) => api(`/jobs/${id}/figure-edits`, { method: "POST",
+      body: JSON.stringify({ type: "batch_edit", updated_at, edits: [{ change_id: 1, text: "Revised description" }] }) });
+    expect((await submit(new Date(0).toISOString())).status).toBe(409);
+    expect((await submit(updated)).status).toBe(200);
+    expect((await submit(updated)).status).toBe(409);
+    expect(await claim()).toBeNull(); // A previous runner cannot apply this action.
+    expect((await jobBoard(env).claim(Date.now(), ["batch_edit"]))?.action?.type).toBe("batch_edit");
+  });
+
+  it("stages a repaired copy only for its signed-in owner, revision and review lease", async () => {
+    const { id, task } = await start();
+    expect((await finishProcess(task)).status).toBe(204);
+    const board = jobBoard(env);
+    const updated = new Date((await board.getJob(alice, id))!.updatedAt).toISOString();
+    const body = "%PDF-1.7 locally repaired copy";
+    const submit = async (version: string, subject: string) => api(
+      `/jobs/${id}/check-repair?filename=repair.pdf&updated_at=${encodeURIComponent(version)}`, {
+        method: "POST", as: await signedIn(subject), body,
+        headers: { "content-type": "application/pdf", "content-length": String(body.length), origin: ORIGIN },
+      });
+    expect((await submit(updated, bob)).status).toBe(404);
+    expect((await submit(new Date(0).toISOString(), alice)).status).toBe(409);
+    expect((await env.FILES.list({ prefix: `jobs/${id}/repairs/` })).objects).toHaveLength(0);
+    expect((await submit(updated, alice)).status).toBe(200);
+    expect(await claim()).toBeNull();
+    const claimed = await runner("/claim", { method: "POST", body: JSON.stringify({ runner: "new-runner", review_actions: ["check_repair"] }) });
+    const { task: review } = await claimed.json<{ task: { lease: string; action: { type: string; upload_id: string } } }>();
+    if (!review || review.action?.type !== "check_repair") throw new Error("missing repair lease");
+    await board.abandonUpload(review.action.upload_id, Date.now(), id);
+    expect((await runner(`/tasks/${id}/repair`, { lease: task.lease })).status).toBe(409);
+    expect(await (await runner(`/tasks/${id}/repair`, { lease: review.lease })).text()).toBe(body);
+    expect(await (await runner(`/tasks/${id}/input`, { lease: review.lease })).arrayBuffer()).toEqual(PDF.buffer);
+  });
+
+  it("streams the signed-in person's completed PDF and HTML in a course pack", async () => {
+    const { task } = await start();
+    await finishProcess(task, "complete", "<main>Reading</main>");
+    const url = "/jobs/download/course-pack.zip";
+    const response = await api(url);
+    expect(response.headers.get("content-type")).toBe("application/zip");
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    expect(bytes.slice(0, 4)).toEqual(Uint8Array.of(80, 75, 3, 4));
+    const contents = new TextDecoder().decode(bytes);
+    expect(contents).toContain("1-syllabus.pdf");
+    expect(contents).toContain("1-syllabus.html");
+    expect(contents).toContain("<main>Reading</main>");
+  });
+
   it("makes repeated PUTs immutable before and after publication", async () => {
     const { id, task } = await start();
     expect((await putFile(task, "output.pdf", "first", "application/pdf")).status).toBe(204);
@@ -796,6 +851,27 @@ describe("attempt artifacts and durable deletion", () => {
     await runInDurableObject(board, (_board, state) => {
       expect(state.storage.sql.exec("SELECT prefix FROM cleanup").toArray()).toHaveLength(0);
     });
+  });
+
+  it("finishes cleanup when a runner PUT never returns", async () => {
+    const { id, task } = await start();
+    const board = jobBoard(env);
+    expect(await board.beginArtifactUpload(id, task.lease, Date.now())).toBeTruthy();
+    await board.deleteJob(alice, id);
+    await board.sweep(Date.now() + LIMITS.jobMaxMs + 1);
+    await runInDurableObject(board, (_board, state) => {
+      expect(state.storage.sql.exec("SELECT id FROM upload_writes").toArray()).toHaveLength(0);
+      expect(state.storage.sql.exec("SELECT prefix FROM cleanup").toArray()).toHaveLength(0);
+    });
+  });
+
+  it("a voluntary release keeps the attempt and replaces the lease", async () => {
+    const { id, task } = await start();
+    expect((await runner(`/tasks/${id}/release`, { method: "POST", lease: task.lease })).status).toBe(204);
+    const next = await claim();
+    expect(next?.job_id).toBe(id);
+    expect(next?.lease).not.toBe(task.lease);
+    expect(next?.attempt).toBe(task.attempt);
   });
 
   it("resumes a persisted failed deletion", async () => {

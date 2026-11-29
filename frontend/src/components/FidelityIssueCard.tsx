@@ -1,5 +1,5 @@
 import type { ReviewTask } from "../types";
-import { pagePreviewUrl, previewPagesForTask } from "../pages/reviewHelpers";
+import { pagePreviewUrl, previewHighlights, previewPagesForTask } from "../pages/reviewHelpers";
 import PreviewImage from "./PreviewImage";
 
 interface FidelityIssueCardProps {
@@ -258,13 +258,14 @@ export default function FidelityIssueCard({ jobId, task, onResolve, resolving, d
 
       {previewPages.length > 0 && (
         <div className="mt-4">
-          {previewPages.slice(0, 1).map((page) => {
+          {previewPages.map((page) => {
             const url = pagePreviewUrl(jobId, page);
             return (
               <PreviewImage
                 key={`${task.id}-preview-${page}`}
                 src={url}
                 href={url}
+                highlights={previewHighlights(task, page)}
                 alt={`Preview of page ${page}`}
                 title={`Page ${page}`}
               />

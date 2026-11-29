@@ -8,12 +8,15 @@ import logging
 import re
 import subprocess
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from app.config import get_settings
+from app.pdfium_guard import PDFIUM_LOCK
 from app.pipeline.docling_io import (
     DoclingConversion,
     LocalDoclingConversion,
@@ -33,7 +36,7 @@ from app.pipeline.language import (
 )
 from app.pipeline.page_orientation import SidewaysPage, elements_to_shown, upright_copy
 from app.services.runtime_paths import enriched_subprocess_env, resolve_binary
-from app.services.thread_work import to_thread
+from app.services.thread_work import owned_thread_work, to_thread
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +45,9 @@ if TYPE_CHECKING:
 
 TOC_HEADING_TEXTS = {
     "contents",
-    "table of contents",
+    "table of contents", "tabla de contenidos", "tabla de contenido", "índice de contenidos",
+    "table des matières", "sommaire", "inhaltsverzeichnis", "inhoudsopgave",
+    "sommario", "sumário", "оглавление", "目录", "目錄", "目次", "목차", "فهرس المحتويات",
 }
 TOC_TRAILING_PAGE_RE = re.compile(
     r"(?:\.{2,}\s*|(?:\.\s*){2,}|\s{2,}|\t+)(?:\d+|[ivxlcdm]+)\s*$|(?:\s+)(?:\d+)\s*$",
@@ -267,7 +272,11 @@ def _extract_native_toc_from_pdf(pdf_path: Path) -> dict[str, Any] | None:
 
     try:
         parser_doc = DoclingPdfParser(loglevel="fatal").load(str(pdf_path), lazy=True)
-        native_toc = parser_doc.get_table_of_contents()
+        try:
+            native_toc = parser_doc.get_table_of_contents()
+        finally:
+            if hasattr(parser_doc, "unload"):
+                parser_doc.unload()
     except Exception as exc:
         logger.info("Native TOC extraction unavailable for %s: %s", pdf_path.name, exc)
         return None
@@ -584,6 +593,9 @@ def _normalize_docling_elements(doc_dict: dict) -> list[dict]:
                 "bbox": bbox,
                 "artifact_type": label,
             })
+
+        if len(elements) > elements_before and _item_lang:
+            elements[-1]["lang"] = _item_lang
 
         # Text Docling continues in another column of the page has a box
         # there too, and text it continues on a later page has boxes there;
@@ -1082,24 +1094,27 @@ def _rebuild_toc_with_docling_parse(elements: list[dict], pdf_path: Path) -> lis
         logger.info("TOC word-row reconstruction unavailable for %s: %s", pdf_path.name, exc)
         return elements
 
-    toc_pages = sorted({
-        int(element.get("page", 0) or 0)
-        for element in elements
-        if isinstance(element, dict)
-        and element.get("type") in {"toc_caption", "toc_item", "toc_item_table"}
-        and (isinstance(element.get("page"), int) or str(element.get("page", "")).isdigit())
-    })
-    toc_page_rows: dict[int, list[dict[str, Any]]] = {}
-    for page_index in toc_pages:
-        page_no = page_index + 1
-        try:
-            if page_no > parser_doc.number_of_pages():
+    try:
+        toc_pages = sorted({
+            int(element.get("page", 0) or 0)
+            for element in elements
+            if isinstance(element, dict)
+            and element.get("type") in {"toc_caption", "toc_item", "toc_item_table"}
+            and (isinstance(element.get("page"), int) or str(element.get("page", "")).isdigit())
+        })
+        toc_page_rows: dict[int, list[dict[str, Any]]] = {}
+        for page_index in toc_pages:
+            page_no = page_index + 1
+            try:
+                if page_no > parser_doc.number_of_pages():
+                    continue
+                page = parser_doc.get_page(page_no)
+            except Exception:
                 continue
-            page = parser_doc.get_page(page_no)
-        except Exception:
-            continue
-        toc_page_rows[page_index] = _extract_docling_parse_toc_page_rows(page)
-
+            toc_page_rows[page_index] = _extract_docling_parse_toc_page_rows(page)
+    finally:
+        if hasattr(parser_doc, "unload"):
+            parser_doc.unload()
     return _rebuild_toc_elements_from_page_rows(elements, toc_page_rows)
 
 
@@ -1179,9 +1194,8 @@ def _extract_first_page_lines(pdf_path: Path) -> list[str]:
         try:
             if len(document) < 1:
                 return []
-            page = document[0]
-            text_page = page.get_textpage()
-            text = text_page.get_text_range() or ""
+            with PDFIUM_LOCK, closing(document[0]) as page, closing(page.get_textpage()) as text_page:
+                text = text_page.get_text_range() or ""
         finally:
             document.close()
     except Exception:
@@ -1545,12 +1559,12 @@ async def _convert_via_docling_serve(
 
     base_url = base_url.rstrip("/")
 
-    auth_headers = {"Authorization": f"Bearer {token}"} if token else {}
+    auth_headers = {"Authorization": f"Bearer {token}", "X-Api-Key": token} if token else {}
 
     # The conversion owns one deadline across submission, polling, and fetch.
     per_request_timeout = httpx.Timeout(min(timeout, 120.0), connect=30.0)
     async with httpx.AsyncClient(timeout=per_request_timeout) as client:
-        pdf_bytes = pdf_path.read_bytes()
+        pdf_bytes = await to_thread(pdf_path.read_bytes)
         data = {
             "to_formats": "json",
             "ocr_engine": ocr_engine,
@@ -1585,7 +1599,7 @@ async def _convert_via_docling_serve(
 
     if not include_figure_images:
         return doc_dict, []
-    return doc_dict, _save_docling_figures(doc_dict, job_dir / "figures")
+    return doc_dict, await to_thread(_save_docling_figures, doc_dict, job_dir / "figures")
 
 
 async def extract_structure(
@@ -1607,25 +1621,27 @@ async def extract_structure(
     """
     settings = get_settings()
     use_docling_serve = bool(settings.docling_serve_url)
-    upright_dir = job_dir / "docling-upright"
     sideways: dict[int, SidewaysPage] = {}
+    job_dir.mkdir(parents=True, exist_ok=True)
 
     if use_docling_serve:
         logger.info("Using docling-serve at %s for structure extraction", settings.docling_serve_url)
-        docling_input, sideways = await to_thread(upright_copy, pdf_path, upright_dir)
-        doc_dict, figures = await _convert_via_docling_serve(
-            docling_input,
-            job_dir,
-            settings.docling_serve_url,
-            settings.docling_serve_timeout,
-            settings.docling_serve_ocr_engine,
-            settings.docling_serve_token,
-            include_figure_images,
-            table_cell_matching=table_cell_matching,
-        )
+        with TemporaryDirectory(dir=job_dir, prefix="docling-upright-") as directory:
+            async with owned_thread_work():
+                docling_input, sideways = await to_thread(upright_copy, pdf_path, Path(directory))
+                doc_dict, figures = await _convert_via_docling_serve(
+                    docling_input,
+                    job_dir,
+                    settings.docling_serve_url,
+                    settings.docling_serve_timeout,
+                    settings.docling_serve_ocr_engine,
+                    settings.docling_serve_token,
+                    include_figure_images,
+                    table_cell_matching=table_cell_matching,
+                )
         processed_pdf_path = pdf_path
     else:
-        def _convert():
+        def _convert(upright_dir: Path):
             try:
                 base_models = import_module("docling.datamodel.base_models")
                 pipeline_options_module = import_module("docling.datamodel.pipeline_options")
@@ -1643,6 +1659,8 @@ async def extract_structure(
                 sideways.clear()
                 sideways.update(pages)
                 pipeline_options = pipeline_options_module.PdfPipelineOptions(
+                    do_ocr=False,
+                    do_pdf_heading_hierarchy=True,
                     generate_picture_images=include_figure_images,
                     images_scale=2.0,
                     do_picture_classification=True,
@@ -1698,7 +1716,11 @@ async def extract_structure(
 
             return doc_dict, figures, result_processed_pdf_path
 
-        doc_dict, figures, processed_pdf_path = await to_thread(_convert)
+        def convert_with_workspace():
+            with TemporaryDirectory(dir=job_dir, prefix="docling-upright-") as directory:
+                return _convert(Path(directory))
+
+        doc_dict, figures, processed_pdf_path = await to_thread(convert_with_workspace)
 
     # Normalize into elements array and infer heading levels
     elements = _normalize_docling_elements(doc_dict)
@@ -1710,8 +1732,8 @@ async def extract_structure(
     toc_source_pdf = processed_pdf_path or pdf_path
     _mark_toc_sequences(elements)
     elements = _expand_toc_item_tables(elements)
-    elements = _rebuild_toc_with_docling_parse(elements, toc_source_pdf)
-    title = _extract_title_from_docling(doc_dict, elements, pdf_path=pdf_path)
+    elements = await to_thread(_rebuild_toc_with_docling_parse, elements, toc_source_pdf)
+    title = _extract_title_from_docling(doc_dict, elements)
     title_evidence = await to_thread(
         select_document_title, toc_source_pdf, {"title": title, "elements": elements}, pdf_path.name,
     )

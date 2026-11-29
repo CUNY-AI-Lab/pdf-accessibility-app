@@ -7,9 +7,11 @@ services:
     image: ghcr.io/docling-project/docling-serve-cu128:v1.35.0
     container_name: docling-serve
     restart: unless-stopped
+    networks: [docling]
     ports:
       - "127.0.0.1:5001:5001"
     environment:
+      DOCLING_SERVE_API_KEY: ${DOCLING_SERVE_TOKEN:?set the shared Docling token}
       DOCLING_SERVE_ENABLE_UI: "0"
       OMP_NUM_THREADS: "4"
       # Memory (2026-10-27: 44 GB in the server process plus 10 GB in 25 idle
@@ -18,9 +20,8 @@ services:
       TORCHINDUCTOR_COMPILE_THREADS: "1"
       # The two worker threads share one copy of the models.
       DOCLING_SERVE_ENG_LOC_SHARE_MODELS: "true"
-      # /v1/memory, to watch growth; the port is reachable only on the host
-      # and the tailnet.
-      DOCLING_SERVE_ENABLE_MANAGEMENT_ENDPOINTS: "true"
+      # This version exposes management routes independently of the conversion API key.
+      DOCLING_SERVE_ENABLE_MANAGEMENT_ENDPOINTS: "false"
     # A cap, so growth cannot starve the runner or the host; if the server
     # passes it, Docker restarts it and the conversion in flight fails.
     mem_limit: 24g
@@ -34,3 +35,7 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+
+networks:
+  docling:
+    name: pdf-docling

@@ -28,7 +28,6 @@ function JobDetail({ id }: { id: string }) {
   const hasFinalOutput = capabilities.pdf;
   const context = useReviewContext(job);
   const validationReport = context.status === "ready" ? context.data.validation : undefined;
-  const validationError = context.status === "unavailable" ? context.error : null;
   const followUpCount = context.status === "ready" ? context.data.tasks.filter((task) => task.status === "pending_review").length : 0;
   const appliedChangeCount = context.status === "ready" ? context.data.changes.filter((change) => change.review_status === "pending_review").length : 0;
   const { state: details, send: toggleDetails } = useMachine<DisclosureState, "toggle">("collapsed", disclosureTransition);
@@ -126,7 +125,7 @@ function JobDetail({ id }: { id: string }) {
 
       {job.notice && (
         <div role="status" className="rounded-xl border border-warning/30 bg-warning-light/20 p-5 mb-6">
-          <h2 className="font-display text-lg text-ink mb-1">Your last change was not applied</h2>
+          <h2 className="font-display text-lg text-ink mb-1">Job update</h2>
           <p className="text-sm text-ink-muted">{job.notice}</p>
         </div>
       )}
@@ -156,23 +155,11 @@ function JobDetail({ id }: { id: string }) {
             reviewContextStatus={reviewContextStatus}
           />
 
-          {validationError && (
-            <div className="rounded-xl border border-warning/30 bg-warning-light/20 p-5">
-              <h3 className="font-display text-lg text-ink mb-1">
-                Detailed report unavailable
-              </h3>
-              <p className="text-sm text-ink-muted">
-                Could not load the full validation details right now. The job status
-                above still reflects the final outcome.
-              </p>
-            </div>
-          )}
-
           {reviewContextStatus === "unavailable" && (
             <div className="rounded-xl border border-warning/30 bg-warning-light/20 p-5">
-              <h3 className="font-display text-lg text-ink mb-1">
+              <h2 className="font-display text-lg text-ink mb-1">
                 Review details unavailable
-              </h3>
+              </h2>
               <p className="text-sm text-ink-muted">
                 Could not load review details right now. Reload the page to try again.
               </p>

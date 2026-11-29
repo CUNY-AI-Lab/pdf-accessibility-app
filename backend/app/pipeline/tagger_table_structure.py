@@ -308,29 +308,30 @@ def _table_has_headers(node) -> bool:
 
 
 def _associate_columns(node) -> None:
+    occupied_until = {}
     headers = []
-    for row in node.K:
+    for row_index, row in enumerate(node.K):
         col = 0
         for cell in row.K:
             attrs = cell.get("/A", {})
-            span = int(attrs.get("/ColSpan", 1))
+            width = max(1, int(attrs.get("/ColSpan", 1)))
+            while any(occupied_until.get(c, 0) > row_index for c in range(col, col + width)):
+                col += 1
+            height = max(1, int(attrs.get("/RowSpan", 1)))
+            for c in range(col, col + width):
+                occupied_until[c] = row_index + height
             if cell.get("/S") == "/TH" and attrs.get("/Scope") == "/Column" and cell.get("/ID"):
-                headers.append((col, col + span, cell.ID))
-            col += span
-    for row in node.K:
-        col = 0
-        for cell in row.K:
-            attrs = cell.get("/A", {})
-            span = int(attrs.get("/ColSpan", 1))
-            ids = [ident for start, end, ident in headers if start < col + span and end > col]
-            if cell.get("/S") == "/TD" and ids:
-                if not isinstance(attrs, pikepdf.Dictionary):
-                    attrs = pikepdf.Dictionary()
-                attrs["/O"] = pikepdf.Name.Table
-                existing = list(attrs.get("/Headers") or [])
-                attrs["/Headers"] = pikepdf.Array(existing + [i for i in ids if i not in existing])
-                cell.A = attrs
-            col += span
+                headers.append((col, col + width, cell.ID))
+            elif cell.get("/S") == "/TD":
+                ids = [ident for start, end, ident in headers if start < col + width and end > col]
+                if ids:
+                    if not isinstance(attrs, pikepdf.Dictionary):
+                        attrs = pikepdf.Dictionary()
+                    attrs["/O"] = pikepdf.Name.Table
+                    existing = list(attrs.get("/Headers") or [])
+                    attrs["/Headers"] = pikepdf.Array(existing + [i for i in ids if i not in existing])
+                    cell.A = attrs
+            col += width
 
 
 def _finish_table_structure(builder: "StructTreeBuilder", pages: dict[int, list[dict]]) -> int:

@@ -2,14 +2,17 @@
  * The API the React app calls, at v1's paths and with v1's responses and
  * error details. Uploads stream to R2 one file per request.
  */
+import { makeZip } from "client-zip";
 import type { JobRecord } from "./board";
 import { batchReport } from "./batch-report";
 import {
   type AppliedChange,
   batchPartsSchema,
+  batchEditSchema,
   type BatchParts,
   DOCUMENT_HTML_FILE,
   editRequestSchema,
+  jsonValue,
   OUTPUT_READY_STATUSES,
   type ReviewAction,
   reviseRequestSchema,
@@ -61,6 +64,26 @@ export async function handleApi(request: Request, env: Env, path: string, person
     return downloadBatchReport(env, person, now);
   }
 
+  if (path === "/jobs/download/course-pack.zip" && method === "GET") {
+    const jobs = (await jobBoard(env).listJobs(person.subject)).filter(job => job.status === "complete" && job.files.includes("output.pdf"));
+    if (!jobs.length) return detail(404, "No completed PDFs available");
+    async function* entries() {
+      for (const [index, job] of jobs.entries()) {
+        const filename = safeFilename(job.originalFilename).replace(/[^\p{L}\p{N}._ -]/gu, "_");
+        const stem = filename.replace(/\.pdf$/i, "");
+        for (const [file, extension] of [["output.pdf", "pdf"], [DOCUMENT_HTML_FILE, "html"]] as const) {
+          if (!job.files.includes(file)) continue;
+          const object = await env.FILES.get(fileKey(job, file));
+          if (object === null) throw new Error("Course pack output expired");
+          yield { name: `${index + 1}-${stem}.${extension}`, input: object.body, size: object.size, lastModified: new Date(job.updatedAt) };
+        }
+      }
+    }
+    return new Response(makeZip(entries()), { headers: {
+      "content-type": "application/zip", "content-disposition": attachment("course-pack.zip"), "cache-control": "private, no-store",
+    } });
+  }
+
   const jobId = parts[1] ?? "";
   const board = jobBoard(env);
   const job = await board.getJob(person.subject, jobId);
@@ -77,6 +100,24 @@ export async function handleApi(request: Request, env: Env, path: string, person
   }
   const route = rest.join("/");
   if (method === "GET") {
+    if (route === "download/repair.pdf" || route === "download/repair-check.json") {
+      const name = route.slice("download/".length);
+      if (!outputReady(job) || !job.files.includes(name)) return detail(404, "No repair check available");
+      return file(env, job, name, attachment(name));
+    }
+    if (route === "review-context") {
+      if (!outputReady(job)) return detail(409, DETAILS.surface);
+      const [tasks, changes, figures, validation, repair] = await Promise.all([
+        reviewTasks(env, job), appliedChanges(env, job), figureChanges(env, job),
+        readView(env, job, "views/report.json", jsonValue),
+        readView(env, job, "repair-check.json", jsonValue),
+      ]);
+      if (validation === null) return detail(409, "Validation report unavailable");
+      return json({
+        revision: `${job.id}:${new Date(job.updatedAt).toISOString()}:${job.status}`,
+        data: { tasks, figures, validation, repair, changes: changes.filter(item => item.reviewable && item.review_status === "pending_review") },
+      });
+    }
     if (route === "review-tasks") {
       if (!outputReady(job)) return detail(404, DETAILS.inspection);
       return json(await reviewTasks(env, job));
@@ -94,10 +135,11 @@ export async function handleApi(request: Request, env: Env, path: string, person
       if (!outputReady(job) || !job.files.includes("output.pdf")) return detail(404, "Accessible PDF not yet available");
       return file(env, job, "output.pdf", attachment(`accessible_${safeFilename(job.originalFilename)}`));
     }
-    if (route === "download/document.html") {
+    if (route === "preview/document.html" || route === "download/document.html") {
       if (!outputReady(job) || !job.files.includes(DOCUMENT_HTML_FILE)) {
         return detail(404, "Accessible HTML not yet available");
       }
+      if (route === "preview/document.html") return file(env, job, DOCUMENT_HTML_FILE, null);
       const stem = safeFilename(job.originalFilename).replace(/\.pdf$/i, "");
       return file(env, job, DOCUMENT_HTML_FILE, attachment(`accessible_${stem}.html`));
     }
@@ -131,6 +173,19 @@ export async function handleApi(request: Request, env: Env, path: string, person
     return detail(404, "Not Found");
   }
 
+  if (method === "POST" && route === "check-repair") {
+    if (!outputReady(job) || job.busy || !job.files.includes("state.tar.gz")) return detail(409, DETAILS.surface);
+    return upload(request, env, person, now, job);
+  }
+  if (method === "POST" && route === "figure-edits") {
+    if (!outputReady(job)) return detail(409, DETAILS.surface);
+    const parsed = batchEditSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) return detail(422, "Invalid figure edits");
+    const changes = new Set((await figureChanges(env, job)).filter(change => change.review_status === "kept" || change.review_status === "pending_review").map(change => change.id));
+    if (!parsed.data.edits.every(edit => changes.delete(edit.change_id))) return detail(409, DETAILS.stale);
+    const result = await jobBoard(env).queueReview(person.subject, job.id, parsed.data, person.gatewayJwt, person.gatewayExpiresAt, now);
+    return result.ok ? json({ job_status: "processing" }) : detail(result.status, result.detail);
+  }
   if (method === "POST" && rest[0] === "applied-changes" && rest.length === 3) {
     return changeAction(request, env, person, job, Number(rest[1]), rest[2] ?? "", now);
   }
@@ -145,10 +200,12 @@ async function file(env: Env, job: JobRecord, name: string, disposition: string 
   if (object === null) return detail(404, "File not found");
   const headers = new Headers({ "cache-control": "private, no-store" });
   object.writeHttpMetadata(headers);
-  if (name === DOCUMENT_HTML_FILE) {
+  headers.set("x-content-type-options", "nosniff");
+  if (name === DOCUMENT_HTML_FILE || name === "report.html") {
     headers.set("content-type", "text/html; charset=utf-8");
     headers.set("content-security-policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'");
-    headers.set("x-content-type-options", "nosniff");
+  } else if (name.startsWith("figures/") || name.startsWith("previews/")) {
+    headers.set("content-security-policy", "sandbox; default-src 'none'");
   }
   if (disposition !== null) headers.set("content-disposition", disposition);
   return new Response(object.body, { headers });
@@ -197,7 +254,7 @@ async function readHead(reader: ReadableStreamDefaultReader<Uint8Array>, size: n
   return head;
 }
 
-async function upload(request: Request, env: Env, person: Person, now: number): Promise<Response> {
+async function upload(request: Request, env: Env, person: Person, now: number, repairJob?: JobRecord): Promise<Response> {
   const filename = safeFilename(new URL(request.url).searchParams.get("filename") ?? "");
   if (!filename.toLowerCase().endsWith(".pdf")) return detail(400, `File '${filename}' is not a PDF`);
   const declared = request.headers.get("content-length");
@@ -216,8 +273,9 @@ async function upload(request: Request, env: Env, person: Person, now: number): 
   if (new TextDecoder().decode(head.subarray(0, 5)) !== "%PDF-") return detail(400, "File is not a valid PDF");
 
   const id = crypto.randomUUID();
-  const key = `jobs/${id}/input.pdf`;
-  await board.reserveUpload(id, Date.now());
+  const key = repairJob ? `jobs/${repairJob.id}/repairs/${id}/input.pdf` : `jobs/${id}/input.pdf`;
+  const reserved = await board.reserveUpload(id, Date.now(), person.subject, person.gatewayExpiresAt, repairJob?.id);
+  if (!reserved.ok) return refused(reserved.reason);
   const stream = new FixedLengthStream(length);
   const writer = stream.writable.getWriter();
   const pump = (async () => {
@@ -247,7 +305,7 @@ async function upload(request: Request, env: Env, person: Person, now: number): 
   // Do not release the durable in-flight locator until both sides have stopped.
   const transfers = await Promise.allSettled([store, pump]);
   if (transfers.some((result) => result.status === "rejected")) {
-    await board.abandonUpload(id, Date.now());
+    await board.abandonUpload(id, Date.now(), repairJob?.id);
     return detail(400, "The upload did not finish. Try again.");
   }
 
@@ -256,8 +314,16 @@ async function upload(request: Request, env: Env, person: Person, now: number): 
     await board.renewUpload(id, Date.now());
     const stored = await board.markUploadStored(id);
     if (!stored.ok) {
-      await board.abandonUpload(id, Date.now());
+      await board.abandonUpload(id, Date.now(), repairJob?.id);
       return detail(stored.status, stored.detail);
+    }
+    if (repairJob) {
+      const updated_at = new URL(request.url).searchParams.get("updated_at") ?? "";
+      const action = { type: "check_repair", upload_id: id, updated_at } as const;
+      const queued = await board.queueReview(person.subject, repairJob.id, action, person.gatewayJwt, person.gatewayExpiresAt, Date.now());
+      if (queued.ok) return json({ job_status: "processing" });
+      await board.abandonUpload(id, Date.now(), repairJob?.id);
+      return detail(queued.status, queued.detail);
     }
     const created = await board.createJob({
       id,
@@ -274,7 +340,7 @@ async function upload(request: Request, env: Env, person: Person, now: number): 
     }
     return json({ jobs: [jobResponse(created.record, true)] }, 201);
   } catch {
-    await board.abandonUpload(id, Date.now());
+    await board.abandonUpload(id, Date.now(), repairJob?.id);
     return detail(503, "The upload could not be saved. Try again.");
   }
 }

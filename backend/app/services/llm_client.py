@@ -15,6 +15,7 @@ A new job scope owns a new access latch; nested scopes share the outer latch.
 
 import asyncio
 import logging
+import random
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -107,6 +108,12 @@ class ModelAccessRefused(Exception):
 
     @property
     def user_message(self) -> str:
+        if self.code == "lease_lost":
+            return "The runner no longer holds this PDF processing task."
+        if self.code == "runner_auth":
+            return "The processing service could not authenticate its runner."
+        if self.code == "job_request_limit":
+            return "This PDF reached its model request limit."
         if self.status_code == 401:
             return (
                 "The CAIL Gateway did not accept this job's sign-in. "
@@ -235,6 +242,9 @@ def raise_if_model_access_refused() -> None:
 
 def _refusal_from(response: httpx.Response) -> ModelAccessRefused | None:
     status = response.status_code
+    runner_error = response.headers.get("x-pdf-runner-error")
+    if (status, runner_error) in {(401, "runner_auth"), (409, "lease_lost")}:
+        return ModelAccessRefused(status, str(runner_error), "")
     if status == 429 and response.headers.get("x-should-retry", "").lower() != "false":
         return None
     if status not in {401, 403, 429}:
@@ -310,7 +320,7 @@ def _retry_delay_seconds(
     if retry_after_seconds is not None:
         return min(retry_after_seconds, max_backoff_seconds)
     delay = retry_backoff_base ** max(0, attempt_number - 1)
-    return min(delay, max_backoff_seconds)
+    return random.uniform(0.5, 1.0) * min(delay, max_backoff_seconds)
 
 
 def _usage_int(value) -> int:
@@ -367,6 +377,7 @@ class LlmClient:
         max_request_bytes: int = DEFAULT_LLM_MAX_REQUEST_BYTES,
         capability_scope: str = "",
         json_schema: bool = True,
+        cache_breakpoints: bool = False,
     ):
         if headers is None:
             token = api_key.strip()
@@ -390,6 +401,7 @@ class LlmClient:
         self.capability_scope = capability_scope.rstrip("/") or self.base_url
         # Whether structured requests start with response_format json_schema.
         self.json_schema = json_schema
+        self.cache_breakpoints = cache_breakpoints
         self.model = model
         self.max_request_bytes = max_request_bytes
 
@@ -495,6 +507,7 @@ def make_llm_client_with_overrides(
         headers=endpoint.headers,
         capability_scope=endpoint.capability_scope,
         json_schema=bool(getattr(settings, "llm_json_schema", False)),
+        cache_breakpoints=bool(getattr(settings, "llm_cache_breakpoints", False)),
         model=settings.llm_model,
         max_request_bytes=getattr(settings, "llm_max_request_bytes", DEFAULT_LLM_MAX_REQUEST_BYTES),
         timeout=settings.llm_timeout if timeout is None else timeout,

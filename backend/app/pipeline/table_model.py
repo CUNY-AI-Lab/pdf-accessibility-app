@@ -59,6 +59,7 @@ import re
 import time
 import unicodedata
 from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -1100,19 +1101,19 @@ def prepare_tables(pdf_path: Path, elements: list[dict]) -> list[TablePrep]:
                 page_index = table["page"]
                 if not 0 <= page_index < len(document):
                     continue
-                page = document[page_index]
-                frame = PageFrame.of(page)
-                if page_index not in words_cache:
-                    words_cache[page_index] = page_words(glyph_reader, page_index, frame)
-                others = [e for e in by_page[page_index] if e is not table]
-                region, words = table_region(table, others, words_cache[page_index])
-                prepared.append(TablePrep(
-                    index, page_index, region, words, render_crop(page, region),
-                    _page_has_hidden_text(pdf.pages[page_index]),
-                    {"element": index, "page": page_index,
-                     "docling_shape": [table.get("num_rows"), table.get("num_cols")],
-                     "region_widened": region != table["bbox"]},
-                ))
+                with closing(document[page_index]) as page:
+                    frame = PageFrame.of(page)
+                    if page_index not in words_cache:
+                        words_cache[page_index] = page_words(glyph_reader, page_index, frame)
+                    others = [e for e in by_page[page_index] if e is not table]
+                    region, words = table_region(table, others, words_cache[page_index])
+                    prepared.append(TablePrep(
+                        index, page_index, region, words, render_crop(page, region),
+                        _page_has_hidden_text(pdf.pages[page_index]),
+                        {"element": index, "page": page_index,
+                         "docling_shape": [table.get("num_rows"), table.get("num_cols")],
+                         "region_widened": region != table["bbox"]},
+                    ))
     finally:
         document.close()
     return prepared

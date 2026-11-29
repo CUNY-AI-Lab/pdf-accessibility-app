@@ -44,7 +44,10 @@ export const jobViewSchema = z.object({
 });
 export type JobView = z.infer<typeof jobViewSchema>;
 
-export const claimRequestSchema = z.object({ runner: z.string().min(1).max(200) });
+export const claimRequestSchema = z.object({
+  runner: z.string().min(1).max(200),
+  review_actions: z.array(z.string().max(32)).max(16).optional(),
+});
 
 export const progressEventSchema = z.object({
   step: z.string().optional(),
@@ -62,6 +65,7 @@ export const completeRequestSchema = z.union([
     previews: z.array(z.number().int().min(1)),
     files: z.array(z.string()),
     has_state: z.boolean(),
+    review_restored: z.literal(true).optional(),
     overrides_version: z.number().int().min(0),
   }),
 ]);
@@ -116,17 +120,22 @@ export type BatchParts = z.infer<typeof batchPartsSchema>;
 export const reviseRequestSchema = z.object({ feedback: z.string().max(4000).nullable().optional() }).nullable();
 export const editRequestSchema = z.object({ text: z.string().max(4000) });
 
-export const reviewActionSchema = z.object({
+export const batchEditSchema = z.object({
+  type: z.literal("batch_edit"),
+  updated_at: z.string().datetime(),
+  edits: z.array(z.object({ change_id: z.number().int().positive(), text: z.string().trim().min(1).max(4000) })).min(1).max(256),
+});
+export const reviewActionSchema = z.union([batchEditSchema, z.object({ type: z.literal("check_repair"), upload_id: z.string().uuid(), updated_at: z.string().datetime() }), z.object({
   type: z.enum(["undo", "revise", "edit"]),
   change_id: z.number().int().min(1),
   feedback: z.string().optional(),
   text: z.string().optional(),
-});
+})]);
 export type ReviewAction = z.infer<typeof reviewActionSchema>;
 
 /** Files a runner may write for a revision. */
 export function isRunnerFileName(name: string): boolean {
-  return name === DOCUMENT_HTML_FILE || /^(?:views\/(?:review-tasks|applied-changes|figure-changes|report|batch-parts)\.json|report\.html|output\.pdf|state\.tar\.gz|figures\/\d{1,4}|previews\/\d{1,4})$/.test(
+  return name === DOCUMENT_HTML_FILE || name === "repair.pdf" || name === "repair-check.json" || /^(?:views\/(?:review-tasks|applied-changes|figure-changes|report|batch-parts)\.json|report\.html|output\.pdf|state\.tar\.gz|figures\/\d{1,4}|previews\/\d{1,4})$/.test(
     name,
   );
 }

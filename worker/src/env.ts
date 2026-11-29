@@ -5,6 +5,7 @@ export interface Env {
   GATEWAY: Fetcher;
   FILES: R2Bucket;
   JOB_BOARD: DurableObjectNamespace<JobBoard>;
+  PDF_RELAY_MODELS?: string;
   CAIL_API_BASE: string;
   CAIL_IDENTITY_ISSUER: string;
   CAIL_IDENTITY_JWKS: string;

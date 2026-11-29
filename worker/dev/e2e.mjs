@@ -136,6 +136,7 @@ try {
       // Writes are accepted only from the canonical origin; here that is the dev server.
       "--var",
       `CAIL_CANONICAL_ORIGIN:${ORIGIN}`,
+      ...(process.env.LLM_MODEL ? ["--var", `PDF_RELAY_MODELS:${process.env.LLM_MODEL}`] : []),
     ],
     { cwd: workerDir, env: { ...process.env, WRANGLER_SEND_METRICS: "false" } },
     "worker",

@@ -180,7 +180,9 @@ async def test_extract_structure_converts_the_upright_copy_and_moves_its_boxes_b
         ),
     )
     result = await structure.extract_structure(source, tmp_path / "job")
-    assert seen["path"] == tmp_path / "job" / "docling-upright" / "in.pdf"
+    assert seen["path"].parent.parent == tmp_path / "job"
+    assert seen["path"].name == "in.pdf"
+    assert not seen["path"].parent.exists()
     assert source.read_bytes() == before
     assert result.processed_pdf_path == source
     (table,) = [e for e in result.document_json["elements"] if e["type"] == "table"]

@@ -92,7 +92,7 @@ class FakeWorker:
         prefix = f"/tasks/{JOB_ID}"
         assert path.startswith(prefix)
         action = path.removeprefix(prefix)
-        if action == "/input":
+        if action in {"/input", "/repair"}:
             return httpx.Response(200, content=PDF)
         if action == "/state":
             return httpx.Response(200, content=self.state)
@@ -411,7 +411,8 @@ async def test_later_tasks_regenerate_accessible_html(tmp_path, monkeypatch, qui
 
 
 @pytest.mark.asyncio
-async def test_review_edit_restores_state_and_reruns_tagging(tmp_path, monkeypatch, quiet_previews):
+@pytest.mark.parametrize("batch", [False, True])
+async def test_review_edit_restores_state_and_reruns_tagging(tmp_path, monkeypatch, quiet_previews, batch):
     settings = _settings(tmp_path)
     worker = FakeWorker(state=await _saved_state(settings))
     client = worker.client()
@@ -429,7 +430,8 @@ async def test_review_edit_restores_state_and_reruns_tagging(tmp_path, monkeypat
     monkeypatch.setattr(runner_tasks, "run_tagging_and_validation", fake_rerun)
     task = _task(
         "review",
-        action={"type": "edit", "change_id": 1, "text": "Enrollment by year, 2019 to 2024"},
+        action=({"type": "batch_edit", "edits": [{"change_id": 1, "text": "Enrollment by year, 2019 to 2024"}]}
+                if batch else {"type": "edit", "change_id": 1, "text": "Enrollment by year, 2019 to 2024"}),
         overrides={"tasks": {"1": "resolved"}},
         overrides_version=3,
     )
@@ -471,6 +473,44 @@ async def test_refused_review_action_keeps_the_previous_result(
         ),
         "overrides_version": 0,
     }
+
+
+@pytest.mark.asyncio
+async def test_externally_checked_pdf_is_served_with_its_own_verdict(tmp_path, monkeypatch, quiet_previews):
+    from types import SimpleNamespace
+
+    from app.pipeline.validator import ValidationResult
+
+    settings = _settings(tmp_path)
+    worker = FakeWorker(state=await _saved_state(settings))
+    client = worker.client()
+    monkeypatch.setattr(runner_tasks, "preflight_pdf_upload", lambda *_a, **_k: SimpleNamespace(page_count=1))
+
+    async def validate(path, *_):
+        assert path.read_bytes() == PDF
+        return ValidationResult(compliant=True)
+
+    monkeypatch.setattr(runner_tasks, "validate_pdf", validate)
+    await runner_tasks.run_task(client, _task("review", action={"type": "check_repair", "upload_id": "repair"}), settings)
+    await client.close()
+    assert worker.uploads["repair.pdf"][1] == PDF
+    assert json.loads(worker.uploads["repair-check.json"][1])["compliant"]
+    assert not worker.completed["job"]["validation_compliant"]
+    assert worker.completed["job"]["status"] == "manual_remediation"
+
+
+@pytest.mark.asyncio
+async def test_batch_with_missing_second_figure_publishes_no_partial_edit(tmp_path, quiet_previews):
+    settings = _settings(tmp_path)
+    worker = FakeWorker(state=await _saved_state(settings))
+    client = worker.client()
+    task = _task("review", action={"type": "batch_edit", "edits": [
+        {"change_id": 1, "text": "First edit"}, {"change_id": 999, "text": "Missing figure"},
+    ]})
+    await runner_tasks.run_task(client, task, settings)
+    await client.close()
+    assert worker.completed["review_refused"]
+    assert not worker.uploads
 
 
 @pytest.mark.asyncio
@@ -1235,6 +1275,10 @@ async def test_claim_loop_recovers_malformed_claim_and_does_not_dispatch_after_s
             signals[0]()
             return _task()
 
+        async def release(self, task):
+            assert task.job_id == _task().job_id
+            self.released = True
+
         async def close(self):
             self.closed = True
 
@@ -1257,6 +1301,7 @@ async def test_claim_loop_recovers_malformed_claim_and_does_not_dispatch_after_s
     )
     await asyncio.wait_for(runner_main.main(), 1)
     assert client.calls == 2
+    assert client.released
     assert client.closed
     assert dispatched == []
 
@@ -1444,6 +1489,7 @@ async def test_failed_review_rerun_publishes_prior_bytes_and_keeps_command_histo
     monkeypatch.setattr(runner_tasks, "run_tagging_and_validation", fail_after_edit)
     await runner_tasks.run_task(client, _task("review", action={"type": "edit", "change_id": 1, "text": "New description"}), settings)
     await client.close()
+    assert worker.completed["review_restored"] is True
     assert worker.failed is None
     assert worker.completed["job"]["status"] == "manual_remediation"
     assert worker.uploads["output.pdf"][1] == PDF

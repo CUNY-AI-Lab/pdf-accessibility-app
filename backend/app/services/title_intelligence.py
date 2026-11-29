@@ -116,6 +116,7 @@ async def enhance_document_title_with_intelligence(
         "deterministic_title": deterministic,
     }
     parsed = await request_pdf_pages_json(
+        llm_client=llm_client,
         schema_name="title_decision",
         pdf_path=pdf_path,
         page_numbers=list(range(1, TITLE_MAX_PAGES + 1)),

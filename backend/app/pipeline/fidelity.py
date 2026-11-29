@@ -7,7 +7,7 @@ import re
 import unicodedata
 from bisect import bisect_right
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from difflib import SequenceMatcher
@@ -23,6 +23,7 @@ from rapidfuzz.fuzz import partial_ratio
 
 from app.pipeline.fonts.unembedded import describe_unembedded_font
 from app.pipeline.ocr import FORCED_OCR_PAGES_KEY
+from app.pipeline.pdf_repair import pdfminer_readable
 from app.pipeline.pdfium_text import PdfiumText, pagination_artifact_indices
 from app.pipeline.tagger import is_placeholder_alt_text
 from app.services.candidate_state import CheckVerdict
@@ -32,6 +33,7 @@ from app.services.page_intelligence import (
     collect_grounded_text_candidates,
 )
 from app.services.pdf_context import parse_verapdf_context_path
+from app.services.pdf_inspection import inspection_pdf, inspection_scope
 from app.services.pdf_objects import pdf_integer, pdf_text
 from app.services.pdf_operator_context import extract_operator_text_context
 from app.services.pdf_preview import render_page_png_bytes
@@ -123,9 +125,9 @@ class FidelityThresholds:
     # --- Tagged text coverage (whole document and each page) --------------
     # Ordinary coverage gaps are noisy on picture OCR and handwriting.
     # Block only catastrophic losses; all other sub-97% pages are advisory.
-    tagged_text_coverage_fail: float = 0.50
+    tagged_text_coverage_fail: float = 0.75
     tagged_text_coverage_warn: float = 0.97
-    tagged_text_coverage_min_page_words: int = 100
+    tagged_text_coverage_min_page_words: int = 50
     tagged_text_coverage_min_missing_words: int = 50
 
     # --- Visual ink sampling (scanned-PDF classifier) --------------------
@@ -255,7 +257,7 @@ def _normalize_dense_text(value: str | None) -> str:
 def _output_struct_type_counts(pdf_path: Path) -> dict[str, int] | None:
     """Count actual StructElem types in the remediated PDF, when available."""
     try:
-        with pikepdf.Pdf.open(pdf_path) as pdf:
+        with inspection_pdf(pdf_path) as pdf:
             struct_root = pdf.Root.get("/StructTreeRoot")
             if not isinstance(struct_root, pikepdf.Dictionary):
                 return None
@@ -288,7 +290,7 @@ def _output_figures_without_alt(pdf_path: Path) -> list[dict[str, Any]]:
     """Figures a screen reader cannot describe: a Figure structure element with
     no /Alt or /ActualText, or only a placeholder. Raises if the PDF cannot be read."""
     missing: list[dict[str, Any]] = []
-    with pikepdf.Pdf.open(pdf_path) as pdf:
+    with inspection_pdf(pdf_path) as pdf:
         struct_root = pdf.Root.get("/StructTreeRoot")
         if not isinstance(struct_root, pikepdf.Dictionary):
             return missing
@@ -335,7 +337,7 @@ def _output_figures_without_alt(pdf_path: Path) -> list[dict[str, Any]]:
 def _output_tables_without_headers(pdf_path: Path) -> list[dict[str, Any]]:
     """Inspect actual table tags, independently of extraction metadata or /Summary."""
     missing: list[dict[str, Any]] = []
-    with pikepdf.Pdf.open(pdf_path) as pdf:
+    with inspection_pdf(pdf_path) as pdf:
         root = pdf.Root.get("/StructTreeRoot")
         if not isinstance(root, pikepdf.Dictionary):
             return missing
@@ -452,9 +454,9 @@ def _compute_preservation(source: str, output: str) -> float:
 
 def _extract_pdf_text_sample(path: Path) -> str:
     """Return the normalized text of a PDF's first pages; raises if it cannot be read."""
-    with _suppress_pdfminer_fontbbox_warning():
+    with _suppress_pdfminer_fontbbox_warning(), pdfminer_readable(path) as readable:
         text = extract_text(
-            str(path),
+            str(readable),
             page_numbers=list(range(TEXT_SAMPLE_MAX_PAGES)),
         )
     return _normalize_text(text)[:TEXT_SAMPLE_MAX_CHARS]
@@ -497,7 +499,7 @@ def _meaningful_structure_element_count(structure_json: dict[str, Any]) -> int:
 
 def _sample_visual_ink(path: Path) -> dict[str, Any]:
     try:
-        with pikepdf.Pdf.open(path) as pdf:
+        with inspection_pdf(path) as pdf:
             page_total = len(pdf.pages)
     except Exception:
         return {
@@ -545,6 +547,9 @@ def _collect_structural_fragments(structure_json: dict[str, Any]) -> list[str]:
     seen: set[str] = set()
     for element in elements:
         if not isinstance(element, dict):
+            continue
+        page = element.get("page", 0)
+        if isinstance(page, int) and page >= TEXT_SAMPLE_MAX_PAGES:
             continue
         elem_type = str(element.get("type") or "")
         if elem_type == "artifact" or elem_type.startswith("toc_"):
@@ -949,7 +954,7 @@ def _check_link_text_quality(output_pdf: Path) -> list[dict[str, Any]]:
     Raises if the PDF or a link annotation cannot be read.
     """
     poor_links: list[dict[str, Any]] = []
-    with pikepdf.Pdf.open(output_pdf) as pdf:
+    with inspection_pdf(output_pdf) as pdf:
         for page_idx, page in enumerate(pdf.pages, start=1):
             annots = page.get("/Annots")
             if not isinstance(annots, pikepdf.Array):
@@ -998,7 +1003,7 @@ def _check_internal_link_destinations(output_pdf: Path) -> list[dict[str, Any]]:
     Raises if the PDF or a link annotation cannot be read.
     """
     broken: list[dict[str, Any]] = []
-    with pikepdf.Pdf.open(output_pdf) as pdf:
+    with inspection_pdf(output_pdf) as pdf:
         named_dests: set[str] = set()
         dests = pdf.Root.get("/Dests")
         if isinstance(dests, pikepdf.Dictionary):
@@ -1295,6 +1300,7 @@ class _FidelityInputs:
 class _FidelityCollector:
     """Accumulate checks and merge tasks without changing their stable ordering."""
 
+    tagged_text_sample: str = ""
     checks: list[dict[str, Any]] = dataclass_field(default_factory=list)
     tasks_by_key: dict[str, dict[str, Any]] = dataclass_field(default_factory=dict)
 
@@ -1949,6 +1955,7 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
         heard_text, heard_pages, replaced, marked = screen_reader_coverage_text(
             inputs.output_pdf,
         )
+        out.tagged_text_sample = _normalize_text(" ".join(heard_pages[:TEXT_SAMPLE_MAX_PAGES]))[:TEXT_SAMPLE_MAX_CHARS]
         pagination = pagination_artifact_indices(inputs.output_pdf)
         raw_pages: list[list[tuple[str, tuple[str, float, float] | None]]] = []
         figure_totals: list[int] = []
@@ -1964,8 +1971,8 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
             if len(heard_pages) != len(raw.document):
                 raise ValueError("Screen-reader and text-layer page counts differ")
             for page_index in range(len(raw.document)):
-                page = raw.document[page_index]
-                width, height = page.get_size()
+                with closing(raw.document[page_index]) as page:
+                    width, height = page.get_size()
                 words = []
                 raw_totals.append(sum(len(_coverage_words(text)) for text, _ in raw.words(page_index)))
                 duplicates = raw.duplicate_indices(page_index, preferred_indices=marked[page_index])
@@ -2199,7 +2206,9 @@ def _check_forced_ocr_text(inputs: _FidelityInputs, out: _FidelityCollector) -> 
 
 def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     fragments = _collect_structural_fragments(inputs.structure_json)
-    if inputs.output_text_error:
+    sample = out.tagged_text_sample or inputs.output_text
+    source = "tag-tree" if out.tagged_text_sample else "pdfminer"
+    if inputs.output_text_error and not out.tagged_text_sample:
         out.checks.append(
             {
                 "check": "reading_order",
@@ -2211,8 +2220,9 @@ def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> No
                 },
             }
         )
-    elif fragments and inputs.output_text:
-        order_metrics = _reading_order_metrics(fragments, inputs.output_text)
+    elif fragments and sample:
+        order_metrics = _reading_order_metrics(fragments, sample)
+        order_metrics["source"] = source
         hit_rate = float(order_metrics["hit_rate"])
         order_rate = float(order_metrics["order_rate"])
         status = "pass"
@@ -2226,8 +2236,7 @@ def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> No
                 task_type="reading_order",
                 title="Verify reading order",
                 detail=(
-                    "Docling text order differs from pdfminer text order. "
-                    "This heuristic does not read the tag tree or judge screen-reader tag order."
+                    f"Docling text order differs from {source} text order."
                 ),
                 severity="high",
                 blocking=False,
@@ -2255,7 +2264,7 @@ def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> No
             {
                 "check": "reading_order",
                 "status": status,
-                "message": "Compared Docling text order with pdfminer text order; this does not inspect tag order.",
+                "message": f"Compared Docling text order with {source} text order.",
                 "metrics": order_metrics,
             }
         )
@@ -3057,6 +3066,7 @@ def _check_font_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollector) 
         )
 
 
+@inspection_scope()
 def assess_fidelity(
     *,
     input_pdf: Path,

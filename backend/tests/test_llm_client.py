@@ -85,7 +85,8 @@ def test_llm_client_retries_transport_error_then_succeeds(monkeypatch):
 
     assert result["choices"][0]["message"]["content"] == "{}"
     assert attempts["count"] == 3
-    assert sleeps == [1.0, 2.0]
+    assert len(sleeps) == 2
+    assert 0.5 <= sleeps[0] <= 1 and 1 <= sleeps[1] <= 2
 
 
 def test_llm_client_limits_concurrency(monkeypatch):

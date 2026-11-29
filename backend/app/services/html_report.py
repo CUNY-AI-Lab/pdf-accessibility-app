@@ -13,13 +13,13 @@ from app.models import AltTextEntry, Job, ReviewTask
 # Palette (matches the frontend Tailwind theme)
 # ---------------------------------------------------------------------------
 _INK = "#1B2A4A"
-_INK_MUTED = "#6B7A94"
+_INK_MUTED = "#475569"
 _ACCENT = "#3B6BCC"
 _TEAL = "#2DC4C4"
 _CREAM = "#FAF8F5"
-_SUCCESS = "#16A34A"
-_WARNING = "#D97706"
-_ERROR = "#DC2626"
+_SUCCESS = "#166534"
+_WARNING = "#92400E"
+_ERROR = "#991B1B"
 
 
 def _e(text: str | None) -> str:
@@ -174,9 +174,13 @@ def _render_brand_header() -> str:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def _status_badge(status: str) -> str:
-    if status in ("complete",):
+def _status_badge(status: str, validation: dict[str, Any]) -> str:
+    if status == "complete" and validation.get("compliant") is False:
+        return '<span class="badge badge-warning">Needs Fixes</span>'
+    if status == "complete" and validation.get("compliant") is True:
         return '<span class="badge badge-success">Compliant</span>'
+    if status == "complete":
+        return '<span class="badge">Validation unavailable</span>'
     if status in ("manual_remediation",):
         return '<span class="badge badge-warning">Needs Fixes</span>'
     if status in ("failed",):
@@ -222,7 +226,7 @@ def _render_job_section(
 
     # --- Header ---
     parts.append(f"""
-    <{h}>{_e(job.original_filename)} {_status_badge(job.status)}</{h}>
+    <{h}>{_e(job.original_filename)} {_status_badge(job.status, validation)}</{h}>
     <p class="subtitle">
       Processed {_e(job.updated_at.strftime("%B %d, %Y at %I:%M %p") if job.updated_at else "—")}
       &middot; {job.page_count or "?"} pages
@@ -468,7 +472,7 @@ def render_batch_row(job: Job, validation: dict[str, Any]) -> str:
     return f"""
         <tr>
           <td>{_e(job.original_filename)}</td>
-          <td>{_status_badge(job.status)}</td>
+          <td>{_status_badge(job.status, validation)}</td>
           <td>{job.page_count or "?"}</td>
           <td>{remediation.get("post_error_rules", 0)}</td>
           <td>{remediation.get("auto_remediated_errors", 0)}</td>

@@ -43,6 +43,8 @@ export interface Job {
   validation_compliant?: boolean | null;
   /** The v2 Worker's current revision includes an accessible HTML document. */
   has_html?: boolean;
+  has_review_state?: boolean;
+  has_repair_check?: boolean;
   created_at: string;
   updated_at: string;
   steps: PipelineStep[];

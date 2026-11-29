@@ -50,7 +50,7 @@ class FakeLlmClient:
         decisions = [
             {"figure_index": candidate["figure_index"], "confidence": "high",
              "summary": "Visible content.", "reason": "Grounded in crop.",
-             "suggested_action": "set_alt_text", "alt_text": self.text}
+             "suggested_action": "set_alt_text", "alt_text": self.text.format(index=candidate["figure_index"])}
             for candidate in context["candidates"]
         ]
         return {"choices": [{"message": {"content": json.dumps({"decisions": decisions})}}]}
@@ -387,17 +387,17 @@ async def test_same_image_with_different_model_context_is_a_cache_miss(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_multi_figure_batch_results_are_not_cached(tmp_path, settings):
+async def test_multi_figure_cache_preserves_each_decision_in_its_exact_batch(tmp_path, settings):
     figures = [figure(tmp_path, index=0, caption="First caption"), figure(tmp_path, index=1, caption="Other person's context")]
-    client = FakeLlmClient()
-    await alt_text.generate_alt_text(figures, client, settings=settings)
+    client = FakeLlmClient(text="Blue square labeled with the number {index}.")
+    first = await alt_text.generate_alt_text(figures, client, settings=settings)
     results = await alt_text.generate_alt_text(figures, client, settings=settings)
-    assert len(client.calls) == 2
-    assert all(not result.remediation_intelligence.get("cached") for result in results)
-    assert not (settings.processing_dir.parent / "alt_text_cache.sqlite3").exists()
-    # A figure from that shared batch must not reuse its context in isolation.
+    assert len(client.calls) == 1
+    assert first[0].generated_text != first[1].generated_text
+    assert [r.generated_text for r in results] == [r.generated_text for r in first]
+    assert all(result.remediation_intelligence.get("cached") for result in results)
     await alt_text.generate_alt_text([figures[0]], client, settings=settings)
-    assert len(client.calls) == 3
+    assert len(client.calls) == 2
 
 
 @pytest.mark.asyncio
