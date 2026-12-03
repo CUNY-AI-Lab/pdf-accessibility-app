@@ -9,8 +9,8 @@ model calls to the Gateway with the person's credential. The design is in
 
 ## Commands
 
-Bun installs and runs scripts; tests and `wrangler dev` run under Node 22.18
-or later.
+Bun installs and runs scripts; tests and `wrangler dev` run under Node 24.7
+or later, the first Node with ML-DSA in WebCrypto.
 
 ```bash
 bun install

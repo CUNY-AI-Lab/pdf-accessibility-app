@@ -4,5 +4,6 @@
   "name": "cail-model-api",
   "main": "gateway.ts",
   "compatibility_date": "2026-07-01",
+  "compatibility_flags": ["webcrypto_modern_algorithms"],
   "vars": { "UPSTREAM": "https://tools.ailab.gc.cuny.edu" }
 }
