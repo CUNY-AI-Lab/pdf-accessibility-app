@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-trixie
 
 # Set to "true" to include local Docling (adds ~2 GB for torch + models).
 # Not needed when DOCLING_SERVE_URL points to a remote docling-serve instance.
