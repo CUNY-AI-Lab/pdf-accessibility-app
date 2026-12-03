@@ -4,7 +4,7 @@
   "account_id": "452c33847cf5cb1e46f391fca32fd1b5",
   "main": "src/index.ts",
   "compatibility_date": "2026-07-01",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "webcrypto_modern_algorithms"],
   // Doorway reaches this Worker by service binding, people at
   // /pdf-accessibility and the runner at /pdf-accessibility/runner. It has no
   // public hostname of its own.
