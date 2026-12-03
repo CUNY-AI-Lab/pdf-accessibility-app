@@ -29,16 +29,17 @@ if (!process.argv[2] || !gatewayKey) {
   process.exit(2);
 }
 
-const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+// ML-DSA-87, the algorithm Doorway signs with once it moves off RS256.
+const { publicKey, privateKey } = generateKeyPairSync("ml-dsa-87");
 const kid = "pdf-accessibility-dev";
-const jwks = { keys: [{ ...publicKey.export({ format: "jwk" }), kid, alg: "RS256", use: "sig" }] };
-const signingKey = await importJWK({ ...privateKey.export({ format: "jwk" }), alg: "RS256" }, "RS256");
+const jwks = { keys: [{ ...publicKey.export({ format: "jwk" }), kid, use: "sig" }] };
+const signingKey = await importJWK(privateKey.export({ format: "jwk" }), "ML-DSA-87");
 const subject = `cail-${createHash("sha256").update("e2e").digest("hex").slice(0, 32)}`;
 
 async function sign(audience, seconds) {
   const now = Math.floor(Date.now() / 1000);
   return new SignJWT({})
-    .setProtectedHeader({ alg: "RS256", kid, typ: "JWT" })
+    .setProtectedHeader({ alg: "ML-DSA-87", kid, typ: "JWT" })
     .setIssuer(ISSUER)
     .setAudience(audience)
     .setSubject(subject)

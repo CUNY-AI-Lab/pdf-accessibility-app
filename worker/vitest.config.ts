@@ -3,12 +3,20 @@ import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 // The production Worker (wrangler.jsonc) runs in workerd. test/worker.ts adds
-// a Gateway double the GATEWAY binding points to; identity tokens are signed
-// per run with a key whose public half is the Worker's CAIL_IDENTITY_JWKS.
-const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
-const kid = "pdf-accessibility-test";
-const publicJwk = { ...publicKey.export({ format: "jwk" }), kid, alg: "RS256", use: "sig" };
-const privateJwk = { ...privateKey.export({ format: "jwk" }), kid, alg: "RS256" };
+// a Gateway double the GATEWAY binding points to. Identity tokens are signed
+// per run with an ML-DSA-87 key and an RSA key, the two keys Doorway publishes
+// during its move off RS256; the Worker's CAIL_IDENTITY_JWKS holds both public
+// halves.
+function testKey(kid: string, alg: "ML-DSA-87" | "RS256") {
+  const { publicKey, privateKey } =
+    alg === "RS256" ? generateKeyPairSync("rsa", { modulusLength: 2048 }) : generateKeyPairSync("ml-dsa-87");
+  return {
+    publicJwk: { ...publicKey.export({ format: "jwk" }), kid, alg, use: "sig" },
+    privateJwk: { ...privateKey.export({ format: "jwk" }), kid, alg },
+  };
+}
+const mlDsa = testKey("pdf-accessibility-ml-dsa", "ML-DSA-87");
+const rsa = testKey("pdf-accessibility-rsa", "RS256");
 
 export default defineConfig({
   plugins: [
@@ -17,10 +25,10 @@ export default defineConfig({
       wrangler: { configPath: "./wrangler.jsonc" },
       miniflare: {
         bindings: {
-          CAIL_IDENTITY_JWKS: JSON.stringify({ keys: [publicJwk] }),
+          CAIL_IDENTITY_JWKS: JSON.stringify({ keys: [rsa.publicJwk, mlDsa.publicJwk] }),
           RUNNER_TOKEN: "runner-secret",
           PDF_RELAY_MODELS: "qwen3-vl,budget-spent",
-          TEST_PRIVATE_JWK: JSON.stringify(privateJwk),
+          TEST_PRIVATE_JWKS: JSON.stringify({ "ML-DSA-87": mlDsa.privateJwk, RS256: rsa.privateJwk }),
         },
         serviceBindings: { GATEWAY: { name: "cail-pdf-accessibility", entrypoint: "GatewayDouble" } },
       },

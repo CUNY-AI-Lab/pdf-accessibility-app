@@ -8,11 +8,36 @@ export const ORIGIN = "https://tools.ailab.gc.cuny.edu";
 export const PDF = new TextEncoder().encode("%PDF-1.7\n% test document\n");
 export const { alice, bob } = TEST_SUBJECTS;
 
-async function sign(audience: string, subject: string, lifetimeSeconds: number): Promise<string> {
-  const key = await importJWK(JSON.parse(env.TEST_PRIVATE_JWK), "RS256");
+export type TestAlgorithm = "ML-DSA-87" | "RS256";
+
+const privateJwkSchema = z.object({ kid: z.string(), alg: z.enum(["ML-DSA-87", "RS256"]) }).loose();
+
+/** The test key for `alg`; vitest.config.ts publishes its public half. */
+export function testKey(alg: TestAlgorithm): z.infer<typeof privateJwkSchema> {
+  const keys = z.record(z.string(), privateJwkSchema).parse(JSON.parse(env.TEST_PRIVATE_JWKS));
+  const key = keys[alg];
+  if (key === undefined) throw new Error(`no ${alg} test key`);
+  return key;
+}
+
+export interface SignOptions {
+  /** The key that signs. Default ML-DSA-87. */
+  alg?: TestAlgorithm;
+  /** The header `kid`. Default the signing key's own kid. */
+  kid?: string;
+}
+
+export async function sign(
+  audience: string,
+  subject: string,
+  lifetimeSeconds: number,
+  { alg = "ML-DSA-87", kid }: SignOptions = {},
+): Promise<string> {
+  const jwk = testKey(alg);
+  const key = await importJWK(jwk, alg);
   const now = Math.floor(Date.now() / 1000);
   return new SignJWT({})
-    .setProtectedHeader({ alg: "RS256", kid: "pdf-accessibility-test", typ: "JWT" })
+    .setProtectedHeader({ alg, kid: kid ?? jwk.kid, typ: "JWT" })
     .setIssuer(env.CAIL_IDENTITY_ISSUER)
     .setAudience(audience)
     .setSubject(subject)
@@ -22,10 +47,14 @@ async function sign(audience: string, subject: string, lifetimeSeconds: number):
 }
 
 /** The headers Doorway adds for a signed-in person. */
-export async function signedIn(subject: string = alice, gatewaySeconds = 24 * 3600): Promise<Headers> {
+export async function signedIn(
+  subject: string = alice,
+  gatewaySeconds = 24 * 3600,
+  options: SignOptions = {},
+): Promise<Headers> {
   return new Headers({
-    "x-cail-identity-jwt": await sign("cail:pdf-accessibility", subject, 300),
-    "x-cail-gateway-identity-jwt": await sign("cail:gateway", subject, gatewaySeconds),
+    "x-cail-identity-jwt": await sign("cail:pdf-accessibility", subject, 300, options),
+    "x-cail-gateway-identity-jwt": await sign("cail:gateway", subject, gatewaySeconds, options),
   });
 }
 
