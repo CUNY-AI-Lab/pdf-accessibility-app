@@ -17,7 +17,7 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p test/tsconfig.json"
   },
   "dependencies": {
-    "@cuny-ai-lab/cail-identity": "5.2.6",
+    "@cuny-ai-lab/cail-identity": "6.0.0",
     "client-zip": "2.5.0",
     "zod": "4.6.6"
   },
@@ -32,6 +32,7 @@
     "wrangler": "4.153.0"
   },
   "overrides": {
+    "ws": "8.23.0",
     "zod": "4.6.6"
   }
 }

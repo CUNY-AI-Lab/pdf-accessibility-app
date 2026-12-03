@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import { JobBoard, LIMITS, MESSAGES } from "../src/board";
 import { jobBoard } from "../src/env";
+import { authenticate } from "../src/identity";
 import {
   alice,
   api,
@@ -20,7 +21,9 @@ import {
   PDF,
   putFile,
   runner,
+  sign,
   signedIn,
+  testKey,
   upload,
 } from "./helpers";
 
@@ -57,6 +60,19 @@ describe("sign-in", () => {
     expect((await api("/jobs", { as: mine })).status).toBe(401);
   });
 
+  it.each(["ML-DSA-87", "RS256"] as const)(
+    "accepts %s legs from a key set holding both an ML-DSA and an RSA key",
+    async (alg) => {
+      expect((await api("/jobs", { as: await signedIn(alice, 24 * 3600, { alg }) })).status).toBe(200);
+    },
+  );
+
+  it("refuses RS256 legs that name the ML-DSA key's kid, though their RSA key is trusted", async () => {
+    // Signed by the trusted RSA key, so only the kid's algorithm refuses them.
+    const headers = await signedIn(alice, 24 * 3600, { alg: "RS256", kid: testKey("ML-DSA-87").kid });
+    expect((await api("/jobs", { as: headers })).status).toBe(401);
+  });
+
   it("refuses writes from another origin", async () => {
     const response = await api("/jobs?filename=a.pdf", {
       method: "POST",
@@ -73,6 +89,40 @@ describe("sign-in", () => {
       body: JSON.stringify({ runner: "x" }),
     });
     expect(response.status).toBe(401);
+  });
+});
+
+describe("identity key sets", () => {
+  // authenticate() with the Worker's own env and a replaced key set, which
+  // the fixed test bindings cannot vary.
+  const keysOf = (kty: string) =>
+    JSON.stringify({
+      keys: z.object({ keys: z.array(z.object({ kty: z.string() }).loose()) })
+        .parse(JSON.parse(env.CAIL_IDENTITY_JWKS))
+        .keys.filter((key) => key.kty === kty),
+    });
+
+  async function signedInRequest(): Promise<Request> {
+    return new Request(`${ORIGIN}/pdf-accessibility/api/jobs`, {
+      headers: {
+        "x-cail-identity-jwt": await sign("cail:pdf-accessibility", alice, 300),
+        "x-cail-gateway-identity-jwt": await sign("cail:gateway", alice, 3600),
+      },
+    });
+  }
+
+  it("accepts ML-DSA legs whose key is only in CAIL_IDENTITY_JWKS_NEXT", async () => {
+    const result = await authenticate(await signedInRequest(), {
+      ...env,
+      CAIL_IDENTITY_JWKS: keysOf("RSA"),
+      CAIL_IDENTITY_JWKS_NEXT: keysOf("AKP"),
+    });
+    expect(result.ok && result.person.subject).toBe(alice);
+  });
+
+  it("answers 503 when CAIL_IDENTITY_JWKS_NEXT is set but empty", async () => {
+    const result = await authenticate(await signedInRequest(), { ...env, CAIL_IDENTITY_JWKS_NEXT: "" });
+    expect(result.ok ? 200 : result.response.status).toBe(503);
   });
 });
 

@@ -21,7 +21,9 @@
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "single-page-application"
   },
-  "services": [{ "binding": "GATEWAY", "service": "cail-model-api" }],
+  // GatewayInternal is the Gateway's entrypoint for product Workers; it keeps
+  // accepting Doorway JWTs after the Gateway's public route stops.
+  "services": [{ "binding": "GATEWAY", "service": "cail-model-api", "entrypoint": "GatewayInternal" }],
   // jobs/<id>/input.pdf and jobs/<id>/r<revision>/... (views, output, state).
   // The bucket's lifecycle rule expires every object after 2 days, a backstop
   // for the 12-hour deletion the JobBoard does itself.
@@ -29,6 +31,8 @@
   "durable_objects": { "bindings": [{ "name": "JOB_BOARD", "class_name": "JobBoard" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["JobBoard"] }],
   // Secrets: CAIL_IDENTITY_JWKS (Doorway's public keys) and RUNNER_TOKEN.
+  // CAIL_IDENTITY_JWKS_NEXT, a second key set, is set only during a key
+  // rotation; leave it unset otherwise.
   "vars": {
     "PDF_RELAY_MODELS": "qwen3-vl-235b-a22b-instruct",
     "CAIL_API_BASE": "https://tools.ailab.gc.cuny.edu",
