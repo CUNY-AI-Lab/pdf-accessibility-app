@@ -9,6 +9,8 @@ export interface Env {
   CAIL_API_BASE: string;
   CAIL_IDENTITY_ISSUER: string;
   CAIL_IDENTITY_JWKS: string;
+  /** A second key set for key rotation only; unset otherwise, never "". */
+  CAIL_IDENTITY_JWKS_NEXT?: string;
   CAIL_CANONICAL_ORIGIN: string;
   BASE_PATH: string;
   RUNNER_TOKEN: string;

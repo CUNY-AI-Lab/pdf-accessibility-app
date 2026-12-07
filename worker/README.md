@@ -62,11 +62,14 @@ a window stays sampled, it says so and exits with status 1.
 
 ## Configuration
 
-- Bindings: `GATEWAY` (service `cail-model-api`), `FILES` (R2
+- Bindings: `GATEWAY` (service `cail-model-api`, entrypoint
+  `GatewayInternal`), `FILES` (R2
   `cail-pdf-accessibility-files`), `JOB_BOARD` (Durable Object), `ASSETS`.
 - Secrets: `CAIL_IDENTITY_JWKS` (Doorway's public JWKS, from
   `https://tools.ailab.gc.cuny.edu/cail-sso/.well-known/jwks.json`) and
-  `RUNNER_TOKEN` (shared with the runner).
+  `RUNNER_TOKEN` (shared with the runner). `CAIL_IDENTITY_JWKS_NEXT`, a
+  second key set, is set only during a key rotation; leave it unset
+  otherwise.
 - The R2 bucket needs a lifecycle rule expiring objects after two days; the
   release refuses to ship without it.
 

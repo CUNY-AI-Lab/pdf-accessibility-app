@@ -147,7 +147,8 @@ jobs:
             --arg sha "$GITHUB_SHA" --arg first "${first_release:-false}" '
             def count(f): [.resources.bindings[]? | select(f)] | length;
             .annotations["workers/tag"] == $sha and
-            count(.type == "service" and .name == "GATEWAY" and .service == "cail-model-api") == 1 and
+            count(.type == "service" and .name == "GATEWAY" and .service == "cail-model-api" and
+              .entrypoint == "GatewayInternal") == 1 and
             count(.type == "assets" and .name == "ASSETS") == 1 and
             count(.type == "r2_bucket" and .name == "FILES" and .bucket_name == "cail-pdf-accessibility-files") == 1 and
             count(.type == "durable_object_namespace" and .name == "JOB_BOARD" and .class_name == "JobBoard") == 1 and
@@ -158,7 +159,7 @@ jobs:
             count(.type == "plain_text" and .name == "CAIL_IDENTITY_ISSUER" and
               .text == "https://tools.ailab.gc.cuny.edu/cail-sso") == 1 and
             count(.name == "DEV_GATEWAY_KEY") == 0 and
-            count(.name == "TEST_PRIVATE_JWK") == 0
+            count(.name | startswith("TEST_PRIVATE_JWK")) == 0
           ' >/dev/null
           printf 'Version %s carries the required bindings\n' "$version_id"
           if [ "${first_release:-false}" = "true" ]; then
