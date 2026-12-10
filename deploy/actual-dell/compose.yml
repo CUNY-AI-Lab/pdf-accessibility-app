@@ -32,6 +32,13 @@ services:
       start_period: 60s
       retries: 3
     mem_limit: 8g
+    # A parser exploit should not fork without limit or fill the disk with logs.
+    pids_limit: 1024
+    logging:
+      driver: json-file
+      options:
+        max-size: 20m
+        max-file: "5"
     stop_grace_period: 30s
 
 volumes:

@@ -1740,3 +1740,43 @@ async def test_revision_relocation_handles_old_snapshot_roots_without_rewriting_
     with sqlite3.connect(database_path(second, JOB_ID)) as db:
         db.execute("DROP TABLE review_revisions")
     relocate_database(database_path(second, JOB_ID), JOB_ID, data_root(base))
+
+
+@pytest.mark.parametrize("token,warned", [("host-token", True), ("x" * 44, False)])
+async def test_runner_reports_a_short_token_by_length_only(tmp_path, monkeypatch, caplog, token, warned):
+    import logging
+
+    from app.runner import __main__ as runner_main
+
+    settings = _settings(tmp_path)
+    settings.runner_token = token
+    signals = []
+
+    class Client:
+        base_url = WORKER
+
+        async def claim(self, _runner):
+            signals[0]()
+            return None
+
+        async def release(self, _task):
+            pass
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(runner_main, "get_settings", lambda: settings)
+    monkeypatch.setattr(runner_main, "ensure_dirs", lambda: None)
+    monkeypatch.setattr(runner_main, "WorkerClient", lambda *_args: Client())
+    monkeypatch.setattr(
+        asyncio.get_running_loop(),
+        "add_signal_handler",
+        lambda _signal, callback: signals.append(callback),
+    )
+    with caplog.at_level(logging.WARNING, logger="app.runner"):
+        await asyncio.wait_for(runner_main.main(), 1)
+    warnings = [r.getMessage() for r in caplog.records if "RUNNER_TOKEN" in r.getMessage()]
+    assert len(warnings) == (1 if warned else 0)
+    if warned:
+        assert f"{len(token)} characters" in warnings[0]
+    assert token not in caplog.text

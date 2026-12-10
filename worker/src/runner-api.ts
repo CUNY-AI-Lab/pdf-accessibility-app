@@ -14,7 +14,7 @@ import {
   progressEventSchema,
 } from "./contract";
 import { type Env, jobBoard } from "./env";
-import { detail, json, noContent, sameSecret } from "./http";
+import { detail, json, noContent, sameSecret, weakRunnerTokenEvent } from "./http";
 
 export const RUNNER_TOKEN_HEADER = "x-pdf-runner-token";
 export const JOB_TOKEN_HEADER = "x-pdf-job-token";
@@ -27,7 +27,15 @@ function leaseLost(): Response {
   return response;
 }
 
+// Each isolate reports a short RUNNER_TOKEN once, not on every poll.
+let tokenStrengthReported = false;
+
 export async function handleRunner(request: Request, env: Env, path: string): Promise<Response> {
+  if (!tokenStrengthReported) {
+    tokenStrengthReported = true;
+    const weak = weakRunnerTokenEvent(env.RUNNER_TOKEN);
+    if (weak !== null) console.warn(weak);
+  }
   if (!(await sameSecret(request.headers.get(RUNNER_TOKEN_HEADER) ?? "", env.RUNNER_TOKEN))) {
     const response = detail(401, "Runner credential required");
     response.headers.set("x-pdf-runner-error", "runner_auth");
