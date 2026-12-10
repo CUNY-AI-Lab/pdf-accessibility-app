@@ -149,6 +149,62 @@ jobs:
             exit 1
           fi
 
+      # Docker's restart policy ignores "unhealthy", so a runner the Worker
+      # refuses, or can't reach, must exit for Docker to restart it.
+      - name: Smoke-test runner exit when the Worker refuses or is gone
+        run: |
+          set -euo pipefail
+          refused=pdf-accessibility-ci-refused
+          gone=pdf-accessibility-ci-gone
+          cleanup() {
+            docker rm -f "$refused" "$gone" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          runner_env=(
+            --env LLM_API_KEY=check-only
+            --env LLM_BASE_URL=http://127.0.0.1:8000/v1
+            --env LLM_MODEL=check-model
+            --env DOCLING_SERVE_URL=
+            --env DOCLING_SERVE_TOKEN=
+          )
+
+          docker run --detach --name "$refused" "${runner_env[@]}" \
+            --env RUNNER_WORKER_URL=http://127.0.0.1:8099 \
+            --env RUNNER_TOKEN=not-the-token \
+            pdf-accessibility-app:ci
+          docker exec -i "$refused" sh -c 'cat > /tmp/ci-queue.py' <<'PYTHON'
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+
+          class RefusingQueue(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  self.send_error(403)
+
+          HTTPServer(("127.0.0.1", 8099), RefusingQueue).serve_forever()
+          PYTHON
+          docker exec --detach "$refused" python /tmp/ci-queue.py
+
+          docker run --detach --name "$gone" "${runner_env[@]}" \
+            --env RUNNER_WORKER_URL=http://127.0.0.1:9 \
+            --env RUNNER_TOKEN=check-only \
+            --env RUNNER_CONTACT_TIMEOUT_SECONDS=20 \
+            pdf-accessibility-app:ci
+
+          expect_exit() {
+            local name="$1" message="$2" code
+            code="$(timeout 240 docker wait "$name")" || {
+              echo "$name kept running" >&2
+              docker logs "$name"
+              return 1
+            }
+            if [[ "$code" == 0 ]] || ! docker logs "$name" 2>&1 | grep -q "$message"; then
+              echo "$name exited $code without the expected message" >&2
+              docker logs "$name"
+              return 1
+            fi
+          }
+          expect_exit "$gone" "no answer from the Worker"
+          expect_exit "$refused" "refused RUNNER_TOKEN"
+
   source-gate-result:
     name: Source gate
     if: ${{ always() }}

@@ -1265,6 +1265,7 @@ async def test_claim_loop_recovers_malformed_claim_and_does_not_dispatch_after_s
 
     class Client:
         base_url = WORKER
+        last_contact: float | None = None
         calls = 0
         closed = False
 
@@ -1740,3 +1741,236 @@ async def test_revision_relocation_handles_old_snapshot_roots_without_rewriting_
     with sqlite3.connect(database_path(second, JOB_ID)) as db:
         db.execute("DROP TABLE review_revisions")
     relocate_database(database_path(second, JOB_ID), JOB_ID, data_root(base))
+
+
+# --- Runner lifecycle: health, restart, drain, retries -------------------------
+
+
+async def _no_sleep(_seconds):
+    pass
+
+
+@pytest.mark.parametrize(
+    "status,counts",
+    [(200, True), (204, True), (409, True), (401, False), (403, False), (502, False)],
+)
+async def test_worker_client_records_contact_only_for_real_answers(status, counts):
+    def handler(_request):
+        return httpx.Response(status, json={"task": None} if status == 200 else None)
+
+    client = WorkerClient(WORKER, "host-token", transport=httpx.MockTransport(handler))
+    assert client.last_contact is None
+    try:
+        await client.claim("runner")
+    except (httpx.HTTPError, ValueError):
+        pass
+    assert (client.last_contact is not None) is counts
+    await client.close()
+
+
+async def test_worker_client_records_no_contact_when_unreachable():
+    def handler(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    client = WorkerClient(WORKER, "host-token", transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.ConnectError):
+        await client.claim("runner")
+    assert client.last_contact is None
+    await client.close()
+
+
+async def test_runner_gives_up_after_a_long_silence_from_the_worker(monkeypatch):
+    from app.runner import __main__ as runner_main
+
+    clock = [100.0]
+    control = runner_main.RunnerControl()
+
+    class Client:
+        last_contact: float | None = None
+
+    client = Client()
+    health = runner_main.RunnerHealth(
+        client, started=clock[0], give_up_after=600.0, clock=lambda: clock[0]
+    )
+    checks = []
+
+    async def sleep(_stopping):
+        checks.append(control.stopping.is_set())
+        if len(checks) == 1:
+            client.last_contact = clock[0]  # the Worker answers
+            clock[0] += 500.0  # quiet, but under the limit
+        elif len(checks) == 2:
+            clock[0] += 200.0  # 700 s since the last answer
+
+    monkeypatch.setattr(runner_main, "_watch_pause", sleep)
+    await asyncio.wait_for(runner_main._watch_contact(control, health), 1)
+    assert checks == [False, False]
+    assert control.stopping.is_set()
+    assert health.failure is not None and "no answer from the Worker" in health.failure
+
+
+def _lifecycle_main(monkeypatch, settings, client, signals=None):
+    from app.runner import __main__ as runner_main
+
+    signals = [] if signals is None else signals
+    monkeypatch.setattr(runner_main, "get_settings", lambda: settings)
+    monkeypatch.setattr(runner_main, "ensure_dirs", lambda: None)
+    monkeypatch.setattr(runner_main, "WorkerClient", lambda *_args: client)
+    monkeypatch.setattr(
+        asyncio.get_running_loop(),
+        "add_signal_handler",
+        lambda _signal, callback: signals.append(callback),
+    )
+    return runner_main, signals
+
+
+async def test_runner_exits_nonzero_after_repeated_token_refusals(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+
+    class Client:
+        base_url = WORKER
+        alive_file = None
+        last_contact: float | None = None
+        calls = 0
+        closed = False
+
+        async def claim(self, _runner):
+            self.calls += 1
+            request = httpx.Request("POST", f"{WORKER}/claim")
+            status = 503 if self.calls == 2 else 401
+            response = httpx.Response(status, request=request)
+            raise httpx.HTTPStatusError("refused", request=request, response=response)
+
+        async def release(self, _task):
+            pass
+
+        async def close(self):
+            self.closed = True
+
+    client = Client()
+    runner_main, _signals = _lifecycle_main(monkeypatch, settings, client)
+    monkeypatch.setattr(runner_main, "_sleep_unless", lambda *_args: _no_sleep(0))
+    with pytest.raises(SystemExit) as exited:
+        await asyncio.wait_for(runner_main.main(), 1)
+    assert exited.value.code != 0
+    assert "RUNNER_TOKEN" in str(exited.value.code)
+    # A 503 between refusals is not a refusal; three in a row are needed.
+    assert client.calls == 1 + 1 + runner_main.AUTH_REFUSAL_LIMIT
+    assert client.closed
+
+
+def _one_task_then_stop(signals, started):
+    class Client:
+        base_url = WORKER
+        alive_file = None
+        last_contact: float | None = None
+        calls = 0
+        closed = False
+
+        def __init__(self):
+            self.released: list[str] = []
+
+        async def claim(self, _runner):
+            self.calls += 1
+            if self.calls == 1:
+                return _task()
+            await started.wait()
+            signals[0]()
+            return None
+
+        async def release(self, task):
+            self.released.append(task.job_id)
+
+        async def close(self):
+            self.closed = True
+
+    return Client()
+
+
+async def test_shutdown_lets_a_finishing_task_publish_instead_of_releasing(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    settings.runner_drain_seconds = 2.0
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    signals: list = []
+    client = _one_task_then_stop(signals, started)
+    runner_main, _ = _lifecycle_main(monkeypatch, settings, client, signals)
+
+    async def run(_client, _task, _settings):
+        started.set()
+        await asyncio.sleep(0.05)
+        finished.set()
+
+    monkeypatch.setattr(runner_main, "run_task", run)
+    await asyncio.wait_for(runner_main.main(), 3)
+    assert finished.is_set()
+    assert client.released == []
+
+
+async def test_shutdown_releases_tasks_that_do_not_finish_in_time(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    settings.runner_drain_seconds = 0.05
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    signals: list = []
+    client = _one_task_then_stop(signals, started)
+    runner_main, _ = _lifecycle_main(monkeypatch, settings, client, signals)
+
+    async def run(_client, _task, _settings):
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(runner_main, "run_task", run)
+    await asyncio.wait_for(runner_main.main(), 2)
+    assert cancelled.is_set()
+    assert client.released == [JOB_ID]
+    assert client.closed
+
+
+@pytest.mark.parametrize("call", ["progress", "fail"])
+@pytest.mark.parametrize("failure", [502, 503, "transport"])
+async def test_progress_and_failure_reports_retry_transient_errors(monkeypatch, call, failure):
+    from app.runner import client as runner_client
+
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 3:
+            if call == "fail":
+                return httpx.Response(204)
+            return httpx.Response(200, json={"ok": True})
+        if failure == "transport":
+            raise httpx.ReadError("connection reset")
+        return httpx.Response(failure)
+
+    monkeypatch.setattr(runner_client.asyncio, "sleep", _no_sleep)
+    client = WorkerClient(WORKER, "host-token", transport=httpx.MockTransport(handler))
+    if call == "progress":
+        await client.progress(_task(), {"step": "classify", "status": "running"})
+    else:
+        await client.fail(_task(), "broken")
+    await client.close()
+    assert len(requests) == 3
+
+
+async def test_failure_report_retries_after_the_deadline(monkeypatch):
+    # A task that ran out of time still has to say so; its report is not bound
+    # by the deadline that ended it.
+    from app.runner import client as runner_client
+
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(204) if len(requests) == 2 else httpx.Response(503)
+
+    monkeypatch.setattr(runner_client.asyncio, "sleep", _no_sleep)
+    client = WorkerClient(WORKER, "host-token", transport=httpx.MockTransport(handler))
+    await client.fail(_task(deadline=int((time.time() - 5) * 1000)), "too slow")
+    await client.close()
+    assert len(requests) == 2

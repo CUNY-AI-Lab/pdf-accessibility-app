@@ -56,8 +56,10 @@ docker compose logs -f runner      # "Runner actual-dell taking work from ..."
 
 The image is the app's GHCR image (`Publish container` workflow), published
 for a commit on main. To update, run the same `up -d` with the new tag; a
-runner shutting down releases its tasks for immediate retry. If it cannot
-reach the Worker, the lease expires after three minutes.
+runner shutting down gives running tasks 40 seconds (`RUNNER_DRAIN_SECONDS`)
+to finish, then releases the rest for immediate retry without using one of
+their attempts. If it cannot reach the Worker, the lease expires after three
+minutes.
 
 The runner removes each job's working files after its task. A shared cache
 keeps generated figure descriptions keyed by hashes of the image and exact
@@ -84,7 +86,7 @@ runner; tasks claimed under the old token fail their next call and retry.
 
 ## Checks
 
-- `docker compose ps` shows the runner healthy after the runner has successfully contacted the Worker within the last three minutes.
+- `docker compose ps` shows the runner healthy after the runner has successfully contacted the Worker within the last three minutes. A runner that keeps restarting says why in its log: a refused `RUNNER_TOKEN`, or no answer from the Worker.
 - A job uploaded at `/pdf-accessibility/` moves from queued to processing
   within a few seconds while the runner is up.
 - The runner's log names each task it takes; model calls appear as
