@@ -82,6 +82,16 @@ cache reads or writes. Any existing cache file is left untouched.
 set the new value on the Worker, then in `runner.env`, then restart the
 runner; tasks claimed under the old token fail their next call and retry.
 
+The token grants access to every queued job, so make it long and random
+(`openssl rand -base64 32`, 44 characters) and keep `runner.env` mode 600.
+The runner logs a warning at start-up, and the Worker a `runner_token_weak`
+event, when it is under 32 characters; both give the length, never the
+token. To check the length here without printing the token:
+
+```bash
+awk -F= '/^RUNNER_TOKEN=/{print length($2)}' runner.env
+```
+
 ## Checks
 
 - `docker compose ps` shows the runner healthy after the runner has successfully contacted the Worker within the last three minutes.

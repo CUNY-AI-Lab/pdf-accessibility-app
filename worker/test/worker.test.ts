@@ -332,6 +332,34 @@ describe("the runner", () => {
   });
 });
 
+describe("serving runner files", () => {
+  const LOCKED_DOWN = "default-src 'none'; img-src data:; style-src 'unsafe-inline'";
+
+  it("serves the batch report with nosniff and the locked-down content security policy", async () => {
+    await createdJobId(await upload());
+    const task = await claim();
+    if (task === null) throw new Error("no task");
+    expect((await finishProcess(task)).status).toBe(204);
+    const batch = await api("/jobs/download/batch-report.html");
+    expect(batch.status).toBe(200);
+    expect(batch.headers.get("content-security-policy")).toBe(LOCKED_DOWN);
+    expect(batch.headers.get("x-content-type-options")).toBe("nosniff");
+  });
+
+  it("never serves a runner's figure or preview as anything but an image", async () => {
+    const id = await createdJobId(await upload());
+    const task = await claim();
+    if (task === null) throw new Error("no task");
+    expect((await finishProcess(task)).status).toBe(204);
+    // As if a compromised runner had stored HTML under an image's name.
+    await env.FILES.put(`jobs/${id}/r1/figures/0`, "<script>alert(1)</script>", { httpMetadata: { contentType: "text/html" } });
+    await env.FILES.put(`jobs/${id}/r1/previews/2`, "jpeg-bytes", { httpMetadata: { contentType: "image/jpeg" } });
+    expect((await api(`/jobs/${id}/figures/0/image`)).headers.get("content-type")).toBe("application/octet-stream");
+    expect((await api(`/jobs/${id}/pages/2/preview`)).headers.get("content-type")).toBe("image/jpeg");
+    expect((await api(`/jobs/${id}/download`)).headers.get("content-type")).toBe("application/pdf");
+  });
+});
+
 describe("accessible HTML downloads", () => {
   const documentHtml = "<!doctype html><html lang=\"en\"><body><h1>Reviewed document</h1></body></html>";
 
