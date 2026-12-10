@@ -5,6 +5,7 @@ from typing import Any
 
 import pikepdf
 
+DECODE_CHUNK_BYTES = 1024 * 1024
 OCR_SCAN_METADATA_MARKERS = ("ocrmypdf", "paper capture", "tesseract")
 
 
@@ -202,8 +203,10 @@ def _decoded_size(stream: pikepdf.Stream, cap: int) -> int:
     pending = stream.read_raw_bytes()
     size = 0
     try:
+        # Decode a megabyte at a time: counting must not itself hold the
+        # expanded stream in memory.
         while pending and size <= cap:
-            size += len(decoder.decompress(pending, cap + 1 - size))
+            size += len(decoder.decompress(pending, min(DECODE_CHUNK_BYTES, cap + 1 - size)))
             pending = decoder.unconsumed_tail
     except zlib.error:
         # A damaged stream is not a bomb; the tools that read it repair or skip it.
