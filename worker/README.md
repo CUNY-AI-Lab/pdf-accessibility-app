@@ -25,7 +25,7 @@ own key:
 
 ```bash
 DEV_GATEWAY_KEY="$(security find-generic-password -s cail-gateway -w)" \
-DOCLING_SERVE_URL=https://actual-dell.taila37893.ts.net:8444 \
+DOCLING_SERVE_URL=https://actual-dell-1.taila37893.ts.net:8444 \
 node dev/e2e.mjs path/to/file.pdf
 ```
 
