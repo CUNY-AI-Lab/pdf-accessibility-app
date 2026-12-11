@@ -1,6 +1,8 @@
 # PDF Accessibility v2 on actual-dell
 
-actual-dell (Windows, WSL Ubuntu 24.04, RTX 5000 Ada) runs the v2 pipeline:
+actual-dell (native Ubuntu 24.04 since 2026-12-04, RTX 5000 Ada, NVIDIA
+driver 620 with CUDA 13.5, Docker with the NVIDIA container toolkit) runs the
+v2 pipeline:
 the runner in `compose.yml` here and docling-serve in `docling.compose.yml`.
 The runner makes only outbound calls. It claims work from the Worker at
 `https://tools.ailab.gc.cuny.edu/pdf-accessibility/runner` (Doorway's public
@@ -8,9 +10,12 @@ route) with its own token, and sends every model call back through the
 Worker, which adds the person's Gateway credential. No Gateway key is on
 this machine.
 
-Reach the host with `ssh actual-dell` (Windows) and run commands inside WSL,
-for example `ssh actual-dell "wsl -e bash -lc 'docker ps'"`. The services
-live under `~/services/` in WSL.
+Reach the host with `ssh nml@actual-dell-1.taila37893.ts.net` (Tailscale name
+`actual-dell-1`; the Windows node `actual-dell` was retired when the disk was
+reinstalled on 2026-12-04). There is no WSL step any more: run `docker`
+directly. The services live under `/home/nml/services/`. Docker starts at
+boot and both containers use `restart: unless-stopped`, so they come back
+after a reboot without the old `CAIL WSL Startup` task.
 
 ## docling-serve
 
@@ -23,8 +28,9 @@ docker compose pull && docker compose up -d
 curl -fsS http://127.0.0.1:5001/version
 ```
 
-Tailscale Serve also publishes it to the tailnet on port 8444, which
-`worker/dev/e2e.mjs` uses.
+Tailscale Serve also publishes it to the tailnet as
+`https://actual-dell-1.taila37893.ts.net:8444`, which `worker/dev/e2e.mjs`
+uses.
 
 Memory: on 2026-10-27, after six days up and about 40 conversions in the
 last three, docling-serve 1.12.0 held 44 GB in its server process and 10 GB
@@ -38,8 +44,9 @@ it held 2.4 GB with no compile workers, and the host had 49 GB available.
 The container mounts no cache volume: the image carries the models its own
 version expects. On 2026-10-28 the old `docling-cache` volume, mounted over
 the model directory, hid 1.35.0's models behind 1.12's, and the server
-crash-looped for about nine minutes until it was rolled back. The volume and
-`compose.yml.bak-20261028` (1.12.0) are kept on the host for a rollback.
+crash-looped for about nine minutes until it was rolled back. The rollback
+volume and `compose.yml.bak-20261028` (1.12.0) were lost in the 2026-12-04
+reinstall.
 
 ## The runner
 
@@ -56,8 +63,10 @@ docker compose logs -f runner      # "Runner actual-dell taking work from ..."
 
 The image is the app's GHCR image (`Publish container` workflow), published
 for a commit on main. To update, run the same `up -d` with the new tag; a
-runner shutting down releases its tasks for immediate retry. If it cannot
-reach the Worker, the lease expires after three minutes.
+runner shutting down gives running tasks 40 seconds (`RUNNER_DRAIN_SECONDS`)
+to finish, then releases the rest for immediate retry without using one of
+their attempts. If it cannot reach the Worker, the lease expires after three
+minutes.
 
 The runner removes each job's working files after its task. A shared cache
 keeps generated figure descriptions keyed by hashes of the image and exact
@@ -84,7 +93,7 @@ runner; tasks claimed under the old token fail their next call and retry.
 
 ## Checks
 
-- `docker compose ps` shows the runner healthy after the runner has successfully contacted the Worker within the last three minutes.
+- `docker compose ps` shows the runner healthy after the runner has successfully contacted the Worker within the last three minutes. A runner that keeps restarting says why in its log: a refused `RUNNER_TOKEN`, or no answer from the Worker.
 - A job uploaded at `/pdf-accessibility/` moves from queued to processing
   within a few seconds while the runner is up.
 - The runner's log names each task it takes; model calls appear as

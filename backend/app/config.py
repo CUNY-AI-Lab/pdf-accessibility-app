@@ -166,6 +166,15 @@ class Settings(BaseSettings):
     runner_heartbeat_seconds: float = 30.0
     # Touched every 30 seconds while the runner is running, for its health check.
     runner_alive_file: str = ""
+    # No answer from the Worker for this long: exit with an error so Docker
+    # restarts the runner. Any task's lease (3 minutes) has lapsed by then.
+    runner_contact_timeout_seconds: float = 600.0
+    # On SIGTERM, how long running tasks get to finish before they are handed
+    # back to the queue. Keep it under the container's stop grace period.
+    runner_drain_seconds: float = 40.0
+    # How long a finished task waits for its threads (pikepdf, pdfium, tool
+    # calls) before the runner gives up on them and restarts.
+    runner_thread_join_seconds: float = 120.0
 
     @model_validator(mode="after")
     def validate_llm_settings(self):
