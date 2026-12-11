@@ -1,6 +1,6 @@
 # PDF Accessibility v2 on actual-dell: the runner, beside docling-serve.
 #
-# Lives at ~/services/pdf-accessibility/ on the host (WSL Ubuntu). The runner
+# Lives at /home/nml/services/pdf-accessibility/ on the host (Ubuntu). The runner
 # makes only outbound calls: it takes work from the Worker through Doorway and
 # sends model calls back through the Worker's relay. See README.md here.
 services:
