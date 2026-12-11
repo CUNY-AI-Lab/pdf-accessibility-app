@@ -50,11 +50,12 @@ function misconfigured(): Response {
 const configCache = new Map<string, IdentityVerifierConfig>();
 
 async function verifierConfig(env: Env, audience: string): Promise<IdentityVerifierConfig | null> {
-  const key = `${audience}:${env.CAIL_IDENTITY_JWKS}:${env.CAIL_IDENTITY_ISSUER}`;
+  const key = JSON.stringify([audience, env.CAIL_IDENTITY_JWKS, env.CAIL_IDENTITY_JWKS_NEXT ?? null, env.CAIL_IDENTITY_ISSUER]);
   const cached = configCache.get(key);
   if (cached) return cached;
   const loaded = await loadIdentityVerifierConfig({
     jwks: env.CAIL_IDENTITY_JWKS,
+    jwksNext: env.CAIL_IDENTITY_JWKS_NEXT,
     issuer: env.CAIL_IDENTITY_ISSUER,
     expectedAudience: audience,
   });
