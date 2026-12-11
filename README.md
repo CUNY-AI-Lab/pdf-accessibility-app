@@ -82,7 +82,12 @@ docker compose up -d --build
 
 The default command is `python -m app.runner`. It makes outbound requests and
 opens no HTTP port. Docker checks the file named by `RUNNER_ALIVE_FILE`
-(default `/tmp/runner-alive`), which the runner touches every 30 seconds.
+(default `/tmp/runner-alive`), which the runner touches each time the Worker
+answers a claim or a progress report. Docker's restart policy ignores an
+unhealthy container, so the runner exits with an error itself when the Worker
+refuses `RUNNER_TOKEN` three times in a row or hasn't answered for
+`RUNNER_CONTACT_TIMEOUT_SECONDS` (default 600); its restart policy then
+restarts it.
 
 The image expects `DOCLING_SERVE_URL` to point to a remote `docling-serve`.
 Set `WITH_LOCAL_DOCLING=true` before building to include local Docling and

@@ -9,19 +9,53 @@ import asyncio
 import logging
 import signal
 import socket
+import time
+from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
 
 import httpx
 
 from app.config import get_settings
-from app.runner.client import WorkerClient
+from app.runner.client import Task, WorkerClient
 from app.runner.state import cleanup_abandoned_attempts
 from app.runner.tasks import run_task
 from app.services.file_storage import ensure_dirs
 
 logger = logging.getLogger("app.runner")
 IDLE_BACKOFF_SECONDS = 30.0
+WATCH_SECONDS = 30.0
+# Consecutive 401/403 answers to a claim before the runner exits. A revoked or
+# wrong RUNNER_TOKEN never heals by retrying, so it should restart loudly.
+AUTH_REFUSAL_LIMIT = 3
+
+
+class RunnerHealth:
+    """Whether the Worker still answers this runner.
+
+    Docker's restart policy ignores an unhealthy container, so a runner that
+    can't reach the Worker would stay down unnoticed. After ``give_up_after``
+    seconds without an answer, through claims or a task's lease renewals, the
+    runner stops with an error and Docker restarts it.
+    """
+
+    def __init__(
+        self,
+        client,
+        *,
+        started: float,
+        give_up_after: float,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.client = client
+        self.started = started
+        self.give_up_after = give_up_after
+        self.clock = clock
+        self.failure: str | None = None
+
+    def gave_up(self) -> bool:
+        last = self.client.last_contact
+        return self.clock() - (self.started if last is None else last) >= self.give_up_after
 
 
 class RunnerMode(Enum):
@@ -88,6 +122,11 @@ async def main() -> None:
     client.alive_file = alive
     if alive is not None:
         alive.unlink(missing_ok=True)
+    health = RunnerHealth(
+        client, started=time.monotonic(), give_up_after=settings.runner_contact_timeout_seconds
+    )
+    watchdog = asyncio.create_task(_watch_contact(control, health))
+    refusals = 0
     try:
         while not stopping.is_set():
             if not await acquire_slot(slots, stopping):
@@ -98,9 +137,19 @@ async def main() -> None:
                     alive.touch()
             except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
                 slots.release()
+                status = (
+                    exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                )
+                refusals = refusals + 1 if status in {401, 403} else 0
+                if refusals >= AUTH_REFUSAL_LIMIT:
+                    health.failure = (
+                        f"the Worker refused RUNNER_TOKEN {refusals} times in a row (HTTP {status})"
+                    )
+                    break
                 logger.warning("Claim failed (%s); waiting", exc)
                 await _sleep_unless(stopping, IDLE_BACKOFF_SECONDS)
                 continue
+            refusals = 0
             if stopping.is_set():
                 if task is not None:
                     await client.release(task)
@@ -119,12 +168,50 @@ async def main() -> None:
             job.add_done_callback(lambda _done: slots.release())
     finally:
         control.stop()
-        claimed = list(running.values())
-        for job in running:
-            job.cancel()
-        await asyncio.gather(*running, *(client.release(task) for task in claimed), return_exceptions=True)
+        watchdog.cancel()
+        await asyncio.gather(watchdog, return_exceptions=True)
+        await _drain(client, running, settings.runner_drain_seconds)
         await client.close()
         control.transition(RunnerMode.STOPPED)
+    if health.failure is not None:
+        logger.error("Runner stopping: %s", health.failure)
+        raise SystemExit(f"Runner stopped: {health.failure}")
+
+
+async def _watch_contact(control: RunnerControl, health: RunnerHealth) -> None:
+    """Stop the runner, with an error, once the Worker has been silent too long."""
+    while not control.stopping.is_set():
+        if health.gave_up():
+            health.failure = f"no answer from the Worker for {health.give_up_after:.0f} seconds"
+            control.stop()
+            return
+        await _watch_pause(control.stopping)
+
+
+async def _watch_pause(stopping: asyncio.Event) -> None:
+    try:
+        await asyncio.wait_for(stopping.wait(), timeout=WATCH_SECONDS)
+    except TimeoutError:
+        pass
+
+
+async def _drain(client: WorkerClient, running: dict, grace_seconds: float) -> None:
+    """Let running tasks finish for a while, then hand the rest back to the Worker.
+
+    A released task is queued again without spending one of its attempts.
+    """
+    if running:
+        logger.info("Waiting up to %.0f s for %d task(s) to finish", grace_seconds, len(running))
+        await asyncio.wait(set(running), timeout=grace_seconds)
+    unfinished: dict[asyncio.Task, Task] = {
+        job: task for job, task in running.items() if not job.done()
+    }
+    for job in unfinished:
+        job.cancel()
+    # Release before joining: a cancelled task may be waiting on a thread.
+    await asyncio.gather(
+        *unfinished, *(client.release(task) for task in unfinished.values()), return_exceptions=True
+    )
 
 
 async def _sleep_unless(stopping: asyncio.Event, seconds: float) -> None:
