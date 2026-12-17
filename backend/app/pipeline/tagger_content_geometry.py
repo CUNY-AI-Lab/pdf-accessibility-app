@@ -53,6 +53,7 @@ class ContentRegion:
     bbox: dict[str, float] | None = None  # {l,b,r,t}
     text: str = ""
     ctm: tuple[float, float, float, float, float, float] = IDENTITY
+    opaque: bool = False  # for image regions: hides all that is under it
 
 
 @dataclass
@@ -279,15 +280,25 @@ def _extract_content_regions(
     return regions
 
 
-def _extract_drawn_regions(
+# What in a graphics state lets the content under an image show, and the values
+# that do not.
+_SEE_THROUGH_STATE = {
+    "/ca": (1,),
+    "/BM": (pikepdf.Name.Normal, pikepdf.Name.Compatible),
+    "/SMask": (pikepdf.Name("/None"),),
+}
+
+
+def _extract_painted_regions(
     instructions: list,
     content_owner,
     *,
     initial_ctm: tuple[float, float, float, float, float, float] = IDENTITY,
 ) -> list[ContentRegion]:
-    """The painted paths, shadings and inline images of a content stream, each
-    with the box of what shows of it: cut to the clip in force, itself taken
-    as a box, and at least a point wide and high, so that a line has an area.
+    """The images ("image") and the painted paths, shadings and inline images
+    ("drawing") of a content stream, each with the box of what shows of it: cut
+    to the clip in force, itself taken as a box, and at least a point wide and
+    high, so that a line has an area. What does not show is left out.
     """
 
     def box_of(points: list[tuple[float, float]]) -> dict[str, float]:
@@ -309,6 +320,9 @@ def _extract_drawn_regions(
     if bounds is not None:
         width, height = bounds["r"] - bounds["l"], bounds["t"] - bounds["b"]
         clip = box_of(corners(bounds["l"], bounds["b"], width, height))
+    resources = content_owner.get("/Resources", {})
+    xobjects, states = resources.get("/XObject", {}), resources.get("/ExtGState", {})
+    see_through: frozenset[str] = frozenset()
     stack: list[tuple] = []
     regions: list[ContentRegion] = []
     start: int | None = None
@@ -329,11 +343,27 @@ def _extract_drawn_regions(
             clips = clips or op in {"W", "W*"}
             continue
         if op == "q":
-            stack.append((ctm, clip))
+            stack.append((ctm, clip, see_through))
         elif op == "Q" and stack:
-            ctm, clip = stack.pop()
+            ctm, clip, see_through = stack.pop()
         elif op == "cm" and len(instr.operands) == 6:
             ctm = _mat_multiply(tuple(_safe_float(value) for value in instr.operands), ctm)
+        elif op == "gs" and instr.operands:
+            state = states.get(str(instr.operands[0]), {})
+            for key, plain in _SEE_THROUGH_STATE.items():
+                if key in state:
+                    see_through = see_through - {key} if state[key] in plain else see_through | {key}
+        elif op == "Do" and instr.operands:
+            name = str(instr.operands[0])
+            image = xobjects.get(name)
+            shown = _bbox_intersection_box(box_of(corners(0, 0, 1, 1)), clip)
+            if image is not None and image.get("/Subtype") == pikepdf.Name.Image and shown:
+                masked = any(key in image for key in ("/SMask", "/Mask", "/SMaskInData"))
+                regions.append(ContentRegion(
+                    kind="image", start_idx=index, end_idx=index + 1, instructions=[instr],
+                    xobject_name=name, bbox=shown, ctm=ctm,
+                    opaque=not (see_through or masked or image.get("/ImageMask", False)),
+                ))
         elif op == "sh":
             start, box = index, clip
         elif op == "INLINE IMAGE":
