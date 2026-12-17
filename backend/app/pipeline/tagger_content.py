@@ -22,7 +22,6 @@ from app.pipeline.tagger_content_geometry import (
     _page_content_bbox,
     _split_text_ops_across_targets,
     _strip_existing_markers,
-    _text_runs_look_like_hidden_ocr_layer,
 )
 from app.pipeline.tagger_geometry import (
     CONTENT_PAINT_OPERATORS,
@@ -44,6 +43,7 @@ from app.pipeline.tagger_ownership import (
     _content_targets,
     _owner_of,
     _owner_of_glyphs,
+    _page_has_hidden_text,
     _upright,
     _word_owners,
 )
@@ -322,56 +322,66 @@ def _resolved_figure_alt_for_tagging(elem: dict, alt_lookup: dict[int, str]) -> 
 
 
 def _scan_figure_overlay_targets(
-    regions: list[ContentRegion],
+    prepared: "PreparedContent",
     elements: list[dict],
     content_owner,
     alt_lookup: dict[int, str],
     decorative_figures: set[int],
 ) -> tuple[list[tuple[ContentRegion, int]], set[int]]:
-    """Find figure elements that can be represented by clipped full-page scan pixels."""
+    """Figures that are regions of a page's scan, each with the image it is in.
+
+    An image belongs to at most one figure (see _figure_of) and a scan behind
+    the page's text to none, so a described region of one has no content of
+    its own to tag. Also returns the decorative figures whose image is an
+    artifact."""
     overlay_targets: list[tuple[ContentRegion, int]] = []
     decorative_covered: set[int] = set()
-    figure_elements = [
-        (elem_idx, elem)
-        for elem_idx, elem in enumerate(elements)
-        if elem.get("type") == "figure" and isinstance(elem.get("bbox"), dict)
-    ]
-    if not figure_elements:
-        return overlay_targets, decorative_covered
-
-    full_page_images = [
+    marks = prepared.marks
+    with_image = {mark for mark in marks.values() if isinstance(mark, int)}
+    xobjects = content_owner.get("/Resources", {}).get("/XObject", {})
+    # Painting part of a soft-masked image again would darken it. An image
+    # marked as text is inside that text's /ActualText (see
+    # _prepare_content_stream), which must stay whole.
+    images = [
         region
-        for region in regions
-        if _is_full_page_scan_image_region(region, content_owner, elements)
+        for region in prepared.regions
+        if region.kind == "image"
+        and not isinstance(marks.get(region.start_idx), ContentTarget)
+        and "/SMask" not in xobjects[region.xobject_name]
     ]
-    if not full_page_images:
-        return overlay_targets, decorative_covered
-
-    for elem_idx, elem in figure_elements:
-        fig_idx = elem.get("figure_index")
-        elem_bbox = elem.get("bbox")
-        if not isinstance(elem_bbox, dict):
+    for elem_idx, elem in enumerate(elements):
+        box = elem.get("bbox")
+        if elem.get("type") != "figure" or not isinstance(box, dict) or elem_idx in with_image:
             continue
-
-        best_region: ContentRegion | None = None
-        best_containment = 0.0
-        for region in full_page_images:
-            containment = _containment_ratio(elem_bbox, region.bbox)
-            if containment > best_containment:
-                best_containment = containment
-                best_region = region
-        if best_region is None or best_containment < 0.95:
+        # The first of equals is a layered scan's background: what is painted
+        # after it stays on top.
+        image = max(images, key=lambda region: _containment_ratio(box, region.bbox), default=None)
+        if image is None or _containment_ratio(box, image.bbox) < 0.95:
             continue
-
-        if fig_idx in decorative_figures:
-            decorative_covered.add(elem_idx)
-            continue
-
-        if not _resolved_figure_alt_for_tagging(elem, alt_lookup):
-            continue
-        overlay_targets.append((best_region, elem_idx))
-
+        if elem.get("figure_index") in decorative_figures:
+            if marks.get(image.start_idx) == _ARTIFACT_MARK:
+                decorative_covered.add(elem_idx)
+        elif not elem.get("_figure_text_box") and _resolved_figure_alt_for_tagging(elem, alt_lookup):
+            overlay_targets.append((image, elem_idx))
     return overlay_targets, decorative_covered
+
+
+def _keep_scanned_text_figures(
+    elements: list[dict], text_runs: list[TextShowRun], alt_lookup: dict[int, str],
+) -> None:
+    """Keep a described region of a scan a figure, however much OCR text is in it.
+
+    A figure dense with text is tagged as that text alone (see
+    _figure_text_elements). That holds for text the page shows; over a scan
+    the text is OCR's reading of the picture, which the description is also of."""
+    shown = [run for run in text_runs if run.render_mode != 3]
+    for elem in elements:
+        if (
+            elem.get("_figure_text_box")
+            and _resolved_figure_alt_for_tagging(elem, alt_lookup)
+            and not any(_owner_of(run.bbox, [ContentTarget(0, box=elem["bbox"])]) for run in shown)
+        ):
+            del elem["_figure_text_box"]
 
 
 def _make_clipped_image_figure_instructions(
@@ -385,15 +395,23 @@ def _make_clipped_image_figure_instructions(
     *,
     stream_owner: pikepdf.Object | None = None,
 ) -> list[pikepdf.ContentStreamInstruction]:
-    """Reuse an existing scan image with a clip path for one real figure region."""
-    elem_bbox = elem.get("bbox")
-    clip_bbox = _bbox_intersection_box(elem_bbox, region.bbox if isinstance(elem_bbox, dict) else None)
+    """Paint one figure's part of an image again, as that figure's content.
+
+    For use right after the image's own Do: its graphics state and clip still
+    apply, and whatever the page paints later stays on top."""
+    clip_bbox = _bbox_intersection_box(elem.get("bbox"), region.bbox)
     if not clip_bbox:
         return []
     if clip_bbox["r"] - clip_bbox["l"] <= 1.0 or clip_bbox["t"] - clip_bbox["b"] <= 1.0:
         return []
-    if not _resolved_figure_alt_for_tagging(elem, alt_lookup):
+    try:
+        to_image = pikepdf.Matrix(*region.ctm).inverse()
+    except ValueError:
         return []
+    corners = [
+        to_image.transform((clip_bbox[x], clip_bbox[y]))
+        for x, y in (("l", "b"), ("r", "b"), ("r", "t"), ("l", "t"))
+    ]
 
     allocated = _allocate_fragment_mcid(
         builder,
@@ -407,29 +425,20 @@ def _make_clipped_image_figure_instructions(
     if allocated is None:
         return []
     tag, mcid, _actual_text = allocated
-    if tag != "Figure":
-        return []
+
+    def instruction(operator: str, *operands) -> pikepdf.ContentStreamInstruction:
+        return pikepdf.ContentStreamInstruction(list(operands), pikepdf.Operator(operator))
 
     return [
-        _make_bdc("Figure", mcid),
-        pikepdf.ContentStreamInstruction([], pikepdf.Operator("q")),
-        pikepdf.ContentStreamInstruction(
-            [
-                clip_bbox["l"],
-                clip_bbox["b"],
-                clip_bbox["r"] - clip_bbox["l"],
-                clip_bbox["t"] - clip_bbox["b"],
-            ],
-            pikepdf.Operator("re"),
-        ),
-        pikepdf.ContentStreamInstruction([], pikepdf.Operator("W")),
-        pikepdf.ContentStreamInstruction([], pikepdf.Operator("n")),
-        pikepdf.ContentStreamInstruction(list(region.ctm), pikepdf.Operator("cm")),
-        pikepdf.ContentStreamInstruction(
-            [pikepdf.Name(region.xobject_name)],
-            pikepdf.Operator("Do"),
-        ),
-        pikepdf.ContentStreamInstruction([], pikepdf.Operator("Q")),
+        _make_bdc(tag, mcid),
+        instruction("q"),
+        instruction("m", *corners[0]),
+        *(instruction("l", *corner) for corner in corners[1:]),
+        instruction("h"),
+        instruction("W"),
+        instruction("n"),
+        instruction("Do", pikepdf.Name(region.xobject_name)),
+        instruction("Q"),
         _make_emc(),
     ]
 
@@ -742,7 +751,9 @@ def _rewrite_content_stream(
     overlaps (see _figure_of). Consecutive content with one owner is one
     marked-content sequence. Everything else that paints is an artifact, a
     path object wrapped whole; OCR form calls pass through unmarked, to be
-    tagged inside the form. Returns the indices of the elements tagged."""
+    tagged inside the form. On a page with a hidden OCR layer, a described
+    region of a scan becomes a figure of its own, painted again from the scan
+    (see _scan_figure_overlay_targets). Returns the indices of the elements tagged."""
     prepared = _prepare_content_stream(
         content_owner, page_index, elements, initial_ctm=initial_ctm,
         passthrough_regions=passthrough_regions, measured_ops=measured_ops,
@@ -750,21 +761,19 @@ def _rewrite_content_stream(
     )
     if prepared is None:
         return set()
-    instructions, regions, text_runs = prepared.instructions, prepared.regions, prepared.text_runs
+    instructions, text_runs = prepared.instructions, prepared.text_runs
     mark_by_idx = prepared.marks
     decorative_figures = decorative_figures or set()
 
-    overlay_targets: list[tuple[ContentRegion, int]] = []
-    decorative_covered: set[int] = set()
-    if stream_owner is None and _text_runs_look_like_hidden_ocr_layer(text_runs):
-        overlay_targets, decorative_covered = _scan_figure_overlay_targets(
-            regions,
-            elements,
-            content_owner,
-            alt_lookup,
-            decorative_figures,
+    overlays: dict[int, list[tuple[ContentRegion, int]]] = {}
+    tagged: set[int] = set()
+    if stream_owner is None and _page_has_hidden_text(content_owner):
+        _keep_scanned_text_figures(elements, text_runs, alt_lookup)
+        overlay_targets, tagged = _scan_figure_overlay_targets(
+            prepared, elements, content_owner, alt_lookup, decorative_figures,
         )
-    tagged: set[int] = set(decorative_covered)
+        for image, elem_idx in overlay_targets:
+            overlays.setdefault(image.start_idx, []).append((image, elem_idx))
 
     new_instructions: list = []
     active: ContentTarget | int | Literal["artifact"] | None = None
@@ -848,6 +857,22 @@ def _rewrite_content_stream(
                 open_mark(mark)
         if mark is not None:
             new_instructions.append(instr)
+            for image, elem_idx in overlays.get(idx, ()):
+                close_active()
+                with builder.at_reading_order(elements[elem_idx].get("reading_order")):
+                    overlay = _make_clipped_image_figure_instructions(
+                        image,
+                        elements[elem_idx],
+                        builder,
+                        page_index,
+                        page_ref,
+                        alt_lookup,
+                        decorative_figures,
+                        stream_owner=stream_owner,
+                    )
+                if overlay:
+                    new_instructions.extend(overlay)
+                    tagged.add(elem_idx)
             continue
         op = str(instr.operator)
         if op in PATH_CONSTRUCTION_OPERATORS or (pending_path and op in PATH_PAINTING_OPERATORS):
@@ -865,22 +890,6 @@ def _rewrite_content_stream(
     if pending_path:
         flush_path(painted=False)
     close_active()
-    for source_region, elem_idx in overlay_targets:
-        with builder.at_reading_order(elements[elem_idx].get("reading_order")):
-            overlay = _make_clipped_image_figure_instructions(
-                source_region,
-                elements[elem_idx],
-                builder,
-                page_index,
-                page_ref,
-                alt_lookup,
-                decorative_figures,
-                stream_owner=stream_owner,
-            )
-        if overlay:
-            new_instructions.extend(overlay)
-            tagged.add(elem_idx)
-
     if has_deferred:
         assert deferred_figure_text is not None
         deferred_figure_text.streams.append((content_owner, new_instructions))

@@ -328,6 +328,8 @@ class TaggingResult:
     unowned_words_by_page: list[dict[str, int]] = field(default_factory=list)
     table_intelligence_audit: list[dict[str, Any]] = field(default_factory=list)
     table_readability: list[dict[str, Any]] = field(default_factory=list)
+    # Indexes of figures tagged as the text they show (see tagger_figure_text).
+    figures_read_as_text: list[int] = field(default_factory=list)
     # Tables tagged as rows of the table they continue on the page before.
     tables_joined: list[dict[str, Any]] = field(default_factory=list)
     author_structure_audit: list[dict[str, Any]] = field(default_factory=list)
@@ -939,6 +941,11 @@ async def tag_pdf(
             unowned_words_by_page=unowned_words_by_page,
             table_intelligence_audit=table_intelligence_audit,
             table_readability=table_readability,
+            figures_read_as_text=[
+                elem["figure_index"]
+                for elem in elements
+                if elem.get("_figure_text_box") and isinstance(elem.get("figure_index"), int)
+            ],
             tables_joined=tables_joined,
             author_structure_audit=author_structure_audit,
         )
