@@ -2,6 +2,7 @@
 
 import dataclasses
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,11 +11,14 @@ import pikepdf
 from app.pipeline.page_glyphs import MeasuredGlyph, MeasuredTextOp, union_bbox
 from app.pipeline.tagger_geometry import (
     IDENTITY,
+    PATH_CONSTRUCTION_OPERATORS,
+    PATH_PAINTING_OPERATORS,
     TEXT_SHOW_OPERATORS,
     ContentTarget,
     _bbox_center,
     _bbox_from_center,
     _bbox_from_points,
+    _bbox_intersection_box,
     _coerce_int,
     _extract_text_from_operands,
     _glyph_key,
@@ -37,7 +41,7 @@ logger = logging.getLogger(__name__)
 @dataclass
 class ContentRegion:
     """A region in the content stream with its computed page position."""
-    kind: str  # "text", "image", or "passthrough"
+    kind: str  # "text", "image", "drawing", or "passthrough"
     start_idx: int  # index into instructions list
     end_idx: int  # exclusive end index
     instructions: list  # the actual instructions
@@ -272,6 +276,78 @@ def _extract_content_regions(
 
         i += 1
 
+    return regions
+
+
+def _extract_drawn_regions(
+    instructions: list,
+    content_owner,
+    *,
+    initial_ctm: tuple[float, float, float, float, float, float] = IDENTITY,
+) -> list[ContentRegion]:
+    """The painted paths, shadings and inline images of a content stream, each
+    with the box of what shows of it: cut to the clip in force, itself taken
+    as a box, and at least a point wide and high, so that a line has an area.
+    """
+
+    def box_of(points: list[tuple[float, float]]) -> dict[str, float]:
+        box = {}
+        for low, high, values in zip("lb", "rt", zip(*points)):
+            margin = max(0.0, 1.0 - (max(values) - min(values))) / 2
+            box[low], box[high] = min(values) - margin, max(values) + margin
+        return box
+
+    def corners(x: float, y: float, width: float, height: float) -> list[tuple[float, float]]:
+        return [
+            _transform_point(ctm, a, b) for a in (x, x + width) for b in (y, y + height)
+        ]
+
+    ctm = initial_ctm
+    bounds = _page_content_bbox(content_owner)
+    # None once nothing can show.
+    clip: dict[str, float] | None = {"l": -math.inf, "b": -math.inf, "r": math.inf, "t": math.inf}
+    if bounds is not None:
+        width, height = bounds["r"] - bounds["l"], bounds["t"] - bounds["b"]
+        clip = box_of(corners(bounds["l"], bounds["b"], width, height))
+    stack: list[tuple] = []
+    regions: list[ContentRegion] = []
+    start: int | None = None
+    points: list[tuple[float, float]] = []
+    clips = False
+    for index, instr in enumerate(instructions):
+        op = str(instr.operator)
+        box = None
+        if op in PATH_CONSTRUCTION_OPERATORS:
+            start = index if start is None else start
+            values = [_safe_float(value) for value in instr.operands]
+            if op == "re" and len(values) == 4:
+                points.extend(corners(*values))
+            else:
+                points.extend(
+                    _transform_point(ctm, x, y) for x, y in zip(values[::2], values[1::2])
+                )
+            clips = clips or op in {"W", "W*"}
+            continue
+        if op == "q":
+            stack.append((ctm, clip))
+        elif op == "Q" and stack:
+            ctm, clip = stack.pop()
+        elif op == "cm" and len(instr.operands) == 6:
+            ctm = _mat_multiply(tuple(_safe_float(value) for value in instr.operands), ctm)
+        elif op == "sh":
+            start, box = index, clip
+        elif op == "INLINE IMAGE":
+            start, box = index, _bbox_intersection_box(box_of(corners(0, 0, 1, 1)), clip)
+        elif op in PATH_PAINTING_OPERATORS and points:
+            shown = _bbox_intersection_box(box_of(points), clip)
+            box = shown if op != "n" else None
+            clip = shown if clips else clip
+        if box is not None and start is not None:
+            regions.append(ContentRegion(
+                kind="drawing", start_idx=start, end_idx=index + 1,
+                instructions=instructions[start:index + 1], bbox=box, ctm=ctm,
+            ))
+        start, points, clips = None, [], False
     return regions
 
 
