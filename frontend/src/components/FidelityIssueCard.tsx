@@ -243,9 +243,9 @@ export default function FidelityIssueCard({ jobId, task, onResolve, resolving, d
           ? "border-error/20 bg-error-light/5"
           : "border-ink/6 bg-cream"
     }`}>
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <h3 className="font-display text-lg text-ink">{task.title}</h3>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1 basis-48 wrap-anywhere">
+          <h3 id={`task-${task.id}`} tabIndex={-1} className="font-display text-lg text-ink">{task.title}</h3>
           <p className="mt-1 text-sm text-ink-light">{task.detail}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -291,6 +291,8 @@ export default function FidelityIssueCard({ jobId, task, onResolve, resolving, d
         <div className="mt-4 flex items-center gap-3">
           <button
             type="button"
+            id={`resolve-${task.id}`}
+            aria-labelledby={`resolve-${task.id} task-${task.id}`}
             onClick={() => onResolve(task.id)}
             disabled={resolving || disabled}
             className="
@@ -304,7 +306,7 @@ export default function FidelityIssueCard({ jobId, task, onResolve, resolving, d
           >
             {resolving ? (
               <>
-                <svg className="animate-spin w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <svg aria-hidden="true" className="animate-spin w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                   <path d="M12 2a10 10 0 0 1 10 10" strokeLinecap="round" />
                 </svg>
                 Resolving...

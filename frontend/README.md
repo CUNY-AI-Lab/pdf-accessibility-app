@@ -65,11 +65,23 @@ cd frontend
 bun run build
 ```
 
-Run lint, state tests and the production build with `bun run check`. Tests use
+Run lint, state tests, the production build and the accessibility tests with
+`bun run check`. Tests use
 [Vitest](https://vitest.dev/guide/environment) with pure transition tests and
 jsdom for DOM interactions. `bun run test:mutations` temporarily breaks each main
 guard, requires its named test to fail, and restores the source in cleanup. Run
 mutation checks separately from other checks to avoid testing modified files.
+
+`bun run test:a11y` opens the built app in Chromium against the made-up API in
+`e2e/app.ts`. It runs [axe](https://github.com/dequelabs/axe-core) on every page,
+checks that each page fits a 320-pixel window, and tests focus and screen reader
+announcements. Build first. If Chromium is missing, run
+`bunx playwright install chromium`. CI's container already has it, so the
+`@playwright/test` version must match the container's tag in `ci.yml`.
+
+Use `announce()` from `src/state/announcer.ts` for a change that people would
+otherwise only see. When an action removes or disables the focused control, move
+focus to the next useful one.
 
 Vite proxies API and health requests to the dev Worker at
 `http://127.0.0.1:8791/pdf-accessibility`. `VITE_DEV_PROXY_TARGET` overrides

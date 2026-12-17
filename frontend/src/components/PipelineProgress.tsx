@@ -40,20 +40,29 @@ const STEP_META: Record<StepName, { label: string; description: string; icon: st
   },
 };
 
+/** A skipped step shows its status, so it needs no hidden text. */
+const STATUS_TEXT: Record<string, string> = {
+  complete: "Done",
+  running: "In progress",
+  failed: "Failed",
+  pending: "Not started",
+};
+
 interface PipelineProgressProps {
   steps: DisplayPipelineStep[];
 }
 
 export default function PipelineProgress({ steps }: PipelineProgressProps) {
   return (
-    <div className="space-y-1">
+    <>
       <p className="sr-only" role="status">{steps.filter(step => step.status === "running" || step.status === "failed").map(step => `${STEP_META[step.step_name].label}: ${step.status}`).join(", ")}</p>
+      <ol className="space-y-1">
       {steps.map((step, i) => {
         const meta = STEP_META[step.step_name];
         const isLast = i === steps.length - 1;
 
         return (
-          <div key={step.step_name} className="flex items-start gap-4">
+          <li key={step.step_name} className="flex items-start gap-4">
             {/* Vertical connector + icon */}
             <div className="flex flex-col items-center">
               <div
@@ -78,12 +87,12 @@ export default function PipelineProgress({ steps }: PipelineProgressProps) {
                 ) : step.status === "failed" ? (
                   <XIcon size={16} />
                 ) : step.status === "skipped" ? (
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M5 4h4l5 8-5 8H5l5-8z" />
                     <path d="M13 4h4l5 8-5 8h-4l5-8z" />
                   </svg>
                 ) : (
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
                     <path d={meta.icon} />
                   </svg>
                 )}
@@ -101,7 +110,7 @@ export default function PipelineProgress({ steps }: PipelineProgressProps) {
             {/* Content */}
             <div className="pt-2 pb-4 min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <h4
+                <p
                   className={`
                     text-sm font-semibold
                     ${
@@ -116,7 +125,8 @@ export default function PipelineProgress({ steps }: PipelineProgressProps) {
                   `}
                 >
                   {meta.label}
-                </h4>
+                </p>
+                {STATUS_TEXT[step.status] && <span className="sr-only">{STATUS_TEXT[step.status]}</span>}
                 {step.status === "running" && (
                   <div className="flex gap-0.5">
                     <span className="w-1 h-1 rounded-full bg-accent-bright animate-pulse-soft" style={{ animationDelay: "0ms" }} />
@@ -134,9 +144,10 @@ export default function PipelineProgress({ steps }: PipelineProgressProps) {
                 {step.error || meta.description}
               </p>
             </div>
-          </div>
+          </li>
         );
       })}
-    </div>
+      </ol>
+    </>
   );
 }

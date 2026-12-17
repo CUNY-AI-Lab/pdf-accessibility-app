@@ -30,7 +30,7 @@ const mutations = [
   ["Worker upload limit", "../worker/src/user-api.ts", 'MAX_UPLOAD_BYTES = 100 * 1024 * 1024', 'MAX_UPLOAD_BYTES = 200 * 1024 * 1024', "uses the Worker's upload limit"],
   ["upload limit shown", "src/components/FileDropzone.tsx", 'Up to {MAX_UPLOAD_LABEL} per PDF.', '', "shows the upload limit"],
   ["refusal message", "src/pages/UploadPage.tsx", '(outcome.status === "failed" || outcome.status === "refused")', 'outcome.status === "failed"', "refuses an oversized file before any upload request"],
-  ["nothing to send", "src/pages/UploadPage.tsx", 'disabled={busy || retryableUploads(state).length === 0}', 'disabled={busy}', "refuses an oversized file before any upload request"],
+  ["nothing to send", "src/pages/UploadPage.tsx", 'disabled={!busy && retryableUploads(state).length === 0}', 'disabled={false}', "refuses an oversized file before any upload request"],
   ["refused file after batch", "src/pages/UploadPage.tsx", ' || item.outcome.status === "refused"', '', "refuses an oversized file before any upload request"],
   ["removal focus", "src/pages/UploadPage.tsx", '(next ? removeButtons.current.get(next.id) : dropzone.current)?.focus();', '', "moves focus to the next control"],
   ["removal focus fallback", "src/pages/UploadPage.tsx", 'items[index + 1] ?? items[index - 1]', 'items[index + 1]', "moves focus to the next control"],

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
+import Announcer from "./Announcer";
 
 const navLinkClass = ({ isActive }: { isActive: boolean }) =>
   `px-3 py-1.5 rounded-lg text-sm font-medium transition-all duration-200 no-underline ${
@@ -22,13 +23,13 @@ export default function Layout() {
     <div className="min-h-screen flex flex-col">
       <a className="sr-only focus:not-sr-only" href="#main-content">Skip to main content</a>
       {/* Beta banner */}
-      <div className="bg-amber-100 text-amber-900 text-center text-sm py-1.5 px-4 font-medium">
+      <section aria-label="Beta notice" className="bg-amber-100 text-amber-900 text-center text-sm py-1.5 px-4 font-medium">
         This tool is currently in beta. Results may vary — please review output carefully.
-      </div>
+      </section>
 
-      {/* Header */}
-      <header className="border-b border-ink/8 bg-cream/80 backdrop-blur-sm sticky top-0 z-50">
-        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
+      {/* Header. It wraps, and scrolls with the page, when zoomed in or on a phone. */}
+      <header className="border-b border-ink/8 bg-cream/80 backdrop-blur-sm sm:sticky sm:top-0 z-50">
+        <div className="max-w-6xl mx-auto px-6 py-2 min-h-16 flex flex-wrap items-center justify-between gap-y-1">
           <Link to="/" className="flex items-center gap-3 no-underline group shrink-0">
             <img
               src={`${import.meta.env.BASE_URL}cuny-ai-lab-logo.png`}
@@ -79,6 +80,7 @@ export default function Layout() {
           <span className="font-mono">v0.1.0</span>
         </div>
       </footer>
+      <Announcer />
     </div>
   );
 }

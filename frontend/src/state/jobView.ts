@@ -65,7 +65,13 @@ export async function loadReviewSnapshot<T>(job: Job, readJob: () => Promise<Job
   return { revision, data };
 }
 
-export function complianceOutcome(status: string, validated: boolean, context: ReviewContext<unknown>["status"]): "passed" | "needs_fixes" | "unverified" {
+export type ComplianceOutcome = "passed" | "needs_fixes" | "unverified";
+export const OUTCOME_TITLES: Record<ComplianceOutcome, string> = {
+  passed: "Your PDF is ready",
+  needs_fixes: "Needs manual fixes",
+  unverified: "Processing finished",
+};
+export function complianceOutcome(status: string, validated: boolean, context: ReviewContext<unknown>["status"]): ComplianceOutcome {
   if (status === "manual_remediation") return "needs_fixes";
   return status === "complete" && validated && context === "ready" ? "passed" : "unverified";
 }
