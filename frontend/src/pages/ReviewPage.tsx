@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { announce } from "../state/announcer";
 import { editorTransition, type EditorState } from "../state/editor";
 import { showToastGlobal } from "../hooks/useToast";
 import { useMachine } from "../hooks/useMachine";
@@ -40,6 +41,8 @@ const CATEGORY_LABELS: Record<string, string> = {
   language: "Language tagging",
   annotations: "Annotations",
 };
+
+const RECHECKING = "The app is checking the PDF again.";
 
 function categoryLabel(category: string | undefined): string {
   return (category && CATEGORY_LABELS[category]) ?? "Accessibility issue";
@@ -162,11 +165,34 @@ function ReviewJob({ id }: { id: string }) {
   ) ?? [];
   const hasReviewItems = pendingAppliedChanges.length > 0 || allOpenTasks.length > 0 || unremediatedViolations.length > 0;
 
+  // An action disables or removes the button that started it. Once the page
+  // settles, focus goes to the first of these that is still on it.
+  const focusNext = useRef<(string | Element | null)[] | null>(null);
+  useEffect(() => {
+    if (focusNext.current === null || busy || isLoading) return;
+    const choices = [...focusNext.current, "review-title", "main-content"];
+    focusNext.current = null;
+    if (document.activeElement !== document.body) return;
+    for (const choice of choices) {
+      const element = typeof choice === "string" ? document.getElementById(choice) : choice;
+      if (!(element instanceof HTMLElement) || !element.isConnected) continue;
+      element.focus();
+      if (document.activeElement === element) return;
+    }
+  });
+  /** The items after this one, then the items before it, nearest first. */
+  const neighbors = (ids: string[], id: string) => {
+    const index = ids.indexOf(id);
+    return [...ids.slice(index + 1), ...ids.slice(0, Math.max(index, 0)).reverse()];
+  };
+
   const runAction = async (
     operation: ReviewOperation, target: number, permitted: boolean,
     request: () => Promise<{ job_status: string }>,
+    done: { message: string; next?: string[] },
   ) => {
     const requestId = crypto.randomUUID();
+    const control = document.activeElement;
     const draft = editor.read();
     const owner = draft.status === "viewing" ? null : draft.target;
     try {
@@ -180,29 +206,40 @@ function ReviewJob({ id }: { id: string }) {
     try {
       result = await request();
     } catch (error) {
+      focusNext.current = [control];
       actions.send({ type: "failed", requestId, error: error instanceof Error ? error : new Error("Review action failed") });
       if (operation === "edit") throw error;
       return;
     }
+    focusNext.current = done.next ?? [];
+    announce(done.message);
     const completed = actions.send({ type: "done", requestId });
     if (completed.status === "done" && completed.requestId === requestId && actionLeavesReview(result.job_status)) navigate(`/jobs/${id}`);
   };
-  const handleKeepAppliedChange = (change: AppliedChange) => runAction("keep", change.id, change.reviewable, () => keepAppliedChange.mutateAsync({ changeId: change.id }));
-  const handleUndoAppliedChange = (change: AppliedChange) => runAction("undo", change.id, change.reviewable, () => undoAppliedChange.mutateAsync({ changeId: change.id }));
-  const handleReviseAppliedChange = (change: AppliedChange, feedback?: string) => runAction("revise", change.id, change.reviewable, () => reviseAppliedChange.mutateAsync({ changeId: change.id, feedback }));
+  const handleKeepAppliedChange = (change: AppliedChange) => runAction("keep", change.id, change.reviewable, () => keepAppliedChange.mutateAsync({ changeId: change.id }), {
+    message: `Kept: ${change.title}.`,
+    next: neighbors(pendingAppliedChanges.map((item) => `change-${item.id}`), `change-${change.id}`),
+  });
+  const handleUndoAppliedChange = (change: AppliedChange) => runAction("undo", change.id, change.reviewable, () => undoAppliedChange.mutateAsync({ changeId: change.id }), { message: `Undone: ${change.title}. ${RECHECKING}` });
+  const handleReviseAppliedChange = (change: AppliedChange, feedback?: string) => runAction("revise", change.id, change.reviewable, () => reviseAppliedChange.mutateAsync({ changeId: change.id, feedback }), { message: `Writing a new description: ${change.title}. ${RECHECKING}` });
   const handleEditAppliedChange = (change: AppliedChange, text: string) => {
     if (batch) {
       setBatch({ ...batch, edits: { ...batch.edits, [change.id]: text } });
+      announce(`Draft saved: ${change.title}.`);
       return;
     }
     const permitted = change.reviewable || (change.change_type === "figure_semantics" && change.review_status === "kept");
-    return runAction("edit", change.id, permitted, () => editAppliedChange.mutateAsync({ changeId: change.id, text }));
+    return runAction("edit", change.id, permitted, () => editAppliedChange.mutateAsync({ changeId: change.id, text }), { message: `Description saved: ${change.title}. ${RECHECKING}` });
   };
-  const handleResolveTask = (taskId: number) => runAction("resolve", taskId, canInspectOutput, () => resolveReviewTask.mutateAsync({ taskId }));
+  const handleResolveTask = (taskId: number) => runAction("resolve", taskId, canInspectOutput, () => resolveReviewTask.mutateAsync({ taskId }), {
+    message: `Marked as resolved: ${allOpenTasks.find((task) => task.id === taskId)?.title ?? "issue"}.`,
+    next: neighbors([...blockingFidelityTasks, ...nonBlockingFidelityTasks].map((task) => `task-${task.id}`), `task-${taskId}`),
+  });
 
   if (isLoading) {
     return (
       <div className="max-w-3xl mx-auto animate-pulse-soft">
+        <h1 className="sr-only">Loading review</h1>
         <div className="h-6 bg-paper-warm rounded w-48 mb-8" />
         <div className="space-y-4">
           {[1, 2].map((i) => (
@@ -216,7 +253,7 @@ function ReviewJob({ id }: { id: string }) {
   if (view.status === "unavailable" || !job) {
     return (
       <div className="text-center py-20">
-        <h2 className="text-xl font-display text-ink mb-2">Review unavailable</h2>
+        <h1 className="text-xl font-display text-ink mb-2">Review unavailable</h1>
         <p className="text-sm text-ink-muted mb-6">
           This job may have expired, been deleted, or never existed.
         </p>
@@ -233,7 +270,7 @@ function ReviewJob({ id }: { id: string }) {
   if (!canInspectOutput) {
     return (
       <div className="text-center py-20">
-        <h2 className="text-xl font-display text-ink mb-2">Review not ready</h2>
+        <h1 className="text-xl font-display text-ink mb-2">Review not ready</h1>
         <p className="text-sm text-ink-muted mb-6">
           Review is available once processing completes.
         </p>
@@ -259,10 +296,10 @@ function ReviewJob({ id }: { id: string }) {
 
       <div className="flex items-end justify-between mb-8">
         <div>
-          <h1 className="text-2xl md:text-3xl text-ink tracking-tight mb-1">
+          <h1 id="review-title" tabIndex={-1} className="text-2xl md:text-3xl text-ink tracking-tight mb-1">
             Review
           </h1>
-          <p className="text-sm text-ink-muted">
+          <p className="text-sm text-ink-muted wrap-anywhere">
             {job?.original_filename}
           </p>
         </div>
@@ -294,11 +331,12 @@ function ReviewJob({ id }: { id: string }) {
         <h2 className="text-lg">Check an externally repaired PDF</h2>
         <p className="mb-3 text-sm">Run veraPDF on your edited file and keep its result alongside the original output.</p>
         <label className="block" htmlFor="repair-file">Repaired PDF</label>
-        <input type="file" id="repair-file" accept=".pdf,application/pdf" disabled={busy}
+        <input type="file" id="repair-file" className="max-w-full" accept=".pdf,application/pdf" disabled={busy}
           onChange={event => setRepairFile(event.target.files?.[0] ?? null)} />
         <button type="button" className="mt-2 block text-accent underline" disabled={!repairFile || busy || batch !== null || draftOwner !== null}
           onClick={async () => {
             if (!repairFile) return;
+            const control = document.activeElement;
             setApplying(true);
             setRepairError("");
             try {
@@ -308,7 +346,7 @@ function ReviewJob({ id }: { id: string }) {
               });
               await queryClient.invalidateQueries({ queryKey: ["jobs"] });
               navigate(`/jobs/${id}`);
-            } catch (error) { setRepairError(error instanceof Error ? error.message : "Repair check failed"); }
+            } catch (error) { focusNext.current = [control]; setRepairError(error instanceof Error ? error.message : "Repair check failed"); }
             finally { setApplying(false); }
           }}>Check repaired PDF</button>
         {repairError && <p role="alert">{repairError}</p>}
@@ -321,21 +359,24 @@ function ReviewJob({ id }: { id: string }) {
       </section>}
 
       {hasFigureCards && job.has_review_state !== false && <section className="mb-6">
-        {batch === null ? <button type="button" className="underline" disabled={busy || draftOwner !== null} onClick={() => { setBatchError(""); setBatch({ updated: job.updated_at, edits: {} }); }}>Edit multiple figure descriptions</button> : <>
-          <p role="status">{Object.keys(batch.edits).length} draft descriptions. Apply them together to run validation once.</p>
+        {batch === null ? <button type="button" id="batch-start" className="underline" disabled={busy || draftOwner !== null} onClick={() => { focusNext.current = ["batch-drafts"]; setBatchError(""); setBatch({ updated: job.updated_at, edits: {} }); }}>Edit multiple figure descriptions</button> : <>
+          <p role="status" id="batch-drafts" tabIndex={-1}>{Object.keys(batch.edits).length} draft descriptions. Apply them together to run validation once.</p>
           {batchFull && <p role="status">This batch has reached 256 descriptions. Apply it before editing more figures.</p>}
           <ul>{Object.entries(batch.edits).map(([key, value]) => <li key={key}>{figureChanges?.find(change => change.id === Number(key))?.title}: {value}</li>)}</ul>
           <button type="button" className="underline mr-4" disabled={applying || !Object.keys(batch.edits).length || editor.state.status !== "viewing" || job.updated_at !== batch.updated} onClick={async () => {
+            const control = document.activeElement;
             setApplying(true);
             try {
               await apiFetch(`/jobs/${id}/figure-edits`, { method: "POST", body: JSON.stringify({ type: "batch_edit", updated_at: batch.updated,
                 edits: Object.entries(batch.edits).map(([key, text]) => ({ change_id: Number(key), text })) }) });
               setBatch(null);
+              focusNext.current = ["batch-start"];
+              announce(`Descriptions saved. ${RECHECKING}`);
               await queryClient.invalidateQueries({ queryKey: ["jobs"] });
-            } catch (error) { setBatchError(error instanceof Error ? error.message : "Could not apply edits"); }
+            } catch (error) { focusNext.current = [control]; setBatchError(error instanceof Error ? error.message : "Could not apply edits"); }
             finally { setApplying(false); }
           }}>Apply all descriptions</button>
-          <button type="button" disabled={applying || draftOwner !== null} onClick={() => { setBatch(null); setBatchError(""); }}>Cancel batch</button>
+          <button type="button" disabled={applying || draftOwner !== null} onClick={() => { focusNext.current = ["batch-start"]; setBatch(null); setBatchError(""); }}>Cancel batch</button>
           {job.updated_at !== batch.updated && <p role="alert">The output changed. Copy your drafts before starting a new batch.</p>}
           {batchError && <p role="alert">{batchError}</p>}
         </>}

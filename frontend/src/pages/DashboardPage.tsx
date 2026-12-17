@@ -1,5 +1,7 @@
-import type { JobStatus } from "../types";
+import { useEffect, useRef, useState } from "react";
+import type { Job, JobStatus } from "../types";
 import { useMachine } from "../hooks/useMachine";
+import { announce } from "../state/announcer";
 import { filterTransition, type DashboardFilter } from "../state/modes";
 import { Link } from "react-router-dom";
 import { apiUrl } from "../api/client";
@@ -21,6 +23,38 @@ export default function DashboardPage() {
   const { state: filter, send: setFilter } = useMachine<DashboardFilter, DashboardFilter>(undefined, filterTransition);
   const { data, isLoading, error } = useJobs(filter);
 
+  // Say which documents finish while the list is open.
+  const lastStatus = useRef(new Map<string, string>());
+  useEffect(() => {
+    const finished: string[] = [];
+    for (const job of data?.jobs ?? []) {
+      const before = lastStatus.current.get(job.id);
+      const ended = job.status !== "queued" && job.status !== "processing";
+      if (ended && (before === "queued" || before === "processing")) {
+        finished.push(`${job.original_filename}: ${FILTERS.find((f) => f.value === job.status)?.label ?? job.status}.`);
+      }
+      lastStatus.current.set(job.id, job.status);
+    }
+    if (finished.length > 0) announce(finished.join(" "));
+  }, [data]);
+
+  // Deleting a card removes the focused button, so focus moves to a neighbor
+  // once the list no longer has the card.
+  const heading = useRef<HTMLHeadingElement>(null);
+  const links = useRef(new Map<string, HTMLAnchorElement>());
+  const [deleted, setDeleted] = useState<{ id: string; neighbor?: string } | null>(null);
+  const movedFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!deleted || movedFor.current === deleted.id || !data || data.jobs.some((job) => job.id === deleted.id)) return;
+    movedFor.current = deleted.id;
+    ((deleted.neighbor && links.current.get(deleted.neighbor)) || heading.current)?.focus();
+  }, [deleted, data]);
+  const handleDeleted = (job: Job) => {
+    const jobs = data?.jobs ?? [];
+    const index = jobs.findIndex((item) => item.id === job.id);
+    setDeleted({ id: job.id, neighbor: (jobs[index + 1] ?? jobs[index - 1])?.id });
+  };
+
   const hasCompletedJobs = data?.jobs.some(
     (j) => j.status === "complete" || j.status === "manual_remediation",
   );
@@ -28,14 +62,14 @@ export default function DashboardPage() {
   return (
     <div className="animate-fade-in">
       {/* Header */}
-      <div className="flex items-end justify-between mb-8">
+      <div className="flex flex-wrap items-end justify-between gap-4 mb-8">
         <div>
-          <h1 className="text-3xl text-ink tracking-tight">Dashboard</h1>
-          <p className="text-sm text-ink-muted mt-1">
-            {data?.total ?? 0} {pluralize(data?.total ?? 0, "document")}
+          <h1 ref={heading} tabIndex={-1} className="text-3xl text-ink tracking-tight">Dashboard</h1>
+          <p role="status" className="text-sm text-ink-muted mt-1">
+            {data ? `${data.total} ${pluralize(data.total, "document")}` : isLoading ? "Loading documents…" : ""}
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           {data?.jobs.some(job => job.status === "complete") && (
             <a href={apiUrl("/jobs/download/course-pack.zip")} download="course-pack.zip"
               className="rounded-lg border border-ink/10 bg-white px-3 py-2 text-sm text-accent">
@@ -54,7 +88,7 @@ export default function DashboardPage() {
                 transition-all duration-200 no-underline
               "
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
                 <polyline points="7 10 12 15 17 10" />
                 <line x1="12" y1="15" x2="12" y2="3" />
@@ -71,7 +105,7 @@ export default function DashboardPage() {
               transition-all duration-200 no-underline
             "
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <line x1="12" y1="5" x2="12" y2="19" />
               <line x1="5" y1="12" x2="19" y2="12" />
             </svg>
@@ -81,7 +115,7 @@ export default function DashboardPage() {
       </div>
 
       {/* Filters */}
-      <div className="flex items-center gap-1 mb-6 overflow-x-auto pb-1">
+      <div role="group" aria-label="Filter by status" className="flex flex-wrap items-center gap-1 mb-6 pb-1">
         {FILTERS.map((f) => (
           <button
             key={f.label}
@@ -120,7 +154,7 @@ export default function DashboardPage() {
       ) : error ? (
         <div role="alert" className="text-center py-16">
           <div className="w-12 h-12 rounded-2xl bg-error-light text-error mx-auto mb-4 flex items-center justify-center">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="10" />
               <line x1="12" y1="8" x2="12" y2="12" />
               <line x1="12" y1="16" x2="12.01" y2="16" />
@@ -134,7 +168,7 @@ export default function DashboardPage() {
       ) : data?.jobs.length === 0 ? (
         <div className="text-center py-20">
           <div className="w-16 h-16 rounded-2xl bg-paper-warm text-ink-muted mx-auto mb-5 flex items-center justify-center">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+            <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
               <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
               <polyline points="14 2 14 8 20 8" />
             </svg>
@@ -156,7 +190,17 @@ export default function DashboardPage() {
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 stagger">
-          {data?.jobs.map((job) => <JobCard key={job.id} job={job} />)}
+          {data?.jobs.map((job) => (
+            <JobCard
+              key={job.id}
+              job={job}
+              onDeleted={() => handleDeleted(job)}
+              linkRef={(node) => {
+                if (node) links.current.set(job.id, node);
+                return () => { links.current.delete(job.id); };
+              }}
+            />
+          ))}
         </div>
       )}
     </div>

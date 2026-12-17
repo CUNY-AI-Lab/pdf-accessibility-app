@@ -78,7 +78,7 @@ export default function FileDropzone({ onFiles, disabled, ref }: FileDropzonePro
         w-full rounded-2xl border-2 border-dashed p-16
         text-center cursor-pointer
         transition-all duration-300 ease-out
-        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-bright focus-visible:ring-offset-2
+        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2
         ${
           isDragging
             ? "border-accent-bright bg-accent-glow scale-[1.01] shadow-lifted"
@@ -95,7 +95,7 @@ export default function FileDropzone({ onFiles, disabled, ref }: FileDropzonePro
           ${isDragging ? "bg-accent text-white scale-110" : "bg-paper-warm text-ink-muted"}
         `}
       >
-        <svg
+        <svg aria-hidden="true"
           width="28"
           height="28"
           viewBox="0 0 24 24"
@@ -111,18 +111,18 @@ export default function FileDropzone({ onFiles, disabled, ref }: FileDropzonePro
         </svg>
       </div>
 
-      <h3 className="font-display text-xl text-ink mb-2">
+      <span className="block font-display text-xl font-medium leading-[1.2] tracking-[-0.01em] text-ink mb-2">
         {isDragging ? "Drop your PDFs here" : "Upload PDF documents"}
-      </h3>
-      <p className="text-sm text-ink-muted max-w-sm mx-auto leading-relaxed">
+      </span>
+      <span className="block text-sm text-ink-muted max-w-sm mx-auto leading-relaxed">
         Drag and drop PDF files, or click to browse.
         <br />
         Up to {MAX_UPLOAD_LABEL} per PDF.
         <br />
-        <span className="text-xs opacity-70">
+        <span className="text-xs">
           Multiple files supported for batch processing.
         </span>
-      </p>
+      </span>
     </button>
   );
 }

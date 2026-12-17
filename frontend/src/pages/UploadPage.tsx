@@ -4,7 +4,8 @@ import { useMachine } from "../hooks/useMachine";
 import { emptyUpload, retryableUploads, runUploadBatch, uploadTransition } from "../state/upload";
 import { useNavigate } from "react-router-dom";
 import { useCreateJobs } from "../api/jobs";
-import { formatBytes } from "../utils/format";
+import { announce } from "../state/announcer";
+import { formatBytes, pluralize } from "../utils/format";
 import FileDropzone, { type FileDropzoneHandle } from "../components/FileDropzone";
 import { ArrowRightIcon, XIcon } from "../components/Icons";
 
@@ -26,10 +27,15 @@ export default function UploadPage() {
   const dropzone = useRef<FileDropzoneHandle>(null);
   const removeButtons = useRef(new Map<string, HTMLButtonElement>());
   const handleFiles = (files: File[]) => {
-    if (read().requestId === null) send({ type: "add", files });
+    if (read().requestId !== null) return;
+    send({ type: "add", files });
+    const { length } = read().items;
+    announce(`${length} ${pluralize(length, "file")} selected.`);
   };
   const handleUpload = async () => {
     if (read().requestId !== null || retryableUploads(read()).length === 0) return;
+    const { length } = retryableUploads(read());
+    announce(`Uploading ${length} ${pluralize(length, "file")}.`);
     const result = await runUploadBatch(read, send, (file) => createJobs.mutateAsync(file), crypto.randomUUID());
     // A refused file was never sent; it does not hold the user on this page.
     if (result.items.every((item) => item.outcome.status === "accepted" || item.outcome.status === "refused")) {
@@ -42,6 +48,7 @@ export default function UploadPage() {
     if (requestId !== null) return;
     const index = items.findIndex((item) => item.id === id);
     const next = items[index + 1] ?? items[index - 1];
+    announce(`Removed ${items[index].file.name}.`);
     // Render the removal now so focus can move off the removed button.
     flushSync(() => send({ type: "remove", id }));
     (next ? removeButtons.current.get(next.id) : dropzone.current)?.focus();
@@ -84,7 +91,7 @@ export default function UploadPage() {
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <div className="w-8 h-8 rounded-lg bg-error-light text-error flex items-center justify-center shrink-0">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                       <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
                       <polyline points="14 2 14 8 20 8" />
                     </svg>
@@ -121,7 +128,9 @@ export default function UploadPage() {
               <button
                 type="button"
                 onClick={handleUpload}
-                disabled={busy || retryableUploads(state).length === 0}
+                // While uploading it stays focusable, so a failure leaves focus here to retry.
+                aria-disabled={busy}
+                disabled={!busy && retryableUploads(state).length === 0}
                 className="
                   w-full py-3.5 rounded-xl
                   bg-accent text-white font-semibold text-sm
@@ -129,12 +138,13 @@ export default function UploadPage() {
                   shadow-sm hover:shadow-md
                   transition-all duration-200
                   disabled:opacity-50 disabled:cursor-not-allowed
+                  aria-disabled:opacity-50 aria-disabled:cursor-not-allowed
                   flex items-center justify-center gap-2
                 "
               >
                 {busy ? (
                   <>
-                    <svg className="animate-spin w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <svg aria-hidden="true" className="animate-spin w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                       <path d="M12 2a10 10 0 0 1 10 10" strokeLinecap="round" />
                     </svg>
                     Uploading...
@@ -175,7 +185,7 @@ export default function UploadPage() {
                 style={{ animationDelay: `${i * 60}ms` }}
               >
                 <div className="w-9 h-9 rounded-xl bg-paper-warm text-ink-muted flex items-center justify-center">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
                     <path d={step.icon} />
                   </svg>
                 </div>
