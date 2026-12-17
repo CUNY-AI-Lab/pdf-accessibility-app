@@ -42,7 +42,8 @@ TOC_GROUP_DIRECT_SCHEMA: dict[str, Any] = {
     ],
 }
 
-TOC_MAX_OUTPUT_TOKENS = 8192
+# Recorded answers run to about 5,800 tokens and grow with the contents list.
+TOC_MAX_OUTPUT_TOKENS = 24576
 
 TOC_GROUP_DIRECT_PROMPT = """You are a PDF accessibility table-of-contents assistant.
 

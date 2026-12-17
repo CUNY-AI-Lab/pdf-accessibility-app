@@ -258,13 +258,29 @@ def _refusal_from(response: httpx.Response) -> ModelAccessRefused | None:
     return ModelAccessRefused(status, code or str(status), _error_message(response))
 
 
+def _model_left_catalog(response: httpx.Response) -> bool:
+    """The Gateway's 404 for a model missing from its live catalog.
+
+    The catalog follows the providers' listings, and a model it serves can
+    drop out for moments (24 requests in a row, December 2026). No model ran.
+    """
+    if response.status_code != 404:
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return isinstance(error, dict) and error.get("code") == "model_not_found"
+
+
 def _is_retryable(exc: BaseException) -> bool:
     # Repeat only a request that never reached the provider. After a read
     # timeout the model may have run, and been paid for, anyway.
     if isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout):
         return True
     if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code in RETRYABLE_STATUS_CODES
+        return exc.response.status_code in RETRYABLE_STATUS_CODES or _model_left_catalog(exc.response)
     return False
 
 
@@ -276,13 +292,13 @@ def is_retryable_llm_exception(exc: BaseException) -> bool:
 def model_service_failure(exc: BaseException) -> dict[str, object] | None:
     """The error class and status when the model service, not the model, failed.
 
-    A transport failure or a 429/5xx after this client's retries means no
-    model answered; a later run may succeed. The exception text is not kept:
+    A transport failure, a 429/5xx or a model missing from the catalog after
+    this client's retries means no model answered; a later run may succeed. The exception text is not kept:
     it can carry the relay URL or provider wording.
     """
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
-        if status in RETRYABLE_STATUS_CODES or status >= 500:
+        if status in RETRYABLE_STATUS_CODES or status >= 500 or _model_left_catalog(exc.response):
             return {"error": type(exc).__name__, "status": status}
         return None
     if isinstance(exc, httpx.TransportError):

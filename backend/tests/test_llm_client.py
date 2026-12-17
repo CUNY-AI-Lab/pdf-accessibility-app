@@ -10,6 +10,7 @@ from app.services.llm_client import (
     ModelEndpoint,
     job_model_access,
     make_llm_client,
+    model_service_failure,
     track_llm_usage,
 )
 
@@ -53,6 +54,43 @@ def test_llm_client_honors_retry_after_header(monkeypatch):
     assert result["choices"][0]["message"]["content"] == "{}"
     assert attempts["count"] == 2
     assert sleeps == [7.0]
+
+
+@pytest.mark.parametrize(("code", "answers"), [("model_not_found", [404, 404, 200]), ("not_found", [404])])
+def test_a_model_missing_from_the_catalog_is_asked_again(monkeypatch, code, answers):
+    """The Gateway's live catalog can lose a model for moments; any other 404
+    is a wrong address and is not repeated."""
+    client = LlmClient(
+        base_url="https://tools.ailab.gc.cuny.edu/v1", api_key="test", model="inkling-2-small", max_retries=3,
+    )
+    remaining = list(answers)
+
+    async def fake_post(path, json):
+        request = client.client.build_request("POST", path, json=json)
+        if (status := remaining.pop(0)) == 200:
+            return _ok_response(request)
+        return httpx.Response(status, json={"error": {"code": code, "message": "missing"}}, request=request)
+
+    async def no_sleep(_delay):
+        pass
+
+    monkeypatch.setattr(client.client, "post", fake_post)
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    call = client.chat_completion([{"role": "user", "content": "hi"}])
+    if answers[-1] == 200:
+        assert asyncio.run(call)["choices"][0]["message"]["content"] == "{}"
+    else:
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            asyncio.run(call)
+        assert model_service_failure(raised.value) is None
+    assert remaining == []
+
+
+def test_a_model_that_stays_missing_is_a_service_failure():
+    request = httpx.Request("POST", "https://tools.ailab.gc.cuny.edu/v1/chat/completions")
+    response = httpx.Response(404, json={"error": {"code": "model_not_found"}}, request=request)
+    failure = model_service_failure(httpx.HTTPStatusError("missing", request=request, response=response))
+    assert failure == {"error": "HTTPStatusError", "status": 404}
 
 
 def test_llm_client_retries_transport_error_then_succeeds(monkeypatch):

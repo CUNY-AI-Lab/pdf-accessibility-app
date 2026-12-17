@@ -126,11 +126,11 @@ def _should_try_alternate_response_format(exc: BaseException, mode: ResponseForm
     )
 
 
-# The output cap for a structured answer. Recorded answers to the figure,
-# table, form and semantic calls end within about 1,000 tokens (most within
-# 300); calls whose answers grow with the document pass a larger cap. A model
-# that runs on without one has produced 16,384 tokens of undecodable JSON.
-DEFAULT_MAX_OUTPUT_TOKENS = 4096
+# The output cap for a structured answer, thinking included. Recorded answers
+# to the figure, table, form and semantic calls end within about 7,300 tokens
+# (Inkling 2 Small, gold set, December 2026); calls whose answers grow with
+# the document pass a larger cap. The cap stops a model that runs on.
+DEFAULT_MAX_OUTPUT_TOKENS = 16384
 
 
 class ModelOutputCutOff(ValueError):
@@ -307,6 +307,9 @@ def _with_schema_instruction(
             "Schema. Use exactly its property names and allowed values, include every "
             "required property, and add no others:\n"
             + json.dumps(response_schema, separators=(",", ":"), ensure_ascii=True)
+            + "\nThe schema only describes your reply, so do not repeat it. Give the values "
+            "themselves, in an object whose top-level keys are the names under its "
+            f"\"properties\": {', '.join(response_schema.get('properties', {}))}."
         ),
     }
     content = last.get("content")
@@ -314,9 +317,26 @@ def _with_schema_instruction(
     return [*earlier, {**last, "content": [*parts, instruction]}]
 
 
+def _without_schema_wrapper(parsed: dict, properties: dict, name: str | None) -> dict:
+    """The values in a reply written into a copy of the schema.
+
+    Without json_schema a model may answer {"type": "object", "properties":
+    {<values>}}, sometimes leaving a property as its definition, or add the
+    schema's own "type" key. A copy that holds no values stays invalid.
+    """
+    inner = parsed.get("properties")
+    if "properties" not in properties and parsed.get("type") == "object" and isinstance(inner, dict):
+        return {key: value for key, value in inner.items() if value != properties.get(key)}
+    if "type" not in properties and parsed.get("type") in ("object", name):
+        return {key: value for key, value in parsed.items() if key != "type"}
+    return parsed
+
+
 def _validate_reply(parsed: dict, schema: dict, name: str | None) -> dict:
-    # Canonicalize historical Gateway shapes before checking the local contract.
+    # Canonicalize reply shapes seen through the Gateway before checking the
+    # local contract.
     properties = schema.get("properties", {})
+    parsed = _without_schema_wrapper(parsed, properties, name)
     if name == "figure_batch_intelligence" and isinstance(parsed.get("figure_index"), int):
         parsed = {"decisions": [parsed]}
     if name == "figure_description" or (name == "semantic_unit_adjudication" and

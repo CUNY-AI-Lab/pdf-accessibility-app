@@ -76,7 +76,7 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
     let parsed: unknown;
     try { parsed = JSON.parse(body); } catch { return detail(400, "Invalid model request"); }
     const payload = z.object({ model: z.string() }).safeParse(parsed);
-    if (!payload.success || !(env.PDF_RELAY_MODELS ?? "qwen3-vl-235b-a22b-instruct").split(",").includes(payload.data.model)) return detail(403, "Model unavailable for PDF processing");
+    if (!payload.success || !(env.PDF_RELAY_MODELS ?? "inkling-2-small").split(",").includes(payload.data.model)) return detail(403, "Model unavailable for PDF processing");
     const allowed = await board.authorizeRelay(jobId, lease, Date.now());
     if ("status" in allowed) {
       if (allowed.status === 409) return leaseLost();

@@ -51,7 +51,7 @@ Wrappers over the shared engine:
 
 Every AI step sends rendered page images to one chat-completions lane: the
 CAIL Gateway with an open-weight vision `LLM_MODEL`
-(default `qwen3-vl-235b-a22b-instruct`). The runner uses the Worker relay and
+(default `inkling-2-small`). The runner uses the Worker relay and
 a task lease; it never holds a Gateway key. Standalone benchmark scripts use
 `LLM_BASE_URL` and a personal key in `LLM_API_KEY`.
 
