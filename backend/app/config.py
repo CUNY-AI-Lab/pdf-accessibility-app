@@ -32,10 +32,10 @@ class Settings(BaseSettings):
     # rendered page images.
     llm_base_url: str = "https://tools.ailab.gc.cuny.edu/v1"
     llm_api_key: str = ""
-    llm_model: str = "qwen3-vl-235b-a22b-instruct"
+    llm_model: str = "inkling-2-small"
     # Ask for a strict JSON schema only for a model the Gateway lists with
-    # structured output (GET /v1/models). It lists this model with vision and
-    # tools only, so requests ask for json_object and state the schema instead.
+    # structured output (GET /v1/models). It refuses json_schema for this
+    # model, so requests ask for json_object and state the schema instead.
     llm_json_schema: bool = False
     llm_cache_breakpoints: bool = False
     # Requests ask about a page's form fields in batches and show bookmarks a
@@ -44,15 +44,16 @@ class Settings(BaseSettings):
     llm_bookmark_preview_pages: int = 4
     # Includes base64 images, all prompt text, history and the response schema.
     llm_max_request_bytes: int = Field(default=DEFAULT_LLM_MAX_REQUEST_BYTES, ge=64 * 1024)
-    llm_timeout: int = 120
-    llm_pretag_timeout: int = 45
-    # One table or field at a time, after its page's batch call. Through the
-    # Gateway a call takes about 1 s, plus 15 ms per output token and 0.07 s
-    # per 1,000 prompt tokens; the longest table answer seen (807 tokens, on
-    # a 28,500-token prompt) needs about 18 s. This leaves it room and stops
-    # an answer that runs away (thousands of repeated tokens) well before
-    # the page-batch bound.
-    llm_pretag_fallback_timeout: int = 30
+    # The model thinks before it answers, and the thinking counts as output.
+    # Over 415 Gateway requests on the gold set (December 2026) it wrote
+    # 200-260 tokens a second: the longest answer, 16,088 tokens about an
+    # 84-page report's headings, took 62 s, and the longest about a table
+    # (7,269 tokens) took 35 s.
+    llm_timeout: int = 180
+    llm_pretag_timeout: int = 90
+    # One table or field at a time, after its page's batch call. The longest
+    # such answer, 5,548 tokens, needs about 27 s.
+    llm_pretag_fallback_timeout: int = 60
     llm_strict_validation: bool = True
     auto_approve_generated_alt_text: bool = True
     skip_alt_text_generation: bool = False

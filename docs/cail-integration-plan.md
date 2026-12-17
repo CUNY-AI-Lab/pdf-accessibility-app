@@ -96,7 +96,8 @@ long-running consumer needs only the Gateway, which re-checks every call.
    person's budget or the Lab's ceiling; `x-should-retry: false`, so not
    retried).
 4. **Bake-off.** Done 2026-09-24; results in [evaluation.md](evaluation.md).
-   `qwen3-vl-235b-a22b-instruct` is the default: on the gold set its titles
+   `inkling-2-small` has been the default since a second bake-off on
+   2026-12-17. In September `qwen3-vl-235b-a22b-instruct` won: its titles
    and alt text judge as well as Gemini 3 Flash Preview's and 3.8 Flash's,
    and it writes alt text for fewer figures (110 of 163 against 124), mostly
    because it treats screenshots of tables as tables. No model changes the

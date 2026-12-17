@@ -743,11 +743,59 @@ steps, alt text comes only from figure captions, so it covers few figures.
 Qwen3-VL writes alt text for 14 fewer figures than Gemini. Eight of those are
 screenshots of tables in one document: Qwen3-VL decides each is a table, not
 an image, and leaves it for manual review. The alt text it does write
-judges as well as Gemini's (3.75 against 3.76). Qwen3-VL is the default
-model.
+judges as well as Gemini's (3.75 against 3.76). Qwen3-VL was the default
+model until December 2026.
 
 Mistral Large 3 (at most three images per request), Kimi K2.5, and
 Gemma 3 27B (repeated timeouts) were dropped before scoring.
+
+## Results: AI steps (second bake-off, gold documents, 2026-12-17)
+
+Newer vision models on the Gateway against Qwen3-VL, on the same 11 gold
+documents (224 pages), with the whole pipeline run as production runs it. Each
+model ran once: Qwen3-VL and DeepSeek on production's code (`4b91274`,
+DeepSeek with its output and time limits lifted), Inkling on the change that
+makes it the default. The judge is `gpt-oss-120b`, so scores do not compare
+with September's.
+
+| | Qwen3-VL-235B | DeepSeek V4.1 Flash 1214 | **Inkling 2 Small** |
+|---|---|---|---|
+| Alt text (1–5), magazine left out (60 figures) | 3.37 | 3.60 | **3.90** |
+| Figures given alt text | 125 of 163 | 126 of 163 | 126 of 163 |
+| Titles (1–5) | 3.64 | 3.64 | 3.64 |
+| Magazine alt text in English, not Danish | 27 of 82 | 11 of 82 | none of 84 |
+| Output tokens, thinking included | 54,285 | 254,109 | 475,609 |
+| Model cost for all 224 pages | $0.55 | $0.49 | $0.69 |
+
+Figure by figure, Inkling's alt text scores 0.53 higher than Qwen3-VL's (95%
+interval 0.17 to 0.88): better on 22 of 60 figures and worse on 6. Every
+document finished, passed veraPDF and got the right language with each model.
+Inkling 2 Small is the default model.
+
+- **The magazine is left out** of the alt text score. Its figures pair with
+  the wrong author description on many pages, so every model scores about 2.
+- **A blind look at 24 figures**, before the reply fix below, found 5 wrong
+  descriptions from Qwen3-VL, 1 from DeepSeek and none from Inkling.
+  On 4 of 6 charts Qwen3-VL named the axes but not the trend; the others
+  gave it.
+- **Both newer models think before they answer**, and the thinking counts as
+  output. At the old limits (4,096 tokens, 45 s) figures and bookmarks were
+  cut off, so the limits are higher; `config.py` gives the measurements.
+- **Inkling repeated the schema.** The Gateway refuses `json_schema` for it,
+  so the prompt states the schema, and 77 of 412 replies copied it or wrote
+  the answer inside a copy. The prompt now says not to, and the app reads an
+  answer found inside a copy. On 55 figures, asked twice each way, such
+  replies fell from 38 of 120 to 3 of 100. DeepSeek and Qwen3-VL never did
+  this. DeepSeek ran without this change, which came later.
+- **Both newer models hide small repeated species drawings** beside a heading
+  that names the species. So did the report's author.
+- **The Gateway lost Inkling from its catalog for a moment** in one run and
+  refused 24 requests with a 404, and 12 figures got their captions as alt
+  text. The client now retries that refusal. Those figures were described
+  when the report was run again, and the scores above are from that run.
+- DeepSeek had five requests time out; the app retried them.
+
+Gemma 4 26B and Qwen 3.8 27B were dropped after a trial.
 
 ## Results: manuscripts (`old_scans`, September 2026)
 

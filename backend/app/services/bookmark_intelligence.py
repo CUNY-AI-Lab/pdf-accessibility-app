@@ -183,9 +183,9 @@ Rules:
 
 
 MAX_BOOKMARK_TOC_ITEMS = 80
-# A plan lists headings, which grow with the document: recorded heading
-# supplements run to about 6,250 tokens.
-BOOKMARK_MAX_OUTPUT_TOKENS = 16384
+# A plan lists headings, which grow with the document: for an 84-page report
+# the model's plan ran to 13,647 tokens and its heading supplement to 16,088.
+BOOKMARK_MAX_OUTPUT_TOKENS = 32768
 BOOKMARK_HEADING_TYPES = {"heading"}
 BOOKMARK_LANDMARK_TYPES = {"paragraph", "list_item", "note"}
 BOOKMARK_CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
