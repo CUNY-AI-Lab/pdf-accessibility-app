@@ -142,6 +142,7 @@ const TASK_TYPE_LABELS: Record<string, string> = {
   table_semantics: "Tables",
   form_semantics: "Forms",
   font_text_fidelity: "Fonts",
+  alt_text: "Images",
 };
 
 const SUGGESTED_ACTION_LABELS: Record<string, string> = {

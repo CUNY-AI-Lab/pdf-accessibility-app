@@ -780,7 +780,9 @@ def test_fidelity_allows_advisory_machine_alt_without_blocking(monkeypatch, tmp_
 
     report, tasks = assess_fidelity(
         input_pdf=Path("in.pdf"),
-        output_pdf=_blank_output_pdf(tmp_path),
+        output_pdf=described_text(
+            tmp_path / "out.pdf", description="different generated description"
+        ),
         structure_json={
             "elements": [
                 {"type": "figure", "figure_index": 0, "caption": "caption"},

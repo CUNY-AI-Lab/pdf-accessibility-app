@@ -89,6 +89,7 @@ from app.pipeline.tagger_content import (
     _artifact_properties_for_element as _artifact_properties_for_element,
 )
 from app.pipeline.tagger_content import _DeferredFigureText
+from app.pipeline.tagger_content import _drawn_figures as _drawn_figures
 from app.pipeline.tagger_content import _figure_of as _figure_of
 from app.pipeline.tagger_content import _fragment_tag_for_element as _fragment_tag_for_element
 from app.pipeline.tagger_content import _instruction_paints_content as _instruction_paints_content
@@ -328,6 +329,8 @@ class TaggingResult:
     unowned_words_by_page: list[dict[str, int]] = field(default_factory=list)
     table_intelligence_audit: list[dict[str, Any]] = field(default_factory=list)
     table_readability: list[dict[str, Any]] = field(default_factory=list)
+    # Indexes of figures tagged as the text they show (see tagger_figure_text).
+    figures_read_as_text: list[int] = field(default_factory=list)
     # Tables tagged as rows of the table they continue on the page before.
     tables_joined: list[dict[str, Any]] = field(default_factory=list)
     author_structure_audit: list[dict[str, Any]] = field(default_factory=list)
@@ -725,6 +728,9 @@ async def tag_pdf(
                         stream_starts=stream_starts,
                     ))
                     deferred_figure_text = _DeferredFigureText()
+                    drawn_figures = _drawn_figures(
+                        page, page_elems, set(alt_lookup) - decorative_figures
+                    )
                     def rewrite(owner, path=(), initial_ctm=IDENTITY, ancestors=frozenset()):
                         try:
                             instructions = _strip_existing_markers(
@@ -761,6 +767,7 @@ async def tag_pdf(
                             measured_ops=page_glyphs.ops.get(path),
                             word_owners=page_word_owners,
                             deferred_figure_text=deferred_figure_text,
+                            drawn_figures=drawn_figures,
                         )
                         for form in forms:
                             if form.stream.objgen in ancestors:
@@ -939,6 +946,11 @@ async def tag_pdf(
             unowned_words_by_page=unowned_words_by_page,
             table_intelligence_audit=table_intelligence_audit,
             table_readability=table_readability,
+            figures_read_as_text=[
+                elem["figure_index"]
+                for elem in elements
+                if elem.get("_figure_text_box") and isinstance(elem.get("figure_index"), int)
+            ],
             tables_joined=tables_joined,
             author_structure_audit=author_structure_audit,
         )

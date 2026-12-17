@@ -34,7 +34,7 @@ from app.services.page_intelligence import (
 )
 from app.services.pdf_context import parse_verapdf_context_path
 from app.services.pdf_inspection import inspection_pdf, inspection_scope
-from app.services.pdf_objects import pdf_integer, pdf_text
+from app.services.pdf_objects import author_text, pdf_integer, pdf_text
 from app.services.pdf_operator_context import extract_operator_text_context
 from app.services.pdf_preview import render_page_png_bytes
 from app.services.release_policy import apply_release_policy
@@ -286,14 +286,15 @@ def _output_struct_type_counts(pdf_path: Path) -> dict[str, int] | None:
         return None
 
 
-def _output_figures_without_alt(pdf_path: Path) -> list[dict[str, Any]]:
-    """Figures a screen reader cannot describe: a Figure structure element with
-    no /Alt or /ActualText, or only a placeholder. Raises if the PDF cannot be read."""
-    missing: list[dict[str, Any]] = []
+def _output_figures(pdf_path: Path) -> list[dict[str, Any]]:
+    """Each Figure structure element's page and the descriptions a screen
+    reader can announce for it: its /Alt and /ActualText, leaving out
+    placeholders. Raises if the PDF cannot be read."""
+    figures: list[dict[str, Any]] = []
     with inspection_pdf(pdf_path) as pdf:
         struct_root = pdf.Root.get("/StructTreeRoot")
         if not isinstance(struct_root, pikepdf.Dictionary):
-            return missing
+            return figures
         page_numbers = {page.obj.objgen: number for number, page in enumerate(pdf.pages, start=1)}
         seen: set[tuple[int, int]] = set()
 
@@ -322,16 +323,15 @@ def _output_figures_without_alt(pdf_path: Path) -> list[dict[str, Any]]:
                     return
                 seen.add(node.objgen)
             if node.get("/S") == pikepdf.Name("/Figure"):
-                described = any(
-                    not is_placeholder_alt_text(str(node.get(key) or ""))
-                    for key in ("/Alt", "/ActualText")
-                )
-                if not described:
-                    missing.append({"page": page_of(node)})
+                texts = [author_text(node.get(key)) for key in ("/Alt", "/ActualText")]
+                figures.append({
+                    "page": page_of(node),
+                    "descriptions": {t for t in texts if not is_placeholder_alt_text(t)},
+                })
             walk(node.get("/K"))
 
         walk(struct_root.get("/K"))
-    return missing
+    return figures
 
 
 def _output_tables_without_headers(pdf_path: Path) -> list[dict[str, Any]]:
@@ -1288,6 +1288,8 @@ class _FidelityInputs:
     tagged_figure_count: int
     decorative_figure_count: int
     covered_figure_count: int
+    # Figures tagged as the text they show (see tagger_figure_text).
+    figures_read_as_text: frozenset[int]
     table_count: int
     tagged_table_count: int
     # Review ids of tables tagged as rows of the table before (see tagger_table_structure).
@@ -1509,6 +1511,7 @@ def _build_fidelity_inputs(
         tagged_figure_count=tagged_figure_count,
         decorative_figure_count=decorative_figure_count,
         covered_figure_count=covered_figure_count,
+        figures_read_as_text=frozenset(tagging_metrics.get("figures_read_as_text") or []),
         table_count=table_count,
         tagged_table_count=tagged_table_count,
         continued_tables=continued_tables,
@@ -2768,18 +2771,56 @@ def _check_alt_text_provenance(inputs: _FidelityInputs, out: _FidelityCollector)
     )
 
 
+def _descriptions_without_figure(
+    inputs: _FidelityInputs, output_figures: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Approved descriptions that no Figure in the output carries.
+
+    Read from the output itself, each Figure answering for one description on
+    its page. A figure the tagger read as the text it shows needs none,
+    unless a person wrote one for it."""
+    unclaimed = list(output_figures)
+    missing: list[dict[str, Any]] = []
+    for entry in inputs.alt_entries:
+        if not isinstance(entry, dict) or entry.get("status") != "approved":
+            continue
+        figure_index = entry.get("figure_index")
+        description = author_text(entry.get("edited_text") or entry.get("generated_text"))
+        if not isinstance(figure_index, int) or is_placeholder_alt_text(description):
+            continue
+        if figure_index in inputs.figures_read_as_text and not entry.get("edited_text"):
+            continue
+        page = inputs.figure_pages.get(figure_index)
+        carrier = next(
+            (
+                figure
+                for figure in unclaimed
+                if description in figure["descriptions"]
+                and (page is None or figure["page"] in {None, page})
+            ),
+            None,
+        )
+        if carrier is None:
+            missing.append({"figure_index": figure_index, "page": page})
+        else:
+            unclaimed.remove(carrier)
+    return missing
+
+
 def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     # A figure the app could not describe ships with no alt text, never a
-    # placeholder, and is a named release failure.
+    # placeholder, and is a named release failure. So is an approved
+    # description that did not reach the output.
     try:
-        undescribed_figures = _output_figures_without_alt(inputs.output_pdf)
+        output_figures = _output_figures(inputs.output_pdf)
     except Exception as exc:
         logger.warning("Figure description check failed", exc_info=True)
-        undescribed_figures = None
+        output_figures = None
         out.add_check_error(
             "figure_descriptions", "Check figure descriptions by hand", _check_error_text(exc)
         )
-    if undescribed_figures is not None:
+    if output_figures is not None:
+        undescribed_figures = [f for f in output_figures if not f["descriptions"]]
         waiting_figures = [
             {
                 "figure_index": entry["figure_index"],
@@ -2835,13 +2876,38 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
                     "figures_awaiting_description": waiting_figures[:20],
                 },
             )
+        without_figure = _descriptions_without_figure(inputs, output_figures)
+        if without_figure:
+            out.add_task(
+                "review:alt_text:without_figure",
+                task_type="alt_text",
+                title="Approved image descriptions are missing from the PDF",
+                detail=(
+                    f"{len(without_figure)} approved image description(s) could not be added to "
+                    "the PDF, so a screen reader will not announce them. Add them to these pages "
+                    "in a PDF editor before distribution."
+                ),
+                severity="high",
+                blocking=True,
+                metadata={
+                    "check": "figure_descriptions",
+                    "descriptions_without_figure": without_figure[:20],
+                    "pages_to_check": sorted(
+                        {item["page"] for item in without_figure if item["page"] is not None}
+                    ),
+                },
+            )
         out.checks.append(
             {
                 "check": "figure_descriptions",
-                "status": "fail" if undescribed_figures else "pass",
-                "message": "Checked that every Figure in the output has a description.",
+                "status": "fail" if undescribed_figures or without_figure else "pass",
+                "message": (
+                    "Checked that every Figure in the output has a description, and that "
+                    "every approved description is on a Figure."
+                ),
                 "metrics": {
                     "undescribed_figures": len(undescribed_figures),
+                    "descriptions_without_figure": len(without_figure),
                     "figures_awaiting_description": len(waiting_figures),
                     "figures_model_unavailable": model_unavailable,
                 },

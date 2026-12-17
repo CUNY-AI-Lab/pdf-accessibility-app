@@ -18,7 +18,8 @@ FIDELITY_HOLD_CHECKS = {
     "figure_descriptions": (
         "alt_text",
         "Figures have no usable description",
-        "A Figure has no usable Alt or ActualText for a screen reader to announce.",
+        "A Figure has no usable Alt or ActualText for a screen reader to announce, "
+        "or an approved description is on no Figure.",
     ),
     "table_readability": (
         "table_semantics",

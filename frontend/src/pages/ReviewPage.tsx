@@ -149,15 +149,16 @@ function ReviewJob({ id }: { id: string }) {
   const keptFigureChanges = figureChanges?.filter((c) => !pendingIds.has(c.id) && c.review_status === "kept") ?? [];
   const hasFigureCards = pendingAppliedChanges.some((c) => c.change_type === "figure_semantics") || keptFigureChanges.length > 0;
   const allOpenTasks = reviewTasks?.filter((task) => task.status === "pending_review") ?? [];
+  // A figure task that holds the output is shown even beside the image cards.
   const blockingFidelityTasks = allOpenTasks.filter(
-    (task) => task.blocking && FIDELITY_TASK_TYPES.has(task.task_type),
+    (task) => task.blocking && (FIDELITY_TASK_TYPES.has(task.task_type) || task.task_type === "alt_text"),
   );
   const nonBlockingFidelityTasks = allOpenTasks.filter(
     (task) => !task.blocking && FIDELITY_TASK_TYPES.has(task.task_type),
   );
   const optionalReviewTasks = allOpenTasks
     .filter((task) => !FIDELITY_TASK_TYPES.has(task.task_type))
-    .filter((task) => !(task.task_type === "alt_text" && hasFigureCards));
+    .filter((task) => !(task.task_type === "alt_text" && (task.blocking || hasFigureCards)));
   const additionalCheckTasks = [...nonBlockingFidelityTasks, ...optionalReviewTasks];
   const unremediatedViolations = validationReport?.violations?.filter(
     (v) => v.remediation_status === "needs_remediation" && v.severity === "error",
