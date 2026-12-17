@@ -89,8 +89,8 @@ from app.pipeline.tagger_content import (
     _artifact_properties_for_element as _artifact_properties_for_element,
 )
 from app.pipeline.tagger_content import _DeferredFigureText
-from app.pipeline.tagger_content import _drawn_figures as _drawn_figures
 from app.pipeline.tagger_content import _figure_of as _figure_of
+from app.pipeline.tagger_content import _figure_pictures as _figure_pictures
 from app.pipeline.tagger_content import _fragment_tag_for_element as _fragment_tag_for_element
 from app.pipeline.tagger_content import _instruction_paints_content as _instruction_paints_content
 from app.pipeline.tagger_content import (
@@ -109,7 +109,6 @@ from app.pipeline.tagger_content import (
     _resolved_figure_alt_for_tagging as _resolved_figure_alt_for_tagging,
 )
 from app.pipeline.tagger_content import _rewrite_content_stream as _rewrite_content_stream
-from app.pipeline.tagger_content import _scan_figure_overlay_targets as _scan_figure_overlay_targets
 from app.pipeline.tagger_content_geometry import ContentRegion as ContentRegion
 from app.pipeline.tagger_content_geometry import FormInvocation as FormInvocation
 from app.pipeline.tagger_content_geometry import TextShowRun as TextShowRun
@@ -728,7 +727,7 @@ async def tag_pdf(
                         stream_starts=stream_starts,
                     ))
                     deferred_figure_text = _DeferredFigureText()
-                    drawn_figures = _drawn_figures(
+                    pictures = _figure_pictures(
                         page, page_elems, set(alt_lookup) - decorative_figures
                     )
                     def rewrite(owner, path=(), initial_ctm=IDENTITY, ancestors=frozenset()):
@@ -767,7 +766,7 @@ async def tag_pdf(
                             measured_ops=page_glyphs.ops.get(path),
                             word_owners=page_word_owners,
                             deferred_figure_text=deferred_figure_text,
-                            drawn_figures=drawn_figures,
+                            pictures=pictures,
                         )
                         for form in forms:
                             if form.stream.objgen in ancestors:

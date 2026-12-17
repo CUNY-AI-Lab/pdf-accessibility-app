@@ -257,12 +257,13 @@ async def test_panel_behind_text_read_as_text_stays_an_artifact(tmp_path):
     assert structure(output) == ["/P", "/P", "/P"]
 
 
-async def test_a_bar_across_an_untagged_photo_does_not_carry_its_description(tmp_path):
-    # The page-wide photo is behind the page's text, so it is an artifact.
+async def test_a_bar_across_a_photo_does_not_carry_its_description(tmp_path):
+    # The page-wide photo is behind the page's text. Only the figure's part of
+    # it, painted again, is the figure.
     photo = b"q 400 0 0 300 0 0 cm /Im0 Do Q\n"
     bar = b"q .8 0 0 rg 100 100 200 8 re f Q\n"
     output = await tagged(digital_page(tmp_path / "photo.pdf", photo + bar), figure())
-    assert painted(output) == [("Artifact", "Im0"), ("Artifact", "f")]
+    assert painted(output) == [("Artifact", "Im0"), ("Figure", "Im0"), ("Artifact", "f")]
     # A chart over the same photo is still the figure.
     output = await tagged(digital_page(tmp_path / "chart.pdf", photo + SHAPES), figure())
     assert painted(output) == [("Artifact", "Im0"), *[("Figure", "S")] * 3, *[("Figure", "f")] * 3]

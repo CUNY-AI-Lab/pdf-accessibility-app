@@ -16,8 +16,8 @@ from app.pipeline.tagger_content_geometry import (
     TextShowRun,
     _apply_measured_geometry,
     _extract_content_regions,
-    _extract_drawn_regions,
     _extract_form_invocations,
+    _extract_painted_regions,
     _extract_text_show_runs,
     _measured_by_instruction,
     _page_content_bbox,
@@ -322,48 +322,59 @@ def _resolved_figure_alt_for_tagging(elem: dict, alt_lookup: dict[int, str]) -> 
     return alt
 
 
-def _scan_figure_overlay_targets(
+def _image_region_targets(
     prepared: "PreparedContent",
     elements: list[dict],
-    content_owner,
     alt_lookup: dict[int, str],
     decorative_figures: set[int],
+    pictures: "FigurePictures",
 ) -> tuple[list[tuple[ContentRegion, int]], set[int]]:
-    """Figures that are regions of a page's scan, each with the image it is in.
+    """Figures that are part of a larger image, each with the image it is in.
 
     An image belongs to at most one figure (see _figure_of) and a scan behind
-    the page's text to none, so a described region of one has no content of
-    its own to tag. Also returns the decorative figures whose image is an
-    artifact."""
+    the page's text to none, so a described region of one may have no content
+    of its own to tag. An image much larger than its figure becomes an
+    artifact when the figure has its region or a picture of its own, and stays
+    the figure's otherwise, so that the description is not lost. Also returns
+    the decorative figures whose image is an artifact."""
     overlay_targets: list[tuple[ContentRegion, int]] = []
     decorative_covered: set[int] = set()
     marks = prepared.marks
-    with_image = {mark for mark in marks.values() if isinstance(mark, int)}
-    xobjects = content_owner.get("/Resources", {}).get("/XObject", {})
-    # Painting part of a soft-masked image again would darken it. An image
-    # marked as text is inside that text's /ActualText (see
+    # An image marked as text is inside that text's /ActualText (see
     # _prepare_content_stream), which must stay whole.
     images = [
         region
         for region in prepared.regions
-        if region.kind == "image"
-        and not isinstance(marks.get(region.start_idx), ContentTarget)
-        and "/SMask" not in xobjects[region.xobject_name]
+        if region.kind == "image" and not isinstance(marks.get(region.start_idx), ContentTarget)
     ]
     for elem_idx, elem in enumerate(elements):
         box = elem.get("bbox")
-        if elem.get("type") != "figure" or not isinstance(box, dict) or elem_idx in with_image:
+        if elem.get("type") != "figure" or not isinstance(box, dict):
             continue
-        # The first of equals is a layered scan's background: what is painted
-        # after it stays on top.
-        image = max(images, key=lambda region: _containment_ratio(box, region.bbox), default=None)
-        if image is None or _containment_ratio(box, image.bbox) < 0.95:
-            continue
-        if elem.get("figure_index") in decorative_figures:
-            if marks.get(image.start_idx) == _ARTIFACT_MARK:
-                decorative_covered.add(elem_idx)
-        elif not elem.get("_figure_text_box") and _resolved_figure_alt_for_tagging(elem, alt_lookup):
+        larger = [
+            region for region in images
+            if marks.get(region.start_idx) == elem_idx and _is_much_larger(region.bbox, box)
+        ]
+        # A few lines or a tiny icon in the figure are not its picture.
+        if pictures.covered.get(elem_idx, 0.0) < (0.5 if larger else 0.1):
+            # Painting a see-through image again would darken it. The first of
+            # equals is a layered scan's background: what is painted after it
+            # stays on top.
+            image = max(
+                (region for region in images if region.opaque),
+                key=lambda region: _containment_ratio(box, region.bbox), default=None,
+            )
+            if image is None or _containment_ratio(box, image.bbox) < 0.95:
+                continue
+            if elem.get("figure_index") in decorative_figures:
+                if marks.get(image.start_idx) == _ARTIFACT_MARK:
+                    decorative_covered.add(elem_idx)
+                continue
+            if elem.get("_figure_text_box") or not _resolved_figure_alt_for_tagging(elem, alt_lookup):
+                continue
             overlay_targets.append((image, elem_idx))
+        for region in larger:
+            marks[region.start_idx] = _ARTIFACT_MARK
     return overlay_targets, decorative_covered
 
 
@@ -485,13 +496,19 @@ def _figure_of(
         figure_box = elem.get("bbox")
         if elem.get("type") != "figure" or not isinstance(figure_box, dict):
             continue
-        if fills_form and _bbox_area(figure_box) < 0.5 * _bbox_area(box):
+        if fills_form and _is_much_larger(box, figure_box):
             continue
         smaller = min(_bbox_area(box), _bbox_area(figure_box))
         share = _bbox_intersection(box, figure_box) / smaller if smaller > 0 else 0.0
         if share >= best_share:
             best, best_share = idx, share
     return best
+
+
+def _is_much_larger(image: dict[str, float] | None, figure: dict[str, float]) -> bool:
+    """Whether a figure is a small part of an image rather than a picture of
+    the whole, with a box drawn a little tight."""
+    return _bbox_area(figure) < 0.5 * _bbox_area(image)
 
 
 def _figure_of_drawing(region: ContentRegion, elements: list[dict]) -> int | None:
@@ -508,13 +525,25 @@ def _figure_of_drawing(region: ContentRegion, elements: list[dict]) -> int | Non
     return idx if idx is not None and elements[idx]["type"] == "figure" else None
 
 
-def _drawn_figures(page, elements: list[dict], described: set[int]) -> set[int]:
-    """The described figures that shapes drawn on the page, in its forms too,
-    are the picture of, by position in ``elements``.
+@dataclass
+class FigurePictures:
+    """What a page's content, in its forms too, has of each figure, by the
+    figure's position in ``elements``."""
+
+    # The described figures that shapes are the picture of.
+    drawn: set[int]
+    # The share of each figure's box that those shapes, or images that are not
+    # much larger than the figure, cover.
+    covered: dict[int, float]
+
+
+def _figure_pictures(page, elements: list[dict], described: set[int]) -> FigurePictures:
+    """Find the shapes and images that the page's figures consist of.
 
     Where a figure lies in an image that is not its own (a photo behind the
-    page's text), the image may be its picture and a bar across it is not:
-    there the shapes must span at least half of the figure."""
+    page's text, or a poster that the figure is a small part of), the image may
+    be its picture and a bar across it is not: there the shapes must span at
+    least half of the figure."""
     figures = {
         idx for idx, elem in enumerate(elements)
         if elem.get("type") == "figure" and isinstance(elem.get("bbox"), dict)
@@ -522,6 +551,8 @@ def _drawn_figures(page, elements: list[dict], described: set[int]) -> set[int]:
     }
     spans: dict[int, dict[str, float]] = {}
     over_image: set[int] = set()
+    covered: dict[int, float] = {}
+    painted: dict[int, float] = {}
 
     def visit(owner, initial_ctm=IDENTITY, ancestors=frozenset()) -> None:
         try:
@@ -530,19 +561,27 @@ def _drawn_figures(page, elements: list[dict], described: set[int]) -> set[int]:
             )
         except pikepdf.PdfError:
             return
-        for region in _extract_drawn_regions(instructions, owner, initial_ctm=initial_ctm):
-            idx, box = _figure_of_drawing(region, elements), region.bbox
+        for region in _extract_painted_regions(instructions, owner, initial_ctm=initial_ctm):
+            box = region.bbox
+            if region.kind == "image":
+                own = _figure_of(region, elements, owner, page)
+                if own is not None and _is_much_larger(box, elements[own]["bbox"]):
+                    own = None
+                if own is not None:
+                    share = _containment_ratio(elements[own]["bbox"], box)
+                    covered[own] = covered.get(own, 0.0) + share
+                over_image.update(
+                    idx for idx in figures
+                    if idx != own and _containment_ratio(elements[idx]["bbox"], box) >= 0.95
+                )
+                continue
+            idx = _figure_of_drawing(region, elements)
             if idx in figures and box is not None:
                 span = spans.setdefault(idx, dict(box))
                 for side, outer in (("l", min), ("b", min), ("r", max), ("t", max)):
                     span[side] = outer(span[side], box[side])
-        for region in _extract_content_regions(instructions, owner, initial_ctm=initial_ctm):
-            if region.kind == "image":
-                own = _figure_of(region, elements, owner, page)
-                over_image.update(
-                    idx for idx in figures
-                    if idx != own and _containment_ratio(elements[idx]["bbox"], region.bbox) >= 0.95
-                )
+                # A line across a figure spans it without covering it.
+                painted[idx] = painted.get(idx, 0.0) + _containment_ratio(elements[idx]["bbox"], box)
         for call in _extract_form_invocations(owner, instructions):
             if call.stream.objgen not in ancestors:
                 visit(
@@ -552,10 +591,13 @@ def _drawn_figures(page, elements: list[dict], described: set[int]) -> set[int]:
 
     if figures:
         visit(page)
-    return {
+    drawn = {
         idx for idx, span in spans.items()
         if idx not in over_image or _containment_ratio(elements[idx]["bbox"], span) >= 0.5
     }
+    for idx in drawn:
+        covered[idx] = covered.get(idx, 0.0) + painted[idx]
+    return FigurePictures(drawn, covered)
 
 
 def _mark_drawings(
@@ -569,7 +611,9 @@ def _mark_drawings(
     that a drawing is one piece of content and not one for every line. (A
     marked-content sequence need not balance q and Q, only BT and ET.)"""
     marks, instructions = prepared.marks, prepared.instructions
-    for region in _extract_drawn_regions(instructions, content_owner, initial_ctm=initial_ctm):
+    for region in _extract_painted_regions(instructions, content_owner, initial_ctm=initial_ctm):
+        if region.kind != "drawing":
+            continue
         figure = _figure_of_drawing(region, elements)
         if figure is None or figure not in drawn_figures or region.start_idx in marks:
             continue
@@ -639,7 +683,15 @@ def _prepare_content_stream(
             for region in passthrough_regions
         ]
     word_owners = word_owners or {}
-    regions = _extract_content_regions(instructions, content_owner, initial_ctm=initial_ctm)
+    # Of an image, only what shows of it says whose picture it is.
+    regions = [
+        *(region for region in _extract_content_regions(
+            instructions, content_owner, initial_ctm=initial_ctm
+        ) if region.kind == "text"),
+        *(region for region in _extract_painted_regions(
+            instructions, content_owner, initial_ctm=initial_ctm
+        ) if region.kind == "image"),
+    ]
     text_runs = _extract_text_show_runs(instructions, initial_ctm=initial_ctm)
     if measured is not None:
         _apply_measured_geometry(regions, text_runs, measured)
@@ -842,21 +894,20 @@ def _rewrite_content_stream(
     measured_ops: list[MeasuredTextOp] | None = None,
     word_owners: dict[tuple, ContentTarget | None] | None = None,
     deferred_figure_text: _DeferredFigureText | None = None,
-    drawn_figures: set[int] | None = None,
+    pictures: FigurePictures | None = None,
 ) -> set[int]:
     """Mark a content stream's content for the elements it belongs to.
 
     Each text-showing unit (a TJ string, or a whole Tj) belongs to the text
     element or table cell holding at least half of it (see _owner_of), TJs
     being split where the owner changes; each image belongs to the figure it
-    overlaps (see _figure_of), and each shape of ``drawn_figures`` to the
-    figure that holds it (see _drawn_figures). Consecutive content with one
-    owner is one marked-content sequence. Everything else that paints is an
-    artifact, a path object wrapped whole; OCR form calls pass through
-    unmarked, to be tagged inside the form. On a page with a hidden OCR layer,
-    a described region of a scan becomes a figure of its own, painted again
-    from the scan (see _scan_figure_overlay_targets). Returns the indices of
-    the elements tagged."""
+    overlaps (see _figure_of), and each shape of a drawn figure to the figure
+    that holds it (see _figure_pictures). Consecutive content with one owner is
+    one marked-content sequence. Everything else that paints is an artifact, a
+    path object wrapped whole; OCR form calls pass through unmarked, to be
+    tagged inside the form. A described region of a scan or of another larger
+    image becomes a figure of its own, painted again from that image (see
+    _image_region_targets). Returns the indices of the elements tagged."""
     prepared = _prepare_content_stream(
         content_owner, page_index, elements, page=page_ref, initial_ctm=initial_ctm,
         passthrough_regions=passthrough_regions, measured_ops=measured_ops,
@@ -870,15 +921,17 @@ def _rewrite_content_stream(
 
     overlays: dict[int, list[tuple[ContentRegion, int]]] = {}
     tagged: set[int] = set()
-    if stream_owner is None and _page_has_hidden_text(content_owner):
-        _keep_scanned_text_figures(elements, text_runs, alt_lookup)
-        overlay_targets, tagged = _scan_figure_overlay_targets(
-            prepared, elements, content_owner, alt_lookup, decorative_figures,
+    pictures = pictures or FigurePictures(set(), {})
+    if stream_owner is None:
+        if _page_has_hidden_text(content_owner):
+            _keep_scanned_text_figures(elements, text_runs, alt_lookup)
+        overlay_targets, tagged = _image_region_targets(
+            prepared, elements, alt_lookup, decorative_figures, pictures,
         )
         for image, elem_idx in overlay_targets:
             overlays.setdefault(image.start_idx, []).append((image, elem_idx))
-    if drawn_figures:
-        _mark_drawings(prepared, elements, content_owner, drawn_figures, initial_ctm)
+    if pictures.drawn:
+        _mark_drawings(prepared, elements, content_owner, pictures.drawn, initial_ctm)
 
     new_instructions: list = []
     active: ContentTarget | int | Literal["artifact"] | None = None
