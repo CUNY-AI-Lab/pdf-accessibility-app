@@ -187,3 +187,51 @@ async def test_nested_ordinary_forms_recover_words_before_the_page_vote(tmp_path
     assert diagnostic["order_used"] == "drawing"
     assert result.unowned_words_by_page[0]["before"] > 0
     assert result.unowned_words_by_page[0]["after"] == 0
+
+
+
+def _boxed_page():
+    """Two columns over a full-width box; Docling reads the right column last."""
+    def paragraph(text, left, bottom, right, top):
+        return {"type": "paragraph", "page": 0, "text": text,
+                "bbox": {"l": left, "b": bottom, "r": right, "t": top}}
+
+    title = {"type": "heading", "level": 1, "page": 0, "text": "Page title",
+             "bbox": {"l": 40, "b": 735, "r": 580, "t": 760}}
+    left = [paragraph("Left panel", 50, 450, 330, 640), paragraph("Left caption", 50, 400, 330, 430)]
+    box = [paragraph("Box heading", 50, 330, 150, 345), paragraph("Box text", 50, 280, 560, 325)]
+    right = [paragraph("Right heading", 370, 600, 560, 640), paragraph("Right panel", 370, 450, 560, 590)]
+    return title, left, box, right
+
+
+async def test_column_read_after_the_box_below_it_is_heard_before_the_box(tmp_path):
+    title, left, box, right = _boxed_page()
+    docling = [title, *left, *box, *right]
+    heard, diagnostic = await _tag_and_hear(tmp_path, docling, docling)
+    assert heard.strip() == _heard_text([title, *left, *right, *box])
+    assert diagnostic["order_used"] == "docling"
+    assert diagnostic["trailing_block_moved"] is True
+
+
+async def test_column_continued_on_the_next_page_stays_last(tmp_path):
+    # Docling joins the next page's first lines to the last element it reads.
+    title, left, box, right = _boxed_page()
+    right[-1]["continued_ref"] = "#/texts/9"
+    continuation = {**right[-1], "page": 1, "continuation": True,
+                    "bbox": {"l": 50, "b": 700, "r": 560, "t": 720}}
+    source, tagged = tmp_path / "source.pdf", tmp_path / "tagged.pdf"
+    docling = [title, *left, *box, *right]
+    _write_page(source, docling)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        page = pdf.add_blank_page(page_size=(612, 792))
+        page.Resources = pdf.pages[0].Resources
+        page.Contents = pdf.make_stream(b"BT /F1 10 Tf 1 0 0 1 50 704 Tm (Next page lines) Tj ET")
+        pdf.save(source)
+    result = await tag_pdf(
+        source, tagged, {"title": "Reading order", "elements": [*docling, continuation]}, [],
+    )
+    assert rendered(tagged) == rendered(source)
+    assert result.reading_order_diagnostics[0]["trailing_block_moved"] is False
+    assert " ".join(screen_reader_text(tagged).split()) == " ".join(
+        element["text"] for element in docling
+    ) + " Next page lines"

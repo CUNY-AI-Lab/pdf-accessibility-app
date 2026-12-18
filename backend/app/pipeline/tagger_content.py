@@ -809,17 +809,22 @@ def _page_reading_order(
         if elem.get("type") != "artifact"
         and not (elem.get("type") == "figure" and elem.get("figure_index") in decorative_figures)
     ]
+    semantic_ids = {id(elem) for elem in semantic}
     boxes = [
         _upright(elem["bbox"], frame.rotation // 90) if isinstance(elem.get("bbox"), dict) else None
         for elem in semantic
     ]
+    # Unread elements, and the other places of text Docling continues.
+    obstacles = [elem.get("bbox") for elem in elements if id(elem) not in semantic_ids]
+    obstacles += [box for elem in elements for box in elem.get("extra_bboxes") or []]
     chosen, diagnostics = choose_order(
         boxes, {i: first[id(elem)] for i, elem in enumerate(semantic) if id(elem) in first},
+        [_upright(box, frame.rotation // 90) for box in obstacles if isinstance(box, dict)],
+        {i for i, elem in enumerate(semantic) if elem.get("continued_ref") or elem.get("extra_bboxes")},
     )
     # Artifacts keep their slots. All existing consumers receive the chosen
     # sequence through the same list and reading_order keys as before.
     ordered = iter(semantic[i] for i in chosen)
-    semantic_ids = {id(elem) for elem in semantic}
     before = list(elements)
     elements[:] = [next(ordered) if id(elem) in semantic_ids else elem for elem in elements]
     if word_owners is not None:
