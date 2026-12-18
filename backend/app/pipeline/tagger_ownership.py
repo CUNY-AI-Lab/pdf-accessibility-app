@@ -2,6 +2,7 @@
 
 import dataclasses
 import math
+import re
 from collections import Counter
 from typing import Any
 
@@ -32,6 +33,7 @@ from app.pipeline.tagger_geometry import (
     _table_cell_bbox,
     _transform_point,
 )
+from app.pipeline.tagger_layout_tables import BULLET
 from app.pipeline.tagger_semantics import _element_actual_text
 
 
@@ -213,6 +215,7 @@ def _word_owners(
     before = sum(owner is None for owner in word_owner)
     if elements is not None and frame is not None:
         _recover_unowned_words(words, word_owner, targets, elements, frame, scanned, vertical_rules or [])
+        _mark_owned_list_labels(words, word_owner, elements)
         for word, owner in zip(words, word_owner, strict=True):
             for glyph in word:
                 owners[_glyph_key(glyph)] = owner
@@ -282,6 +285,86 @@ UNOWNED_MARGIN_BAND = 0.08
 SCAN_PICTURE_MIN_PAGE_SHARE = 0.80
 NEARBY_LINE_HEIGHTS = 1.5
 LIST_LABEL_MAX_LINE_HEIGHTS = 2.0
+
+
+# A marker inside a list item's box: a bullet, a number, or a letter or roman
+# numeral with its punctuation, set apart from the item's text by more than a
+# word space (half a line height) and at most as far as a hanging marker.
+OWNED_LIST_LABEL = re.compile(
+    rf"{BULLET}|[○□‣⁃►▸➢✓✔·–]|\(?\d{{1,3}}(?:\.\d{{1,3}})*[.)]?"
+    rf"|\(?(?:[A-Za-z]|[ivxlcIVXLC]{{1,5}})[.)]"
+)
+OWNED_LIST_LABEL_MIN_LINE_HEIGHTS = 0.5
+# Share of the item's other words that must be in the text layout read for it.
+OWNED_LIST_LABEL_MIN_TEXT_MATCH = 0.8
+
+
+def _mark_owned_list_labels(
+    words: list[list[MeasuredGlyph]],
+    owners: list[ContentTarget | None],
+    elements: list[dict],
+) -> None:
+    """Read a marker inside a list item's box as the item's label.
+
+    Layout often folds a marker into its item's text, and the item's glyphs
+    are then read in drawing order, so a number drawn after its step is heard
+    after it. The marker is the leftmost word of the item's first line, at the
+    item's left edge, followed on that line by the item's text (see
+    OWNED_LIST_LABEL). The item's other words must be the ones layout read for
+    it, the first drawn first: where boxes and glyphs disagree, an item can
+    own the end of the item above, and moving a marker ahead of that would
+    read worse. An item already
+    given a hanging label, or whose text a correction replaces, is left alone.
+    """
+    by_item: dict[int, list[tuple[int, ContentTarget]]] = {}
+    for index, owner in enumerate(owners):
+        if owner is not None and owner.cell_key is None:
+            if elements[owner.elem_idx].get("type") == "list_item":
+                by_item.setdefault(owner.elem_idx, []).append((index, owner))
+    for item, owned in by_item.items():
+        indices = [index for index, _ in owned]
+        turn = words[indices[0]][0].turn
+        if (
+            _element_actual_text(elements[item])
+            or any(owner.list_label or words[i][0].turn != turn for i, owner in owned)
+        ):
+            continue
+        boxes = {i: _upright(union_bbox(g.bbox for g in words[i]), turn) for i in indices}
+        # Lines go by each word's middle, as a large bullet's box can reach
+        # above the line it is set on.
+        middle = {i: (boxes[i]["b"] + boxes[i]["t"]) / 2 for i in indices}
+        top = boxes[max(indices, key=lambda i: (middle[i], -i))]
+        line = sorted(
+            (i for i in indices if top["b"] <= middle[i] <= top["t"]),
+            key=lambda i: (boxes[i]["l"], i),
+        )
+        if len(line) < 2:
+            continue
+        label, text = boxes[line[0]], boxes[line[1]]
+        height = max(label["t"] - label["b"], 1.0)
+        marker = "".join(g.text for g in words[line[0]]).strip()
+        expected = re.findall(r"\w+", str(elements[item].get("text") or "").lower())
+        marker_tokens = re.findall(r"\w+", marker.lower())
+        if expected[: len(marker_tokens)] == marker_tokens:
+            expected = expected[len(marker_tokens):]
+        # Words are in drawing order.
+        found = [
+            token for i in indices if i != line[0]
+            for token in re.findall(r"\w+", "".join(g.text for g in words[i]).lower())
+        ]
+        if (
+            found
+            and expected
+            and found[0] == expected[0]
+            and sum(token in set(expected) for token in found)
+            >= OWNED_LIST_LABEL_MIN_TEXT_MATCH * len(found)
+            and OWNED_LIST_LABEL.fullmatch(marker)
+            and label["l"] <= min(boxes[i]["l"] for i in indices) + 1.0
+            and OWNED_LIST_LABEL_MIN_LINE_HEIGHTS * height
+            <= text["l"] - label["r"]
+            <= LIST_LABEL_MAX_LINE_HEIGHTS * height
+        ):
+            owners[line[0]] = dataclasses.replace(dict(owned)[line[0]], list_label=True)
 
 
 def _axis_gap(a: dict, b: dict, low: str, high: str) -> float:
