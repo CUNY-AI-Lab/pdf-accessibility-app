@@ -129,9 +129,31 @@ def join_glyphs(items: Iterable[MeasuredGlyph | str]) -> str:
     return "".join(parts)
 
 
+# Italics slant about 9-15 degrees; script faces, like handwriting, more.
+SCRIPT_FACE_MIN_SLANT = 20.0
+
+
+def _script_face(font) -> bool:
+    if font is None:
+        return False
+    flags = getattr(font, "flags", 0)
+    slant = getattr(font, "italic_angle", 0)
+    name = str(getattr(font, "fontname", "") or "")
+    return (
+        bool(isinstance(flags, int) and flags & 8)
+        or (isinstance(slant, int | float) and abs(slant) > SCRIPT_FACE_MIN_SLANT)
+        or "script" in name.lower()
+    )
+
+
 @dataclass
 class MeasuredTextOp:
     glyphs: list[MeasuredGlyph] = field(default_factory=list)
+    # Drawn invisible (text rendering mode 3 or 7), as an OCR layer is.
+    invisible: bool = False
+    # Set in a script face, like handwriting: the font descriptor's Script
+    # flag, a slant steeper than an italic's, or Script in the font's name.
+    script: bool = False
 
     @property
     def text(self) -> str:
@@ -214,8 +236,8 @@ class _Recorder(PDFLayoutAnalyzer):
         if self.marked:
             self.marked.pop()
 
-    def begin_text_op(self, seq, font) -> None:
-        self.op = MeasuredTextOp()
+    def begin_text_op(self, seq, font, render_mode: int = 0) -> None:
+        self.op = MeasuredTextOp(invisible=render_mode in (3, 7), script=_script_face(font))
         stream, recording = self.streams[-1]
         if recording:
             self.page.ops[stream].append(self.op)
@@ -297,7 +319,7 @@ class _Interpreter(PDFPageInterpreter):
     def do_TJ(self, seq) -> None:
         # Every text-showing operator comes through here (Tj, ' and " call
         # it), and is counted even when it draws nothing.
-        self.device.begin_text_op(seq, self.textstate.font)
+        self.device.begin_text_op(seq, self.textstate.font, self.textstate.render)
         super().do_TJ(seq)
 
     def process_page(self, page: PDFPage) -> None:

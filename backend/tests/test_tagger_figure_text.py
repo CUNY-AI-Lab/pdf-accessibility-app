@@ -328,3 +328,167 @@ async def test_a_picture_with_some_text_stays_a_described_figure(tmp_path, groun
     elements = _figure_on_ground(tmp_path / "source.pdf", ground, text, lines=lines)
     _text, figures = await _tag_described(tmp_path, elements)
     assert figures == ["A described figure."]
+
+
+def _face(pdf, name, slant):
+    """A font that is not one of the standard 14, so its descriptor counts."""
+    descriptor = pikepdf.Dictionary(
+        Type=pikepdf.Name.FontDescriptor, FontName=pikepdf.Name("/" + name), Flags=32,
+        ItalicAngle=slant, FontBBox=[0, -200, 1000, 900], Ascent=900, Descent=-200,
+        CapHeight=700, StemV=80,
+    )
+    return pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name("/" + name),
+            Encoding=pikepdf.Name.WinAnsiEncoding, FirstChar=32, LastChar=126,
+            Widths=[556] * 95, FontDescriptor=pdf.make_indirect(descriptor),
+        )
+    )
+
+
+def _page_with_text_box(source, box_text, box_size, *, title=True, face=None):
+    """A page with an optional 24-point title, body text in 10 points, and a
+    line of `box_text` in `box_size` points that layout took for a picture:
+    drawn invisible as OCR text is, or in a slanted or a named script face,
+    as `face` says."""
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(400, 300))
+    fonts = {
+        "/F1": helvetica(pdf),
+        "/F2": _face(pdf, "Signature", -41) if face == "slanted"
+        else _face(pdf, "SignatureScript", 0) if face == "named"
+        else helvetica(pdf),
+    }
+    page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(fonts))
+    lines = [
+        (30, 130, 10, "Body text that runs on for a good many words"),
+        (30, 110, 10, "and then some more words of body text"),
+    ]
+    if title:
+        lines.insert(0, (30, 250, 24, "Main title"))
+    lines.append((30, 190, box_size, box_text))
+    page.Contents = pdf.make_stream(
+        b"\n".join(
+            (
+                f"BT /F2 {size} Tf {'3 Tr ' if face == 'invisible' else ''}{x} {y} Td "
+                if text == box_text and y == 190
+                else f"BT /F1 {size} Tf {x} {y} Td "
+            ).encode()
+            + pikepdf.unparse_content_stream(
+                [pikepdf.ContentStreamInstruction([pikepdf.String(text)], pikepdf.Operator("Tj"))]
+            )
+            + b" ET"
+            for x, y, size, text in lines
+        )
+    )
+    pdf.save(source)
+    pdf.close()
+    with PdfGlyphReader(source) as reader:
+        boxes = [op.bbox for op in reader.page(0).ops[()]]
+    elements = [
+        {"type": "paragraph", "bbox": boxes[-3]},
+        {"type": "paragraph", "bbox": boxes[-2]},
+        {"type": "figure", "figure_index": 0, "bbox": boxes[-1]},
+    ]
+    if title:
+        elements.insert(0, {"type": "heading", "level": 1, "bbox": boxes[0]})
+    return elements
+
+
+@pytest.mark.parametrize(
+    ("box_text", "box_size", "title", "heard"),
+    [
+        # Larger than the body, smaller than the title: one level below it.
+        ("Scan to join us", 16, True, "## Scan to join us"),
+        # Set like the title: its level.
+        ("Second title", 24, True, "# Second title"),
+        # No headings to place it under: the top level.
+        ("Scan to join us", 16, False, "# Scan to join us"),
+        # Body size, or a sentence: a paragraph.
+        ("Scan to join us", 10, True, "Scan to join us"),
+        ("Scan the code to join us.", 16, True, "Scan the code to join us."),
+    ],
+)
+async def test_text_box_set_as_a_heading_is_tagged_as_one(
+    tmp_path, box_text, box_size, title, heard
+):
+    source, output = tmp_path / "source.pdf", tmp_path / "output.pdf"
+    elements = _page_with_text_box(source, box_text, box_size, title=title)
+    await tag_pdf(
+        source,
+        output,
+        {"elements": [dict(e, page=0) for e in elements]},
+        [{"figure_index": 0, "status": "rejected", "text": ""}],
+    )
+    lines = [line.strip() for line in screen_reader_text(output, markdown=True).split("\n")]
+    assert heard in lines
+    with pikepdf.open(output) as pdf:
+        roles = [str(s.get("/S")) for s in _structs(pdf.Root.StructTreeRoot)]
+    assert "/Figure" not in roles
+    assert rendered(source) == rendered(output)
+
+
+@pytest.mark.parametrize("face", ["invisible", "slanted", "named"])
+async def test_ocr_text_and_script_faces_in_a_text_box_stay_paragraphs(tmp_path, face):
+    # An OCR layer over a logo, or a signature, set large.
+    source, output = tmp_path / "source.pdf", tmp_path / "output.pdf"
+    elements = _page_with_text_box(source, "Scan to join us", 16, face=face)
+    await tag_pdf(
+        source,
+        output,
+        {"elements": [dict(e, page=0) for e in elements]},
+        [{"figure_index": 0, "status": "rejected", "text": ""}],
+    )
+    lines = [line.strip() for line in screen_reader_text(output, markdown=True).split("\n")]
+    assert "Scan to join us" in lines
+    assert "# Main title" in lines
+    assert rendered(source) == rendered(output)
+
+
+
+async def test_recovered_heading_goes_below_the_nearest_larger_heading_before_it(tmp_path):
+    # A 24-point title, a 20-point section heading, a 16-point text box, and
+    # after it a 16-point heading at the top level: the box belongs to the
+    # section before it, not with the later heading of its size.
+    source, output = tmp_path / "source.pdf", tmp_path / "output.pdf"
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(400, 300))
+    page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=helvetica(pdf)))
+    lines = [
+        (270, 24, "Main title"), (240, 20, "Part one"), (210, 16, "Scan to join us"),
+        (180, 16, "Appendix"),
+        (130, 10, "Body text that runs on for a good many words"),
+        (110, 10, "and then some more words of body text"),
+    ]
+    page.Contents = pdf.make_stream(
+        b"\n".join(
+            f"BT /F1 {size} Tf 30 {y} Td ".encode()
+            + pikepdf.unparse_content_stream(
+                [pikepdf.ContentStreamInstruction([pikepdf.String(text)], pikepdf.Operator("Tj"))]
+            )
+            + b" ET"
+            for y, size, text in lines
+        )
+    )
+    pdf.save(source)
+    pdf.close()
+    with PdfGlyphReader(source) as reader:
+        title, part, box, appendix, body, more = (op.bbox for op in reader.page(0).ops[()])
+    elements = [
+        {"type": "heading", "level": 1, "bbox": title},
+        {"type": "heading", "level": 2, "bbox": part},
+        {"type": "figure", "figure_index": 0, "bbox": box},
+        {"type": "heading", "level": 1, "bbox": appendix},
+        {"type": "paragraph", "bbox": body},
+        {"type": "paragraph", "bbox": more},
+    ]
+    await tag_pdf(
+        source,
+        output,
+        {"elements": [dict(e, page=0) for e in elements]},
+        [{"figure_index": 0, "status": "rejected", "text": ""}],
+    )
+    heard = [line.strip() for line in screen_reader_text(output, markdown=True).split("\n")]
+    assert [line for line in heard if line.startswith("#")] == [
+        "# Main title", "## Part one", "### Scan to join us", "# Appendix",
+    ]

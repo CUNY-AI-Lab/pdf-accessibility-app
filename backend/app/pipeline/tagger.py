@@ -138,6 +138,7 @@ from app.pipeline.tagger_content_geometry import _update_text_pos as _update_tex
 from app.pipeline.tagger_figure_text import (
     _figure_text_elements,
     _figures_on_plain_ground,
+    _heading_styles,
     _recover_figure_text_owners,
 )
 from app.pipeline.tagger_geometry import BLANK_PAGE_MAX_INK_RATIO as BLANK_PAGE_MAX_INK_RATIO
@@ -659,6 +660,18 @@ async def tag_pdf(
             _normalize_heading_hierarchy(
                 [elem for elem in elements if not elem.get("continuation")]
             )
+            heading_styles = _heading_styles(
+                (
+                    pages_elements.get(page_index, []),
+                    [
+                        glyph
+                        for ops in glyph_reader.page(page_index).ops.values()
+                        for op in ops
+                        for glyph in op.glyphs
+                    ],
+                )
+                for page_index in range(len(pdf.pages))
+            )
 
             figures_tagged = 0
             headings_tagged = 0
@@ -716,6 +729,7 @@ async def tag_pdf(
                         plain_ground=partial(
                             _figures_on_plain_ground, input_path, page_index, frames[page_index]
                         ),
+                        heading_styles=heading_styles,
                     )
                     _prepare_link_targets(page, builder, recovered)
                     page_elems.extend(recovered)

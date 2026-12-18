@@ -1,12 +1,14 @@
 """Recover live glyphs in decorative images and text boxes mistaken for figures."""
 
+import dataclasses
 import logging
 import re
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from app.pipeline.page_frame import PageFrame
-from app.pipeline.page_glyphs import MeasuredTextOp
+from app.pipeline.page_glyphs import MeasuredGlyph, MeasuredTextOp, join_glyphs
 from app.pipeline.tagger_geometry import (
     ContentTarget,
     _bbox_area,
@@ -27,6 +29,99 @@ FIGURE_TEXT_GROUND_INK_SHARE = 0.5
 # words of two or more letters, which a chart plotted with glyphs is not.
 FIGURE_TEXT_WORD_SHARE = 0.5
 _WORD_RE = re.compile(r"[^\W\d_]{2,}")
+# Visible text recovered from a text box is a heading when it is short, does
+# not end a sentence, and its largest type, set in at least a quarter of its
+# characters, is this much bigger than the document's body text (the size most
+# of its characters are set in), as tools that find headings by type size do.
+# An OCR layer's text is left a paragraph: on a logo it is often garbled, and
+# its size follows the image, not a type style. So is text in a script face,
+# which in a text box is a signature or a decorative label.
+FIGURE_TEXT_HEADING_MAX_WORDS = 12
+FIGURE_TEXT_HEADING_SIZE_RATIO = 1.2
+FIGURE_TEXT_HEADING_SIZE_SHARE = 0.25
+# Type sizes within this many points are the same size.
+FIGURE_TEXT_HEADING_SIZE_TOLERANCE = 0.5
+
+
+@dataclasses.dataclass(frozen=True)
+class HeadingStyles:
+    """The document's body type size, and each heading the structure found,
+    in reading order: its page, its place on the page, its type size and its
+    level."""
+
+    body_size: float
+    headings: tuple[tuple[int, float, float, int], ...] = ()
+
+
+def _sizes_by_characters(glyphs: Iterable[MeasuredGlyph]) -> Counter[float]:
+    return Counter(
+        round(glyph.font_size, 1)
+        for glyph in glyphs
+        if glyph.font_size > 0 and glyph.text.strip()
+    )
+
+
+def _heading_styles(
+    pages: Iterable[tuple[list[dict], list[MeasuredGlyph]]],
+) -> HeadingStyles | None:
+    """Type sizes from each page's elements, in reading order, and glyphs:
+    the body size, and each heading's size, the one most of its characters
+    are set in."""
+    body: Counter[float] = Counter()
+    headings = []
+    for page_index, (elements, glyphs) in enumerate(pages):
+        body.update(_sizes_by_characters(glyphs))
+        for elem in elements:
+            if elem.get("type") != "heading" or not isinstance(box := elem.get("bbox"), dict):
+                continue
+            target = ContentTarget(0, box=box)
+            sizes = _sizes_by_characters(
+                g for g in glyphs if _owner_of(g.bbox, [target], g.turn) is not None
+            )
+            order = elem.get("reading_order")
+            if sizes and isinstance(order, int | float):
+                level = elem.get("level")
+                headings.append((
+                    page_index, float(order), sizes.most_common(1)[0][0],
+                    level if isinstance(level, int) else 1,
+                ))
+    if not body:
+        return None
+    return HeadingStyles(body.most_common(1)[0][0], tuple(sorted(headings)))
+
+
+def _recovered_heading_level(
+    glyphs: list[MeasuredGlyph], styles: HeadingStyles, page: int, order: float,
+) -> int | None:
+    """The heading level of text recovered from a text box at `order` on
+    `page`, or None when it reads as a paragraph (see
+    FIGURE_TEXT_HEADING_SIZE_RATIO). The nearest heading before it set at
+    least as large places it: at that heading's level when set the same size,
+    one below it when set larger, and at the top level when there is none."""
+    text = " ".join(join_glyphs(glyphs).split())
+    if (
+        not text
+        or len(text.split()) > FIGURE_TEXT_HEADING_MAX_WORDS
+        or text[-1] in ".!?;,"
+        or not _reads_as_words(text)
+    ):
+        return None
+    sizes = _sizes_by_characters(glyphs)
+    characters = sum(sizes.values())
+    size = max(
+        (size for size, count in sizes.items() if count >= FIGURE_TEXT_HEADING_SIZE_SHARE * characters),
+        default=0.0,
+    )
+    if size < FIGURE_TEXT_HEADING_SIZE_RATIO * styles.body_size:
+        return None
+    for heading_page, heading_order, heading_size, level in reversed(styles.headings):
+        if (heading_page, heading_order) >= (page, order):
+            continue
+        if abs(heading_size - size) <= FIGURE_TEXT_HEADING_SIZE_TOLERANCE:
+            return level
+        if heading_size > size:
+            return min(6, level + 1)
+    return 1
 
 
 def _union_area(boxes: list[dict[str, float]]) -> float:
@@ -52,6 +147,7 @@ def _figure_text_elements(
     decorative: set[int],
     described: set[int] | None = None,
     plain_ground: Callable[[list[dict]], set[int]] | None = None,
+    heading_styles: HeadingStyles | None = None,
 ) -> list[dict]:
     """Separate a figure's live text from its image semantics.
 
@@ -61,11 +157,15 @@ def _figure_text_elements(
     Sparse labels remain readable alongside the figure's description,
     including text in OCR Form XObjects.
     The proxies are appended after ownership/order planning so existing
-    elements and their MCIDs retain their identity.
+    elements and their MCIDs retain their identity. A text box's text is a
+    heading when its type marks it as one (see _recovered_heading_level).
     """
     recovered = []
     glyphs = [g for op in measured.values() for g in op.glyphs if g.text]
-    with_text: list[tuple[dict, dict, bool]] = []
+    not_headings = {
+        id(g) for op in measured.values() if op.invisible or op.script for g in op.glyphs
+    }
+    with_text: list[tuple[dict, dict, bool, list[MeasuredGlyph]]] = []
     for elem in elements:
         if elem.get("type") != "figure" or not isinstance(box := elem.get("bbox"), dict):
             continue
@@ -82,15 +182,15 @@ def _figure_text_elements(
         text_box = (
             sum(_bbox_area(box) for box in boxes) >= 0.5 * area and _union_area(boxes) >= 0.5 * area
         )
-        with_text.append((elem, box, text_box))
+        with_text.append((elem, box, text_box, inside))
     sparse = [
         elem
-        for elem, _box, text_box in with_text
+        for elem, _box, text_box, _inside in with_text
         if not text_box and elem.get("figure_index") not in decorative
     ]
     on_ground = plain_ground(sparse) if plain_ground is not None and sparse else set()
     grounded = {id(sparse[position]) for position in on_ground}
-    for elem, box, text_box in with_text:
+    for elem, box, text_box, inside in with_text:
         text_box = text_box or id(elem) in grounded
         if (
             not text_box
@@ -105,6 +205,18 @@ def _figure_text_elements(
             "reading_order": elem.get("reading_order"),
             "_figure_text": True,
         }
+        page, order = elem.get("page"), elem.get("reading_order")
+        level = (
+            _recovered_heading_level(inside, heading_styles, page, float(order))
+            if text_box
+            and isinstance(page, int)
+            and isinstance(order, int | float)
+            and heading_styles is not None
+            and not any(id(g) in not_headings for g in inside)
+            else None
+        )
+        if level is not None:
+            paragraph.update(type="heading", level=level, text=" ".join(join_glyphs(inside).split()))
         recovered.append(paragraph)
         if text_box:
             # Images within a text box don't warrant a separate Figure. Keep
