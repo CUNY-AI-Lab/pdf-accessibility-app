@@ -1,0 +1,124 @@
+name: Screen reader
+
+# Tags a few public PDFs with this checkout's tagger, reads them with NVDA on
+# Windows, and compares what NVDA says with the reading the tags intend.
+# See docs/screen-reader-testing.md. Weekly and on demand only, to keep
+# Actions minutes small: a run takes about 8 minutes.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 7 * * 1"
+
+concurrency:
+  group: pdf-accessibility-screen-reader-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: Tag the test PDFs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12.13"
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.4"
+      - name: Install backend dependencies
+        run: uv sync --locked
+      - name: Tag the inputs and write the intended readings
+        env:
+          # Any value: page rendering needs one, and no model is called.
+          LLM_API_KEY: unused
+          PYTHONPATH: .
+        run: |
+          set -euo pipefail
+          uv run --frozen python scripts/retag_bench.py --bench-dir eval/screen_reader \
+            --source inputs --candidate out reference_suite
+          test -z "$(find eval/screen_reader/out -name '*.failed')"
+          uv run --frozen python scripts/screen_reader_check.py intended \
+            eval/screen_reader/out/reference_suite --out eval/screen_reader/out/intended.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tagged
+          path: |
+            backend/eval/screen_reader/out/reference_suite/*.tagged.pdf
+            backend/eval/screen_reader/out/intended.json
+          retention-days: 14
+
+  nvda:
+    name: Read with NVDA
+    needs: tag
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: backend/eval/screen_reader/nvda
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tagged
+          path: backend/eval/screen_reader/out
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.22.3"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.3"
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.4"
+      # Guidepup and its setup tool come from the lock file.
+      - name: Install Guidepup
+        run: bun install --frozen-lockfile
+      - name: Set up Windows for screen reader automation
+        run: node node_modules/@guidepup/setup/bin/guidepup setup --ci
+      - name: Install Guidepup's portable NVDA
+        run: node node_modules/@guidepup/setup/bin/guidepup install nvda
+      - name: Read with NVDA in Chrome
+        run: |
+          $pdfs = Get-ChildItem ../out/reference_suite/*.tagged.pdf | ForEach-Object { $_.FullName }
+          node read_pdfs.mjs --viewer chrome --out ../out/nvda/chrome @pdfs
+      - name: Read with NVDA in Firefox
+        if: always()
+        run: |
+          $pdfs = Get-ChildItem ../out/reference_suite/*.tagged.pdf | ForEach-Object { $_.FullName }
+          node read_pdfs.mjs --viewer firefox --out ../out/nvda/firefox @pdfs
+      - name: Compare with the intended readings
+        if: always()
+        working-directory: backend
+        run: |
+          $failed = $false
+          foreach ($viewer in "chrome", "firefox") {
+            Write-Output "== NVDA in $viewer"
+            uv run --no-project --with rapidfuzz==3.14.3 python scripts/screen_reader_compare.py nvda `
+              --intended eval/screen_reader/out/intended.json `
+              --transcripts eval/screen_reader/out/nvda/$viewer `
+              --baseline eval/screen_reader/baseline-$viewer.json `
+              --out eval/screen_reader/out/nvda/$viewer-report.json
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+          }
+          if ($failed) { exit 1 }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: nvda-transcripts
+          path: backend/eval/screen_reader/out/nvda
+          retention-days: 30
