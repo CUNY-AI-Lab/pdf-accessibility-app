@@ -24,6 +24,11 @@ foreach ($root in @(
   # Protected Mode, Reader's sandbox, off: NVDA reads Reader's document
   # through a helper it loads into Reader's process.
   Set-Dword $lock "bProtectedMode" 0
+  # Classic UI (AV1): avoids New Acrobat's untitled overlay windows and AI
+  # side panes, and uses Reader's standard Win32 document view for NVDA.
+  Set-Dword $lock "bEnableAV2Enterprise" 0
+  # Keep the 64-bit unified app in free Reader mode without sign-in prompts.
+  Set-Dword $lock "bIsSCReducedModeEnforcedEx" 1
   # No first-run tour, What's New screen, AI Assistant or upgrade messages.
   Set-Dword $lock "bToggleFTE" 1
   Set-Dword $lock "bWhatsNewExp" 1
@@ -31,9 +36,10 @@ foreach ($root in @(
   Set-Dword $lock "bEnableGentech" 0
   # Lock the default PDF handler.
   Set-Dword $lock "bDisablePDFHandlerSwitching" 1
-  # No online services, updates or notifications.
+  # No online services, Document Cloud, updates or notifications.
   Set-Dword "$lock\cServices" "bUpdater" 0
   Set-Dword "$lock\cServices" "bToggleNotifications" 1
+  Set-Dword "$lock\cServices" "bToggleAdobeDocumentServices" 1
 }
 
 foreach ($userRoot in @(

@@ -195,6 +195,7 @@ const CLOSE_DIALOG = ["Escape", "Alt+F4", "Alt+F4"];
 // Keys go only to the viewer's own windows. Returns what NVDA said while
 // opening and the windows found in front.
 async function openDocument(viewer, pdf) {
+  await nvda.clearSpokenPhraseLog();
   const profile = mkdtempSync(join(tmpdir(), `${basename(viewer.exe)}-`));
   if (viewer.prefs) {
     const lines = viewer.prefs.map(([key, value]) => `user_pref("${key}", ${JSON.stringify(value)});`);
@@ -218,11 +219,14 @@ async function openDocument(viewer, pdf) {
   );
   await activate(viewer);
   const inFront = [foreground()];
-  const isDocument = (front) => front.title === window.title;
+  const isViewerProcess = (front) =>
+    viewer.processes.some((name) => name.toLowerCase() === front.process.toLowerCase());
+  const isDocument = (front) =>
+    isViewerProcess(front) && (front.title === window.title || viewer.loaded.test(front.title));
   for (const key of CLOSE_DIALOG) {
     const front = inFront.at(-1);
     if (isDocument(front)) break;
-    if (viewer.processes.some((name) => name.toLowerCase() === front.process.toLowerCase())) {
+    if (isViewerProcess(front)) {
       await nvda.press(key);
       await delay(2000);
     }
