@@ -564,33 +564,22 @@ def _infer_table_headers(elements: list[dict], glyphs: list[MeasuredGlyph], page
                         cs[0]["_projected_row_header"] = True
 
 
-def _table_summary_text(table_data: dict, *, num_rows: int, num_cols: int) -> str:
-    """Build a factual table summary from explicit extraction metadata."""
-    candidates = [
-        table_data.get("table_summary"),
-        table_data.get("summary"),
-    ]
-    if bool(table_data.get("table_llm_confirmed")):
-        candidates.append(table_data.get("table_llm_summary"))
-    candidates.append(table_data.get("caption"))
-
-    content_summary = ""
+def _table_summary_text(table_data: dict) -> str:
+    """The table's /Summary: a summary given with the table, when it says
+    something a reader does not hear elsewhere. Its row and column counts
+    are announced by screen readers, and its caption is read as the
+    table's Caption, so neither is repeated here (BPG 5.4.2: restrict
+    Summary to what assistive technology would not otherwise present).
+    The table review's summary (table_llm_summary) explains its header
+    decision to the app, not the table to a reader, so it is not used."""
+    candidates = [table_data.get("table_summary"), table_data.get("summary")]
+    caption = "".join(c for c in str(table_data.get("caption") or "").casefold() if c.isalnum())
     for candidate in candidates:
-        content_summary = _clean_table_summary_text(candidate)
-        if content_summary:
-            break
-
-    dimensions_summary = ""
-    if num_rows > 0 and num_cols > 0:
-        row_label = "row" if num_rows == 1 else "rows"
-        col_label = "column" if num_cols == 1 else "columns"
-        dimensions_summary = f"Table with {num_rows} {row_label} and {num_cols} {col_label}."
-
-    if content_summary and dimensions_summary:
-        if content_summary.lower().startswith("table with "):
-            return content_summary
-        return f"{dimensions_summary} {content_summary}"
-    return content_summary or dimensions_summary
+        summary = _clean_table_summary_text(candidate)
+        key = "".join(c for c in summary.casefold() if c.isalnum())
+        if key and key != caption:
+            return summary
+    return ""
 
 
 def _list_numbering_name(marker: Any, *, enumerated: bool = False) -> str | None:

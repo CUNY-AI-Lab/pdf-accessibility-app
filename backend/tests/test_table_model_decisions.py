@@ -12,7 +12,7 @@ from app.services.structure_text import screen_reader_text
 from app.services.table_decisions import queue_table_decisions
 from tests.pdf_fixtures import rendered
 from tests.test_tagger_table_recovery import signature
-from tests.test_tagger_tables import _fixture, _tables
+from tests.test_tagger_tables import _fixture, _rows, _tables
 
 ROWS = [["Alpha", "one", "first"], ["Beta", "two", "second"], ["Gamma", "three", "third"]]
 
@@ -68,9 +68,9 @@ async def test_missing_confidence_adds_headers_and_associations(tmp_path, monkey
     assert result.table_intelligence_audit[0]["status"] == "applied_headers"
     with pikepdf.open(after) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        header = table.K[0].K[0]
+        header = _rows(table)[0].K[0]
         assert header.S == "/TH" and str(header.A.Scope) == f"/{scope}"
-        target = table.K[1].K[0] if scope == "Column" else table.K[0].K[1]
+        target = _rows(table)[1].K[0] if scope == "Column" else _rows(table)[0].K[1]
         assert header.ID in target.A.Headers
     assert "<th>Alpha</th>" in screen_reader_text(after, markdown=True)
 
@@ -147,8 +147,8 @@ async def test_extractor_headers_are_never_removed_or_replaced(tmp_path, monkeyp
     assert not queued
     with pikepdf.open(after) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        assert table.K[0].K[1].S == "/TH"
-        assert table.K[2].K[0].S == "/TD"
+        assert _rows(table)[0].K[1].S == "/TH"
+        assert _rows(table)[2].K[0].S == "/TD"
 
 
 async def test_deterministic_row_headers_win_over_model_column_headers(tmp_path, monkeypatch):
@@ -164,8 +164,8 @@ async def test_deterministic_row_headers_win_over_model_column_headers(tmp_path,
     )
     with pikepdf.open(after) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        assert table.K[0].K[0].A.Scope == "/Row"
-        assert table.K[0].K[1].S == "/TD"
+        assert _rows(table)[0].K[0].A.Scope == "/Row"
+        assert _rows(table)[0].K[1].S == "/TD"
     assert result.table_intelligence_audit[0]["status"] == "preserved_existing_headers"
 
 
@@ -377,9 +377,9 @@ async def test_continuation_uses_original_headers_before_model_decision(tmp_path
     result = await tagger.tag_pdf(source, output, queued, [], language="en")
     with pikepdf.open(output) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        assert len(table.K) == 6
-        assert all(c.S == "/TH" for c in table.K[0].K)
-        assert all(c.S == "/TD" for c in table.K[3].K)
+        assert len(_rows(table)) == 6
+        assert all(c.S == "/TH" for c in _rows(table)[0].K)
+        assert all(c.S == "/TD" for c in _rows(table)[3].K)
     assert result.table_intelligence_audit[0]["status"] == "joined_previous_table"
 
 

@@ -17,7 +17,7 @@ from app.pipeline.validator import ValidationResult
 from app.services.structure_text import screen_reader_text
 from tests.test_orchestrator_release_decision import _RecordingJobManager
 from tests.test_tagger_markinfo import _build_source_alt_figure_pdf, _first_struct_elem
-from tests.test_tagger_tables import _fixture, _tables
+from tests.test_tagger_tables import _fixture, _rows, _tables
 
 
 @pytest.mark.parametrize('form', [False, True])
@@ -41,8 +41,8 @@ async def test_author_headers_survive_stripping_and_override_inferred_scope(tmp_
     await tagger.tag_pdf(stripped, output, enriched)
     with pikepdf.open(output) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        assert all(c.S == '/TH' and c.A.Scope == '/Column' for c in table.K[0].K)
-        assert all(c.S == '/TD' for row in list(table.K)[1:] for c in row.K)
+        assert all(c.S == '/TH' and c.A.Scope == '/Column' for c in _rows(table)[0].K)
+        assert all(c.S == '/TD' for row in _rows(table)[1:] for c in row.K)
     assert screen_reader_text(output) == screen_reader_text(author)
     # A merged/partial cell and ambiguous duplicate must not inherit a TH.
     partial = copy.deepcopy(docling)
@@ -273,7 +273,7 @@ async def test_scope_on_author_td_is_header_evidence(tmp_path):
     await tagger.tag_pdf(source, author, structure)
     with pikepdf.open(author, allow_overwriting_input=True) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        for cell in table.K[0].K:
+        for cell in _rows(table)[0].K:
             cell.S = pikepdf.Name.TD
             cell.A.Scope = pikepdf.Name.Both
         pdf.save(author)
@@ -283,7 +283,7 @@ async def test_scope_on_author_td_is_header_evidence(tmp_path):
     result = await tagger.tag_pdf(source, output, enriched)
     with pikepdf.open(output) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        assert all(c.S == '/TH' and c.A.Scope == '/Both' for c in table.K[0].K)
+        assert all(c.S == '/TH' and c.A.Scope == '/Both' for c in _rows(table)[0].K)
     assert sum(e['kind'] == 'TH' for e in result.author_structure_audit) == 2
 
 

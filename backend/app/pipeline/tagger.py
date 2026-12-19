@@ -525,7 +525,7 @@ async def tag_pdf(
             _normalize_media_clip_data_dicts(pdf)
 
             # 4. Build structure tree
-            builder = StructTreeBuilder(pdf, doc_lang=document_language)
+            builder = StructTreeBuilder(pdf, doc_lang=document_language, document_title=title)
             builder.setup()
             tags_added += 1
 

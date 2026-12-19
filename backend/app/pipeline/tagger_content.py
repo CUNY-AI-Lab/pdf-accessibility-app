@@ -2,14 +2,22 @@
 
 import dataclasses
 import logging
+import math
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import pikepdf
 
+from app.pipeline.element_text import (
+    LIGATURES,
+    SPACING_ACCENT_AFTER_LETTER,
+    SPACING_ACCENTS,
+    readable,
+)
 from app.pipeline.page_frame import PageFrame
-from app.pipeline.page_glyphs import MeasuredTextOp
+from app.pipeline.page_glyphs import MeasuredGlyph, MeasuredTextOp
 from app.pipeline.reading_order import choose_order
 from app.pipeline.tagger_content_geometry import (
     ContentRegion,
@@ -37,6 +45,7 @@ from app.pipeline.tagger_geometry import (
     _bbox_intersection,
     _bbox_intersection_box,
     _containment_ratio,
+    _glyph_key,
     _mat_multiply,
     _region_bbox,
 )
@@ -55,7 +64,7 @@ from app.pipeline.tagger_semantics import (
     _is_weak_figure_alt_text,
     is_placeholder_alt_text,
 )
-from app.pipeline.tagger_structure import StructTreeBuilder
+from app.pipeline.tagger_structure import StructTreeBuilder, _union_box
 
 logger = logging.getLogger(__name__)
 
@@ -168,7 +177,8 @@ def _allocate_fragment_mcid(
     elem_type = elem.get("type", "")
     elem_lang = elem.get("lang")
     # A formula's glyphs are often a math font's, which a screen reader
-    # cannot read, so its text is always its /ActualText.
+    # cannot read, so its text is always its replacement text, on a Span
+    # holding the formula's content (BPG 4.3.2.1, Example B).
     actual_text = (
         _element_accessible_text(elem) if elem_type == "formula" else _element_actual_text(elem)
     ) or None
@@ -181,6 +191,7 @@ def _allocate_fragment_mcid(
             _element_accessible_text(elem),
             lang=elem_lang,
             stream_owner=stream_owner,
+            is_title=bool(elem.get("_is_title")),
         )
     elif elem_type == "figure":
         fig_idx = elem.get("figure_index")
@@ -273,17 +284,19 @@ def _allocate_fragment_mcid(
         )
 
     builder.remember_source_element(elem, stream_owner or page_ref, mcid)
-    if elem_lang and (element := builder.source_element_struct(elem)) is not None:
-        element["/Lang"] = pikepdf.String(elem_lang)
-    if actual_text and elem_type != "formula":
-        # An element's text covers all of its fragments. On the first
-        # fragment's marked content it would be read, and then the later
-        # fragments' own glyphs would be read again.
-        struct_elem = builder.source_element_struct(elem)
-        if struct_elem is not None:
+    struct_elem = builder.source_element_struct(elem)
+    if elem_lang and struct_elem is not None:
+        struct_elem["/Lang"] = pikepdf.String(elem_lang)
+    if actual_text and struct_elem is not None:
+        # An element's text covers all of its fragments, so it goes on the
+        # structure tree rather than on the first fragment's marked content,
+        # where the later fragments' own glyphs would be read again. A
+        # Figure's source /ActualText stays the Figure's.
+        if elem_type == "figure":
             struct_elem["/ActualText"] = pikepdf.String(actual_text)
-            actual_text = None
-    return tag, mcid, actual_text
+        else:
+            builder.set_actual_text(struct_elem, actual_text)
+    return tag, mcid, None
 
 
 def _is_full_page_scan_image_region(
@@ -437,6 +450,7 @@ def _make_clipped_image_figure_instructions(
     if allocated is None:
         return []
     tag, mcid, _actual_text = allocated
+    builder.note_content_box(stream_owner or page_ref, mcid, page_index, clip_bbox)
 
     def instruction(operator: str, *operands) -> pikepdf.ContentStreamInstruction:
         return pikepdf.ContentStreamInstruction(list(operands), pikepdf.Operator(operator))
@@ -601,8 +615,8 @@ def _figure_pictures(page, elements: list[dict], described: set[int]) -> FigureP
 
 
 def _mark_drawings(
-    prepared: "PreparedContent", elements: list[dict], content_owner,
-    drawn_figures: set[int], initial_ctm: tuple[float, float, float, float, float, float],
+    prepared: "PreparedContent", elements: list[dict], painted: list[ContentRegion],
+    drawn_figures: set[int],
 ) -> None:
     """Mark the shapes of the given figures as theirs, but not the panel
     behind a figure tagged as the text it shows.
@@ -611,7 +625,7 @@ def _mark_drawings(
     that a drawing is one piece of content and not one for every line. (A
     marked-content sequence need not balance q and Q, only BT and ET.)"""
     marks, instructions = prepared.marks, prepared.instructions
-    for region in _extract_painted_regions(instructions, content_owner, initial_ctm=initial_ctm):
+    for region in painted:
         if region.kind != "drawing":
             continue
         figure = _figure_of_drawing(region, elements)
@@ -642,6 +656,144 @@ class PreparedContent:
     text_runs: list[TextShowRun]
     marks: dict[int, ContentTarget | int | Literal["artifact", "passthrough"]]
     passthrough: list[ContentRegion]
+    # Glyphs read otherwise (see _glyph_corrections): by the instruction
+    # that begins showing them, the instruction that ends it and what they
+    # read as.
+    corrections: dict[int, tuple[int, str]] = dataclasses.field(default_factory=dict)
+
+
+def _reads_as_its_glyphs(elements: list[dict], target: ContentTarget) -> bool:
+    """Whether a target's glyphs are what is read: not a formula's, a
+    figure's or an artifact's, nor those of an element or cell whose whole
+    text is replaced (see _allocate_fragment_mcid)."""
+    elem = elements[target.elem_idx]
+    if target.cell is not None:
+        return not str(target.cell.get("actual_text") or "").strip()
+    return elem.get("type") not in {"formula", "figure", "artifact"} and not _element_actual_text(elem)
+
+
+def _drawn_over(accent: MeasuredGlyph, letter: MeasuredGlyph) -> bool:
+    """Whether an accent glyph is drawn over a letter: its middle lies
+    within the letter's width."""
+    middle = (accent.bbox["l"] + accent.bbox["r"]) / 2
+    return letter.bbox["l"] <= middle <= letter.bbox["r"]
+
+
+def _glyph_corrections(
+    instructions: list,
+    measured: dict[int, MeasuredTextOp],
+    word_owners: dict[tuple, ContentTarget | None],
+    elements: list[dict],
+) -> dict[tuple, tuple[int, str]]:
+    """The owned glyphs whose text reads otherwise, by glyph key: each
+    with the correction it belongs to and the correction's text.
+
+    A presentation-form ligature (U+FB00-FB06) reads as its letters, and a
+    spacing accent drawn over the letter just before or after it, of the
+    same owner, reads with that letter as one accented letter (see
+    element_text.readable). The correction is /ActualText on Span marked
+    content around exactly those glyphs, as the Tagged PDF Best Practice
+    Guide gives for ligatures (5.5.3.1, 4.3.2.2), so that the rest of the
+    element, and any link in it, keeps its own glyphs.
+
+    A reader places a replacement that spans several text-showing
+    instructions at the first (PDFium does), so a Span across instructions
+    must begin with the letter: an accent drawn first, by another
+    instruction than its letter, is left as drawn, or the letter's text
+    would sit in the accent's narrower box and split the word."""
+    # The glyphs of each text object, in drawing order, with their owner
+    # and instruction; owner None where the glyphs are read as they are
+    # drawn anyway: unowned, or inside a replacement the PDF already had
+    # (a retained source Span).
+    runs: list[list[tuple[tuple, MeasuredGlyph, ContentTarget | None, int]]] = [[]]
+    replaced = 0
+    for index, instruction in enumerate(instructions):
+        operator = str(instruction.operator)
+        if operator in {"BT", "ET"}:
+            runs.append([])
+        elif operator in {"BDC", "BMC"}:
+            replaced += 1
+        elif operator == "EMC":
+            replaced = max(0, replaced - 1)
+        elif (op := measured.get(index)) is not None and operator in TEXT_SHOW_OPERATORS:
+            for glyph in op.glyphs:
+                key = _glyph_key(glyph)
+                owner = word_owners.get(key)
+                if replaced or owner is None or not _reads_as_its_glyphs(elements, owner):
+                    owner = None
+                runs[-1].append((key, glyph, owner, index))
+    fixes: dict[tuple, tuple[int, str]] = {}
+    for run in runs:
+        for index, (key, glyph, owner, drawn_by) in enumerate(run):
+            if owner is None or key in fixes:
+                continue
+            if any(char in LIGATURES for char in glyph.text):
+                fixes[key] = (len(fixes), readable(glyph.text))
+            elif glyph.text in SPACING_ACCENTS:
+                for offset in (-1, 1):
+                    if not 0 <= index + offset < len(run):
+                        continue
+                    letter_key, letter, letter_owner, letter_drawn_by = run[index + offset]
+                    if (
+                        letter_owner == owner
+                        and letter_key not in fixes
+                        and (offset < 0 or letter_drawn_by == drawn_by)
+                        and SPACING_ACCENT_AFTER_LETTER.fullmatch(letter.text + glyph.text)
+                        and _drawn_over(glyph, letter)
+                    ):
+                        group = (len(fixes), readable(letter.text + glyph.text))
+                        fixes[letter_key] = fixes[key] = group
+                        break
+    return fixes
+
+
+def _split_corrected_glyphs(
+    instructions: list,
+    measured: dict[int, MeasuredTextOp],
+    word_owners: dict[tuple, ContentTarget | None],
+    elements: list[dict],
+) -> tuple[list, dict[int, MeasuredTextOp], list[int] | None, dict[int, tuple[int, str]]]:
+    """Cut each text-showing instruction where a corrected glyph run
+    begins or ends (see _glyph_corrections), as owners are cut; returns
+    the instructions, their measurements, each old index's new index (None
+    when nothing was cut) and the corrections (see PreparedContent).
+
+    A correction drawn by two instructions (an accent from another font)
+    is one correction from the first to the second, never one per
+    instruction: that would leave one with an empty /ActualText, which
+    PDFium ignores, so the letter would be read twice."""
+    fixes = _glyph_corrections(instructions, measured, word_owners, elements)
+    if not fixes:
+        return instructions, measured, None, {}
+    pieces: dict[tuple, tuple] = {}
+    for op in measured.values():
+        keys = [_glyph_key(glyph) for glyph in op.glyphs]
+        if any(key in fixes for key in keys):
+            for key in keys:
+                pieces[key] = ("fix", fixes[key][0]) if key in fixes else ("text",)
+    instructions, measured, new_index = _split_text_ops_across_targets(
+        instructions, measured, pieces
+    )
+    texts = dict(fixes.values())
+    glyphs_of: dict[int, set[tuple]] = {}
+    for key, (group, _) in fixes.items():
+        glyphs_of.setdefault(group, set()).add(key)
+    # Each drawing of a correction's glyphs (the same glyphs may be drawn
+    # again, over themselves) runs from its first piece until it has shown
+    # them all.
+    started: dict[int, tuple[int, set[tuple]]] = {}
+    corrections: dict[int, tuple[int, str]] = {}
+    for index in sorted(measured):
+        keys = {_glyph_key(glyph) for glyph in measured[index].glyphs}
+        kinds = {pieces.get(key) for key in keys}
+        if len(kinds) != 1 or (kind := next(iter(kinds))) is None or kind[0] != "fix":
+            continue
+        start, shown = started.pop(kind[1], (index, set()))
+        if (shown := shown | keys) >= glyphs_of[kind[1]]:
+            corrections[start] = (index, texts[kind[1]])
+        else:
+            started[kind[1]] = (start, shown)
+    return instructions, measured, new_index, corrections
 
 
 def _prepare_content_stream(
@@ -683,6 +835,20 @@ def _prepare_content_stream(
             for region in passthrough_regions
         ]
     word_owners = word_owners or {}
+    corrections: dict[int, tuple[int, str]] = {}
+    if measured is not None:
+        instructions, measured, new_index, corrections = _split_corrected_glyphs(
+            instructions, measured, word_owners, elements
+        )
+        if new_index is not None:
+            passthrough_regions = [
+                dataclasses.replace(
+                    region,
+                    start_idx=new_index[region.start_idx],
+                    end_idx=new_index[region.end_idx],
+                )
+                for region in passthrough_regions
+            ]
     # Of an image, only what shows of it says whose picture it is.
     regions = [
         *(region for region in _extract_content_regions(
@@ -734,7 +900,9 @@ def _prepare_content_stream(
                 for j in range(start, index + 1):
                     mark_by_idx[j] = mark
 
-    return PreparedContent(instructions, regions, text_runs, mark_by_idx, passthrough_regions)
+    return PreparedContent(
+        instructions, regions, text_runs, mark_by_idx, passthrough_regions, corrections
+    )
 
 
 def _remap_word_owners(owners: dict, before: list[dict], after: list[dict]) -> None:
@@ -842,6 +1010,9 @@ class _DeferredFigureText:
         tuple[dict, ContentTarget, pikepdf.ContentStreamInstruction, pikepdf.Object | None]
     ] = dataclasses.field(default_factory=list)
     streams: list[tuple[Any, list]] = dataclasses.field(default_factory=list)
+    # What each fragment paints, by its opening instruction (see
+    # StructTreeBuilder.note_content_box).
+    boxes: dict[int, dict[str, float] | None] = dataclasses.field(default_factory=dict)
 
     def mark(
         self, elem: dict, target: ContentTarget, stream_owner: pikepdf.Object | None,
@@ -862,6 +1033,9 @@ class _DeferredFigureText:
                 )
                 assert allocated is not None
                 tag, mcid, actual_text = allocated
+                builder.note_content_box(
+                    stream_owner or page_ref, mcid, page_index, self.boxes.get(id(instruction)),
+                )
                 if target.annotation is not None:
                     builder.put_mcid_in_link(
                         stream_owner or page_ref, mcid, page_ref, target.annotation,
@@ -930,39 +1104,88 @@ def _rewrite_content_stream(
         )
         for image, elem_idx in overlay_targets:
             overlays.setdefault(image.start_idx, []).append((image, elem_idx))
+    painted = _extract_painted_regions(instructions, content_owner, initial_ctm=initial_ctm)
     if pictures.drawn:
-        _mark_drawings(prepared, elements, content_owner, pictures.drawn, initial_ctm)
+        _mark_drawings(prepared, elements, painted, pictures.drawn)
+    # What each instruction paints, in page user space: the boxes of
+    # Figure, Formula and Table content and of artifacts.
+    box_at: dict[int, dict[str, float]] = {}
+    for run in text_runs:
+        if run.bbox:
+            box_at[run.instruction_idx] = _union_box(box_at.get(run.instruction_idx), run.bbox)
+    for region in painted:
+        if region.bbox and region.kind in {"image", "drawing"}:
+            for idx in range(region.start_idx, region.end_idx):
+                box_at[idx] = _union_box(box_at.get(idx), region.bbox)
+
+    def box_of(indices) -> dict[str, float] | None:
+        box = None
+        for idx in indices:
+            if idx in box_at:
+                box = _union_box(box, box_at[idx])
+        return box
 
     new_instructions: list = []
     active: ContentTarget | int | Literal["artifact"] | None = None
-    pending_path: list = []
+    active_box: dict[str, float] | None = None
+    on_close: Callable[[dict[str, float] | None], None] | None = None
+    pending_path: list[tuple[int, Any]] = []
     has_deferred = False
+    span_end: int | None = None
+
+    def spans_cleanly(start: int, end: int) -> bool:
+        """Whether one Span can hold instructions start to end: they stay in
+        the same marked content, and nothing between them paints."""
+        return all(mark_by_idx.get(idx) == mark_by_idx.get(start) for idx in range(start, end + 1)) and not any(
+            overlays.get(idx) or (start < idx and _instruction_paints_content(instructions[idx]))
+            for idx in range(start, end)
+        )
 
     def close_active() -> None:
-        nonlocal active
+        nonlocal active, active_box, on_close
         if active is not None:
+            if on_close is not None:
+                on_close(active_box)
             new_instructions.append(_make_emc())
-            active = None
+            active, active_box, on_close = None, None, None
+
+    def open_artifact(elem: dict | None = None) -> None:
+        """Open an artifact whose box is known when it closes."""
+        nonlocal on_close
+        position = len(new_instructions)
+        new_instructions.append(_make_bmc_artifact(elem))
+
+        def finish(box: dict[str, float] | None) -> None:
+            new_instructions[position] = _make_bmc_artifact(elem, bbox=box)
+
+        on_close = finish
 
     def open_mark(mark: ContentTarget | int | Literal["artifact"]) -> None:
         """Open the marked content for a mark, or an artifact if no
         structure element can hold it."""
-        nonlocal active, has_deferred
+        nonlocal active, has_deferred, on_close
         if mark == _ARTIFACT_MARK:
-            new_instructions.append(_make_bmc_artifact())
+            open_artifact()
             active = mark
             return
         elem_idx = mark if isinstance(mark, int) else mark.elem_idx
         elem = elements[elem_idx]
         if elem.get("_figure_text") and isinstance(mark, ContentTarget) and deferred_figure_text:
-            new_instructions.append(deferred_figure_text.mark(elem, mark, stream_owner))
+            instruction = deferred_figure_text.mark(elem, mark, stream_owner)
+            new_instructions.append(instruction)
+            boxes = deferred_figure_text.boxes
+
+            def keep_box(box: dict[str, float] | None) -> None:
+                boxes[id(instruction)] = box
+
+            on_close = keep_box
             has_deferred = True
             tagged.add(elem_idx)
             active = mark
             return
         with builder.at_reading_order(elem.get("reading_order")):
             if elem.get("type") == "artifact":
-                new_instructions.append(_make_bmc_artifact(elem))
+                open_artifact(elem)
                 active = mark
                 return
             allocated: tuple[str, int, str | None] | None = None
@@ -982,7 +1205,7 @@ def _rewrite_content_stream(
                     stream_owner=stream_owner,
                 )
             if allocated is None:
-                new_instructions.append(_make_bmc_artifact())
+                open_artifact()
                 active = _ARTIFACT_MARK
                 return
             tag, mcid, actual_text = allocated
@@ -995,16 +1218,24 @@ def _rewrite_content_stream(
                 builder.put_mcid_in_link(stream_owner or page_ref, mcid, page_ref, mark.annotation)
                 tag, actual_text = "Link", None
             new_instructions.append(_make_bdc(tag, mcid, actual_text=actual_text))
+            owner = stream_owner or page_ref
+
+            def note_box(box: dict[str, float] | None) -> None:
+                builder.note_content_box(owner, mcid, page_index, box)
+
+            on_close = note_box
             tagged.add(elem_idx)
             active = mark
 
-    def flush_path(painted: bool) -> None:
-        if painted:
-            new_instructions.append(_make_bmc_artifact())
-            new_instructions.extend(pending_path)
+    def flush_path(paints: bool) -> None:
+        if paints:
+            new_instructions.append(
+                _make_bmc_artifact(bbox=box_of(index for index, _ in pending_path))
+            )
+            new_instructions.extend(instr for _, instr in pending_path)
             new_instructions.append(_make_emc())
         else:
-            new_instructions.extend(pending_path)
+            new_instructions.extend(instr for _, instr in pending_path)
         pending_path.clear()
 
     for idx, instr in enumerate(instructions):
@@ -1014,7 +1245,21 @@ def _rewrite_content_stream(
             if mark is not None and mark != _PASSTHROUGH_MARK:
                 open_mark(mark)
         if mark is not None:
+            correction = prepared.corrections.get(idx)
+            if (
+                correction is not None and span_end is None and active == mark
+                and active != _ARTIFACT_MARK and spans_cleanly(idx, correction[0])
+            ):
+                # Glyphs that read otherwise, in Span marked content with
+                # their reading (BPG 5.5.3, Example A).
+                new_instructions.append(_make_actual_text_span(correction[1]))
+                span_end = correction[0]
             new_instructions.append(instr)
+            if idx == span_end:
+                new_instructions.append(_make_emc())
+                span_end = None
+            if active is not None and idx in box_at:
+                active_box = _union_box(active_box, box_at[idx])
             for image, elem_idx in overlays.get(idx, ()):
                 close_active()
                 with builder.at_reading_order(elements[elem_idx].get("reading_order")):
@@ -1034,19 +1279,19 @@ def _rewrite_content_stream(
             continue
         op = str(instr.operator)
         if op in PATH_CONSTRUCTION_OPERATORS or (pending_path and op in PATH_PAINTING_OPERATORS):
-            pending_path.append(instr)
+            pending_path.append((idx, instr))
             if op in PATH_PAINTING_OPERATORS:
-                flush_path(painted=op != "n")
+                flush_path(paints=op != "n")
             continue
         if pending_path:
-            flush_path(painted=False)
+            flush_path(paints=False)
         if _instruction_paints_content(instr):
-            new_instructions.extend([_make_bmc_artifact(), instr, _make_emc()])
+            new_instructions.extend([_make_bmc_artifact(bbox=box_at.get(idx)), instr, _make_emc()])
         else:
             new_instructions.append(instr)
 
     if pending_path:
-        flush_path(painted=False)
+        flush_path(paints=False)
     close_active()
     if has_deferred:
         assert deferred_figure_text is not None
@@ -1066,15 +1311,35 @@ def _rewrite_content_stream(
     return tagged
 
 
+def _make_actual_text_span(text: str) -> pikepdf.ContentStreamInstruction:
+    return pikepdf.ContentStreamInstruction(
+        [pikepdf.Name("/Span"), pikepdf.Dictionary({"/ActualText": pikepdf.String(text)})],
+        pikepdf.Operator("BDC"),
+    )
+
+
 def _make_bmc_artifact(
     elem: dict | None = None,
+    *,
+    bbox: dict[str, float] | None = None,
 ) -> pikepdf.ContentStreamInstruction:
-    properties = _artifact_properties_for_element(elem)
-    if properties:
-        return pikepdf.ContentStreamInstruction(
-            [pikepdf.Name("/Artifact"), properties],
-            pikepdf.Operator("BDC"),
-        )
+    """Open an artifact with a property list: its Type from its structure
+    element, or Layout for content no element owns, and the box of what it
+    shows when known (ISO 32000-1, Table 330). W3C's WCAG technique PDF4
+    asks for property lists because artifacts with no bounding box are
+    likely to be dropped when the page is reflowed."""
+    properties = _artifact_properties_for_element(elem) or pikepdf.Dictionary()
+    if "/Type" not in properties:
+        properties["/Type"] = pikepdf.Name("/Layout")
+    if (
+        "/BBox" not in properties
+        and bbox
+        and all(math.isfinite(bbox[side]) for side in "lbrt")
+        and bbox["r"] > bbox["l"]
+        and bbox["t"] > bbox["b"]
+    ):
+        properties["/BBox"] = pikepdf.Array([round(bbox[side], 2) for side in "lbrt"])
     return pikepdf.ContentStreamInstruction(
-        [pikepdf.Name("/Artifact")], pikepdf.Operator("BMC"),
+        [pikepdf.Name("/Artifact"), properties],
+        pikepdf.Operator("BDC"),
     )

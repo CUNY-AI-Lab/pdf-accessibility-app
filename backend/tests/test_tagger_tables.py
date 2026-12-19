@@ -1,6 +1,7 @@
 """Table fallbacks exercised through tag_pdf and the screen-reader reader."""
 
 import copy
+import re
 import textwrap
 
 import pikepdf
@@ -136,13 +137,22 @@ def _tables(node):
             yield from _tables(node.get("/K"))
 
 
+def _rows(table):
+    """A table's rows, in its row groups (THead, TBody, TFoot) or not."""
+    return [
+        row
+        for kid in table.K
+        for row in (kid.K if str(kid.S) in {"/THead", "/TBody", "/TFoot"} else [kid])
+    ]
+
+
 def _assert_table(path, rows, headers):
     """Check actual roles, scopes, rectangular coverage, and spoken cell order."""
     expected = []
     with pikepdf.open(path) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        assert len(table.K) == len(rows)
-        for row, (texts, tr) in enumerate(zip(rows, table.K, strict=True)):
+        assert len(_rows(table)) == len(rows)
+        for row, (texts, tr) in enumerate(zip(rows, _rows(table), strict=True)):
             expected.append("<tr>")
             col = 0
             for cell in tr.K:
@@ -162,7 +172,7 @@ def _assert_table(path, rows, headers):
                 col += colspan
             assert col == len(texts)
             expected.append("</tr>")
-    heard = screen_reader_text(path, markdown=True)
+    heard = re.sub(r"</?t(?:head|body|foot)>", "", screen_reader_text(path, markdown=True))
     assert "".join(expected) in heard.replace("\n", "")
 
 
@@ -183,9 +193,9 @@ async def test_short_schedule_labels_need_only_one_strong_signal(tmp_path, signa
     _assert_table(tagged, rows, {(0, c): "Column" for c in range(3)})
     with pikepdf.open(tagged) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        for tr in list(table.K)[1:]:
+        for tr in _rows(table)[1:]:
             for col, cell in enumerate(tr.K):
-                assert str(table.K[0].K[col].ID) in [str(h) for h in cell.A.Headers]
+                assert str(_rows(table)[0].K[col].ID) in [str(h) for h in cell.A.Headers]
     # Shape alone, an unpainted band, and a tiny style change are insufficient.
     rows[0] = ["Week", "Date", "Topic"]
     for weak in [{}, {"style": "small-size"}, {"rule": "60 690 500 25 re n"}]:
@@ -270,8 +280,9 @@ async def test_header_rule_must_be_painted_wide_and_in_the_gap(tmp_path, rule):
 async def test_blank_corner_requires_a_second_signal(tmp_path, columns):
     rows = [["", "North", "South"], ["Apple", "red", "green"], ["Pear", "green", "red"]]
     rows = [row[:columns] for row in rows]
+    # The blank corner itself is a data cell: an empty cell is never a TH.
     _assert_table(await _tag(tmp_path, rows, style="bold"), rows,
-                  {(0, c): "Column" for c in range(columns)})
+                  {(0, c): "Column" for c in range(1, columns)})
     _assert_table(await _tag(tmp_path, rows), rows, {})
 
 
@@ -315,8 +326,8 @@ async def test_projected_headers_require_dense_sections_and_numeric_or_style_evi
     # A sparse section is never a projected header, even beside numeric data.
     with pikepdf.open(tagged) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        assert str(table.K[0].K[0].S) == "/TD"
-        assert str(table.K[2].K[0].S) == "/TD"
+        assert str(_rows(table)[0].K[0].S) == "/TD"
+        assert str(_rows(table)[2].K[0].S) == "/TD"
     prose = [["Fruit", ""], ["Apple", "red"], ["Vegetable", ""], ["Pea", "green"]]
     _assert_table(await _tag(tmp_path, prose), prose, {})
 
