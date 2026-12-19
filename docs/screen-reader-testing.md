@@ -87,10 +87,11 @@ default branch). It has two jobs:
    [Guidepup](https://www.guidepup.dev/) (`@guidepup/setup`), opens each PDF,
    and records what NVDA says for each Down Arrow from the top of the
    document and for each H (next heading)
-   (`backend/eval/screen_reader/nvda/read_pdfs.mjs`). It does this in two
-   viewers that follow tags: Chrome with its experimental `PdfTags` feature
-   turned on, and Firefox, whose PDF viewer (pdf.js) maps tags to ARIA roles
-   by default. Then it compares the speech with the intended readings and
+   (`backend/eval/screen_reader/nvda/read_pdfs.mjs`). It does this in three
+   viewers that follow tags: Adobe Acrobat Reader, Chrome with its
+   experimental `PdfTags` feature turned on, and Firefox, whose PDF viewer
+   (pdf.js) maps tags to ARIA roles by default. Then it compares the speech
+   with the intended readings and
    fails when any part of any document falls more than 0.02 below its floor
    in `backend/eval/screen_reader/baseline-<viewer>.json`.
 
@@ -101,7 +102,23 @@ NVDA's default, so its extra words include the names it speaks for symbols
 ("slash", "dot", "bullet").
 The parser knows NVDA's English announcements ("heading, level 2", "graphic",
 "list, with 4 items", "table, with 9 rows and 4 columns") and starts reading
-at the first page landmark, after the viewer's toolbar.
+at the first page landmark, after the viewer's toolbar. Each transcript also
+keeps what NVDA said while the document opened and the titles of the open
+windows, and the artifact holds a screenshot of each opened document.
+
+### Acrobat Reader
+
+The workflow installs Reader with `choco install adobereader` (a pinned
+package version). The package's silent install accepts Adobe's license
+agreement (`EULA_ACCEPT=YES`), which the Lab approved for this test machine.
+`backend/eval/screen_reader/nvda/acrobat_setup.ps1` then sets machine
+policies from Adobe's Preference Reference before Reader first starts:
+Protected Mode off (`bProtectedMode`), and no first-run tour, What's New
+screen, upgrade messages, online services or notifications. Reader's
+reading preferences stay at their defaults, under which it follows the tags
+("Override the reading order in tagged documents" is off). If NVDA still
+announces a dialog when a document opens, the script presses Escape and
+looks again, at most three times.
 
 When a change to the tagger is meant to change what NVDA says, download the
 reports from the run, check the transcripts, and set the floors in the
@@ -109,12 +126,7 @@ baseline files to the new part scores.
 
 ### Viewers left out
 
-- **Adobe Acrobat Reader**, the reference viewer for PDF screen-reader users,
-  installs unattended (`choco install adobereader`), but the install accepts
-  Adobe's license agreement (the package passes `EULA_ACCEPT=YES`). Whether
-  the Lab accepts it for a CI runner is a decision for the Lab, so the
-  workflow does not install Reader.
-- **JAWS** needs the licensed JAWS Inspect for automation.
+**JAWS** needs the licensed JAWS Inspect for automation.
 
 ## First results (main at 0c4f922, 2026-12-19)
 

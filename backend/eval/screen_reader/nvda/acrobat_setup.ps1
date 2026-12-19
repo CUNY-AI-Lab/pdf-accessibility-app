@@ -1,0 +1,36 @@
+# Set Adobe Acrobat Reader up on a CI test machine so NVDA can read a tagged
+# PDF in it unattended. Run once after installing Reader, before it first
+# starts. Keys are from Adobe's Preference Reference (Enterprise Toolkit,
+# FeatureLockDown and Privileged pages). They are written for both the
+# 64-bit unified app and the 32-bit Reader; the one not installed ignores them.
+#
+# Reading preferences stay at Reader's defaults: "Override the reading order
+# in tagged documents" is off, so Reader follows the tags, and small
+# documents are delivered to the screen reader whole.
+
+$ErrorActionPreference = "Stop"
+
+function Set-Dword($path, $name, $value) {
+  New-Item -Path $path -Force | Out-Null
+  New-ItemProperty -Path $path -Name $name -Value $value -PropertyType DWord -Force | Out-Null
+}
+
+foreach ($root in @(
+    "HKLM:\SOFTWARE\Policies\Adobe\Acrobat Reader\DC",
+    "HKLM:\SOFTWARE\WOW6432Node\Policies\Adobe\Acrobat Reader\DC"
+  )) {
+  $lock = "$root\FeatureLockDown"
+  # Protected Mode, Reader's sandbox, off: NVDA reads Reader's document
+  # through a helper it loads into Reader's process.
+  Set-Dword $lock "bProtectedMode" 0
+  # No first-run tour, What's New screen or upgrade messages.
+  Set-Dword $lock "bToggleFTE" 1
+  Set-Dword $lock "bWhatsNewExp" 1
+  Set-Dword $lock "bAcroSuppressUpsell" 1
+  # No online services, updates or notifications.
+  Set-Dword "$lock\cServices" "bUpdater" 0
+  Set-Dword "$lock\cServices" "bToggleNotifications" 1
+}
+
+Get-ChildItem "C:\Program Files\Adobe", "C:\Program Files (x86)\Adobe" -Recurse -Include Acrobat.exe, AcroRd32.exe -ErrorAction SilentlyContinue |
+  ForEach-Object { "{0} {1}" -f $_.FullName, $_.VersionInfo.ProductVersion }

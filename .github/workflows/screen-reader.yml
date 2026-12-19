@@ -101,12 +101,25 @@ jobs:
         run: |
           $pdfs = Get-ChildItem ../out/reference_suite/*.tagged.pdf | ForEach-Object { $_.FullName }
           node read_pdfs.mjs --viewer firefox --out ../out/nvda/firefox @pdfs
+      # The package's silent install accepts Adobe's license agreement
+      # (EULA_ACCEPT=YES), which the Lab approved for this test machine.
+      - name: Install Adobe Acrobat Reader
+        if: always()
+        run: choco install adobereader --version 2026.3.22210 --no-progress -y --params '"/NoUpdates"'
+      - name: Set Acrobat Reader up for NVDA
+        if: always()
+        run: ./acrobat_setup.ps1
+      - name: Read with NVDA in Acrobat Reader
+        if: always()
+        run: |
+          $pdfs = Get-ChildItem ../out/reference_suite/*.tagged.pdf | ForEach-Object { $_.FullName }
+          node read_pdfs.mjs --viewer acrobat --out ../out/nvda/acrobat @pdfs
       - name: Compare with the intended readings
         if: always()
         working-directory: backend
         run: |
           $failed = $false
-          foreach ($viewer in "chrome", "firefox") {
+          foreach ($viewer in "chrome", "firefox", "acrobat") {
             Write-Output "== NVDA in $viewer"
             uv run --no-project --with rapidfuzz==3.14.3 python scripts/screen_reader_compare.py nvda `
               --intended eval/screen_reader/out/intended.json `
