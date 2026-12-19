@@ -343,6 +343,11 @@ def _author_text_everywhere(path):
         annots = [pdf.make_indirect(a) for a in (link, note, field)]
         page.Annots = pikepdf.Array([*annots, option])
         pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array([annots[2], group]))
+        # The page shows the bookmarks' titles, so the outline is kept.
+        font = page.add_resource(pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica), pikepdf.Name.Font)
+        page.contents_add(pdf.make_stream(
+            b'BT %s 10 Tf 100 180 Td (Introduction) Tj 0 -12 Td (Get help) Tj ET' % str(font).encode()))
         outlines = pdf.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.Outlines))
         first = pdf.make_indirect(pikepdf.Dictionary(Title=pikepdf.String('Introduction\r'), Parent=outlines,
                                                      Dest=pikepdf.Array([page.obj, pikepdf.Name.Fit])))

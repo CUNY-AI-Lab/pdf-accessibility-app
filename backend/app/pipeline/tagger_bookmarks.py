@@ -1,483 +1,215 @@
-"""Plan heading and TOC bookmarks and normalize outline leaf counts."""
+"""Bookmarks: keep a working author outline, otherwise follow the tagged headings.
+
+The Tagged PDF Best Practice Guide (7.2) recommends that outlines follow the
+document's headings and that the default view of a document with an outline
+shows it; WTPDF 1.0 8.12.2 asks longer documents for an outline. A PDF has one
+outline, so the output never shows the author's next to a generated one.
+
+The author's outline is kept when every entry still works: it opens a page of
+this document (or a web address), and its title is text printed on that page
+or the page before or after it. One failing entry means the outline as a whole
+is not the author's navigation of this document (an outline exported from file
+names, one Acrobat built from a structure tree the tagger replaces, labels a
+tool made up), so it is replaced by one built from the tagged headings, at
+their final levels and in reading order. Kept entries lose /SE, which points
+into the replaced structure tree.
+"""
 
 import logging
-import re
+import unicodedata
+from collections.abc import Callable
 from typing import Any
 
 import pikepdf
 
-from app.pipeline.tagger_geometry import (
-    _as_positive_int,
-    _coerce_int,
-    _collapse_spaced_caps,
-    _normalize_text,
-    _normalize_title_like_text,
-    _obj_key,
-)
+from app.pipeline.tagger_geometry import _obj_key
+from app.services.pdf_objects import author_text
 
 logger = logging.getLogger(__name__)
-TOC_TRAILING_PAGE_RE = re.compile(
-    r"(?:\.{2,}\s*|(?:\.\s*){2,}|\s{2,}|\t+)(?:\d+|[ivxlcdm]+)\s*$|(?:\s+)(?:\d+)\s*$",
-    re.IGNORECASE,
-)
-APPENDIX_BOOKMARK_KEY_RE = re.compile(r"^(appendix\s+[a-z0-9]+(?:\.\d+)*)\b", re.IGNORECASE)
-NUMERIC_BOOKMARK_KEY_RE = re.compile(r"^(\d+(?:\.\d+)*)\b")
+# Viewers place a bookmark one page early or late when the heading sits at a
+# page break, so its text is looked for on the neighbouring pages too.
+TITLE_PAGE_TOLERANCE = 1
 
 
-def _clean_bookmark_label(text: Any) -> str:
-    label = " ".join(str(text or "").split()).strip()
-    if not label:
-        return ""
-    label = TOC_TRAILING_PAGE_RE.sub("", label).rstrip(" .\t")
-    return label.strip()
+def _text_key(text: Any) -> str:
+    """Letters and digits only, compatibility-folded and case-folded."""
+    return "".join(c for c in unicodedata.normalize("NFKC", str(text or "")).casefold() if c.isalnum())
 
 
-def _bookmark_section_key(text: Any) -> str:
-    label = _clean_bookmark_label(text)
-    if not label:
-        return ""
-
-    appendix_match = APPENDIX_BOOKMARK_KEY_RE.match(label)
-    if appendix_match:
-        return re.sub(r"\s+", " ", appendix_match.group(1).lower()).strip()
-
-    numeric_match = NUMERIC_BOOKMARK_KEY_RE.match(label)
-    if numeric_match:
-        return numeric_match.group(1)
-
-    return ""
-
-
-def _heading_bookmark_entries(headings: list[dict], page_count: int) -> list[dict[str, Any]]:
-    entries: list[dict[str, Any]] = []
-    for order_index, heading in enumerate(headings):
-        text = _clean_bookmark_label(heading.get("text"))
-        if not text:
-            continue
-        try:
-            page_index = int(heading.get("page_index", -1))
-        except (TypeError, ValueError):
-            page_index = -1
-        if not 0 <= page_index < page_count:
-            continue
-        entries.append({
-            "text": text,
-            "page_index": page_index,
-            "level": max(1, min(6, _as_positive_int(heading.get("level", 1), default=1))),
-            "order_index": order_index,
-        })
-    return entries
-
-
-def _docling_heading_bookmark_entries(
-    elements: list[dict[str, Any]] | None,
-    page_count: int,
-    *,
-    selected_only: bool = False,
-) -> list[dict[str, Any]]:
-    if not elements:
+def _outline_items(pdf: pikepdf.Pdf) -> list[pikepdf.Dictionary]:
+    """Every item of the document outline, each once."""
+    outlines = pdf.Root.get("/Outlines")
+    if not isinstance(outlines, pikepdf.Dictionary):
         return []
+    items: list[pikepdf.Dictionary] = []
+    seen: set[tuple[int, int]] = set()
+    pending = [outlines.get("/First")]
+    while pending:
+        item = pending.pop()
+        while isinstance(item, pikepdf.Dictionary):
+            key = _obj_key(item)
+            if key is not None:
+                if key in seen:
+                    break
+                seen.add(key)
+            items.append(item)
+            pending.append(item.get("/First"))
+            item = item.get("/Next")
+    return items
 
-    entries: list[dict[str, Any]] = []
-    for order_index, element in enumerate(elements):
-        if not isinstance(element, dict) or element.get("type") != "heading":
-            continue
-        if selected_only and not bool(element.get("bookmark_include")):
-            continue
-        text = _clean_bookmark_label(
-            element.get("bookmark_text_override") or element.get("text")
-        )
-        if not text:
-            continue
+
+def _named_destinations(pdf: pikepdf.Pdf) -> dict[str, Any]:
+    """Named destinations from the /Dests name tree and the older /Dests dictionary."""
+    found: dict[str, Any] = {}
+    names = pdf.Root.get("/Names")
+    tree = names.get("/Dests") if isinstance(names, pikepdf.Dictionary) else None
+    if isinstance(tree, pikepdf.Dictionary):
         try:
-            page_index = int(element.get("page", -1))
-        except (TypeError, ValueError):
-            page_index = -1
-        if not 0 <= page_index < page_count:
-            continue
-        entries.append({
-            "text": text,
-            "page_index": page_index,
-            "level": max(1, min(6, _as_positive_int(element.get("level", 1), default=1))),
-            "order_index": order_index,
-        })
-    return entries
+            for key, value in pikepdf.NameTree(tree).items():
+                found[key] = value
+        except Exception:
+            logger.warning("Could not read the named destinations", exc_info=True)
+    legacy = pdf.Root.get("/Dests")
+    if isinstance(legacy, pikepdf.Dictionary):
+        for key, value in legacy.items():
+            found.setdefault(key.lstrip("/"), value)
+    return found
 
 
-def _sort_heading_bookmark_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return sorted(
-        entries,
-        key=lambda entry: (
-            _coerce_int(entry.get("page_index", -1), default=-1),
-            int(entry.get("order_index", 0) or 0),
-            _normalize_text(entry.get("text")),
-        ),
-    )
-
-
-def _maybe_synthesize_title_bookmark(
-    heading_entries: list[dict[str, Any]],
-    document_title: str | None,
-    toc_entries: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    if toc_entries or not heading_entries or not document_title:
-        return heading_entries
-
-    normalized_title = _normalize_title_like_text(document_title)
-    if not normalized_title:
-        return heading_entries
-
-    first_page_entries = [
-        entry for entry in heading_entries
-        if _coerce_int(entry.get("page_index", -1), default=-1) == 0
-    ]
-    if len(first_page_entries) < 2:
-        return heading_entries
-
-    fragment_indexes: list[int] = []
-    for index, entry in enumerate(first_page_entries[:4]):
-        normalized_entry = _normalize_title_like_text(entry.get("text"))
-        if not normalized_entry:
-            continue
-        if normalized_entry == normalized_title:
-            return heading_entries
-        if normalized_entry in normalized_title:
-            fragment_indexes.append(index)
-
-    if len(fragment_indexes) < 2:
-        return heading_entries
-
-    title_entry = {
-        "text": _collapse_spaced_caps(document_title),
-        "page_index": 0,
-        "level": 1,
-        "order_index": -1,
-    }
-
-    filtered_entries: list[dict[str, Any]] = []
-    for entry in heading_entries:
-        if _coerce_int(entry.get("page_index", -1), default=-1) != 0:
-            filtered_entries.append(entry)
-            continue
-        normalized_entry = _normalize_title_like_text(entry.get("text"))
-        if normalized_entry and normalized_entry in normalized_title and normalized_entry != normalized_title:
-            continue
-        filtered_entries.append(entry)
-
-    return [title_entry, *filtered_entries]
-
-
-def _select_heading_bookmark_target(
-    label: str,
-    heading_entries: list[dict[str, Any]],
-) -> dict[str, Any] | None:
-    normalized_label = _normalize_title_like_text(label)
-    if not normalized_label:
+def _outline_target(
+    item: pikepdf.Dictionary, pages: dict[tuple[int, int], int], named: dict[str, Any], page_count: int,
+) -> int | str | None:
+    """The page index an outline item opens, "uri" for a web address, or None."""
+    destination = item.get("/Dest")
+    if destination is None:
+        action = item.get("/A")
+        if not isinstance(action, pikepdf.Dictionary):
+            return None
+        if action.get("/S") == pikepdf.Name("/URI"):
+            return "uri"
+        if action.get("/S") != pikepdf.Name("/GoTo"):
+            return None
+        destination = action.get("/D")
+    if isinstance(destination, pikepdf.Name):
+        destination = named.get(str(destination).lstrip("/"))
+    elif isinstance(destination, pikepdf.String):
+        destination = named.get(str(destination))
+    if isinstance(destination, pikepdf.Dictionary):
+        destination = destination.get("/D")
+    if not isinstance(destination, pikepdf.Array) or not len(destination):
         return None
-
-    for entry in heading_entries:
-        normalized_heading = _normalize_title_like_text(entry.get("text"))
-        if normalized_heading == normalized_label:
-            return entry
-
+    page = destination[0]
+    if isinstance(page, pikepdf.Dictionary):
+        return pages.get(page.objgen)
+    if isinstance(page, int) and 0 <= int(page) < page_count:
+        return int(page)
     return None
 
 
-def _toc_bookmark_entries(
-    elements: list[dict[str, Any]] | None,
-    heading_entries: list[dict[str, Any]],
-    page_count: int,
-) -> list[dict[str, Any]]:
-    if not elements:
-        return []
-
-    captioned_groups = {
-        str(element.get("toc_group_ref"))
-        for element in elements
-        if isinstance(element, dict)
-        and element.get("type") == "toc_caption"
-        and element.get("toc_group_ref") is not None
-    }
-
-    entries: list[dict[str, Any]] = []
-    seen: set[tuple[str, int]] = set()
-
-    for element in elements:
-        if not isinstance(element, dict):
-            continue
-        elem_type = str(element.get("type") or "").strip()
-        if elem_type not in {"toc_caption", "toc_item", "toc_item_table"}:
-            continue
-
-        label = _clean_bookmark_label(element.get("text"))
-        if not label:
-            continue
-        if not re.search(r"[A-Za-z]", label):
-            continue
-
-        if elem_type == "toc_caption":
-            try:
-                page_index = int(element.get("page", 0))
-            except (TypeError, ValueError):
-                page_index = 0
-            if not 0 <= page_index < page_count:
-                page_index = 0
-            source_page_index = page_index
-            level = 1
-        else:
-            captioned_group = str(element.get("toc_group_ref")) in captioned_groups
-            target = _select_heading_bookmark_target(label, heading_entries)
-            if target is None:
-                try:
-                    page_index = int(element.get("page", 0))
-                except (TypeError, ValueError):
-                    page_index = 0
-                if not 0 <= page_index < page_count:
-                    page_index = 0
-                source_page_index = page_index
-                base_level = 1
-            else:
-                page_index = target["page_index"]
-                try:
-                    source_page_index = int(element.get("page", page_index))
-                except (TypeError, ValueError):
-                    source_page_index = page_index
-                if not 0 <= source_page_index < page_count:
-                    source_page_index = page_index
-                base_level = max(1, min(6, _as_positive_int(target.get("level", 1), default=1)))
-            level = base_level + 1 if captioned_group else base_level
-
-        key = (_normalize_text(label), page_index)
-        if key in seen:
-            continue
-        seen.add(key)
-        entries.append({
-            "text": label,
-            "page_index": page_index,
-            "source_page_index": source_page_index,
-            "level": max(1, min(6, level)),
-            "section_key": _bookmark_section_key(label),
-        })
-
-    return entries
-
-
-def _native_toc_bookmark_entries(
-    native_toc: dict[str, Any] | None,
-    heading_entries: list[dict[str, Any]],
-    page_count: int,
-) -> list[dict[str, Any]]:
-    """Build bookmark entries from docling-parse's native TOC tree when available."""
-    if not isinstance(native_toc, dict):
-        return []
-
-    children = native_toc.get("children")
-    if not isinstance(children, list) or not children:
-        return []
-
-    entries: list[dict[str, Any]] = []
-    seen: set[tuple[str, int]] = set()
-
-    def _walk(nodes: list[dict[str, Any]], depth: int) -> None:
-        for node in nodes:
-            if not isinstance(node, dict):
-                continue
-            label = _clean_bookmark_label(node.get("text"))
-            if not label:
-                continue
-
-            target = _select_heading_bookmark_target(label, heading_entries)
-            if target is None:
-                _walk(node.get("children") or [], depth + 1)
-                continue
-
-            page_index = target["page_index"]
-            if not 0 <= int(page_index) < page_count:
-                _walk(node.get("children") or [], depth + 1)
-                continue
-
-            key = (_normalize_text(label), int(page_index))
-            if key not in seen:
-                seen.add(key)
-                entries.append({
-                    "text": label,
-                    "page_index": int(page_index),
-                    "source_page_index": int(page_index),
-                    "level": max(1, min(6, depth)),
-                })
-
-            _walk(node.get("children") or [], depth + 1)
-
-    _walk(children, 1)
-    return entries
-
-
-def _combine_bookmark_source_entries(
-    primary_entries: list[dict[str, Any]],
-    secondary_entries: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Merge bookmark entry sources while preserving primary ordering."""
-    combined = list(primary_entries)
-    seen = {
-        (_normalize_text(entry.get("text")), _coerce_int(entry.get("page_index", -1), default=-1))
-        for entry in primary_entries
-        if entry.get("text")
-    }
-    seen_section_keys = {
-        str(entry.get("section_key") or "").strip()
-        for entry in primary_entries
-        if str(entry.get("section_key") or "").strip()
-    }
-
-    for entry in secondary_entries:
-        text_key = (
-            _normalize_text(entry.get("text")),
-            _coerce_int(entry.get("page_index", -1), default=-1),
-        )
-        section_key = str(entry.get("section_key") or "").strip()
-        if text_key in seen:
-            continue
-        if section_key and section_key in seen_section_keys:
-            continue
-        combined.append(entry)
-        seen.add(text_key)
-        if section_key:
-            seen_section_keys.add(section_key)
-
-    return combined
-
-
-def _bookmark_plan_entries(
-    bookmark_plan: list[dict[str, Any]] | None,
-    page_count: int,
-) -> list[dict[str, Any]]:
-    if not isinstance(bookmark_plan, list):
-        return []
-
-    entries: list[dict[str, Any]] = []
-    seen: set[tuple[str, int]] = set()
-    for order_index, plan_entry in enumerate(bookmark_plan):
-        if not isinstance(plan_entry, dict):
-            continue
-        text = " ".join(str(plan_entry.get("text") or "").split()).strip()
-        if not text:
-            continue
-        page_index = _coerce_int(plan_entry.get("page_index", -1), default=-1)
-        if not 0 <= page_index < page_count:
-            continue
-        level = max(1, min(6, _as_positive_int(plan_entry.get("level", 1), default=1)))
-        key = (_normalize_text(text), page_index)
-        if key in seen:
-            continue
-        seen.add(key)
-        entries.append({
-            "text": text,
-            "page_index": page_index,
-            "source_page_index": page_index,
-            "level": level,
-            "order_index": order_index,
-        })
-    return entries
-
-
-def _add_bookmarks(
-    pdf: pikepdf.Pdf,
-    headings: list[dict],
-    elements: list[dict[str, Any]] | None = None,
-    bookmark_plan: list[dict[str, Any]] | None = None,
-    native_toc: dict[str, Any] | None = None,
-    document_title: str | None = None,
-):
-    """Build bookmarks from TOC semantics when available, else fall back to headings."""
-    page_count = len(pdf.pages)
-    plan_entries = _bookmark_plan_entries(bookmark_plan, page_count)
-    heading_entries = _docling_heading_bookmark_entries(elements, page_count)
-    selected_heading_entries = _docling_heading_bookmark_entries(
-        elements,
-        page_count,
-        selected_only=True,
-    )
-    if not heading_entries:
-        heading_entries = _heading_bookmark_entries(headings, page_count)
-    native_toc_entries = _native_toc_bookmark_entries(native_toc, heading_entries, page_count)
-    toc_entries = _toc_bookmark_entries(elements, heading_entries, page_count)
-    if plan_entries:
-        bookmark_entries = plan_entries
-    elif native_toc_entries:
-        bookmark_entries = native_toc_entries
-    elif toc_entries:
-        bookmark_entries = _combine_bookmark_source_entries(toc_entries, selected_heading_entries)
-    else:
-        bookmark_entries = _sort_heading_bookmark_entries(
-            _maybe_synthesize_title_bookmark(heading_entries, document_title, [])
-        )
-    if not bookmark_entries:
-        return 0
-
-    items = [pikepdf.OutlineItem(entry["text"], entry["page_index"]) for entry in bookmark_entries]
+def _author_outline_problem(pdf: pikepdf.Pdf, page_text: Callable[[int], str]) -> str | None:
+    """Why the author's outline cannot be kept, or None when every entry works."""
+    items = _outline_items(pdf)
     if not items:
+        return "absent"
+    pages = {page.obj.objgen: index for index, page in enumerate(pdf.pages)}
+    page_count = len(pdf.pages)
+    named = _named_destinations(pdf)
+    page_keys: dict[int, str] = {}
+
+    def nearby_text(page_index: int) -> str:
+        indexes = range(
+            max(0, page_index - TITLE_PAGE_TOLERANCE), min(page_count, page_index + TITLE_PAGE_TOLERANCE + 1)
+        )
+        for index in indexes:
+            if index not in page_keys:
+                page_keys[index] = _text_key(page_text(index))
+        return "".join(page_keys[index] for index in indexes)
+
+    for item in items:
+        title = _text_key(author_text(item.get("/Title")))
+        if not title:
+            return "untitled_entry"
+        target = _outline_target(item, pages, named, page_count)
+        if target is None:
+            return "entry_without_destination"
+        if target != "uri" and title not in nearby_text(target):
+            return "title_not_on_page"
+    return None
+
+
+def heading_outline_entries(headings: list[dict], page_count: int) -> list[dict[str, Any]]:
+    """One bookmark per tagged heading with readable text, at its level."""
+    entries = []
+    for heading in headings:
+        text = " ".join(str(heading.get("text") or "").split())
+        page_index = heading.get("page_index")
+        if not _text_key(text) or not isinstance(page_index, int) or not 0 <= page_index < page_count:
+            continue
+        entries.append({"text": text, "page_index": page_index, "level": int(heading.get("level") or 1)})
+    return entries
+
+
+def _write_outline(pdf: pikepdf.Pdf, entries: list[dict[str, Any]]) -> int:
+    if not entries:
         return 0
-
-    root_items = []
+    root_items: list[pikepdf.OutlineItem] = []
     stack: list[tuple[int, pikepdf.OutlineItem]] = []
-
-    for entry, item in zip(bookmark_entries, items, strict=True):
-        level = entry["level"]
-
-        while stack and stack[-1][0] >= level:
+    for entry in entries:
+        item = pikepdf.OutlineItem(entry["text"], entry["page_index"])
+        while stack and stack[-1][0] >= entry["level"]:
             stack.pop()
-
-        if stack:
-            stack[-1][1].children.append(item)
-        else:
-            root_items.append(item)
-
-        stack.append((level, item))
-
+        (stack[-1][1].children if stack else root_items).append(item)
+        stack.append((entry["level"], item))
     try:
         with pdf.open_outline() as outline:
             outline.root.extend(root_items)
     except Exception as e:
         logger.warning(f"Could not add bookmarks: {e}")
         return 0
+    return len(entries)
 
-    return len(items)
+
+def _add_bookmarks(
+    pdf: pikepdf.Pdf, headings: list[dict], page_text: Callable[[int], str],
+) -> tuple[int, str]:
+    """Keep the author's outline or replace it with the headings' outline.
+
+    ``page_text`` returns the text printed on a page. Returns the number of
+    bookmarks in the output and where they came from: "author", "headings",
+    or "" when the output has no outline.
+    """
+    problem = _author_outline_problem(pdf, page_text)
+    if problem is None:
+        items = _outline_items(pdf)
+        for item in items:
+            if "/SE" in item:
+                del item["/SE"]
+        count, source = len(items), "author"
+    else:
+        if problem != "absent":
+            logger.info(f"Replacing the source outline: {problem}")
+        if "/Outlines" in pdf.Root:
+            del pdf.Root["/Outlines"]
+        count = _write_outline(pdf, heading_outline_entries(headings, len(pdf.pages)))
+        source = "headings" if count else ""
+    if count:
+        pdf.Root["/PageMode"] = pikepdf.Name("/UseOutlines")
+    elif pdf.Root.get("/PageMode") == pikepdf.Name("/UseOutlines"):
+        del pdf.Root["/PageMode"]
+    return count, source
 
 
 def _sanitize_outline_leaf_counts(pdf: pikepdf.Pdf) -> int:
     """Remove explicit /Count 0 from bookmark leaves for stricter viewer compatibility."""
-    outlines = pdf.Root.get("/Outlines")
-    if not isinstance(outlines, pikepdf.Dictionary):
-        return 0
-
     changed = 0
-    seen: set[tuple[int, int]] = set()
-
-    def _walk(item) -> None:
-        nonlocal changed
-        while isinstance(item, pikepdf.Dictionary):
-            item_key = _obj_key(item)
-            if item_key is not None:
-                if item_key in seen:
-                    return
-                seen.add(item_key)
-
-            first = item.get("/First")
-            if isinstance(first, pikepdf.Dictionary):
-                _walk(first)
-            else:
-                try:
-                    has_zero_count = int(item.get("/Count")) == 0
-                except (TypeError, ValueError):
-                    has_zero_count = False
-                if has_zero_count and "/Count" in item:
-                    del item["/Count"]
-                    changed += 1
-
-            next_item = item.get("/Next")
-            if not isinstance(next_item, pikepdf.Dictionary):
-                return
-            item = next_item
-
-    _walk(outlines.get("/First"))
+    for item in _outline_items(pdf):
+        if isinstance(item.get("/First"), pikepdf.Dictionary) or "/Count" not in item:
+            continue
+        try:
+            has_zero_count = int(item.get("/Count")) == 0
+        except (TypeError, ValueError):
+            has_zero_count = False
+        if has_zero_count:
+            del item["/Count"]
+            changed += 1
     return changed

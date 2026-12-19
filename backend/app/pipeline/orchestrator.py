@@ -28,6 +28,7 @@ from app.pipeline.alt_text import (
 from app.pipeline.author_repairs import author_table_readability, repair_author_pdf
 from app.pipeline.author_structure import apply_author_structure, read_author_structure
 from app.pipeline.classify import OCR_TEXT_CLASSIFICATIONS, classify_pdf
+from app.pipeline.document_title import needs_title_judgment, record_title_decision
 from app.pipeline.fidelity import _table_semantics_risk, assess_fidelity
 
 # Keep the former font entry points importable; dependency patches belong in fonts.*.
@@ -695,6 +696,9 @@ def _build_validation_payload(
             "tables_joined": getattr(tagging_result, "tables_joined", []),
             "figures_read_as_text": getattr(tagging_result, "figures_read_as_text", []),
             "lang_set": tagging_result.lang_set,
+            "language_source": getattr(tagging_result, "language_source", ""),
+            "bookmarks_source": getattr(tagging_result, "bookmarks_source", ""),
+            "page_labels": getattr(tagging_result, "page_labels", ""),
         },
         "semantic_coverage": _semantic_coverage_summary(
             getattr(tagging_result, "output_path", None)
@@ -2244,6 +2248,16 @@ async def _run_pipeline(
                 ),
                 classified_language=classification.detected_language if ocr_text else None,
             )
+            if not structure.document_json.get("language") and classification.detected_language:
+                # No language in the extracted text: the classify step's
+                # detection comes before the source file's own /Lang.
+                structure.document_json["language"] = classification.detected_language
+                structure.document_json["language_evidence"] = {
+                    **(structure.document_json.get("language_evidence") or {}),
+                    "language": classification.detected_language,
+                    "reason": "classify_language",
+                    "classify_language": classification.detected_language,
+                }
             structure.document_json = apply_author_structure(structure.document_json, author_evidence)
             if structure.processed_pdf_path:
                 working_pdf = structure.processed_pdf_path
@@ -2309,8 +2323,11 @@ async def _run_pipeline(
                                 structure_intelligence_llm_usage,
                                 toc_intelligence_assist.get("llm_usage"),
                             )
+                    # A title is a judgment unless the author's title is shown
+                    # on the opening pages (document_title.select_document_title).
                     title_needs_llm = (
                         docling_escalation_plan.get("title", {}).get("decision") != "docling"
+                        or needs_title_judgment(structure.document_json)
                     )
                     bookmarks_need_llm = (
                         docling_escalation_plan.get("bookmarks", {}).get("decision") != "docling"
@@ -2400,6 +2417,9 @@ async def _run_pipeline(
                                     structure_intelligence_llm_usage,
                                     title_intelligence_assist.get("llm_usage"),
                                 )
+                    if title_intelligence_assist.get("applied") and structure.document_json.get("title"):
+                        # The tagger keeps the model's decision over typography.
+                        record_title_decision(structure.document_json)
                     if settings.assist_bookmarks_with_llm and bookmarks_need_llm:
                         with track_llm_usage() as usage:
                             try:
@@ -2741,6 +2761,23 @@ def _candidate_job(job: Job, candidate: Candidate) -> Job:
     return preview_job
 
 
+# Advisory, not a hold: the tagger marked the document English for want of
+# any language signal (BP 12.5, Matterhorn 11-007).
+UNKNOWN_LANGUAGE_TASK: dict[str, Any] = {
+    "task_type": "content_fidelity",
+    "title": "Check the document's language",
+    "detail": (
+        "No language could be detected from the text, the OCR settings or the original file, "
+        "so the document is marked as English. Screen readers pronounce its text by that "
+        "setting; correct it if the document is in another language."
+    ),
+    "severity": "medium",
+    "blocking": False,
+    "status": "pending_review",
+    "source": "fidelity",
+}
+
+
 async def _assess_candidate_fidelity(
     candidate: Candidate,
     *,
@@ -2774,6 +2811,9 @@ async def _assess_candidate_fidelity(
             review_tasks=candidate.review_tasks,
             fidelity_report=candidate.fidelity_report,
         )
+    tagging = candidate.validation_report.get("tagging")
+    if isinstance(tagging, dict) and tagging.get("language_source") == "default":
+        candidate.review_tasks.append({**UNKNOWN_LANGUAGE_TASK, "metadata": {"check": "document_language"}})
     apply_release_policy(
         candidate.fidelity_report, candidate.review_tasks, compliant=candidate.validation.compliant
     )
