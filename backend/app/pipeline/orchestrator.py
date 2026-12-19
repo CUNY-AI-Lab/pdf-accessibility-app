@@ -28,6 +28,7 @@ from app.pipeline.alt_text import (
 from app.pipeline.author_repairs import author_table_readability, repair_author_pdf
 from app.pipeline.author_structure import apply_author_structure, read_author_structure
 from app.pipeline.classify import OCR_TEXT_CLASSIFICATIONS, classify_pdf
+from app.pipeline.document_title import needs_title_judgment, record_title_decision
 from app.pipeline.fidelity import _table_semantics_risk, assess_fidelity
 
 # Keep the former font entry points importable; dependency patches belong in fonts.*.
@@ -170,7 +171,7 @@ from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.alt_text_cache import usable_description
 from app.services.applied_changes import add_applied_change
 from app.services.auto_structure_apply import auto_apply_structure_tasks
-from app.services.bookmark_intelligence import enhance_bookmark_structure_with_intelligence
+from app.services.bookmark_intelligence import review_author_outline_with_intelligence
 from app.services.candidate_state import (
     AdjudicationState,
     CandidateDecision,
@@ -182,9 +183,6 @@ from app.services.candidate_state import (
 from app.services.docling_escalation import (
     docling_pretag_ambiguity_router,
     docling_structure_escalation_plan,
-)
-from app.services.early_pages_intelligence import (
-    enhance_document_title_and_front_matter_with_intelligence,
 )
 from app.services.figure_state import resolve_figure_for_storage, set_figure_status
 from app.services.file_storage import create_job_dir, get_output_path
@@ -695,6 +693,9 @@ def _build_validation_payload(
             "tables_joined": getattr(tagging_result, "tables_joined", []),
             "figures_read_as_text": getattr(tagging_result, "figures_read_as_text", []),
             "lang_set": tagging_result.lang_set,
+            "language_source": getattr(tagging_result, "language_source", ""),
+            "bookmarks_source": getattr(tagging_result, "bookmarks_source", ""),
+            "page_labels": getattr(tagging_result, "page_labels", ""),
         },
         "semantic_coverage": _semantic_coverage_summary(
             getattr(tagging_result, "output_path", None)
@@ -2244,6 +2245,16 @@ async def _run_pipeline(
                 ),
                 classified_language=classification.detected_language if ocr_text else None,
             )
+            if not structure.document_json.get("language") and classification.detected_language:
+                # No language in the extracted text: the classify step's
+                # detection comes before the source file's own /Lang.
+                structure.document_json["language"] = classification.detected_language
+                structure.document_json["language_evidence"] = {
+                    **(structure.document_json.get("language_evidence") or {}),
+                    "language": classification.detected_language,
+                    "reason": "classify_language",
+                    "classify_language": classification.detected_language,
+                }
             structure.document_json = apply_author_structure(structure.document_json, author_evidence)
             if structure.processed_pdf_path:
                 working_pdf = structure.processed_pdf_path
@@ -2267,7 +2278,6 @@ async def _run_pipeline(
                 "attempted": False,
                 "applied": False,
                 "reason": "disabled",
-                "selected_heading_count": 0,
                 "llm_usage": _empty_llm_usage(),
             }
             structure_intelligence_llm_usage = _empty_llm_usage()
@@ -2278,9 +2288,6 @@ async def _run_pipeline(
             ):
                 llm_client = make_llm_client(settings)
                 try:
-                    combined_early_pages_used = False
-                    prefetched_front_matter_entries: list[dict[str, Any]] | None = None
-                    prefetched_front_matter_audit: dict[str, Any] | None = None
                     if settings.assist_toc_with_llm:
                         with track_llm_usage() as usage:
                             try:
@@ -2309,11 +2316,11 @@ async def _run_pipeline(
                                 structure_intelligence_llm_usage,
                                 toc_intelligence_assist.get("llm_usage"),
                             )
+                    # A title is a judgment unless the author's title is shown
+                    # on the opening pages (document_title.select_document_title).
                     title_needs_llm = (
                         docling_escalation_plan.get("title", {}).get("decision") != "docling"
-                    )
-                    bookmarks_need_llm = (
-                        docling_escalation_plan.get("bookmarks", {}).get("decision") != "docling"
+                        or needs_title_judgment(structure.document_json)
                     )
                     if settings.assist_title_with_llm and not title_needs_llm:
                         title_intelligence_assist = {
@@ -2324,113 +2331,57 @@ async def _run_pipeline(
                             ),
                             "llm_usage": _empty_llm_usage(),
                         }
-                    if settings.assist_bookmarks_with_llm and not bookmarks_need_llm:
-                        bookmark_intelligence_assist = {
-                            "attempted": False,
-                            "applied": False,
-                            "reason": docling_escalation_plan.get("bookmarks", {}).get(
-                                "reason", "docling"
-                            ),
-                            "selected_heading_count": 0,
-                            "llm_usage": _empty_llm_usage(),
-                        }
-                    if (
-                        settings.assist_title_with_llm
-                        and settings.assist_bookmarks_with_llm
-                        and title_needs_llm
-                        and bookmarks_need_llm
-                    ):
+                    if settings.assist_title_with_llm and title_needs_llm:
                         with track_llm_usage() as usage:
                             try:
                                 (
                                     structure.document_json,
-                                    combined_title_assist,
-                                    prefetched_front_matter_entries,
-                                    prefetched_front_matter_audit,
-                                ) = await enhance_document_title_and_front_matter_with_intelligence(
+                                    title_intelligence_assist,
+                                ) = await enhance_document_title_with_intelligence(
                                     pdf_path=working_pdf,
                                     structure_json=structure.document_json,
                                     original_filename=job.original_filename or input_path.name,
                                     llm_client=llm_client,
                                 )
-                                combined_early_pages_used = bool(
-                                    combined_title_assist.get("attempted", False)
-                                ) or bool(
-                                    (prefetched_front_matter_audit or {}).get("attempted", False)
-                                )
-                                if combined_early_pages_used:
-                                    title_intelligence_assist = combined_title_assist
                             except Exception as exc:
                                 logger.warning(
-                                    f"Early-pages intelligence assist failed for {job.original_filename}: {exc}"
+                                    f"Title intelligence assist failed for {job.original_filename}: {exc}"
                                 )
-                                combined_early_pages_used = False
-                                prefetched_front_matter_entries = None
-                                prefetched_front_matter_audit = None
-                            if combined_early_pages_used:
-                                title_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
-                                _accumulate_llm_usage(
-                                    structure_intelligence_llm_usage,
-                                    title_intelligence_assist.get("llm_usage"),
-                                )
-                    if settings.assist_title_with_llm:
-                        if title_needs_llm and not combined_early_pages_used:
-                            with track_llm_usage() as usage:
-                                try:
-                                    (
-                                        structure.document_json,
-                                        title_intelligence_assist,
-                                    ) = await enhance_document_title_with_intelligence(
-                                        pdf_path=working_pdf,
-                                        structure_json=structure.document_json,
-                                        original_filename=job.original_filename or input_path.name,
-                                        llm_client=llm_client,
-                                    )
-                                except Exception as exc:
-                                    logger.warning(
-                                        f"Title intelligence assist failed for {job.original_filename}: {exc}"
-                                    )
-                                    title_intelligence_assist = {
-                                        "attempted": True,
-                                        "applied": False,
-                                        "reason": str(exc),
-                                    }
-                                title_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
-                                _accumulate_llm_usage(
-                                    structure_intelligence_llm_usage,
-                                    title_intelligence_assist.get("llm_usage"),
-                                )
-                    if settings.assist_bookmarks_with_llm and bookmarks_need_llm:
+                                title_intelligence_assist = {
+                                    "attempted": True,
+                                    "applied": False,
+                                    "reason": str(exc),
+                                }
+                            title_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
+                            _accumulate_llm_usage(
+                                structure_intelligence_llm_usage,
+                                title_intelligence_assist.get("llm_usage"),
+                            )
+                    if title_intelligence_assist.get("applied") and structure.document_json.get("title"):
+                        # The tagger keeps the model's decision over typography.
+                        record_title_decision(structure.document_json)
+                    if settings.assist_bookmarks_with_llm:
+                        # Which of the source outline's entries are junk is the
+                        # model's judgment (services/bookmark_intelligence.py).
                         with track_llm_usage() as usage:
                             try:
                                 (
                                     structure.document_json,
                                     bookmark_intelligence_assist,
-                                ) = await enhance_bookmark_structure_with_intelligence(
+                                ) = await review_author_outline_with_intelligence(
                                     pdf_path=working_pdf,
                                     structure_json=structure.document_json,
                                     original_filename=job.original_filename or input_path.name,
                                     llm_client=llm_client,
-                                    prefetched_front_matter_entries=(
-                                        prefetched_front_matter_entries
-                                        if combined_early_pages_used
-                                        else None
-                                    ),
-                                    prefetched_front_matter_audit=(
-                                        prefetched_front_matter_audit
-                                        if combined_early_pages_used
-                                        else None
-                                    ),
                                 )
                             except Exception as exc:
                                 logger.warning(
-                                    f"Bookmark intelligence assist failed for {job.original_filename}: {exc}"
+                                    f"Outline review failed for {job.original_filename}: {exc}"
                                 )
                                 bookmark_intelligence_assist = {
                                     "attempted": True,
                                     "applied": False,
                                     "reason": str(exc),
-                                    "selected_heading_count": 0,
                                 }
                             bookmark_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
                             _accumulate_llm_usage(
@@ -2741,6 +2692,23 @@ def _candidate_job(job: Job, candidate: Candidate) -> Job:
     return preview_job
 
 
+# Advisory, not a hold: the tagger marked the document English for want of
+# any language signal (BP 12.5, Matterhorn 11-007).
+UNKNOWN_LANGUAGE_TASK: dict[str, Any] = {
+    "task_type": "content_fidelity",
+    "title": "Check the document's language",
+    "detail": (
+        "No language could be detected from the text, the OCR settings or the original file, "
+        "so the document is marked as English. Screen readers pronounce its text by that "
+        "setting; correct it if the document is in another language."
+    ),
+    "severity": "medium",
+    "blocking": False,
+    "status": "pending_review",
+    "source": "fidelity",
+}
+
+
 async def _assess_candidate_fidelity(
     candidate: Candidate,
     *,
@@ -2774,6 +2742,9 @@ async def _assess_candidate_fidelity(
             review_tasks=candidate.review_tasks,
             fidelity_report=candidate.fidelity_report,
         )
+    tagging = candidate.validation_report.get("tagging")
+    if isinstance(tagging, dict) and tagging.get("language_source") == "default":
+        candidate.review_tasks.append({**UNKNOWN_LANGUAGE_TASK, "metadata": {"check": "document_language"}})
     apply_release_policy(
         candidate.fidelity_report, candidate.review_tasks, compliant=candidate.validation.compliant
     )

@@ -1,7 +1,14 @@
 """Document title evidence shared by extraction, AI assistance, and tag writing.
 
-Only first-page typography is authoritative. Structural headings are fallbacks;
-their level alone does not make a later section the document's title.
+The author's title (XMP dc:title, else Info /Title) wins when it is a real
+title (not a file name, path or tool default), the opening pages show it, and
+it agrees with the first page's typographic title, if any. Otherwise choosing
+the title is a judgment a person would make (Matterhorn 06-004 is a human
+check), so it is not clear and the model adjudicates from the page images and
+these candidates; its decision, recorded as title evidence, then holds through
+tagging. Without one, the first page's most prominent text comes first, then
+a usable author title, then headings. A heading's level alone does not make a
+later section the document's title.
 """
 
 from __future__ import annotations
@@ -9,6 +16,7 @@ from __future__ import annotations
 import ctypes
 import math
 import re
+import unicodedata
 from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
@@ -23,9 +31,17 @@ from app.services.pdf_objects import author_text
 
 OFFICE_TITLE_PREFIX_RE = re.compile(r"^microsoft\s+(?:office\s+)?(?:word|powerpoint|excel)\s*-", re.I)
 FILE_NAME_TITLE_RE = re.compile(r"\.(?:pdf|docx?|pptx?|xlsx?|odt|odp|rtf|txt|indd|pages|key|tex)$", re.I)
+# A tool's default title, alone or after the tool's name ("PowerPoint
+# Presentation", "Document1", "Book1").
 PLACEHOLDER_TITLE_RE = re.compile(
-    r"^(?:untitled(?:[\s_-]*\d+)?|untitled document|document\s*\d*|presentation\s*\d*|title)$", re.I,
+    r"^(?:(?:microsoft\s+)?(?:office|word|powerpoint|excel|keynote|pages|google\s+(?:docs|slides))\s+)?"
+    r"(?:untitled(?:[\s_-]*\d+)?|untitled document|document\s*\d*|presentation\s*\d*|title|"
+    r"slide\s*\d*|book\s*\d*|none|null)$", re.I,
 )
+# "Copy of ..." is the name a file manager gives a duplicate.
+COPY_PREFIX_RE = re.compile(r"^copy\s+of\s", re.I)
+# A URL, a drive or UNC path, or any backslash path.
+PATH_TITLE_RE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|[a-z]:[\\/])|\\", re.I)
 DATE_OR_CODE_RE = re.compile(
     r"^(?:(?:(?:spring|summer|fall|autumn|winter|term)\s+)?\d{4}(?:\s+term)?|"
     r"(?:[A-Z]{2,6}[- ]?\d{3,5})(?:[- ]?[A-Z0-9]{1,5})?|"
@@ -47,7 +63,7 @@ def _clean(value: Any) -> str:
 
 
 def _key(value: Any) -> str:
-    return "".join(c for c in _clean(value).casefold() if c.isalnum())
+    return "".join(c for c in unicodedata.normalize("NFKC", _clean(value)).casefold() if c.isalnum())
 
 
 def _is_placeholder_document_title(title: str, original_filename: str) -> bool:
@@ -56,10 +72,28 @@ def _is_placeholder_document_title(title: str, original_filename: str) -> bool:
     name = Path(original_filename).name.casefold() if original_filename else ""
     return bool(
         not text or OFFICE_TITLE_PREFIX_RE.match(text) or FILE_NAME_TITLE_RE.search(text)
-        or PLACEHOLDER_TITLE_RE.fullmatch(text)
+        or PLACEHOLDER_TITLE_RE.fullmatch(text) or COPY_PREFIX_RE.match(text) or PATH_TITLE_RE.search(text)
         or (name and text.casefold() in {name, Path(name).stem})
         or ("_" in text and not re.search(r"\s", text))
     )
+
+
+def _file_name_like(text: str) -> bool:
+    """One unspaced token joined by separators or digits, as file names are
+    ("CUNY-Copilot-Flyer1", "BIO1100-Lab8"); an author title has words."""
+    return not re.search(r"\s", text) and bool(re.search(r"[_\d]|[-.]\S", text))
+
+
+def _shown(title: str, opening_text: str) -> bool:
+    """Whether the opening pages show at least half of the title's words.
+
+    Spacing is ignored ("FacultyHandbook" shows "Faculty Handbook"); words of
+    three or more characters count when the title has any.
+    """
+    page = _key(opening_text)
+    words = [_key(word) for word in re.findall(r"[^\W_]+", title)]
+    words = [word for word in words if len(word) >= 3] or [word for word in words if word]
+    return bool(words) and 2 * sum(word in page for word in words) >= len(words)
 
 
 def _eligible(text: str, filename: str) -> bool:
@@ -143,19 +177,23 @@ def _page_lines(page) -> list[dict[str, Any]]:
     return lines
 
 
-def _first_page_evidence(pdf_path: Path) -> tuple[list[dict[str, Any]], str]:
+def _first_page_evidence(pdf_path: Path) -> tuple[list[dict[str, Any]], str, str]:
+    """Page 1's lines and text, and the text of pages 1 to 3."""
     try:
         with pdfium.PdfDocument(pdf_path) as document:
             if not len(document):
-                return [], ""
+                return [], "", ""
             page = document[0]
             height = page.get_height()
             lines = _page_lines(page)
             repeated: set[str] = set()
+            opening = [line["text"] for line in lines]
             for index in range(1, min(3, len(document))):
                 other = document[index]
+                other_lines = _page_lines(other)
+                opening.extend(line["text"] for line in other_lines)
                 repeated.update(
-                    _key(line["text"]) for line in _page_lines(other)
+                    _key(line["text"]) for line in other_lines
                     if line["bbox"][3] > other.get_height() * .88
                 )
             for line in lines:
@@ -163,10 +201,10 @@ def _first_page_evidence(pdf_path: Path) -> tuple[list[dict[str, Any]], str]:
                 line["running_head"] = (
                     line["top_fraction"] < .12 and _key(line["text"]) in repeated
                 )
-            return lines, " ".join(line["text"] for line in lines)
+            return lines, " ".join(line["text"] for line in lines), " ".join(opening)
     except Exception:
         # Broken or absent text must not prevent the metadata/H1 fallback.
-        return [], ""
+        return [], "", ""
 
 
 def _prominent_block(lines: list[dict[str, Any]], filename: str) -> dict[str, Any] | None:
@@ -202,28 +240,47 @@ def _prominent_block(lines: list[dict[str, Any]], filename: str) -> dict[str, An
     )
     if re.search(r"\b(?:inc\.|ltd\.?|llc|corp\.)\s*$", best["text"], re.I):
         clear = False
-    return {"title": text, "source": "first_page", "clear": clear,
+    # Typography can rank a block first; whether it is the title stays a
+    # judgment ("clear" is False) unless no model decides.
+    return {"title": text, "source": "first_page", "clear": False, "typographic": clear,
             "size": best["size"], "bbox": best["bbox"]}
+
+
+def needs_title_judgment(structure: dict[str, Any]) -> bool:
+    """Whether the structure's title evidence leaves the title to the model."""
+    evidence = structure.get("title_evidence")
+    return not (isinstance(evidence, dict) and evidence.get("clear"))
+
+
+def record_title_decision(structure: dict[str, Any]) -> None:
+    """Record the structure's title as the model's decision, which tagging keeps."""
+    evidence = structure.get("title_evidence")
+    structure["title_evidence"] = {
+        **(evidence if isinstance(evidence, dict) else {}),
+        "title": structure.get("title"), "source": "model", "clear": True,
+    }
 
 
 def select_document_title(
     pdf_path: Path | None, structure: dict[str, Any], original_filename: str = "",
     *, source_pdf: pikepdf.Pdf | None = None,
 ) -> dict[str, Any]:
-    """Rank first-page block, usable XMP/Info, first H1, then real text.
+    """Choose the title: the author's when the opening pages show it and
+    the typography agrees, then the model's decision, then the prominent
+    first-page block, any other usable author title, the first H1, and real
+    text.
 
+    Only the first two are clear; anything else is for the model to judge.
     A structural/AI title can retain a fuller, visibly grounded version of
-    the same block. A filename is permitted only when there is no real text.
+    the prominent block. A filename is permitted only when there is no real
+    text.
     """
-    candidates: list[dict[str, Any]] = []
-    lines, visible = _first_page_evidence(pdf_path) if pdf_path else ([], "")
+    lines, visible, opening = _first_page_evidence(pdf_path) if pdf_path else ([], "", "")
     furniture = {_key(e.get("text")) for e in structure.get("elements", [])
                  if e.get("type") in {"page_header", "page_footer"}}
     for line in lines:
         line["running_head"] = line["running_head"] or _key(line["text"]) in furniture
     prominent = _prominent_block(lines, original_filename)
-    if prominent:
-        candidates.append(prominent)
     metadata: list[tuple[str, str]] = []
 
     def read_metadata(pdf: pikepdf.Pdf) -> None:
@@ -242,9 +299,20 @@ def select_document_title(
                 read_metadata(pdf)
         except Exception:
             pass
-    for source, text in metadata:
-        if _eligible(text, original_filename):
-            candidates.append({"title": text, "source": source, "clear": True})
+    # The author's title settles the question when the opening pages show it
+    # and it agrees with the first page's typographic title, if there is one
+    # (one contains the other). A disagreement is for the model to judge.
+    typographic = _key(prominent["title"]) if prominent and prominent["typographic"] else ""
+
+    def settled(text: str) -> bool:
+        agrees = not typographic or typographic in _key(text) or _key(text) in typographic
+        return agrees and _shown(text, opening)
+
+    author = [
+        {"title": text, "source": source, "clear": settled(text)}
+        for source, text in metadata
+        if _eligible(text, original_filename) and not _file_name_like(text)
+    ]
     elements = structure.get("elements") or []
     if prominent:
         # Fake-bold redraws may leave spurious word breaks in PDFium. An
@@ -256,17 +324,29 @@ def select_document_title(
             if _key(text) == _key(prominent["title"]):
                 prominent["title"] = text
                 break
+    existing = _clean(structure.get("title"))
+    evidence = structure.get("title_evidence")
+    decided = (
+        isinstance(evidence, dict) and evidence.get("source") == "model"
+        and _clean(evidence.get("title")) == existing and _eligible(existing, original_filename)
+    )
+    candidates = [c for c in author if c["clear"]]
+    if decided:
+        candidates.append({"title": existing, "source": "model", "clear": True})
+    if prominent:
+        candidates.append(prominent)
+    candidates.extend(c for c in author if not c["clear"])
     for element in elements:
         if element.get("type") == "heading" and element.get("level") == 1:
             text = _clean(element.get("text"))
             if _eligible(text, ""):
                 candidates.append({"title": text, "source": "first_h1", "clear": False})
                 break
-    existing = _clean(structure.get("title"))
-    if _eligible(existing, original_filename):
+    if not decided and _eligible(existing, original_filename):
         candidates.append({"title": existing, "source": "structure", "clear": False})
     selected = next((c for c in candidates if c["clear"]), None)
-    if selected is prominent and prominent:
+    if selected is None and prominent and prominent["typographic"]:
+        selected = prominent
         # Retain a longer title only if all its words occur on page one and
         # it contains the chosen block. Never preserve a later section title.
         if (_key(prominent["title"]) in _key(existing)

@@ -3,6 +3,7 @@
 import logging
 import mimetypes
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -24,13 +25,32 @@ from app.services.pdf_objects import author_text, pdf_text
 logger = logging.getLogger(__name__)
 
 
-def _resolve_document_language(structure_json: dict[str, Any], explicit_language: str | None) -> str:
-    """Resolve the best available document-level language tag for tagging."""
-    structure_language = _normalize_lang_tag(structure_json.get("language"))
-    if structure_language:
-        return structure_language
-    explicit = _normalize_lang_tag(explicit_language)
-    return explicit or "en"
+def _resolve_document_language(
+    structure_json: dict[str, Any], explicit_language: str | None, source_language: str | None = None,
+) -> tuple[str, str]:
+    """The document's language tag and where it came from.
+
+    In order: the structure step's choice (Docling's metadata, or the text's
+    detected language), the classify step's detection, the OCR language, the
+    source file's own /Lang, a language the caller passed, and only then
+    English, recorded as "default" so the job can carry an advisory: a wrong
+    /Lang makes a screen reader read every word with the wrong voice and
+    pronunciation (Tagged PDF Best Practice Guide 3.3; Matterhorn 11-007).
+    """
+    evidence = structure_json.get("language_evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    candidates = [
+        ("structure", structure_json.get("language")),
+        ("classify", evidence.get("classify_language")),
+        *(("ocr", tag) for tag in evidence.get("ocr_languages") or []),
+        ("source", source_language),
+        ("explicit", explicit_language),
+    ]
+    for source, value in candidates:
+        tag = _normalize_lang_tag(value)
+        if tag:
+            return tag, source
+    return "en", "default"
 
 
 def _normalize_heading_hierarchy(elements: list[dict]) -> None:
@@ -58,35 +78,67 @@ def _normalize_heading_hierarchy(elements: list[dict]) -> None:
 # Document metadata
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _reset_xmp_metadata(pdf: pikepdf.Pdf):
-    """Drop source XMP metadata to avoid carrying malformed metadata packets."""
+APP_PRODUCER = "CUNY AI Lab PDF Accessibility App"
+_PDFA_ID_NS = "http://www.aiim.org/pdfa/ns/id/"
+
+
+def _write_document_metadata(pdf: pikepdf.Pdf, title: str, language: str | None) -> None:
+    """Keep the author's metadata in XMP and Info, with the chosen title and language.
+
+    pikepdf reads the source XMP packet with recovering parsers, so a
+    malformed packet is repaired, or started afresh when nothing in it can be
+    read. Where XMP lacks a value the Info dictionary has (author, subject,
+    keywords, creation date, creator tool), Info's is copied in (pikepdf
+    drops control characters XML cannot hold); where both have one, XMP's
+    stands. Info is then rewritten from XMP so the two agree, keeping Info
+    entries XMP has no place for. dc:language names the document language,
+    the producer notes this app, and a PDF/A claim is dropped because the
+    remediated file has not been checked against PDF/A. If the packet still
+    cannot be written, a new one holds the title and language.
+    """
     try:
-        if "/Metadata" in pdf.Root:
-            del pdf.Root["/Metadata"]
-    except Exception as e:
-        logger.warning(f"Could not reset existing metadata stream: {e}")
-
-
-def _set_document_title(
-    pdf: pikepdf.Pdf, structure_json: dict, original_filename: str,
-    *, pdf_path: Path | None = None,
-):
-    """Write one evidence-based title to Info and XMP before enabling display."""
-    decision = select_document_title(pdf_path, structure_json, original_filename, source_pdf=pdf)
-    title = decision["title"]
-    # Read XMP's title before dropping potentially malformed source metadata.
-    _reset_xmp_metadata(pdf)
-
+        info = {str(key): value for key, value in pdf.docinfo.items()}
+    except Exception:
+        info = {}
+    for attempt in ("keep", "rebuild"):
+        try:
+            if attempt == "rebuild" and "/Metadata" in pdf.Root:
+                del pdf.Root["/Metadata"]
+            with pdf.open_metadata(set_pikepdf_as_editor=False, update_docinfo=True) as meta:
+                if attempt == "keep":
+                    mapping = {str(name): f"{{{ns}}}{key}" for ns, key, name, _ in meta.DOCINFO_MAPPING}
+                    meta.load_from_docinfo({
+                        name: value for name, value in info.items()
+                        if name in mapping and mapping[name] not in meta
+                    })
+                    for key in [key for key in meta if key.startswith(f"{{{_PDFA_ID_NS}}}")]:
+                        del meta[key]
+                meta["dc:title"] = title
+                if language:
+                    meta["dc:language"] = [language]
+                producer = author_text(meta.get("pdf:Producer"))
+                if APP_PRODUCER not in producer:
+                    meta["pdf:Producer"] = f"{producer}; {APP_PRODUCER}" if producer else APP_PRODUCER
+                now = datetime.now(UTC).isoformat(timespec="seconds")
+                meta["xmp:ModifyDate"] = now
+                meta["xmp:MetadataDate"] = now
+            return
+        except Exception as e:
+            logger.warning(f"Could not {attempt} the document metadata: {e}")
     try:
         pdf.docinfo["/Title"] = pikepdf.String(title)
     except Exception as e:
         logger.warning(f"Could not set Info dictionary title: {e}")
 
-    try:
-        with pdf.open_metadata() as meta:
-            meta["{http://purl.org/dc/elements/1.1/}title"] = title
-    except Exception as e:
-        logger.warning(f"Could not set XMP title: {e}")
+
+def _set_document_title(
+    pdf: pikepdf.Pdf, structure_json: dict, original_filename: str,
+    *, pdf_path: Path | None = None, language: str | None = None,
+):
+    """Write one evidence-based title and the document metadata, then enable display."""
+    decision = select_document_title(pdf_path, structure_json, original_filename, source_pdf=pdf)
+    title = decision["title"]
+    _write_document_metadata(pdf, title, language)
 
     if "/ViewerPreferences" not in pdf.Root:
         pdf.Root["/ViewerPreferences"] = pikepdf.Dictionary()
@@ -106,8 +158,8 @@ def _clean_author_text_in_place(pdf: pikepdf.Pdf) -> int:
     Covers annotations' /Contents, /TU and /TM (and a markup annotation's
     /T title, not a form field's name), form fields' /TU and /TM, and bookmark
     titles. The document title is chosen from cleaned candidates
-    (document_title), and the tagger keeps no other document information.
-    Returns how many values changed.
+    (document_title); other document information is kept as the author
+    wrote it (_write_document_metadata). Returns how many values changed.
     """
     changed = 0
 
@@ -160,7 +212,7 @@ def _clean_author_text_in_place(pdf: pikepdf.Pdf) -> int:
 def _set_pdfua_identification(pdf: pikepdf.Pdf):
     """Set PDF/UA identification metadata in XMP."""
     try:
-        with pdf.open_metadata() as meta:
+        with pdf.open_metadata(set_pikepdf_as_editor=False) as meta:
             meta.register_xml_namespace("http://www.aiim.org/pdfua/ns/id/", "pdfuaid")
             meta["{http://www.aiim.org/pdfua/ns/id/}part"] = "1"
     except Exception as e:

@@ -9,6 +9,11 @@ from pathlib import Path
 import pikepdf
 import pytest
 
+from app.pipeline.document_title import (
+    needs_title_judgment,
+    record_title_decision,
+    select_document_title,
+)
 from app.pipeline.tagger import tag_pdf
 
 DETECTED = "Graduate Enrollment Report 2025"
@@ -55,6 +60,11 @@ async def _shipped_title(tmp_path: Path, existing: str | None, detected: str | N
         "enrollment_report",
         "ENROLLMENT_REPORT.PDF",
         "   ",
+        "CUNY-Copilot-Flyer1",
+        "BIO1100-Lab8",
+        "PowerPoint Presentation",
+        "file://C:\\unzipped\\part11\\lecture11prn.htm",
+        "Copy of Spring Newsletter",
     ],
 )
 async def test_placeholder_title_gives_way_to_the_detected_title(tmp_path, existing):
@@ -202,16 +212,16 @@ def test_structure_title_uses_first_page_typography_before_docling_labels(tmp_pa
     assert _extract_title_from_docling(docling, [], pdf_path=source) == "Main Document Title"
 
 
-async def test_clear_title_bypasses_standalone_model(tmp_path, monkeypatch):
+async def test_author_title_shown_on_the_page_bypasses_standalone_model(tmp_path, monkeypatch):
     from app.services.title_intelligence import enhance_document_title_with_intelligence
 
     async def forbidden(**kwargs):
-        pytest.fail("A clear visible title must not need a model request")
+        pytest.fail("An author title the page shows must not need a model request")
 
     monkeypatch.setattr("app.services.title_intelligence.request_pdf_pages_json", forbidden)
     source = _visible_pdf(tmp_path / "source.pdf", [
         ("Main Document Title", 26, 650), ("Body text", 12, 300),
-    ])
+    ], info="Main Document Title")
     structure, audit = await enhance_document_title_with_intelligence(
         pdf_path=source, structure_json={"title": "Later Section", "elements": [
             {"type": "heading", "level": 1, "page": 1, "text": "Later Section"},
@@ -221,7 +231,44 @@ async def test_clear_title_bypasses_standalone_model(tmp_path, monkeypatch):
     assert audit["attempted"] is False
 
 
-async def test_combined_model_cannot_override_clear_title(tmp_path, monkeypatch):
+@pytest.mark.parametrize("info", [None, "CUNY-Copilot-Flyer1", "PowerPoint Presentation", "Composing Your Slides"])
+async def test_without_a_shown_author_title_the_model_decides_and_tagging_keeps_it(tmp_path, monkeypatch, info):
+    from app.services.title_intelligence import enhance_document_title_with_intelligence
+
+    seen = {}
+
+    async def decide(**kwargs):
+        seen.update(kwargs["context_payload"]["deterministic_title"])
+        return {"confidence": "high", "title": "Copilot Workshop for Faculty"}
+
+    monkeypatch.setattr("app.services.title_intelligence.request_pdf_pages_json", decide)
+    source = _visible_pdf(tmp_path / "source.pdf", [
+        ("Spring Events", 30, 700), ("Copilot Workshop for Faculty", 20, 650), ("Body text", 12, 300),
+    ], info=info)
+    structure, audit = await enhance_document_title_with_intelligence(
+        pdf_path=source, structure_json={"title": "Spring Events", "elements": [
+            {"type": "heading", "level": 1, "page": 0, "text": "Copilot Workshop for Faculty"},
+        ]}, original_filename="CUNY-Copilot-Flyer1.pdf", llm_client=object(),
+    )
+    assert seen["clear"] is False
+    assert audit["applied"] is True
+    # The orchestrator records the decision so the tagger keeps it over typography.
+    record_title_decision(structure)
+    assert not needs_title_judgment(structure)
+    assert await _ship_visible(tmp_path, source, structure) == "Copilot Workshop for Faculty"
+
+
+def test_only_a_shown_author_title_or_a_model_decision_settles_the_title(tmp_path):
+    lines = [("Main Document Title", 26, 650), ("Body text", 12, 300)]
+    shown = _visible_pdf(tmp_path / "shown.pdf", lines, info="Main Document Title")
+    typographic = _visible_pdf(tmp_path / "typographic.pdf", lines)
+    for source, settled in ((shown, True), (typographic, False)):
+        structure = {"elements": []}
+        structure["title_evidence"] = select_document_title(source, structure, "x.pdf")
+        assert needs_title_judgment(structure) is not settled
+
+
+async def test_combined_model_cannot_override_a_shown_author_title(tmp_path, monkeypatch):
     from app.services.early_pages_intelligence import (
         enhance_document_title_and_front_matter_with_intelligence,
     )
@@ -230,7 +277,7 @@ async def test_combined_model_cannot_override_clear_title(tmp_path, monkeypatch)
         evidence = kwargs["context_payload"]["deterministic_title"]
         assert evidence["clear"] is True
         assert evidence["title"] == "Main Document Title"
-        assert {c["source"] for c in evidence["candidates"]} >= {"first_page", "first_h1"}
+        assert {c["source"] for c in evidence["candidates"]} >= {"xmp", "first_page", "first_h1"}
         return {
             "title": {"confidence": "high", "title": "Later Section"},
             "front_matter": {"confidence": "high", "entries": [{"page_index": 0, "label": "Cover"}]},
@@ -239,7 +286,7 @@ async def test_combined_model_cannot_override_clear_title(tmp_path, monkeypatch)
     monkeypatch.setattr("app.services.early_pages_intelligence.request_pdf_pages_json", fake_request)
     source = _visible_pdf(tmp_path / "source.pdf", [
         ("Main Document Title", 26, 650), ("Body text", 12, 300),
-    ])
+    ], xmp="Main Document Title")
     structure = {"title": "Later Section", "elements": [
         {"type": "heading", "text": "Main Document Title", "page": 0, "level": 1},
         {"type": "heading", "text": "Publication details", "page": 1, "level": 1},
@@ -254,3 +301,31 @@ async def test_combined_model_cannot_override_clear_title(tmp_path, monkeypatch)
     assert audit["title"] == "Main Document Title"
     assert audit["applied"] is False
     assert entries[0]["text"] == "Cover"
+
+
+async def test_an_author_title_the_page_agrees_with_beats_the_most_prominent_text(tmp_path):
+    source = _visible_pdf(tmp_path / "source.pdf", [
+        ("SOCIOLOGICAL IMAGINATION", 30, 700), ("October 2025", 14, 670), ("Body text", 12, 300),
+    ], info="October 2025 Sociological Imagination")
+    assert await _ship_visible(tmp_path, source, {"title": "Newsletter", "elements": []}) == (
+        "October 2025 Sociological Imagination"
+    )
+
+
+@pytest.mark.parametrize(
+    ("info", "settled"),
+    [
+        ("BALA Newsletter - Fall 2025", False),  # shown, but the typography names something else
+        ("JOHN JAY COLLEGE The City University of New York", False),  # the letterhead
+        ("Faculty & Staff News", True),
+    ],
+)
+def test_an_author_title_the_typography_disagrees_with_is_for_the_model(tmp_path, info, settled):
+    source = _visible_pdf(tmp_path / "source.pdf", [
+        ("JOHN JAY COLLEGE The City University of New York", 10, 760),
+        ("FACULTY & STAFF NEWS", 30, 700), ("BALA Newsletter", 14, 660),
+        ("Fall 2025", 14, 645), ("Body text", 12, 300),
+    ], info=info)
+    structure = {"elements": []}
+    structure["title_evidence"] = select_document_title(source, structure, "x.pdf")
+    assert needs_title_judgment(structure) is not settled

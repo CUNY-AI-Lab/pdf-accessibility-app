@@ -23,6 +23,7 @@ from app.pipeline.page_glyphs import MeasuredGlyph as MeasuredGlyph
 from app.pipeline.page_glyphs import MeasuredTextOp as MeasuredTextOp
 from app.pipeline.page_glyphs import PdfGlyphReader
 from app.pipeline.page_glyphs import union_bbox as union_bbox
+from app.pipeline.page_labels import apply_page_labels
 from app.pipeline.pdf_repair import add_missing_icc_components as add_missing_icc_components
 from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.reading_order import choose_order as choose_order
@@ -51,36 +52,10 @@ from app.pipeline.tagger_annotations import _tag_generic_annotations as _tag_gen
 from app.pipeline.tagger_annotations import _tag_link_annotations as _tag_link_annotations
 from app.pipeline.tagger_annotations import _tag_widget_annotations as _tag_widget_annotations
 from app.pipeline.tagger_annotations import _widget_label_order as _widget_label_order
-from app.pipeline.tagger_bookmarks import APPENDIX_BOOKMARK_KEY_RE as APPENDIX_BOOKMARK_KEY_RE
-from app.pipeline.tagger_bookmarks import NUMERIC_BOOKMARK_KEY_RE as NUMERIC_BOOKMARK_KEY_RE
-from app.pipeline.tagger_bookmarks import TOC_TRAILING_PAGE_RE as TOC_TRAILING_PAGE_RE
 from app.pipeline.tagger_bookmarks import _add_bookmarks as _add_bookmarks
-from app.pipeline.tagger_bookmarks import _bookmark_plan_entries as _bookmark_plan_entries
-from app.pipeline.tagger_bookmarks import _bookmark_section_key as _bookmark_section_key
-from app.pipeline.tagger_bookmarks import _clean_bookmark_label as _clean_bookmark_label
-from app.pipeline.tagger_bookmarks import (
-    _combine_bookmark_source_entries as _combine_bookmark_source_entries,
-)
-from app.pipeline.tagger_bookmarks import (
-    _docling_heading_bookmark_entries as _docling_heading_bookmark_entries,
-)
-from app.pipeline.tagger_bookmarks import _heading_bookmark_entries as _heading_bookmark_entries
-from app.pipeline.tagger_bookmarks import (
-    _maybe_synthesize_title_bookmark as _maybe_synthesize_title_bookmark,
-)
-from app.pipeline.tagger_bookmarks import (
-    _native_toc_bookmark_entries as _native_toc_bookmark_entries,
-)
 from app.pipeline.tagger_bookmarks import (
     _sanitize_outline_leaf_counts as _sanitize_outline_leaf_counts,
 )
-from app.pipeline.tagger_bookmarks import (
-    _select_heading_bookmark_target as _select_heading_bookmark_target,
-)
-from app.pipeline.tagger_bookmarks import (
-    _sort_heading_bookmark_entries as _sort_heading_bookmark_entries,
-)
-from app.pipeline.tagger_bookmarks import _toc_bookmark_entries as _toc_bookmark_entries
 from app.pipeline.tagger_content import _ARTIFACT_MARK as _ARTIFACT_MARK
 from app.pipeline.tagger_content import _PASSTHROUGH_MARK as _PASSTHROUGH_MARK
 from app.pipeline.tagger_content import PreparedContent as PreparedContent
@@ -231,7 +206,6 @@ from app.pipeline.tagger_normalization import (
     _normalize_type1_font_charsets as _normalize_type1_font_charsets,
 )
 from app.pipeline.tagger_normalization import _remove_dynamic_xfa as _remove_dynamic_xfa
-from app.pipeline.tagger_normalization import _reset_xmp_metadata as _reset_xmp_metadata
 from app.pipeline.tagger_normalization import (
     _resolve_document_language as _resolve_document_language,
 )
@@ -321,6 +295,12 @@ class TaggingResult:
     annotations_tagged: int = 0
     decorative_figures_artifacted: int = 0
     bookmarks_added: int = 0
+    # "author" (the source outline kept), "headings", or "" (no outline).
+    bookmarks_source: str = ""
+    # What apply_page_labels did: written, kept, default or none.
+    page_labels: str = ""
+    # Where /Lang came from; "default" means no signal and an English guess.
+    language_source: str = ""
     title_set: bool = False
     reading_order_diagnostics: list[dict[str, Any]] = field(default_factory=list)
     # Zero-based page index and unclaimed word counts (including words
@@ -448,7 +428,7 @@ async def tag_pdf(
     output_path: Path,
     structure_json: dict,
     alt_texts: list[dict] | None = None,
-    language: str | None = "en",
+    language: str | None = None,
     original_filename: str = "",
 ) -> TaggingResult:
     """Write PDF/UA structure tags into the PDF."""
@@ -459,7 +439,6 @@ async def tag_pdf(
         docling_parse_word_cache: dict[int, list[dict]] = {}
         docling_parse_hyperlink_cache: dict[int, list[dict]] = {}
         docling_parse_widget_cache: dict[int, list[dict]] = {}
-        document_language = _resolve_document_language(structure_json, language)
 
         try:
             parser_doc = DoclingPdfParser(loglevel="fatal").load(
@@ -510,12 +489,17 @@ async def tag_pdf(
             tags_added += 1
 
             # 2. Set document language
+            document_language, language_source = _resolve_document_language(
+                structure_json, language, pdf_text(pdf.Root.get("/Lang"))
+            )
             pdf.Root["/Lang"] = pikepdf.String(document_language)
             tags_added += 1
 
-            # 3. Set document title
+            # 3. Set document title and metadata
             _clean_author_text_in_place(pdf)
-            title = _set_document_title(pdf, structure_json, original_filename, pdf_path=input_path)
+            title = _set_document_title(
+                pdf, structure_json, original_filename, pdf_path=input_path, language=document_language
+            )
             title_set = bool(title)
             _set_pdfua_identification(pdf)
             _normalize_optional_content_configs(pdf)
@@ -872,20 +856,13 @@ async def tag_pdf(
             ]
             builder.finalize()
 
-            # 6. Add bookmarks from headings
-            bookmarks_added = _add_bookmarks(
-                pdf,
-                builder.headings,
-                [
-                    elem
-                    for elem in elements
-                    if not elem.get("continuation") and not elem.get("_table_header_recovered")
-                ],
-                structure_json.get("bookmark_plan"),
-                structure_json.get("native_toc"),
-                structure_json.get("title"),
+            # 6. Bookmarks: the author's outline less broken and junk entries, else the headings
+            review = structure_json.get("author_outline_review")
+            bookmarks_added, bookmarks_source = _add_bookmarks(
+                pdf, builder.headings, review.get("drop") if isinstance(review, dict) else None,
             )
             _sanitize_outline_leaf_counts(pdf)
+            page_labels = apply_page_labels(pdf, enriched.get("elements", []))
 
             # Count actual emitted nodes, separately from proposed evidence matches.
             author_structure_audit = []
@@ -940,6 +917,9 @@ async def tag_pdf(
             annotations_tagged=annotations_tagged,
             decorative_figures_artifacted=decorative_figures_artifacted,
             bookmarks_added=bookmarks_added,
+            bookmarks_source=bookmarks_source,
+            page_labels=page_labels,
+            language_source=language_source,
             title_set=title_set,
             reading_order_diagnostics=reading_order_diagnostics,
             unowned_words_by_page=unowned_words_by_page,
