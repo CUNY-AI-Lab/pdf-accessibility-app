@@ -813,9 +813,13 @@ def _page_reading_order(
         _upright(elem["bbox"], frame.rotation // 90) if isinstance(elem.get("bbox"), dict) else None
         for elem in semantic
     ]
-    chosen, diagnostics = choose_order(
-        boxes, {i: first[id(elem)] for i, elem in enumerate(semantic) if id(elem) in first},
-    )
+    if any(elem.get("reading_order_source") == "model" for elem in semantic):
+        # The pre-tag review settled this page's order from its image.
+        chosen, diagnostics = list(range(len(semantic))), {"order_used": "model"}
+    else:
+        chosen, diagnostics = choose_order(
+            boxes, {i: first[id(elem)] for i, elem in enumerate(semantic) if id(elem) in first},
+        )
     # Artifacts keep their slots. All existing consumers receive the chosen
     # sequence through the same list and reading_order keys as before.
     ordered = iter(semantic[i] for i in chosen)

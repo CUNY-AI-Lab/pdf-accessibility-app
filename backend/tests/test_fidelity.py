@@ -1104,34 +1104,6 @@ def test_fidelity_does_not_block_on_single_reading_order_outlier(monkeypatch, tm
     assert not any(task["task_type"] == "reading_order" and task["blocking"] for task in tasks)
 
 
-def test_fidelity_advises_on_scrambled_pdfminer_reading_order(monkeypatch, tmp_path):
-    fragments = [
-        "alpha section heading long enough",
-        "bravo section heading long enough",
-        "charlie section heading long enough",
-        "delta section heading long enough",
-        "epsilon section heading long enough",
-        "foxtrot section heading long enough",
-        "golf section heading long enough",
-        "hotel section heading long enough",
-    ]
-    output_text = (" source text " * 40) + " ".join(reversed(fragments))
-    monkeypatch.setattr(fidelity, "_extract_pdf_text_sample", lambda path: output_text)
-
-    report, tasks = assess_fidelity(
-        input_pdf=_blank_output_pdf(tmp_path, "in.pdf"),
-        output_pdf=_blank_output_pdf(tmp_path),
-        structure_json={"elements": [{"type": "heading", "text": text} for text in fragments]},
-        alt_entries=[],
-        validation_report=_validation_report(compliant=True, violations=[]),
-        tagging_metrics={"tables_tagged": 0},
-        classification="digital",
-    )
-
-    assert report["passed"] is True
-    assert any(task["task_type"] == "reading_order" and not task["blocking"] for task in tasks)
-
-
 def test_table_semantics_risk_ignores_simple_regular_table():
     risk = _table_semantics_risk(
         {

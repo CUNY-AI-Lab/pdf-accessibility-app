@@ -222,6 +222,7 @@ from app.services.intelligence_forms import (
     generate_form_intelligence_for_page,
 )
 from app.services.intelligence_pages import generate_suspicious_text_intelligence
+from app.services.intelligence_reading_order import apply_pretag_reading_order_review
 from app.services.intelligence_tables import (
     generate_table_intelligence,
     generate_table_intelligence_for_page,
@@ -3226,12 +3227,17 @@ async def _prepare_tagging_inputs(
         targets=list(docling_form_router.get("form_targets") or []),
     )
 
+    structure_json, pretag_reading_order = await apply_pretag_reading_order_review(
+        job=job, settings=settings, structure_json=structure_json,
+    )
+
     pretag_llm_usage = _empty_llm_usage()
     for audit in (
         pretag_grounded_text,
         pretag_table_intelligence,
         pretag_widget_rationalization,
         pretag_form_intelligence,
+        pretag_reading_order,
     ):
         _accumulate_llm_usage(pretag_llm_usage, audit.get("llm_usage"))
 
@@ -3242,6 +3248,7 @@ async def _prepare_tagging_inputs(
         "pretag_table_intelligence": pretag_table_intelligence,
         "pretag_widget_rationalization": pretag_widget_rationalization,
         "pretag_form_intelligence": pretag_form_intelligence,
+        "pretag_reading_order": pretag_reading_order,
     }
     if evidence:
         structure_json = apply_author_structure(structure_json, evidence)

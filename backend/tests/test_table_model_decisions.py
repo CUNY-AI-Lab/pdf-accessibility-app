@@ -383,47 +383,6 @@ async def test_continuation_uses_original_headers_before_model_decision(tmp_path
     assert result.table_intelligence_audit[0]["status"] == "joined_previous_table"
 
 
-async def test_table_decision_from_page_review_is_not_lost_on_order_confirmation(
-    tmp_path, monkeypatch
-):
-    from app.services import auto_structure_apply
-
-    source = tmp_path / "input.pdf"
-    structure = _fixture(source, ROWS)
-
-    class Client:
-        async def close(self):
-            pass
-
-    async def generate(**kwargs):
-        return dict(
-            suggested_action="confirm_current_order",
-            page_text_intelligence={
-                "table_intelligence": [
-                    dict(
-                        table_review_id="review-0",
-                        page=1,
-                        suggested_action="set_table_headers",
-                        header_rows=[0],
-                    )
-                ]
-            },
-        )
-
-    monkeypatch.setattr(
-        auto_structure_apply, "make_llm_client_with_overrides", lambda *a, **k: Client()
-    )
-    monkeypatch.setattr(auto_structure_apply, "generate_remediation_intelligence", generate)
-    remaining, proposed, specs = await auto_structure_apply.auto_apply_structure_tasks(
-        job=SimpleNamespace(),
-        settings=SimpleNamespace(llm_pretag_timeout=45, llm_pretag_max_retries=0),
-        structure_json=structure,
-        review_tasks=[dict(task_type="reading_order", blocking=True, metadata={})],
-    )
-    assert not remaining and len(specs) == 1
-    result = await tagger.tag_pdf(source, tmp_path / "after.pdf", proposed, [], language="en")
-    assert result.table_intelligence_audit[0]["status"] == "applied_headers"
-
 
 @pytest.mark.parametrize("kind", ["artifact", "org_chart", "figure"])
 async def test_a_kind_nothing_applies_is_audited_not_dropped(tmp_path, monkeypatch, kind):

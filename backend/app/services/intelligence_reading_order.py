@@ -1,8 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
+from app.config import Settings
 from app.models import Job
+from app.pipeline.fidelity import FIDELITY_THRESHOLDS
+from app.pipeline.llm_operations import (
+    await_llm_operation,
+    empty_llm_usage,
+    llm_usage_snapshot,
+    make_pretag_llm_client,
+    pretag_llm_operation_timeout_seconds,
+)
+from app.pipeline.reading_order import (
+    DECIDED_STATUSES,
+    READING_ORDER_REVIEW_KEY,
+    page_layout_orders,
+    text_order_difference,
+)
 from app.services.intelligence_llm_utils import (
     context_json_part,
     page_preview_parts,
@@ -10,18 +26,24 @@ from app.services.intelligence_llm_utils import (
     request_llm_json,
 )
 from app.services.intelligence_normalize import confidence_label, confidence_score
-from app.services.llm_client import LlmClient
+from app.services.llm_client import LlmClient, raise_if_model_access_refused, track_llm_usage
+from app.services.structure_intelligence_apply import apply_reading_order_change
 from app.services.thread_work import to_thread
 
 READING_ORDER_INTELLIGENCE_PROMPT = """You are a PDF accessibility reading-order assistant.
 
 You will receive:
-- one PDF page
-- the current block order for that page
+- one PDF page image
+- the page's blocks in their current order, each with a review_id, type, text and box
+  (PDF points, origin at the bottom left of the page)
+- when present, layout_order: the same blocks in the order a layout method (XY-Cut++)
+  reads them. The current order and layout_order disagree on this page, and either can
+  be wrong.
 - nearby structure fragments
 - suspicious text interpretations when available
 
-Your goal is to decide whether the page order should change so assistive technology reads the page correctly.
+Your goal is to decide the logical reading order and block roles so assistive technology
+reads the page as a sighted reader would.
 
 Respond with strict JSON only using this schema:
 {
@@ -41,6 +63,22 @@ Respond with strict JSON only using this schema:
     }
   ]
 }
+
+Reading order:
+- Read a column to its end before the next column, a heading before the text it
+  introduces, and a block continued from the previous page first.
+- Place a sidebar, callout, pull quote or boxed note where it belongs logically: after
+  the main text it relates to or at a break between sections, never inside a sentence or
+  paragraph of the main text.
+- Keep a caption next to its figure or table.
+
+Block roles:
+- A block is a heading only if the page shows it as a heading that introduces the
+  content after it. Bold or large words inside running text, labels, and sidebar or
+  callout titles that do not fit the document's heading hierarchy are paragraphs.
+- Give a heading the level from 1-6 that fits the document's hierarchy as the page
+  shows it.
+- Never change what a block says.
 
 Rules:
 - Use only the provided review_id values from page_blocks.
@@ -143,3 +181,213 @@ async def generate_reading_order_intelligence(
         cache_breakpoint_index=preferred_cache_breakpoint_index(content),
     )
     return _normalize_reading_order_intelligence(parsed, page_number=page_number)
+
+
+REVIEW_TEXT_CHARS = 300
+# Role changes the review applies: heading versus paragraph. One page does not
+# show the document's heading hierarchy, so existing headings keep their level.
+# It never hides content or changes what a block says.
+REVIEW_RETYPES = frozenset({"heading", "paragraph"})
+
+
+def _review_id(elements: list, index: int) -> str:
+    return str(elements[index].get("review_id") or f"review-{index}").strip()
+
+
+def reading_order_review_targets(elements: list) -> list[dict[str, Any]]:
+    """Pages where the structure's text order and XY-Cut++'s disagree.
+
+    Neither order is trusted over the other: a disagreement is the doubt a
+    person, or the model, must settle from the page image. It counts when it
+    moves at least as much text as the fidelity checks treat as a meaningful
+    fragment; a stray bullet or page label read elsewhere does not.
+    """
+    targets = []
+    for page, (current, layout) in page_layout_orders(elements).items():
+        difference = text_order_difference(elements, current, layout)
+        if difference["moved_chars"] >= FIDELITY_THRESHOLDS.structure_fragment_min_len:
+            targets.append({"page": page, "current": current, "layout": layout, **difference})
+    return targets
+
+
+def reading_order_page_blocks(elements: list, target: dict[str, Any]) -> dict[str, Any]:
+    items = []
+    for index in target["current"]:
+        element = elements[index]
+        item: dict[str, Any] = {
+            "review_id": _review_id(elements, index),
+            "type": element.get("type"),
+            "text": " ".join(str(element.get("text") or "").split())[:REVIEW_TEXT_CHARS],
+        }
+        if element.get("type") == "heading" and isinstance(element.get("level"), int):
+            item["level"] = element["level"]
+        bbox = element.get("bbox")
+        if isinstance(bbox, dict):
+            item["bbox"] = {
+                key: round(float(bbox[key]), 1)
+                for key in "lbrt"
+                if isinstance(bbox.get(key), (int, float))
+            }
+        items.append(item)
+    return {
+        "page": target["page"] + 1,
+        "review_items": items,
+        "layout_order": [_review_id(elements, index) for index in target["layout"]],
+    }
+
+
+def decide_reading_order_page(
+    elements: list, target: dict[str, Any], intelligence: dict[str, Any] | None
+) -> dict[str, Any]:
+    """What one page's answer settles. Only a confident, complete answer
+    counts; anything else leaves the structure as it was."""
+    ids = [_review_id(elements, index) for index in target["current"]]
+    record: dict[str, Any] = {
+        "page": target["page"] + 1,
+        "text_blocks": target["text_blocks"],
+        "total_chars": target["total_chars"],
+        "moved_chars": target["moved_chars"],
+        "status": "failed",
+    }
+    if intelligence is None:
+        return record
+    record.update(
+        confidence=intelligence.get("confidence"),
+        suggested_action=intelligence.get("suggested_action"),
+        reason=intelligence.get("reason") or intelligence.get("summary") or "",
+    )
+    ordered = list(intelligence.get("ordered_review_ids") or [])
+    # Kept whatever the outcome, for a reviewer to start from.
+    record["proposed_review_ids"] = ordered
+    record["proposed_element_updates"] = list(intelligence.get("element_updates") or [])
+    if ordered and sorted(ordered) != sorted(ids):
+        return record  # not every block exactly once: not an answer
+    if intelligence.get("confidence") != "high" or intelligence.get("suggested_action") == "manual_only":
+        record["status"] = "uncertain"
+        return record
+    order = ordered or ids
+    types = {_review_id(elements, index): elements[index].get("type") for index in target["current"]}
+    updates = []
+    for update in intelligence.get("element_updates") or []:
+        review_id = update.get("review_id")
+        new_type = update.get("new_type")
+        if types.get(review_id) not in REVIEW_RETYPES or new_type not in REVIEW_RETYPES:
+            continue
+        if new_type == types[review_id]:
+            continue  # a heading's level belongs to the document's hierarchy, not one page's
+        level = update.get("new_level")
+        level = level if isinstance(level, int) and 1 <= level <= 6 else None
+        updates.append({"page": target["page"] + 1, "review_id": review_id, "new_type": new_type, "new_level": level})
+    record["status"] = "applied" if order != ids or updates else "confirmed"
+    record["ordered_review_ids"] = order
+    record["element_updates"] = updates
+    return record
+
+
+def apply_reading_order_decisions(
+    structure: dict[str, Any], targets: list[dict[str, Any]], records: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Apply the decided pages through the review applier, mark them so the
+    tagger keeps their order, and record every reviewed page."""
+    elements = structure["elements"]
+    page_orders, updates = [], []
+    for target, record in zip(targets, records, strict=True):
+        if record["status"] not in DECIDED_STATUSES:
+            continue
+        for index in target["current"]:
+            elements[index]["reading_order_source"] = "model"
+        if record["status"] != "applied":
+            continue
+        # The applier orders every element on the page; artifacts keep their slots.
+        decided = iter(record["ordered_review_ids"])
+        current = set(target["current"])
+        page_orders.append({
+            "page": target["page"] + 1,
+            "ordered_review_ids": [
+                next(decided) if index in current else _review_id(elements, index)
+                for index, element in enumerate(elements)
+                if isinstance(element, dict) and element.get("page") == target["page"]
+            ],
+        })
+        updates.extend(record["element_updates"])
+    if page_orders or updates:
+        applied = apply_reading_order_change(
+            structure, {"proposed_page_orders": page_orders, "proposed_element_updates": updates}
+        )
+        if applied is None:
+            raise ValueError("reading-order decisions could not be applied")
+        structure = applied
+    return {**structure, READING_ORDER_REVIEW_KEY: {"pages": records}}
+
+
+async def apply_pretag_reading_order_review(
+    *, job: Job, settings: Settings, structure_json: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Ask the model to settle each page where two reading orders disagree."""
+    audit: dict[str, Any] = {
+        "enabled": False,
+        "attempted": False,
+        "reason": "",
+        "candidate_count": 0,
+        "status_counts": {},
+        "pages": [],
+        "llm_usage": empty_llm_usage(),
+    }
+    elements = structure_json.get("elements") if isinstance(structure_json, dict) else None
+    if not isinstance(elements, list):
+        audit["reason"] = "missing_structure"
+        return structure_json, audit
+    elements = [dict(element) if isinstance(element, dict) else element for element in elements]
+    structure = {**structure_json, "elements": elements}
+    targets = reading_order_review_targets(elements)
+    audit["candidate_count"] = len(targets)
+    if not targets:
+        audit["reason"] = "no_candidates"
+        return structure_json, audit
+    audit["enabled"] = bool(settings.auto_apply_reading_order)
+    if not audit["enabled"]:
+        # The fidelity check still compares these pages with the layout order.
+        audit["reason"] = "disabled"
+        return structure_json, audit
+    audit["attempted"] = True
+
+    llm_client = make_pretag_llm_client(settings)
+    timeout = pretag_llm_operation_timeout_seconds(settings)
+    slots = asyncio.Semaphore(max(1, settings.llm_max_concurrency))
+
+    async def review(target: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            async with slots:
+                return await await_llm_operation(
+                    settings=settings,
+                    label=f"reading_order_review[{target['page'] + 1}]",
+                    timeout_seconds=timeout,
+                    awaitable=generate_reading_order_intelligence(
+                        job=job,
+                        page_number=target["page"] + 1,
+                        page_blocks=reading_order_page_blocks(elements, target),
+                        page_structure_fragments=[],
+                        page_text_intelligence_blocks=[],
+                        llm_client=llm_client,
+                    ),
+                )
+        except Exception:
+            raise_if_model_access_refused()
+            return None
+
+    with track_llm_usage() as usage:
+        try:
+            async with asyncio.TaskGroup() as group:
+                answers = [group.create_task(review(target)) for target in targets]
+        finally:
+            await llm_client.close()
+            audit["llm_usage"] = llm_usage_snapshot(usage)
+    records = [
+        decide_reading_order_page(elements, target, answer.result())
+        for target, answer in zip(targets, answers, strict=True)
+    ]
+    structure = apply_reading_order_decisions(structure, targets, records)
+    audit["pages"] = records
+    for record in records:
+        audit["status_counts"][record["status"]] = audit["status_counts"].get(record["status"], 0) + 1
+    return structure, audit

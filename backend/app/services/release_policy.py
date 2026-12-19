@@ -26,6 +26,13 @@ FIDELITY_HOLD_CHECKS = {
         "This table is rotated or its text could not be read in order",
         "Table headers cannot repair rotated or disordered cell text.",
     ),
+    "reading_order": (
+        "reading_order",
+        "The reading order of a page is unsettled",
+        "The layout and the structure read a page in different orders and the model "
+        "could not settle it from the page image, or the tagged order departs from "
+        "the order the model decided.",
+    ),
     "table_headers": (
         "table_semantics",
         "Data tables have no headers",

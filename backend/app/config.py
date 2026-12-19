@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     auto_apply_grounded_text: bool = True
     auto_apply_table_intelligence: bool = True
     auto_apply_form_intelligence: bool = True
+    auto_apply_reading_order: bool = True
     assist_toc_with_llm: bool = True
     assist_title_with_llm: bool = True
     assist_bookmarks_with_llm: bool = True

@@ -9,13 +9,8 @@ from typing import Any
 
 from app.services.llm_client import make_llm_client_with_overrides, raise_if_model_access_refused
 from app.services.remediation_intelligence import generate_remediation_intelligence
-from app.services.structure_intelligence_apply import (
-    apply_reading_order_change,
-    can_accept_reading_order_change,
-)
 from app.services.table_decisions import queue_table_decisions
 
-READING_ORDER_NOOP_ACTIONS = {"confirm_current_order"}
 TABLE_NOOP_ACTIONS = {"confirm_current_headers"}
 AUTO_STRUCTURE_TIMEOUT_BUFFER_SECONDS = 30.0
 
@@ -79,11 +74,10 @@ async def auto_apply_structure_tasks(
         for index, task in enumerate(review_tasks):
             if not isinstance(task, dict):
                 continue
-            if not bool(task.get("blocking")) and task.get("task_type") != "table_semantics":
-                remaining_tasks.append(task)
-                continue
+            # Reading order is settled before tagging (intelligence_reading_order);
+            # a page the model could not settle there stays for a person.
             task_type = str(task.get("task_type") or "")
-            if task_type not in {"reading_order", "table_semantics"}:
+            if task_type != "table_semantics":
                 remaining_tasks.append(task)
                 continue
 
@@ -128,55 +122,6 @@ async def auto_apply_structure_tasks(
             task_metadata["remediation_intelligence"] = intelligence
             enriched_task = {**task, "metadata": task_metadata}
             suggested_action = str(intelligence.get("suggested_action") or "").strip()
-
-            if task_type == "reading_order":
-                page_intelligence = intelligence.get("page_text_intelligence") or {}
-                table_items = page_intelligence.get("table_intelligence") or []
-                next_structure, queued = queue_table_decisions(current_structure, table_items)
-                if queued:
-                    applied_specs.append({
-                        "task_index": index, "task_type": "table_semantics",
-                        "title": "Updated table interpretation",
-                        "detail": "Applied table decisions returned during page review.",
-                        "importance": "high",
-                        "metadata": {"table_intelligence": table_items},
-                        "before": {"structure_json": current_structure},
-                        "after": {"structure_json": next_structure},
-                        "undo_payload": {"kind": "structure_json", "structure_json": current_structure},
-                    })
-                    current_structure = next_structure
-
-            if task_type == "reading_order":
-                if suggested_action in READING_ORDER_NOOP_ACTIONS:
-                    # model confirmed current structure; no review needed
-                    continue
-                if can_accept_reading_order_change(current_structure, intelligence):
-                    next_structure = apply_reading_order_change(current_structure, intelligence)
-                    if next_structure:
-                        applied_specs.append(
-                            {
-                                "task_index": index,
-                                "task_type": task_type,
-                                "title": "Updated reading order",
-                                "detail": str(
-                                    intelligence.get("summary")
-                                    or "The model reordered content to improve reading order."
-                                ),
-                                "importance": "high",
-                                "metadata": {
-                                    "suggested_action": suggested_action,
-                                    "remediation_intelligence": intelligence,
-                                },
-                                "before": {"structure_json": current_structure},
-                                "after": {"structure_json": next_structure},
-                                "undo_payload": {
-                                    "kind": "structure_json",
-                                    "structure_json": current_structure,
-                                },
-                            }
-                        )
-                        current_structure = next_structure
-                        continue
 
             if task_type == "table_semantics":
                 if suggested_action in TABLE_NOOP_ACTIONS:
