@@ -138,15 +138,15 @@ function screenshot(path) {
   );
 }
 
-// The viewer's main window: its process ID and title, or null.
+// The viewer's main window: its process ID, handle and title, or null.
 function mainWindow(viewer) {
   const out = powershell(
     `Get-Process -Name ${viewer.processes.join(",")} -ErrorAction SilentlyContinue | ` +
       "Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1 | " +
-      "ForEach-Object { [string]$_.Id + ' ' + $_.MainWindowTitle }",
+      "ForEach-Object { [string]$_.Id + [char]9 + [string]$_.MainWindowHandle + [char]9 + $_.MainWindowTitle }",
   );
-  const match = /^(\d+) (.*)$/.exec(out);
-  return match ? { id: Number(match[1]), title: match[2] } : null;
+  const match = /^(\d+)\t(\d+)\t(.*)$/.exec(out);
+  return match ? { id: Number(match[1]), hwnd: match[2], title: match[3] } : null;
 }
 
 // The window in front, whatever process it belongs to: its process name and
@@ -175,12 +175,20 @@ async function waitFor(what, check, timeout) {
   }
 }
 
-// Bring the viewer's main window to the front (WScript AppActivate by process
-// ID). A dialog the window owns comes to the front with it.
+// Bring the viewer's main window to the front and maximize it. Using
+// SetForegroundWindow on MainWindowHandle avoids focusing Reader's untitled
+// floating Quick Tools bar instead of the document window.
 async function activate(viewer) {
   const window = mainWindow(viewer);
   if (!window) throw new Error(`no window of ${viewer.processes.join(" or ")}`);
-  powershell(`[void](New-Object -ComObject WScript.Shell).AppActivate(${window.id})`);
+  powershell(
+    "Add-Type -Namespace W -Name A -MemberDefinition '" +
+      "[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(System.IntPtr h);" +
+      "[DllImport(\"user32.dll\")] public static extern bool ShowWindow(System.IntPtr h, int n);'; " +
+      `[void](New-Object -ComObject WScript.Shell).AppActivate(${window.id}); ` +
+      `[void][W.A]::ShowWindow([System.IntPtr]${window.hwnd}, 3); ` +
+      `[void][W.A]::SetForegroundWindow([System.IntPtr]${window.hwnd})`,
+  );
   await delay(1000);
   return window;
 }
@@ -258,7 +266,16 @@ async function readPdf(viewer, pdf, shot) {
   const windows = windowTitles();
   screenshot(shot);
 
-  await spoken(() => nvda.press("Control+Home"));
+  let home = await spoken(() => nvda.press("Control+Home"));
+  if (viewer === VIEWERS.acrobat) {
+    // In Acrobat Reader, focus can land on a toolbar or side pane; F6 cycles
+    // panes until focus enters the document and Control+Home speaks a line.
+    for (let attempt = 0; attempt < 5 && !home.some((phrase) => phrase.trim()); attempt++) {
+      await nvda.press("F6");
+      await delay(1000);
+      home = await spoken(() => nvda.press("Control+Home"));
+    }
+  }
   const lines = await readUntilEnd(() => nvda.next(), MAX_LINES, () => false);
 
   await spoken(() => nvda.press("Control+Home"));
@@ -269,7 +286,7 @@ async function readPdf(viewer, pdf, shot) {
   );
 
   await quit(viewer);
-  return { opening, inFront, windows, lines, headings };
+  return { opening, inFront, windows, home, lines, headings };
 }
 
 async function main() {

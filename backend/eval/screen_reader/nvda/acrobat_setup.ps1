@@ -46,6 +46,9 @@ foreach ($userRoot in @(
     "HKCU:\SOFTWARE\Adobe\Adobe Acrobat\DC",
     "HKCU:\SOFTWARE\Adobe\Acrobat Reader\DC"
   )) {
+  # User-level fallback for Protected Mode and Classic UI (AV1).
+  Set-Dword "$userRoot\Privileged" "bProtectedMode" 0
+  Set-Dword "$userRoot\AVGeneral" "bEnableAV2" 0
   # Reader opens its Accessibility Setup Assistant the first time it runs with
   # a screen reader. Marking it as already run keeps Reader's defaults.
   Set-Dword "$userRoot\Accessibility" "iWizardRun" 1
