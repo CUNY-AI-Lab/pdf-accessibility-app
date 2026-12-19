@@ -652,6 +652,26 @@ documents are not, and the established auto-taggers (Adobe,
 opendataloader-pdf with XY-Cut++) order by layout too. A better layout
 order, not drawing order, is the fix.
 
+### Reading order: disputed pages settled by the model
+
+XY-Cut++ (Liu, Li and Wei, arXiv:2504.10258), run through the authors' code
+(PaddleXrc 7873ab3, vendored in `xycut_plus_plus.py`), does not beat
+Docling's order on its own: with every page in XY-Cut++ order, NID falls
+from 0.871 to 0.869 on gold and from 0.964 to 0.959 on CUNY, and on a sample
+of pages where the two disagree each is wrong on some (XY-Cut++ reads a
+two-column list or a page of name columns row by row). A disagreement is
+therefore treated as doubt for the model to settle from the page image.
+Over the 196 documents, 528 pages in 113 documents disagree by at least a
+text fragment (18 characters). The model settled 413 (319 changed, 94
+confirmed), was unsure on 112, and failed on 3. With its answers, gold NID
+0.871 → 0.875 and MHS 0.617 → 0.627 (MHS-L 0.460 → 0.473); CUNY NID 0.964
+→ 0.964, MHS 0.516 → 0.517. No page renders differently and no word is
+lost; 211 pages in 68 documents are read in a different order. The
+reading-order check holds 46 documents: 45 with a page the model could not
+settle (21 of them for one page) and 1 whose tagged order departs from the
+decided one. The model calls cost $3.87 at list prices: $0.0073 a reviewed
+page, $0.020 a document over the 196.
+
 ### What established tools do
 
 - **opendataloader-pdf** splits a text operator between glyphs where it
