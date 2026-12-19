@@ -69,7 +69,7 @@ class Settings(BaseSettings):
     # A second vision model asked about the pages llm_model could not settle;
     # empty asks none. The Worker relays only the models in PDF_RELAY_MODELS.
     # On 9 such pages (December 2026) Kimi K2.5 settled 7, Qwen3-VL-235B 5.
-    llm_review_model: str = "kimi-k2.5"
+    llm_review_model: str = "deepseek-v4.1-flash-1214"
     # Whether a page neither model settled holds the job for a person (True)
     # or ships the structure's order with a warning (False).
     reading_order_hold_unsettled: bool = True
