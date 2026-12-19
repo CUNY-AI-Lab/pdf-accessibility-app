@@ -130,7 +130,11 @@ async function main() {
   await nvda.start({
     capture: "initial",
     settings: {
+      // No say-all when a document opens; long lines, so fewer presses.
       virtualBuffers: { autoSayAllOnPageLoad: false, maxLineLength: 250 },
+      // Symbol level "none": punctuation and symbols are not spoken ("slash",
+      // "dot", "bullet"), so the speech compares with the text word for word.
+      speech: { symbolLevel: 0 },
     },
   });
   let failed = false;

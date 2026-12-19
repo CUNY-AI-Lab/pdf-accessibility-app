@@ -61,8 +61,11 @@ def normalize(text: str | None) -> str:
 
 
 def words(text: str | None) -> list[str]:
-    """Lower-case word tokens; punctuation and symbols are not words."""
-    return re.findall(r"\w+", normalize(text).lower())
+    """Lower-case word tokens; punctuation and symbols are not words. A word
+    with inner capitals is split where NVDA's speech splits it ("DocEng" as
+    "Doc Eng", "PDFs" as "PD Fs"), on both sides alike."""
+    text = re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", normalize(text))
+    return re.findall(r"\w+", text.lower())
 
 
 def _same_text(a: str | None, b: str | None, threshold: float = 90) -> bool:
@@ -70,6 +73,15 @@ def _same_text(a: str | None, b: str | None, threshold: float = 90) -> bool:
     if not a or not b:
         return a == b
     return a == b or fuzz.ratio(a, b) >= threshold
+
+
+def _spoken_as(description: str | None, label: str | None) -> bool:
+    """The label presents the description: the same text, or the description
+    followed by more (NVDA can run on into the next text)."""
+    if _same_text(description, label):
+        return True
+    a, b = words(description), words(label)
+    return bool(a) and len(b) > len(a) and b[:len(a)] == a
 
 
 def _f1(correct: int, intended: int, presented: int) -> float | None:
@@ -182,26 +194,51 @@ def reading_from_pdfkit(tree: dict) -> dict:
 # ---------------------------------------------------------------- NVDA speech
 
 # What NVDA adds to page text in browse mode (English speech): roles, states,
-# counts and positions. Matched against whole phrases after splitting on commas.
+# counts and positions. Guidepup joins the parts of one utterance with ", ",
+# so each part is matched whole. Chrome says a graphic's role before its
+# name ("graphic, A map"); Firefox says a figure's name before its role
+# ("A map, figure"). Both announce each page as a landmark or region
+# ("Page 1, landmark"); what comes before the first page is the viewer's
+# toolbar.
 NVDA_HEADING = re.compile(r"^heading(?:\s+level\s+(\d+))?$", re.I)
-NVDA_LIST = re.compile(r"^list(?:\s+with\s+(\d+)\s+items?)?$", re.I)
-NVDA_TABLE = re.compile(r"^table(?:\s+with\s+(\d+)\s+rows?\s+and\s+(\d+)\s+columns?)?$", re.I)
-NVDA_GRAPHIC = re.compile(r"^(?:unlabeled\s+)?graphic$|^image$|^figure$", re.I)
-NVDA_NOISE = re.compile(
-    r"^(?:link|visited|clickable|out of (?:list|table|figure|block quote|grouping)|"
-    r"row\s+\d+|column\s+\d+|row\s+\d+\s+column\s+\d+|level\s+\d+|blank|bullet|"
-    r"document|grouping|block quote|figure|article|section|paragraph|"
-    r"[\w\s]*\.pdf(?:\s*-.*)?|no next heading|no previous heading|"
-    r"browse mode|focus mode|selected|not selected|editable text|read only)$",
+NVDA_LEVEL = re.compile(r"^level\s+(\d+)$", re.I)
+NVDA_ITEMS = re.compile(r"^with\s+(\d+)\s+items?$", re.I)
+NVDA_SIZE = re.compile(r"^with\s+(\d+)\s+rows?\s+and\s+(\d+)\s+columns?$", re.I)
+NVDA_PAGE = re.compile(r"^page\s+\d+$", re.I)
+NVDA_REGION = re.compile(r"^(?:landmark|region)$", re.I)
+NVDA_NAME_FIRST = re.compile(r"^figure$", re.I)
+NVDA_ROLE_FIRST = re.compile(r"^(?:unlabeled\s+)?graphic$|^image$", re.I)
+NVDA_STRUCTURE = re.compile(
+    r"^(?:heading|heading\s+level\s+\d+|level\s+\d+|list|table|link|visited|clickable|"
+    r"out of (?:list|table|figure|block quote|grouping|region|landmark)|landmark|region|"
+    r"row\s+\d+|column\s+\d+|row\s+\d+\s+column\s+\d+|blank|grouping|block quote|"
+    r"article|section|separator|no next heading|no previous heading|figure|graphic)$",
     re.I,
 )
 
 
-def _phrases(spoken: list[str]) -> list[str]:
+def _phrases(spoken: list[str] | str) -> list[str]:
     parts: list[str] = []
-    for phrase in spoken:
+    for phrase in [spoken] if isinstance(spoken, str) else spoken:
         parts.extend(part.strip() for part in re.split(r",\s+|\n", phrase) if part.strip())
     return parts
+
+
+def _without_pages(parts: list[str]) -> tuple[list[str], bool]:
+    """The parts without page announcements, and whether there was one."""
+    kept: list[str] = []
+    found = False
+    index = 0
+    while index < len(parts):
+        if (NVDA_PAGE.match(parts[index]) and index + 1 < len(parts)
+                and NVDA_REGION.match(parts[index + 1])):
+            found = True
+            kept.append("region")  # a boundary, like any role
+            index += 2
+            continue
+        kept.append(parts[index])
+        index += 1
+    return kept, found
 
 
 def reading_from_nvda(transcript: dict) -> dict:
@@ -209,35 +246,57 @@ def reading_from_nvda(transcript: dict) -> dict:
     each Down Arrow from the top of the document in browse mode, and
     ``transcript["headings"]`` what it said for each H (next heading)."""
     reading: dict = {"text": [], "headings": [], "figures": [], "lists": [], "tables": []}
-    for spoken in transcript.get("lines", []):
-        parts = _phrases(spoken if isinstance(spoken, list) else [spoken])
+    entries = [_without_pages(_phrases(spoken)) for spoken in transcript.get("lines", [])]
+    started = not any(found for _, found in entries)
+    for parts, found in entries:
+        started = started or found
+        if not started:
+            continue
+        if found:
+            parts = parts[parts.index("region"):]
+        since_boundary: list[str] = []
         index = 0
         while index < len(parts):
             part = parts[index]
-            if match := NVDA_LIST.match(part):
-                if match.group(1):
-                    reading["lists"].append({"depth": 0, "count": int(match.group(1)), "items": []})
-            elif match := NVDA_TABLE.match(part):
-                if match.group(1):
-                    reading["tables"].append({
-                        "rows": int(match.group(1)), "columns": int(match.group(2)), "cells": [],
-                    })
-            elif NVDA_GRAPHIC.match(part):
-                # NVDA says the description and then "graphic", or "graphic" alone.
-                alt = reading["text"].pop() if reading["text"] and index > 0 else ""
-                reading["figures"].append({"alt": alt})
-            elif NVDA_HEADING.match(part) or NVDA_NOISE.match(part):
-                pass
+            following = parts[index + 1] if index + 1 < len(parts) else ""
+            if part.lower() == "list" and (match := NVDA_ITEMS.match(following)):
+                reading["lists"].append({"depth": 0, "count": int(match.group(1)), "items": []})
+                index += 2
+                since_boundary = []
+                continue
+            if part.lower() == "table" and (match := NVDA_SIZE.match(following)):
+                reading["tables"].append({
+                    "rows": int(match.group(1)), "columns": int(match.group(2)), "cells": [],
+                })
+                index += 2
+                since_boundary = []
+                continue
+            if NVDA_ROLE_FIRST.match(part):
+                name = []
+                index += 1
+                while index < len(parts) and not NVDA_STRUCTURE.match(parts[index]):
+                    name.append(parts[index])
+                    index += 1
+                reading["figures"].append({"alt": " ".join(name)})
+                since_boundary = []
+                continue
+            if NVDA_NAME_FIRST.match(part):
+                del reading["text"][len(reading["text"]) - len(since_boundary):]
+                reading["figures"].append({"alt": " ".join(since_boundary)})
+                since_boundary = []
+            elif NVDA_STRUCTURE.match(part):
+                since_boundary = []
             else:
                 reading["text"].append(part)
+                since_boundary.append(part)
             index += 1
     for spoken in transcript.get("headings", []):
-        parts = _phrases(spoken if isinstance(spoken, list) else [spoken])
+        parts, _ = _without_pages(_phrases(spoken))
         level, text = 0, []
         for part in parts:
-            if match := NVDA_HEADING.match(part):
-                level = int(match.group(1) or 0)
-            elif not NVDA_NOISE.match(part):
+            if match := NVDA_HEADING.match(part) or NVDA_LEVEL.match(part):
+                level = int(match.group(1) or level)
+            elif not NVDA_STRUCTURE.match(part):
                 text.append(part)
         if level or text:
             reading["headings"].append({"level": level, "text": normalize(" ".join(text))})
@@ -328,7 +387,7 @@ def compare_figures(intended: list[dict], presented: list[dict]) -> dict:
     for figure in described:
         match = next(
             (index for index, label in enumerate(labels)
-             if index not in used and _same_text(figure["alt"], label)),
+             if index not in used and _spoken_as(figure["alt"], label)),
             None,
         )
         if match is None:
@@ -564,8 +623,8 @@ def check_nvda(intended_path: Path, transcripts: Path, baseline_path: Path | Non
                tolerance: float) -> tuple[dict, list[str]]:
     """Compare NVDA transcripts with intended readings; list regressions
     against the baseline's per-document, per-part floors."""
-    intended = json.loads(intended_path.read_text())
-    baseline = json.loads(baseline_path.read_text()) if baseline_path else {}
+    intended = json.loads(intended_path.read_text(encoding="utf-8"))
+    baseline = json.loads(baseline_path.read_text(encoding="utf-8")) if baseline_path else {}
     documents: dict[str, dict] = {}
     problems: list[str] = []
     for name, reading in sorted(intended.items()):
@@ -574,7 +633,7 @@ def check_nvda(intended_path: Path, transcripts: Path, baseline_path: Path | Non
             documents[name] = {"error": "no NVDA transcript"}
             problems.append(f"{name}: no NVDA transcript")
             continue
-        transcript = json.loads(path.read_text())
+        transcript = json.loads(path.read_text(encoding="utf-8"))
         presented = reading_from_nvda(transcript)
         documents[name] = compare(reading, presented)
         floors = baseline.get(name, {})
@@ -599,7 +658,7 @@ def main() -> None:
         options.intended, options.transcripts, options.baseline, options.tolerance
     )
     if options.out:
-        options.out.write_text(json.dumps(report, indent=1, ensure_ascii=False))
+        options.out.write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
     print_summary(report["summary"])
     for name, doc in report["documents"].items():
         if "error" not in doc:

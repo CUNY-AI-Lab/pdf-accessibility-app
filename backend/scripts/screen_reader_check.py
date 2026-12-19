@@ -26,7 +26,7 @@ import json
 import os
 import subprocess
 import sys
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 import pikepdf
@@ -256,32 +256,30 @@ def intended_readings(pdfs: dict[str, Path], jobs: int) -> dict[str, dict]:
 # ---------------------------------------------------------------- PDFKit
 
 
-def pdfkit_trees(pdfs: dict[str, Path], chunk: int = 20) -> dict[str, dict]:
-    """Run ``pdfkit_reading.py`` over the PDFs, ``chunk`` files per process."""
-    by_path = {str(path): name for name, path in pdfs.items()}
-    trees: dict[str, dict] = {}
-    paths = list(by_path)
-    command = ["uv", "run", "--quiet", "--script", str(SCRIPTS / "pdfkit_reading.py")]
-    for start in range(0, len(paths), chunk):
-        batch = paths[start:start + chunk]
-        result = subprocess.run(
-            [*command, *batch], capture_output=True, text=True, timeout=1200, check=False
-        )
-        for line in result.stdout.splitlines():
-            record = json.loads(line)
-            trees[by_path[record["pdf"]]] = record
-        for path in batch:
-            if by_path[path] not in trees:
-                trees[by_path[path]] = {
-                    "error": f"PDFKit reader exited {result.returncode}: "
-                    + result.stderr.strip()[-300:]
-                }
-    return trees
+def _pdfkit_tree(path: Path, timeout: int) -> dict:
+    command = ["uv", "run", "--quiet", "--script", str(SCRIPTS / "pdfkit_reading.py"), str(path)]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return {"error": f"PDFKit took longer than {timeout} s"}
+    if result.returncode != 0 or not result.stdout.strip():
+        return {"error": f"PDFKit reader exited {result.returncode}: "
+                + result.stderr.strip()[-300:]}
+    return json.loads(result.stdout)
 
 
-def check_pdfkit(pdfs: dict[str, Path], jobs: int) -> dict:
+def pdfkit_trees(pdfs: dict[str, Path], jobs: int, timeout: int) -> dict[str, dict]:
+    """Run ``pdfkit_reading.py`` on each PDF, ``jobs`` at a time, each in its own
+    process so that one slow document times out alone."""
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {name: pool.submit(_pdfkit_tree, path, timeout) for name, path in pdfs.items()}
+        return {name: future.result() for name, future in futures.items()}
+
+
+def check_pdfkit(pdfs: dict[str, Path], jobs: int, timeout: int) -> dict:
     intended = intended_readings(pdfs, jobs)
-    trees = pdfkit_trees(pdfs)
+    trees = pdfkit_trees(pdfs, jobs, timeout)
     documents: dict[str, dict] = {}
     for name in pdfs:
         if "error" in intended[name]:
@@ -304,6 +302,7 @@ def main() -> None:
     pdfkit.add_argument("--out", type=Path, help="write the full report as JSON")
     pdfkit.add_argument("--against", type=Path, help="an earlier report to compare scores with")
     pdfkit.add_argument("--jobs", type=int, default=max((os.cpu_count() or 2) // 2, 1))
+    pdfkit.add_argument("--timeout", type=int, default=300, help="seconds for PDFKit per PDF")
     intended = sub.add_parser("intended", help="write the readings the tags intend")
     intended.add_argument("pdfs", type=Path, nargs="+")
     intended.add_argument("--out", type=Path, required=True)
@@ -314,18 +313,18 @@ def main() -> None:
         parser.error("no PDFs found")
     if options.command == "intended":
         readings = intended_readings(pdfs, options.jobs)
-        options.out.write_text(json.dumps(readings, indent=1, ensure_ascii=False))
+        options.out.write_text(json.dumps(readings, indent=1, ensure_ascii=False), encoding="utf-8")
         failed = [name for name, reading in readings.items() if "error" in reading]
         print(f"{len(readings) - len(failed)} intended readings written, {len(failed)} failed")
         sys.exit(1 if failed else 0)
     if sys.platform != "darwin":
         parser.error("the PDFKit check runs on macOS only")
-    report = check_pdfkit(pdfs, options.jobs)
+    report = check_pdfkit(pdfs, options.jobs, options.timeout)
     if options.out:
-        options.out.write_text(json.dumps(report, indent=1, ensure_ascii=False))
+        options.out.write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
     print_summary(report["summary"])
     if options.against:
-        print_against(json.loads(options.against.read_text()), report)
+        print_against(json.loads(options.against.read_text(encoding="utf-8")), report)
 
 
 if __name__ == "__main__":
