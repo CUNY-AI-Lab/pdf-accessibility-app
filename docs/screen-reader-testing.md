@@ -119,8 +119,8 @@ notifications. It also stops two prompts that the first runs showed over
 every document: the Accessibility Setup Assistant, which Reader opens the
 first time it runs with a screen reader (`iWizardRun`, from an Adobe
 community answer), and the question whether to make Reader the default PDF
-application (`iAppDoNotTakePDFOwnershipAtLaunch`, from Adobe's support
-article). Reader's reading preferences stay at their defaults,
+application (`iAppDoNotTakePDFOwnershipAtLaunch`, also from Adobe's
+community forum). Reader's reading preferences stay at their defaults,
 under which it follows the tags ("Override the reading order in tagged
 documents" is off).
 

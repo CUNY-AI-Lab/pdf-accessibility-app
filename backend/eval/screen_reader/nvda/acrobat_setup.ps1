@@ -37,9 +37,8 @@ foreach ($root in @(
 # Reader opens its Accessibility Setup Assistant the first time it runs with
 # a screen reader. Marking it as already run keeps Reader's defaults.
 Set-Dword "HKCU:\SOFTWARE\Adobe\Acrobat Reader\DC\Accessibility" "iWizardRun" 1
-# Do not ask to become the default PDF application (Adobe's "Disable the
-# prompt to set Acrobat as the default PDF application"; key path as
-# corrected on Adobe's community forum).
+# Do not ask to become the default PDF application (key from Adobe's
+# community forum).
 foreach ($name in "iAppDoNotTakePDFOwnershipAtLaunch", "iAppDoNotTakePDFOwnershipAtLaunchWin10") {
   Set-Dword "HKCU:\SOFTWARE\Adobe\Acrobat Reader\DC\AVAlert\cCheckbox" $name 1
 }
