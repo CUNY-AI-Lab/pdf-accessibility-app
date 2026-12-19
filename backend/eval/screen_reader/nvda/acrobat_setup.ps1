@@ -16,6 +16,7 @@ function Set-Dword($path, $name, $value) {
 }
 
 foreach ($root in @(
+    "HKLM:\SOFTWARE\Policies\Adobe\Adobe Acrobat\DC",
     "HKLM:\SOFTWARE\Policies\Adobe\Acrobat Reader\DC",
     "HKLM:\SOFTWARE\WOW6432Node\Policies\Adobe\Acrobat Reader\DC"
   )) {
@@ -23,10 +24,11 @@ foreach ($root in @(
   # Protected Mode, Reader's sandbox, off: NVDA reads Reader's document
   # through a helper it loads into Reader's process.
   Set-Dword $lock "bProtectedMode" 0
-  # No first-run tour, What's New screen or upgrade messages.
+  # No first-run tour, What's New screen, AI Assistant or upgrade messages.
   Set-Dword $lock "bToggleFTE" 1
   Set-Dword $lock "bWhatsNewExp" 1
   Set-Dword $lock "bAcroSuppressUpsell" 1
+  Set-Dword $lock "bEnableGentech" 0
   # Lock the default PDF handler.
   Set-Dword $lock "bDisablePDFHandlerSwitching" 1
   # No online services, updates or notifications.
@@ -34,13 +36,18 @@ foreach ($root in @(
   Set-Dword "$lock\cServices" "bToggleNotifications" 1
 }
 
-# Reader opens its Accessibility Setup Assistant the first time it runs with
-# a screen reader. Marking it as already run keeps Reader's defaults.
-Set-Dword "HKCU:\SOFTWARE\Adobe\Acrobat Reader\DC\Accessibility" "iWizardRun" 1
-# Do not ask to become the default PDF application (key from Adobe's
-# community forum).
-foreach ($name in "iAppDoNotTakePDFOwnershipAtLaunch", "iAppDoNotTakePDFOwnershipAtLaunchWin10") {
-  Set-Dword "HKCU:\SOFTWARE\Adobe\Acrobat Reader\DC\AVAlert\cCheckbox" $name 1
+foreach ($userRoot in @(
+    "HKCU:\SOFTWARE\Adobe\Adobe Acrobat\DC",
+    "HKCU:\SOFTWARE\Adobe\Acrobat Reader\DC"
+  )) {
+  # Reader opens its Accessibility Setup Assistant the first time it runs with
+  # a screen reader. Marking it as already run keeps Reader's defaults.
+  Set-Dword "$userRoot\Accessibility" "iWizardRun" 1
+  # Do not ask to become the default PDF application (key from Adobe's
+  # community forum).
+  foreach ($name in "iAppDoNotTakePDFOwnershipAtLaunch", "iAppDoNotTakePDFOwnershipAtLaunchWin10") {
+    Set-Dword "$userRoot\AVAlert\cCheckbox" $name 1
+  }
 }
 
 Get-ChildItem "C:\Program Files\Adobe", "C:\Program Files (x86)\Adobe" -Recurse -Include Acrobat.exe, AcroRd32.exe -ErrorAction SilentlyContinue |
