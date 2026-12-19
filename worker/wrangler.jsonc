@@ -36,7 +36,8 @@
   "vars": {
     // The runner's model (backend LLM_MODEL). Qwen3-VL stays until a runner
     // that asks for Inkling has been verified on actual-dell, and for rollback.
-    "PDF_RELAY_MODELS": "inkling-2-small,qwen3-vl-235b-a22b-instruct",
+    // Kimi K2.5 is the second opinion on reading order (LLM_REVIEW_MODEL).
+    "PDF_RELAY_MODELS": "inkling-2-small,qwen3-vl-235b-a22b-instruct,kimi-k2.5",
     "CAIL_API_BASE": "https://tools.ailab.gc.cuny.edu",
     "CAIL_IDENTITY_ISSUER": "https://tools.ailab.gc.cuny.edu/cail-sso",
     "CAIL_CANONICAL_ORIGIN": "https://tools.ailab.gc.cuny.edu",

@@ -2273,6 +2273,8 @@ def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> No
         if isinstance(record, dict) and isinstance(record.get("page"), int)
         and record.get("status") not in DECIDED_STATUSES
     )
+    # Set by the pre-tag review from reading_order_hold_unsettled.
+    holds = not isinstance(review, dict) or review.get("hold_unsettled") is not False
     departs = FIDELITY_THRESHOLDS.reading_order_order_rate_warn
     broken = [row["page"] for row in rows if row["expected"] == "model" and row["order_rate"] < departs]
     differing = [row["page"] for row in rows if row["expected"] != "model" and row["order_rate"] < departs]
@@ -2283,7 +2285,7 @@ def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> No
         "model_order_departures": broken,
         "layout_order_departures": differing,
     }
-    if broken or unsettled:
+    if broken or (unsettled and holds):
         status = "fail"
         detail = (
             f"The model could not settle the reading order of page(s) {_page_list(unsettled)}"
@@ -2301,16 +2303,22 @@ def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> No
             severity="high",
             metadata={"check": "reading_order", **metrics},
         )
-    elif differing:
+    elif differing or unsettled:
         status = "warning"
+        detail = (
+            f"The model could not settle the reading order of page(s) {_page_list(unsettled)}."
+            if unsettled else ""
+        )
+        if differing:
+            detail = (detail + " " if detail else "") + (
+                "The tagged order differs from the page layout's reading order on page(s) "
+                f"{_page_list(differing)}, and no review settled those pages."
+            )
         out.add_task(
             "review:reading_order",
             task_type="reading_order",
             title="Spot-check reading order",
-            detail=(
-                "The tagged order differs from the page layout's reading order on page(s) "
-                f"{_page_list(differing)}, and no review settled those pages."
-            ),
+            detail=detail,
             severity="medium",
             blocking=False,
             metadata={"check": "reading_order", **metrics},

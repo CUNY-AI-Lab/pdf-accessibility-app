@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 from app.config import Settings
@@ -67,15 +68,19 @@ Respond with strict JSON only using this schema:
 Reading order:
 - Read a column to its end before the next column, a heading before the text it
   introduces, and a block continued from the previous page first.
-- Place a sidebar, callout, pull quote or boxed note where it belongs logically: after
-  the main text it relates to or at a break between sections, never inside a sentence or
-  paragraph of the main text.
 - Keep a caption next to its figure or table.
+
+Sidebars, callouts, boxed notes, margin notes and pull quotes are asides: content outside
+the main flow (Well-Tagged PDF 1.0, 8.2.5.9 Aside). The standard ties an aside to the part
+of the document it relates to, not to one position in it. Reading it just before or just
+after the passage or section it relates to, or at the next break between sections, are
+all acceptable. Never place it inside a sentence or paragraph of the main text.
 
 Block roles:
 - A block is a heading only if the page shows it as a heading that introduces the
-  content after it. Bold or large words inside running text, labels, and sidebar or
-  callout titles that do not fit the document's heading hierarchy are paragraphs.
+  content after it. Bold or large words inside running text and labels are paragraphs.
+  Sidebar or callout titles that do not fit the document's heading hierarchy are
+  paragraphs (Tagged PDF Best Practice Guide: Syntax, 4.2.2.3).
 - Give a heading the level from 1-6 that fits the document's hierarchy as the page
   shows it.
 - Never change what a block says.
@@ -87,6 +92,10 @@ Rules:
 - Use `artifact_headers_footers` only for repeated running heads, page numbers, or purely decorative side material.
 - Use `reorder_review` when the main issue is block order or block role.
 - Use `manual_only` when the visual evidence is ambiguous.
+- Confidence: when more than one order is acceptable, choose one; a choice between
+  acceptable placements is not uncertainty. Answer "medium" or "low" only when every order
+  you can see would break the reading, such as a sentence split, columns read out of
+  order, or a caption away from its figure.
 - Prefer minimal edits. If only one element needs to be hidden or relabeled, keep ordered_review_ids empty and use element_updates.
 - If you set `new_type` to `heading`, provide `new_level` from 1-6. Otherwise omit new_level.
 - Keep summaries concise and factual.
@@ -190,6 +199,16 @@ REVIEW_TEXT_CHARS = 300
 REVIEW_RETYPES = frozenset({"heading", "paragraph"})
 
 
+def _review_model_settings(settings: Any) -> Any:
+    """The settings with llm_review_model in place of llm_model, or None."""
+    model = str(getattr(settings, "llm_review_model", "") or "").strip()
+    if not model or model == str(getattr(settings, "llm_model", "")).strip():
+        return None
+    if hasattr(settings, "model_copy"):
+        return settings.model_copy(update={"llm_model": model})
+    return SimpleNamespace(**{**vars(settings), "llm_model": model})
+
+
 def _review_id(elements: list, index: int) -> str:
     return str(elements[index].get("review_id") or f"review-{index}").strip()
 
@@ -285,7 +304,11 @@ def decide_reading_order_page(
 
 
 def apply_reading_order_decisions(
-    structure: dict[str, Any], targets: list[dict[str, Any]], records: list[dict[str, Any]]
+    structure: dict[str, Any],
+    targets: list[dict[str, Any]],
+    records: list[dict[str, Any]],
+    *,
+    hold_unsettled: bool = True,
 ) -> dict[str, Any]:
     """Apply the decided pages through the review applier, mark them so the
     tagger keeps their order, and record every reviewed page."""
@@ -317,7 +340,7 @@ def apply_reading_order_decisions(
         if applied is None:
             raise ValueError("reading-order decisions could not be applied")
         structure = applied
-    return {**structure, READING_ORDER_REVIEW_KEY: {"pages": records}}
+    return {**structure, READING_ORDER_REVIEW_KEY: {"pages": records, "hold_unsettled": hold_unsettled}}
 
 
 async def apply_pretag_reading_order_review(
@@ -351,42 +374,64 @@ async def apply_pretag_reading_order_review(
         return structure_json, audit
     audit["attempted"] = True
 
-    llm_client = make_pretag_llm_client(settings)
     timeout = pretag_llm_operation_timeout_seconds(settings)
     slots = asyncio.Semaphore(max(1, settings.llm_max_concurrency))
 
-    async def review(target: dict[str, Any]) -> dict[str, Any] | None:
-        try:
-            async with slots:
-                return await await_llm_operation(
-                    settings=settings,
-                    label=f"reading_order_review[{target['page'] + 1}]",
-                    timeout_seconds=timeout,
-                    awaitable=generate_reading_order_intelligence(
-                        job=job,
-                        page_number=target["page"] + 1,
-                        page_blocks=reading_order_page_blocks(elements, target),
-                        page_structure_fragments=[],
-                        page_text_intelligence_blocks=[],
-                        llm_client=llm_client,
-                    ),
-                )
-        except Exception:
-            raise_if_model_access_refused()
-            return None
+    async def ask(model_settings: Any, pages: list[dict[str, Any]]) -> tuple[list, dict]:
+        llm_client = make_pretag_llm_client(model_settings)
 
-    with track_llm_usage() as usage:
-        try:
-            async with asyncio.TaskGroup() as group:
-                answers = [group.create_task(review(target)) for target in targets]
-        finally:
-            await llm_client.close()
-            audit["llm_usage"] = llm_usage_snapshot(usage)
+        async def review(target: dict[str, Any]) -> dict[str, Any] | None:
+            try:
+                async with slots:
+                    return await await_llm_operation(
+                        settings=settings,
+                        label=f"reading_order_review[{target['page'] + 1}]",
+                        timeout_seconds=timeout,
+                        awaitable=generate_reading_order_intelligence(
+                            job=job,
+                            page_number=target["page"] + 1,
+                            page_blocks=reading_order_page_blocks(elements, target),
+                            page_structure_fragments=[],
+                            page_text_intelligence_blocks=[],
+                            llm_client=llm_client,
+                        ),
+                    )
+            except Exception:
+                raise_if_model_access_refused()
+                return None
+
+        with track_llm_usage() as usage:
+            try:
+                async with asyncio.TaskGroup() as group:
+                    tasks = [group.create_task(review(target)) for target in pages]
+            finally:
+                await llm_client.close()
+        return [task.result() for task in tasks], llm_usage_snapshot(usage)
+
+    answers, usage = await ask(settings, targets)
+    audit["llm_usage"] = usage
     records = [
-        decide_reading_order_page(elements, target, answer.result())
+        decide_reading_order_page(elements, target, answer)
         for target, answer in zip(targets, answers, strict=True)
     ]
-    structure = apply_reading_order_decisions(structure, targets, records)
+    # A second, stronger model looks at the pages the first could not settle.
+    review_settings = _review_model_settings(settings)
+    unsettled = [i for i, record in enumerate(records) if record["status"] not in DECIDED_STATUSES]
+    if review_settings is not None and unsettled:
+        second, usage = await ask(review_settings, [targets[i] for i in unsettled])
+        audit["review_model_llm_usage"] = usage
+        for key, value in usage.items():
+            audit["llm_usage"][key] += value
+        for i, answer in zip(unsettled, second, strict=True):
+            record = decide_reading_order_page(elements, targets[i], answer)
+            if record["status"] == "failed":
+                records[i]["review_model_status"] = "failed"
+                continue
+            records[i] = {**record, "first_status": records[i]["status"], "decided_by": "review_model"}
+    structure = apply_reading_order_decisions(
+        structure, targets, records,
+        hold_unsettled=bool(getattr(settings, "reading_order_hold_unsettled", True)),
+    )
     audit["pages"] = records
     for record in records:
         audit["status_counts"][record["status"]] = audit["status_counts"].get(record["status"], 0) + 1

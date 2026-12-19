@@ -193,3 +193,80 @@ def test_the_review_changes_roles_but_leaves_heading_levels_to_the_document():
     assert record["element_updates"] == [
         {"page": 1, "review_id": "review-1", "new_type": "heading", "new_level": 2}
     ]
+
+
+def test_a_second_model_settles_what_the_first_could_not(monkeypatch):
+    asked = []
+
+    class Named(_Client):
+        def __init__(self, model):
+            self.model = model
+
+    async def fake_generate(**kwargs):
+        model = kwargs["llm_client"].model
+        asked.append(model)
+        confidence = "high" if model == "second" else "medium"
+        return _answer(kwargs["page_blocks"]["layout_order"], confidence=confidence)
+
+    monkeypatch.setattr(review, "generate_reading_order_intelligence", fake_generate)
+    monkeypatch.setattr(review, "make_pretag_llm_client", lambda settings: Named(settings.llm_model))
+    settings = _settings()
+    settings.llm_model, settings.llm_review_model = "first", "second"
+    structure, audit = asyncio.run(review.apply_pretag_reading_order_review(
+        job=SimpleNamespace(), settings=settings, structure_json={"elements": _two_columns()},
+    ))
+    assert asked == ["first", "second"]
+    page = structure[READING_ORDER_REVIEW_KEY]["pages"][0]
+    assert (page["status"], page["first_status"], page["decided_by"]) == ("applied", "uncertain", "review_model")
+    assert audit["status_counts"] == {"applied": 1}
+
+    # Empty or same review model makes no second call.
+    asked.clear()
+    settings.llm_review_model = ""
+    structure, audit = asyncio.run(review.apply_pretag_reading_order_review(
+        job=SimpleNamespace(), settings=settings, structure_json={"elements": _two_columns()},
+    ))
+    assert asked == ["first"]
+    assert audit["status_counts"] == {"uncertain": 1}
+
+
+def test_a_failed_second_model_keeps_the_first_models_uncertain_record(monkeypatch):
+    class Named(_Client):
+        def __init__(self, model):
+            self.model = model
+
+    async def fake_generate(**kwargs):
+        if kwargs["llm_client"].model == "second":
+            raise RuntimeError("timeout")
+        return _answer(kwargs["page_blocks"]["layout_order"], confidence="medium")
+
+    monkeypatch.setattr(review, "generate_reading_order_intelligence", fake_generate)
+    monkeypatch.setattr(review, "make_pretag_llm_client", lambda settings: Named(settings.llm_model))
+    settings = _settings()
+    settings.llm_model, settings.llm_review_model = "first", "second"
+    structure, audit = asyncio.run(review.apply_pretag_reading_order_review(
+        job=SimpleNamespace(), settings=settings, structure_json={"elements": _two_columns()},
+    ))
+    page = structure[READING_ORDER_REVIEW_KEY]["pages"][0]
+    assert page["status"] == "uncertain"
+    assert page["review_model_status"] == "failed"
+    assert page["proposed_review_ids"] == [f"review-{i}" for i in (0, 2, 4, 1, 3, 5)]
+    assert audit["status_counts"] == {"uncertain": 1}
+
+
+def test_unsettled_pages_warn_instead_of_holding_when_set_to(monkeypatch):
+    async def fake_generate(**kwargs):
+        return _answer(kwargs["page_blocks"]["layout_order"], confidence="medium")
+
+    monkeypatch.setattr(review, "generate_reading_order_intelligence", fake_generate)
+    monkeypatch.setattr(review, "make_pretag_llm_client", lambda settings: _Client())
+    elements = _two_columns()
+    settings = _settings()
+    settings.reading_order_hold_unsettled = False
+    structure, _ = asyncio.run(review.apply_pretag_reading_order_review(
+        job=SimpleNamespace(), settings=settings, structure_json={"elements": elements},
+    ))
+    assert structure[READING_ORDER_REVIEW_KEY]["hold_unsettled"] is False
+    check, tasks = _check(structure, [_heard(elements, range(6))])
+    assert check["status"] == "warning"
+    assert tasks and not tasks[0]["blocking"]
