@@ -94,7 +94,7 @@ def test_intended_reading_holds_headings_figures_lists_and_table_cells(tmp_path)
 
 
 def _text(value, *runs):
-    """PDFKit's paragraph: a static text whose children repeat it in runs."""
+    """PDFKit's paragraph: a static text whose children are runs of it."""
     return {"role": "AXStaticText", "value": value, "children": [
         {"role": "AXStaticText", "value": run} for run in (runs or (value,))
     ]}
@@ -141,9 +141,11 @@ def test_a_faithful_presentation_scores_one(tmp_path):
     assert result["text"]["extra_words"] == 0  # repeated runs are read once
 
 
-def test_paragraph_runs_are_read_not_the_parent_value_that_pdfkit_cuts_short():
-    tree = {"role": "AXGroup", "children": [_text("Read this", "Read this", "first")]}
-    assert reading_from_pdfkit(tree)["text"].split() == ["Read", "this", "first"]
+def test_a_paragraph_is_read_once_even_when_its_runs_overlap():
+    # PDFKit's runs can each run on to the paragraph's end, repeating lines.
+    paragraph = _text("Read this\nfirst\nplease", "Read this\nfirst\nplease", "first\nplease")
+    tree = {"role": "AXGroup", "children": [paragraph]}
+    assert reading_from_pdfkit(tree)["text"].split() == ["Read", "this", "first", "please"]
 
 
 def test_each_kind_of_mismatch_is_found(tmp_path):

@@ -98,30 +98,35 @@ def _snippet(tokens: list[str], limit: int = 12) -> str:
 # ---------------------------------------------------------------- PDFKit tree
 
 
-def _text_leaves(node: dict, out: list[str]) -> None:
-    """Text of the static-text leaves under ``node``, in order. PDFKit gives a
-    paragraph as a static text whose children repeat it in runs; the runs are
-    the leaves, and the parent's value can be cut short."""
+def _paragraph_value(node: dict) -> str | None:
+    value = node.get("value")
+    if node.get("role") == "AXStaticText" and isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _paragraphs(node: dict, out: list[str]) -> None:
+    """Text of the outermost static texts under ``node``, in order. PDFKit
+    gives a paragraph as a static text whose value is the whole paragraph and
+    whose children are runs of it; the runs can overlap and repeat lines, so
+    the paragraph's own value is read, as an accessibility client asking for
+    the paragraph gets it."""
     if node.get("role") == "AXImage":
         return
-    kids = [kid for kid in node.get("children", []) if kid.get("role") != "AXImage"]
-    if node.get("role") == "AXStaticText" and not any(
-        kid.get("role") == "AXStaticText" for kid in kids
-    ):
-        value = node.get("value")
-        if isinstance(value, str) and value.strip():
-            out.append(value)
-    for kid in kids:
-        _text_leaves(kid, out)
+    if (value := _paragraph_value(node)) is not None:
+        out.append(value)
+        return
+    for kid in node.get("children", []):
+        _paragraphs(kid, out)
 
 
 def reading_from_pdfkit(tree: dict) -> dict:
     """The reading PDFKit presents, from ``pdfkit_reading.py``'s tree."""
     reading: dict = {"text": [], "headings": [], "figures": [], "lists": [], "tables": []}
 
-    def leaves(node: dict) -> list[str]:
+    def paragraphs(node: dict) -> list[str]:
         out: list[str] = []
-        _text_leaves(node, out)
+        _paragraphs(node, out)
         return out
 
     def walk(node: dict, depth: int) -> None:
@@ -132,7 +137,7 @@ def reading_from_pdfkit(tree: dict) -> dict:
             reading["figures"].append({"alt": node.get("label") or ""})
             return
         if role == "AXHeading":
-            text = leaves(node)
+            text = paragraphs(node)
             level = node.get("value")
             reading["headings"].append({
                 "level": int(level) if isinstance(level, (int, float)) else 0,
@@ -150,7 +155,7 @@ def reading_from_pdfkit(tree: dict) -> dict:
                 own = {**item, "children": [
                     kid for kid in item.get("children", []) if kid.get("role") != "AXList"
                 ]}
-                text = leaves(own)
+                text = paragraphs(own)
                 entry["items"].append({"text": "\n".join(text)})
                 reading["text"].extend(text)
                 for kid in item.get("children", []):
@@ -163,7 +168,7 @@ def reading_from_pdfkit(tree: dict) -> dict:
                 for cell in row.get("children", []) if row.get("role") == "AXRow" else [row]:
                     if cell.get("role") != "AXCell":
                         continue
-                    text = leaves(cell)
+                    text = paragraphs(cell)
                     cells.append({
                         "row": cell.get("row", 0),
                         "column": cell.get("column", 0),
@@ -176,12 +181,11 @@ def reading_from_pdfkit(tree: dict) -> dict:
                 "cells": cells,
             })
             return
-        if role == "AXStaticText" and not any(
-            kid.get("role") == "AXStaticText" for kid in node.get("children", [])
-        ):
-            value = node.get("value")
-            if isinstance(value, str) and value.strip():
-                reading["text"].append(value)
+        if (value := _paragraph_value(node)) is not None:
+            reading["text"].append(value)
+            for kid in node.get("children", []):
+                if kid.get("role") == "AXImage":
+                    walk(kid, depth)
             return
         for kid in node.get("children", []):
             walk(kid, depth)

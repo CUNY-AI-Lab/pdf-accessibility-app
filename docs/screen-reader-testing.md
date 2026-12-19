@@ -68,7 +68,11 @@ every total that changed. The JSON report holds each document's part scores,
 counts and up to eight examples of each kind of mismatch.
 
 PDFKit is close to, not the same as, VoiceOver in Preview: VoiceOver reads
-this tree, but adds its own announcements and navigation.
+this tree, but adds its own announcements and navigation. The check reads a
+paragraph's own value. PDFKit also splits each paragraph into runs, but the
+runs can overlap and repeat lines (on 196 evaluation outputs, reading runs
+instead gave about 227,000 extra words). Whether VoiceOver speaks the
+paragraph or its runs has not been checked with VoiceOver itself.
 
 ## NVDA check (Windows)
 
@@ -111,6 +115,31 @@ baseline files to the new part scores.
   the Lab accepts it for a CI runner is a decision for the Lab, so the
   workflow does not install Reader.
 - **JAWS** needs the licensed JAWS Inspect for automation.
+
+## First results (main at 0c4f922, 2026-12-19)
+
+| Viewer | ref_invoice | ref_academic_abstract | ref_brochure |
+|---|---|---|---|
+| Chrome, NVDA | 0.861 | 0.733 | 0.723 |
+| Firefox, NVDA | 0.966 | 0.991 | 0.926 |
+
+Chrome gives NVDA no heading levels, presents the abstract's "ABSTRACT"
+heading as a link, and does not announce the invoice's logo or the
+brochure's PDF Association logo. Firefox announces heading levels, every
+description and table column headers; its remaining mismatches are words
+NVDA speaks for symbols ("dot", "at", "slash"), which also make four
+brochure headings ("Using PDF/UA", spoken "Using PDF slash UA") fail to
+match. The pdfium reading the evaluation uses runs some words together
+("bearthis"), so a few words count as missing in every viewer.
+
+On the 196 evaluation documents, re-tagged by the same commit, the PDFKit
+check scored 195 (one 33-page scan took PDFKit more than 300 seconds): mean
+score 0.949, median 0.983. Part means: text 0.946, order 0.991, headings
+0.927, figures 0.898, lists 0.973, tables 0.951. PDFKit did not present 267
+of 1,998 Figure descriptions. In 103 of them another Figure on the same page
+draws the same image (regions clipped from one image), and in 39 the
+Figure's content is in a Form XObject; the other 125 have no cause found
+yet.
 
 ## Test documents
 
