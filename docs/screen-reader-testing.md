@@ -114,11 +114,16 @@ agreement (`EULA_ACCEPT=YES`), which the Lab approved for this test machine.
 `backend/eval/screen_reader/nvda/acrobat_setup.ps1` then sets machine
 policies from Adobe's Preference Reference before Reader first starts:
 Protected Mode off (`bProtectedMode`), and no first-run tour, What's New
-screen, upgrade messages, online services or notifications. Reader's
-reading preferences stay at their defaults, under which it follows the tags
-("Override the reading order in tagged documents" is off). If NVDA still
-announces a dialog when a document opens, the script presses Escape and
-looks again, at most three times.
+screen, upgrade messages, online services or notifications. It also marks
+Reader's Accessibility Setup Assistant as already run (`iWizardRun`, from an
+Adobe community answer); otherwise Reader opens it the first time it runs
+with a screen reader. Reader's reading preferences stay at their defaults,
+under which it follows the tags ("Override the reading order in tagged
+documents" is off).
+
+For every viewer, the script waits until the viewer's window shows the
+document's title. If another window is then in front, such as a first-run
+dialog, it presses Escape and looks again, at most three times.
 
 When a change to the tagger is meant to change what NVDA says, download the
 reports from the run, check the transcripts, and set the floors in the

@@ -19,22 +19,23 @@ import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 
-const { nvda, windowsActivate, windowsQuit } = guidepup;
+const { nvda, windowsQuit } = guidepup;
 
 const MAX_LINES = 600;
 const MAX_HEADINGS = 200;
 // The end of the document: the same speech (or none) for this many presses in a row.
 const SAME_AT_END = 3;
+// How long a viewer may take to show a document.
+const LOAD_TIMEOUT = 90000;
 
-// A viewer: where it may be installed, how to find its window (a title that
-// starts or ends with `title`, or else a window of one of `processes`), and
-// how to open a PDF. `settle` is how long to wait after launching.
+// A viewer: where it may be installed, its processes, the title its window
+// has once a document has loaded, and how to open a PDF.
 const VIEWERS = {
   // Chrome's PDF viewer follows the tags only with this experimental feature.
   chrome: {
     exes: ["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"],
-    title: "Google Chrome",
-    settle: 8000,
+    processes: ["chrome"],
+    loaded: /. - Google Chrome$/,
     args: ({ profile, url }) => [
       `--user-data-dir=${profile}`,
       "--no-first-run",
@@ -50,8 +51,8 @@ const VIEWERS = {
   // Firefox's PDF viewer (pdf.js) maps the tags to ARIA roles by default.
   firefox: {
     exes: ["C:\\Program Files\\Mozilla Firefox\\firefox.exe"],
-    title: "Mozilla Firefox",
-    settle: 8000,
+    processes: ["firefox"],
+    loaded: /. [—-] Mozilla Firefox$/,
     prefs: [
       ["browser.shell.checkDefaultBrowser", false],
       ["browser.aboutwelcome.enabled", false],
@@ -63,17 +64,16 @@ const VIEWERS = {
     ],
     args: ({ profile, url }) => ["-no-remote", "-profile", profile, url],
   },
-  // Adobe Acrobat Reader, the 64-bit unified app or the 32-bit Reader. Its
-  // window title is the document's title, so its window is found by process.
-  // The workflow turns off Protected Mode and first-run screens before this
-  // runs; any dialog left is closed with Escape (see openDocument).
+  // Adobe Acrobat Reader, the 64-bit unified app or the 32-bit Reader. The
+  // workflow turns off Protected Mode and first-run screens before this runs
+  // (acrobat_setup.ps1); a dialog left in front is closed (see openDocument).
   acrobat: {
     exes: [
       "C:\\Program Files\\Adobe\\Acrobat DC\\Acrobat\\Acrobat.exe",
       "C:\\Program Files (x86)\\Adobe\\Acrobat Reader DC\\Reader\\AcroRd32.exe",
     ],
     processes: ["Acrobat", "AcroRd32"],
-    settle: 20000,
+    loaded: /. - Adobe Acrobat/,
     args: ({ path }) => [path],
   },
 };
@@ -138,27 +138,51 @@ function screenshot(path) {
   );
 }
 
-// Bring the viewer's window to the front. Guidepup's windowsActivate finds it
-// by title; a viewer whose title is not known in advance is found by process
-// and activated by process ID.
-async function activate(viewer) {
-  if (!viewer.processes) {
-    await windowsActivate(viewer.exe, viewer.title);
-    return;
-  }
-  const title = powershell(
-    `$p = Get-Process -Name ${viewer.processes.join(",")} -ErrorAction SilentlyContinue | ` +
-      "Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1; " +
-      "if ($p) { [void](New-Object -ComObject WScript.Shell).AppActivate($p.Id); $p.MainWindowTitle }",
+// The viewer's main window: its process ID and title, or null.
+function mainWindow(viewer) {
+  const out = powershell(
+    `Get-Process -Name ${viewer.processes.join(",")} -ErrorAction SilentlyContinue | ` +
+      "Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1 | " +
+      "ForEach-Object { [string]$_.Id + ' ' + $_.MainWindowTitle }",
   );
-  if (!title) throw new Error(`no window of ${viewer.processes.join(" or ")}`);
+  const match = /^(\d+) (.*)$/.exec(out);
+  return match ? { id: Number(match[1]), title: match[2] } : null;
 }
 
-const SAYS_DIALOG = /\b(dialog|alert)\b/i;
+// The title of the window in front, whatever process it belongs to.
+function foregroundTitle() {
+  return powershell(
+    "Add-Type -Namespace W -Name U -MemberDefinition '" +
+      "[DllImport(\"user32.dll\")] public static extern System.IntPtr GetForegroundWindow();" +
+      "[DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] public static extern int GetWindowText(System.IntPtr h, System.Text.StringBuilder s, int n);'; " +
+      "$s = New-Object System.Text.StringBuilder 512; [void][W.U]::GetWindowText([W.U]::GetForegroundWindow(), $s, 512); $s.ToString()",
+  );
+}
 
-// Launch the viewer on the PDF and bring it to the front. If NVDA announces a
-// dialog (a first-run screen, a prompt), press Escape and look again, at most
-// three times. Returns everything NVDA said while opening.
+async function waitFor(what, check, timeout) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const value = check();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await delay(1000);
+  }
+}
+
+// Bring the viewer's main window to the front (WScript AppActivate by process
+// ID). A dialog the window owns comes to the front with it.
+async function activate(viewer) {
+  const window = mainWindow(viewer);
+  if (!window) throw new Error(`no window of ${viewer.processes.join(" or ")}`);
+  powershell(`[void](New-Object -ComObject WScript.Shell).AppActivate(${window.id})`);
+  await delay(1000);
+  return window;
+}
+
+// Launch the viewer on the PDF, wait until its window shows the document's
+// title, and bring it to the front. While another window (a first-run screen, a
+// prompt) is in front instead, press Escape and look again, at most three
+// times. Returns what NVDA said while opening and the windows found in front.
 async function openDocument(viewer, pdf) {
   const profile = mkdtempSync(join(tmpdir(), `${basename(viewer.exe)}-`));
   if (viewer.prefs) {
@@ -169,25 +193,47 @@ async function openDocument(viewer, pdf) {
   const url = pathToFileURL(path).href;
   const child = spawn(viewer.exe, viewer.args({ profile, url, path }), { detached: true, stdio: "ignore" });
   child.unref();
-  await delay(viewer.settle);
+  // Loaded: the window's title shows the document's own title, not the
+  // file name or the bare application name.
+  const window = await waitFor(
+    "the document window",
+    () => {
+      const found = mainWindow(viewer);
+      return found && viewer.loaded.test(found.title) && !found.title.startsWith(basename(pdf))
+        ? found
+        : null;
+    },
+    LOAD_TIMEOUT,
+  );
   await activate(viewer);
-  await delay(4000);
-  const opening = [[...(await nvda.spokenPhraseLog())]];
-  for (let attempt = 0; attempt < 3 && opening.at(-1).some((phrase) => SAYS_DIALOG.test(phrase)); attempt++) {
-    opening.push(
-      await spoken(async () => {
-        await nvda.press("Escape");
-        await delay(2000);
-        await activate(viewer);
-        await delay(4000);
-      }),
-    );
+  const inFront = [foregroundTitle()];
+  for (let attempt = 0; attempt < 3 && inFront.at(-1) !== window.title; attempt++) {
+    await nvda.press("Escape");
+    await delay(2000);
+    await activate(viewer);
+    inFront.push(foregroundTitle());
   }
-  return opening;
+  if (inFront.at(-1) !== window.title) throw new Error(`"${inFront.at(-1)}" stays in front`);
+  // Time for NVDA to build its browse-mode view of the document.
+  await delay(4000);
+  return { opening: [...(await nvda.spokenPhraseLog())], inFront };
+}
+
+// Close the viewer, and kill it if it is still running after 15 seconds.
+async function quit(viewer) {
+  const image = basename(viewer.exe);
+  await windowsQuit(image).catch(() => {});
+  const gone = () => !powershell(`Get-Process -Name ${viewer.processes.join(",")} -ErrorAction SilentlyContinue`);
+  try {
+    await waitFor(`${image} to close`, gone, 15000);
+  } catch {
+    spawnSync("taskkill", ["/f", "/t", "/im", image]);
+    await waitFor(`${image} to be killed`, gone, 15000);
+  }
 }
 
 async function readPdf(viewer, pdf, shot) {
-  const opening = await openDocument(viewer, pdf);
+  const { opening, inFront } = await openDocument(viewer, pdf);
   const windows = windowTitles();
   screenshot(shot);
 
@@ -201,9 +247,8 @@ async function readPdf(viewer, pdf, shot) {
     (phrases) => phrases.some((phrase) => /no next heading/i.test(phrase)),
   );
 
-  await windowsQuit(basename(viewer.exe));
-  await delay(3000);
-  return { opening, windows, lines, headings };
+  await quit(viewer);
+  return { opening, inFront, windows, lines, headings };
 }
 
 async function main() {
@@ -234,7 +279,8 @@ async function main() {
       } catch (error) {
         failed = true;
         console.error(`${name}: ${error?.stack ?? error}`);
-        await windowsQuit(basename(viewer.exe)).catch(() => {});
+        screenshot(resolve(join(options.out, `${name}-failed.png`)));
+        await quit(viewer).catch(() => {});
       }
     }
   } finally {

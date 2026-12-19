@@ -32,5 +32,9 @@ foreach ($root in @(
   Set-Dword "$lock\cServices" "bToggleNotifications" 1
 }
 
+# Reader opens its Accessibility Setup Assistant the first time it runs with
+# a screen reader. Marking it as already run keeps Reader's defaults.
+Set-Dword "HKCU:\SOFTWARE\Adobe\Acrobat Reader\DC\Accessibility" "iWizardRun" 1
+
 Get-ChildItem "C:\Program Files\Adobe", "C:\Program Files (x86)\Adobe" -Recurse -Include Acrobat.exe, AcroRd32.exe -ErrorAction SilentlyContinue |
   ForEach-Object { "{0} {1}" -f $_.FullName, $_.VersionInfo.ProductVersion }
