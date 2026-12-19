@@ -1,1 +1,21 @@
-{}
+{
+ "ref_academic_abstract": {
+  "text": 0.963,
+  "order": 1.0,
+  "headings": 1.0,
+  "lists": 1.0
+ },
+ "ref_brochure": {
+  "text": 0.964,
+  "order": 1.0,
+  "headings": 0.666,
+  "figures": 1.0,
+  "lists": 1.0
+ },
+ "ref_invoice": {
+  "text": 0.865,
+  "order": 1.0,
+  "figures": 1.0,
+  "tables": 1.0
+ }
+}

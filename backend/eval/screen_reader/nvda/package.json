@@ -4,7 +4,8 @@
   "type": "module",
   "description": "Reads the app's output PDFs with NVDA on Windows (see docs/screen-reader-testing.md)",
   "dependencies": {
-    "@guidepup/guidepup": "0.41.0"
+    "@guidepup/guidepup": "0.41.0",
+    "@guidepup/setup": "0.30.0"
   },
   "overrides": {
     "sax": "1.6.1"

@@ -162,23 +162,58 @@ def test_missing_and_misplaced_table_cells_are_counted(tmp_path):
     assert result["scores"]["tables"] == 2 / 3
 
 
-def test_nvda_speech_is_read_as_headings_figures_lists_tables_and_text():
+def test_nvda_speech_from_either_viewer_is_read_as_the_same_reading():
+    # Chrome says a graphic's role before its name, Firefox a figure's name
+    # before its role; both announce pages as landmarks or regions after
+    # their toolbar.
+    chrome = {
+        "lines": [
+            ["button, Zoom in"],
+            ["Page 1, landmark, heading, Getting started"],
+            ["Read this first, grouping, graphic, A map of the campus, out of grouping"],
+            ["list, with 2 items, 1. Open the file"],
+            ["2. Save a copy, out of list"],
+            ["table, with 2 rows and 2 columns, row 1, column 1, Year"],
+        ],
+        "headings": [["Page 1, landmark, Getting started, heading"], ["no next heading"]],
+    }
+    firefox = {
+        "lines": [
+            ["Notification, region, clickable, graphic, Info"],
+            ["out of region, Page 1, region, heading, level 2, Getting, started"],
+            ["Read, this, first"],
+            ["A, map, of, the, campus, figure"],
+            ["out of figure, list, with 2 items, 1., Open, the, file"],
+            ["2., Save, a, copy, out of list"],
+            ["table, with 2 rows and 2 columns, row 1, column 1, Year"],
+        ],
+        "headings": [["Page 1, region, Getting, started, heading, level 2"], ["no next heading"]],
+    }
+    for transcript, level in ((chrome, 0), (firefox, 2)):
+        reading = reading_from_nvda(transcript)
+        assert reading["headings"] == [{"level": level, "text": "Getting started"}]
+        assert reading["figures"] == [{"alt": "A map of the campus"}]
+        assert reading["lists"] == [{"depth": 0, "count": 2, "items": []}]
+        assert (reading["tables"][0]["rows"], reading["tables"][0]["columns"]) == (2, 2)
+        assert reading["text"].split() == (
+            "Getting started Read this first 1. Open the file 2. Save a copy Year"
+        ).split()
+
+
+def test_nvda_announced_sizes_are_compared_with_the_tags(tmp_path):
     transcript = {
         "lines": [
-            ["heading", "level 2", "Getting started"],
-            ["Read this first"],
-            ["A map of the campus", "graphic"],
-            ["list with 2 items", "1.", "Open the file"],
-            ["2.", "Save a copy", "out of list"],
-            ["table with 2 rows and 2 columns", "row 1", "column 1", "Year"],
+            ["Page 1, landmark, heading, level 2, Getting started"],
+            ["Read this first, graphic, A map of the campus"],
+            ["list, with 3 items, 1. Open the file 2. Save a copy"],
+            ["table, with 2 rows and 3 columns, Year Price No sales"],
         ],
-        "headings": [["heading", "level 2", "Getting started"], ["no next heading"]],
+        "headings": [["Getting started, heading, level 2"]],
     }
-    reading = reading_from_nvda(transcript)
-    assert reading["headings"] == [{"level": 2, "text": "Getting started"}]
-    assert reading["figures"] == [{"alt": "A map of the campus"}]
-    assert reading["lists"] == [{"depth": 0, "count": 2, "items": []}]
-    assert (reading["tables"][0]["rows"], reading["tables"][0]["columns"]) == (2, 2)
-    assert reading["text"].split() == (
-        "Getting started Read this first 1. Open the file 2. Save a copy Year"
-    ).split()
+    result = compare(_intended(tmp_path), reading_from_nvda(transcript))
+    assert result["lists"]["lists_size_differs"] == 1
+    assert result["tables"]["size_differs"] == 1
+    assert result["scores"]["lists"] == 0
+    assert result["scores"]["tables"] == 0
+    assert result["scores"]["headings"] == 1
+    assert result["scores"]["figures"] == 1
