@@ -2,14 +2,12 @@ name: Screen reader
 
 # Tags a few public PDFs with this checkout's tagger, reads them with NVDA on
 # Windows, and compares what NVDA says with the reading the tags intend.
-# See docs/screen-reader-testing.md. Weekly and on demand only: Windows
-# minutes count double.
+# See docs/screen-reader-testing.md. Weekly and on demand only, to keep
+# Actions minutes small: a run takes about 8 minutes.
 on:
   workflow_dispatch:
   schedule:
     - cron: "23 7 * * 1"
-  push:
-    branches: [agent/claude/sr-testing]
 
 concurrency:
   group: pdf-accessibility-screen-reader-${{ github.ref }}
