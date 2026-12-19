@@ -1,0 +1,29 @@
+{
+ "git_commit": "85f1122e9a9c3813faaeb4c41a95773c8b5319b3",
+ "app_source": "image",
+ "image": "pdf-a11y-eval:fix6",
+ "image_id": "sha256:d37a81d814ab5ab42d81791c889a261f07b431edfe08a14df006c8657452f133",
+ "docling_serve": {
+  "url": "http://host.docker.internal:5001",
+  "versions": {
+   "docling-serve": "1.35.0",
+   "docling-jobkit": "3.8.0",
+   "docling": "2.130.0",
+   "docling-core": "2.98.0",
+   "docling-ibm-models": "4.0.3",
+   "docling-parse": "7.21.0",
+   "python": "cpython-312 (3.12.13)",
+   "plaform": "macOS-26.6.2-arm64-arm-64bit"
+  },
+  "device": "mps"
+ },
+ "ocr": {
+  "engine": "tesseract",
+  "tesseract": "tesseract 5.3.0",
+  "ocrmypdf": "17.4.0",
+  "ghostscript": "10.00.0"
+ },
+ "ai_steps": "qwen3-vl-235b-a22b-instruct",
+ "date": "2026-11-03T08:19:38+00:00",
+ "pdf": "gold_rt/ref_academic_abstract.pdf"
+}
