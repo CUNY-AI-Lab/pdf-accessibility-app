@@ -1,12 +1,14 @@
 """The screen-reader check: the reading the tags intend, what PDFKit and NVDA
 present, and the mismatches between them."""
 
+import json
 from pathlib import Path
 
 import pikepdf
 
 from scripts.screen_reader_check import intended_reading
 from scripts.screen_reader_compare import (
+    check_nvda,
     compare,
     reading_from_nvda,
     reading_from_pdfkit,
@@ -16,7 +18,7 @@ from tests.pdf_fixtures import helvetica
 
 def _tagged_pdf(path: Path) -> None:
     """H2, a paragraph, a described Figure, a two-item list with labels, and a
-    table whose second row is one cell spanning both columns."""
+    table whose second row starts with a cell spanning two columns."""
     pdf = pikepdf.new()
     page = pdf.add_blank_page(page_size=(400, 400))
     page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=helvetica(pdf)))
@@ -27,9 +29,11 @@ def _tagged_pdf(path: Path) -> None:
         ("LBody", "Open the file"),
         ("Lbl", "2."),
         ("LBody", "Save a copy"),
-        ("TH", "Year"),
+        ("TH", "Item"),
+        ("TH", "Qty"),
         ("TH", "Price"),
-        ("TD", "No sales"),
+        ("TD", "Total"),
+        ("TD", "12"),
     ]
     stream = b"".join(
         b"/%s <</MCID %d>> BDC BT /F1 10 Tf 20 %d Td (%s) Tj ET EMC\n"
@@ -52,8 +56,8 @@ def _tagged_pdf(path: Path) -> None:
     ]
     spanning = pikepdf.Dictionary(O=pikepdf.Name.Table, ColSpan=2)
     table = element("Table", pikepdf.Array([
-        element("TR", pikepdf.Array([element("TH", 6), element("TH", 7)])),
-        element("TR", pikepdf.Array([element("TD", 8, A=spanning)])),
+        element("TR", pikepdf.Array([element("TH", 6), element("TH", 7), element("TH", 8)])),
+        element("TR", pikepdf.Array([element("TD", 9, A=spanning), element("TD", 10)])),
     ]))
     document = element("Document", pikepdf.Array([
         element("H2", 0),
@@ -79,12 +83,13 @@ def test_intended_reading_holds_headings_figures_lists_and_table_cells(tmp_path)
         {"label": "2.", "text": "Save a copy"},
     ]}]
     [table] = reading["tables"]
-    assert (table["rows"], table["columns"]) == (2, 2)
+    assert (table["rows"], table["columns"]) == (2, 3)
     assert [(c["row"], c["column"], c["header"], c["text"]) for c in table["cells"]] == [
-        (0, 0, True, "Year"), (0, 1, True, "Price"), (1, 0, False, "No sales"),
+        (0, 0, True, "Item"), (0, 1, True, "Qty"), (0, 2, True, "Price"),
+        (1, 0, False, "Total"), (1, 2, False, "12"),
     ]
     assert reading["text"].split() == (
-        "Getting started Read this first 1. Open the file 2. Save a copy Year Price No sales"
+        "Getting started Read this first 1. Open the file 2. Save a copy Item Qty Price Total 12"
     ).split()
 
 
@@ -104,13 +109,15 @@ def _pdfkit_tree(*, heading_level=2, alt="A map of the campus", label="1.", orde
             {"role": "AXGroup", "children": [_text(f"{label}\nOpen the file")]},
             {"role": "AXGroup", "children": [_text("2.\nSave a copy")]},
         ]},
-        {"role": "AXTable", "row_count": 2, "column_count": 2, "children": [
+        {"role": "AXTable", "row_count": 2, "column_count": 3, "children": [
             {"role": "AXRow", "children": [
-                {"role": "AXCell", "row": 0, "column": 0, "children": [_text("Year")]},
-                {"role": "AXCell", "row": 0, "column": 1, "children": [_text("Price")]},
+                {"role": "AXCell", "row": 0, "column": 0, "children": [_text("Item")]},
+                {"role": "AXCell", "row": 0, "column": 1, "children": [_text("Qty")]},
+                {"role": "AXCell", "row": 0, "column": 2, "children": [_text("Price")]},
             ]},
             {"role": "AXRow", "children": [
-                {"role": "AXCell", "row": 1, "column": 0, "children": [_text("No sales")]},
+                {"role": "AXCell", "row": 1, "column": 0, "children": [_text("Total")]},
+                {"role": "AXCell", "row": 1, "column": 2, "children": [_text("12")]},
             ]},
         ]},
     ]
@@ -153,13 +160,13 @@ def test_each_kind_of_mismatch_is_found(tmp_path):
     assert result["score"] < 1
 
 
-def test_missing_and_misplaced_table_cells_are_counted(tmp_path):
+def test_misplaced_table_cells_are_counted(tmp_path):
     tree = _pdfkit_tree()
     table = tree["children"][0]["children"][0]["children"][4]
-    table["children"][1]["children"][0]["column"] = 1
+    table["children"][1]["children"][1]["column"] = 1
     result = compare(_intended(tmp_path), reading_from_pdfkit(tree))
-    assert result["tables"]["cells_in_place"] == 2
-    assert result["scores"]["tables"] == 2 / 3
+    assert result["tables"]["cells_in_place"] == 4
+    assert result["scores"]["tables"] == 4 / 5
 
 
 def test_nvda_speech_from_either_viewer_is_read_as_the_same_reading():
@@ -206,7 +213,7 @@ def test_nvda_announced_sizes_are_compared_with_the_tags(tmp_path):
             ["Page 1, landmark, heading, level 2, Getting started"],
             ["Read this first, graphic, A map of the campus"],
             ["list, with 3 items, 1. Open the file 2. Save a copy"],
-            ["table, with 2 rows and 3 columns, Year Price No sales"],
+            ["table, with 2 rows and 2 columns, Item Qty Price Total 12"],
         ],
         "headings": [["Getting started, heading, level 2"]],
     }
@@ -217,3 +224,24 @@ def test_nvda_announced_sizes_are_compared_with_the_tags(tmp_path):
     assert result["scores"]["tables"] == 0
     assert result["scores"]["headings"] == 1
     assert result["scores"]["figures"] == 1
+
+
+def test_nvda_check_fails_below_the_baseline_and_when_a_transcript_is_missing(tmp_path):
+    (tmp_path / "intended.json").write_text(json.dumps({
+        "good": _intended(tmp_path), "silent": _intended(tmp_path),
+    }))
+    transcripts = tmp_path / "nvda"
+    transcripts.mkdir()
+    (transcripts / "good.json").write_text(json.dumps({
+        "lines": [["Page 1, landmark, heading, level 2, Getting started"]],
+        "headings": [["Getting started, heading, level 2"]],
+    }))
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps({"good": {"headings": 1.0, "text": 0.2}}))
+    report, problems = check_nvda(tmp_path / "intended.json", transcripts, baseline, 0.02)
+    assert report["documents"]["good"]["scores"]["headings"] == 1
+    assert problems == ["silent: no NVDA transcript"]
+
+    baseline.write_text(json.dumps({"good": {"text": 0.9}}))
+    _, problems = check_nvda(tmp_path / "intended.json", transcripts, baseline, 0.02)
+    assert [problem.split(":")[0] for problem in problems] == ["good", "silent"]

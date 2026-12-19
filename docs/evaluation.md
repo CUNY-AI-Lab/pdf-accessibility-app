@@ -100,6 +100,10 @@ reads pdfium's text in its own order, so there only the text layer counts.
   the source PDF's own); otherwise Docling's. Failures where the tagged output has every word
   in order and only punctuation, accents, case or spacing differ are counted
   apart.
+- **Screen readers:** `backend/scripts/screen_reader_check.py` compares the
+  reading the tags intend with what macOS PDFKit (Preview, VoiceOver)
+  exposes, and a weekly workflow does the same with NVDA on Windows; see
+  [screen-reader-testing.md](screen-reader-testing.md).
 - **OCR stage:** `backend/scripts/ocr_bench.py` runs the app's own OCRmyPDF
   command inside the production image and reads the raw text layer.
 - **AI steps:** `backend/scripts/score_semantics.py` compares the title,

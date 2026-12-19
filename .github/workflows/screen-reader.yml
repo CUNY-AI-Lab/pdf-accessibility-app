@@ -91,9 +91,9 @@ jobs:
       - name: Install Guidepup
         run: bun install --frozen-lockfile
       - name: Set up Windows for screen reader automation
-        run: npx --no-install guidepup setup --ci
+        run: node node_modules/@guidepup/setup/bin/guidepup setup --ci
       - name: Install Guidepup's portable NVDA
-        run: npx --no-install guidepup install nvda
+        run: node node_modules/@guidepup/setup/bin/guidepup install nvda
       - name: Read with NVDA in Chrome
         run: |
           $pdfs = Get-ChildItem ../out/reference_suite/*.tagged.pdf | ForEach-Object { $_.FullName }
