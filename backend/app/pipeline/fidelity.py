@@ -25,6 +25,12 @@ from app.pipeline.fonts.unembedded import describe_unembedded_font
 from app.pipeline.ocr import FORCED_OCR_PAGES_KEY
 from app.pipeline.pdf_repair import pdfminer_readable
 from app.pipeline.pdfium_text import PdfiumText, pagination_artifact_indices
+from app.pipeline.reading_order import (
+    DECIDED_STATUSES,
+    NON_TEXT_TYPES,
+    READING_ORDER_REVIEW_KEY,
+    page_layout_orders,
+)
 from app.pipeline.tagger import is_placeholder_alt_text
 from app.services.candidate_state import CheckVerdict
 from app.services.coverage_geometry import figure_boxes_for_coverage
@@ -1303,6 +1309,8 @@ class _FidelityCollector:
     """Accumulate checks and merge tasks without changing their stable ordering."""
 
     tagged_text_sample: str = ""
+    # The tag-order reading of each page (zero-based), for the reading-order check.
+    heard_pages: list[str] = dataclass_field(default_factory=list)
     checks: list[dict[str, Any]] = dataclass_field(default_factory=list)
     tasks_by_key: dict[str, dict[str, Any]] = dataclass_field(default_factory=dict)
 
@@ -1959,6 +1967,7 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
             inputs.output_pdf,
         )
         out.tagged_text_sample = _normalize_text(" ".join(heard_pages[:TEXT_SAMPLE_MAX_PAGES]))[:TEXT_SAMPLE_MAX_CHARS]
+        out.heard_pages = list(heard_pages)
         pagination = pagination_artifact_indices(inputs.output_pdf)
         raw_pages: list[list[tuple[str, tuple[str, float, float] | None]]] = []
         figure_totals: list[int] = []
@@ -2207,79 +2216,138 @@ def _check_forced_ocr_text(inputs: _FidelityInputs, out: _FidelityCollector) -> 
     )
 
 
+def _reading_order_pages(structure_json: dict[str, Any], heard_pages: list[str]) -> list[dict[str, Any]]:
+    """Compare each page's tagged reading with an order not taken from the
+    structure: the model's, where the pre-tag review settled the page, or
+    else XY-Cut++'s from the layout."""
+    elements = structure_json.get("elements")
+    if not isinstance(elements, list):
+        return []
+    review = structure_json.get(READING_ORDER_REVIEW_KEY)
+    records = {
+        record["page"]: record
+        for record in (review.get("pages") if isinstance(review, dict) else None) or []
+        if isinstance(record, dict) and isinstance(record.get("page"), int)
+    }
+    rows: list[dict[str, Any]] = []
+    for page, (current, layout) in page_layout_orders(elements).items():
+        if page < 0 or page >= len(heard_pages):
+            continue
+        status = str(records.get(page + 1, {}).get("status") or "not_reviewed")
+        expected = current if status in DECIDED_STATUSES else layout
+        fragments = []
+        for index in expected:
+            if elements[index].get("type") in NON_TEXT_TYPES:
+                continue
+            text = _normalize_text(elements[index].get("text"))
+            if len(text) >= STRUCTURE_FRAGMENT_MIN_LEN:
+                fragments.append(text[:120])
+        if len(fragments) < 2:
+            continue
+        metrics = _reading_order_metrics(fragments, _normalize_text(heard_pages[page]))
+        rows.append({
+            "page": page + 1,
+            "expected": "model" if status in DECIDED_STATUSES else "xycut_plus_plus",
+            "review": status,
+            **metrics,
+        })
+    return rows
+
+
 def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
-    fragments = _collect_structural_fragments(inputs.structure_json)
-    sample = out.tagged_text_sample or inputs.output_text
-    source = "tag-tree" if out.tagged_text_sample else "pdfminer"
-    if inputs.output_text_error and not out.tagged_text_sample:
+    if inputs.output_text_error and not out.heard_pages:
         out.checks.append(
             {
                 "check": "reading_order",
                 "status": "error",
                 "message": "The remediated PDF's text could not be read.",
-                "metrics": {
-                    "fragments_considered": len(fragments),
-                    "error": inputs.output_text_error,
-                },
+                "metrics": {"error": inputs.output_text_error},
             }
         )
-    elif fragments and sample:
-        order_metrics = _reading_order_metrics(fragments, sample)
-        order_metrics["source"] = source
-        hit_rate = float(order_metrics["hit_rate"])
-        order_rate = float(order_metrics["order_rate"])
+        return
+    rows = _reading_order_pages(inputs.structure_json, out.heard_pages)
+    review = inputs.structure_json.get(READING_ORDER_REVIEW_KEY)
+    unsettled = sorted(
+        record["page"]
+        for record in (review.get("pages") if isinstance(review, dict) else None) or []
+        if isinstance(record, dict) and isinstance(record.get("page"), int)
+        and record.get("status") not in DECIDED_STATUSES
+    )
+    # Set by the pre-tag review from reading_order_hold_unsettled.
+    holds = not isinstance(review, dict) or review.get("hold_unsettled") is not False
+    departs = FIDELITY_THRESHOLDS.reading_order_order_rate_warn
+    broken = [row["page"] for row in rows if row["expected"] == "model" and row["order_rate"] < departs]
+    differing = [row["page"] for row in rows if row["expected"] != "model" and row["order_rate"] < departs]
+    metrics: dict[str, Any] = {
+        "pages_compared": len(rows),
+        "model_order_pages": sum(row["expected"] == "model" for row in rows),
+        "unsettled_pages": unsettled,
+        "model_order_departures": broken,
+        "layout_order_departures": differing,
+    }
+    if broken or (unsettled and holds):
+        status = "fail"
+        detail = (
+            f"The model could not settle the reading order of page(s) {_page_list(unsettled)}"
+            " from the page image." if unsettled else ""
+        )
+        if broken:
+            detail = (detail + " " if detail else "") + (
+                f"The tagged order departs from the reviewed order on page(s) {_page_list(broken)}."
+            )
+        out.add_task(
+            "review:reading_order",
+            task_type="reading_order",
+            title="Check reading order",
+            detail=detail,
+            severity="high",
+            metadata={"check": "reading_order", **metrics},
+        )
+    elif differing or unsettled:
+        status = "warning"
+        detail = (
+            f"The model could not settle the reading order of page(s) {_page_list(unsettled)}."
+            if unsettled else ""
+        )
+        if differing:
+            detail = (detail + " " if detail else "") + (
+                "The tagged order differs from the page layout's reading order on page(s) "
+                f"{_page_list(differing)}, and no review settled those pages."
+            )
+        out.add_task(
+            "review:reading_order",
+            task_type="reading_order",
+            title="Spot-check reading order",
+            detail=detail,
+            severity="medium",
+            blocking=False,
+            metadata={"check": "reading_order", **metrics},
+        )
+    elif rows or unsettled:
         status = "pass"
-        if len(fragments) >= FIDELITY_THRESHOLDS.reading_order_min_fragments and (
-            hit_rate < FIDELITY_THRESHOLDS.reading_order_hit_rate_fail
-            or order_rate < FIDELITY_THRESHOLDS.reading_order_order_rate_fail
-        ):
-            status = "warning"
-            out.add_task(
-                "review:reading_order",
-                task_type="reading_order",
-                title="Verify reading order",
-                detail=(
-                    f"Docling text order differs from {source} text order."
-                ),
-                severity="high",
-                blocking=False,
-                metadata=order_metrics,
-            )
-        elif len(fragments) >= FIDELITY_THRESHOLDS.reading_order_min_fragments and (
-            hit_rate < FIDELITY_THRESHOLDS.reading_order_hit_rate_warn
-            or order_rate < FIDELITY_THRESHOLDS.reading_order_order_rate_warn
-        ):
-            status = "warning"
-            out.add_task(
-                "review:reading_order",
-                task_type="reading_order",
-                title="Spot-check reading order",
-                detail=(
-                    "The structural text order signal is weaker than expected. "
-                    "A manual reading-order spot-check is recommended."
-                ),
-                severity="medium",
-                blocking=False,
-                metadata=order_metrics,
-            )
-
-        out.checks.append(
-            {
-                "check": "reading_order",
-                "status": status,
-                "message": f"Compared Docling text order with {source} text order.",
-                "metrics": order_metrics,
-            }
-        )
     else:
         out.checks.append(
             {
                 "check": "reading_order",
                 "status": "skip",
-                "message": "Skipped reading-order heuristic due to limited structural text.",
-                "metrics": {"fragments_considered": len(fragments)},
+                "message": "Skipped reading order: no page has enough text to compare.",
+                "metrics": metrics,
             }
         )
+        return
+    out.checks.append(
+        {
+            "check": "reading_order",
+            "status": status,
+            "message": "Compared each page's tagged order with the reviewed or layout order.",
+            "metrics": metrics,
+        }
+    )
+
+
+def _page_list(pages: list[int], limit: int = 12) -> str:
+    shown = ", ".join(str(page) for page in pages[:limit])
+    return shown + (f" and {len(pages) - limit} more" if len(pages) > limit else "")
 
 
 def _check_figure_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> None:

@@ -23,6 +23,8 @@ dependencies = [
     "pypdfium2>=5.6.0",
     "jsonschema>=4.26.0",
     "zxing-cpp>=3.2.0",
+    # XY-Cut++ (app/pipeline/xycut_plus_plus.py); already installed through docling-parse.
+    "numpy>=2.0",
 ]
 
 [project.optional-dependencies]
@@ -57,6 +59,8 @@ pythonVersion = "3.12"
 venvPath = "."
 venv = ".venv"
 include = ["app"]
+# Vendored verbatim from the XY-Cut++ authors; see its header.
+exclude = ["app/pipeline/xycut_plus_plus.py"]
 typeCheckingMode = "basic"
 reportArgumentType = "none"
 reportOptionalMemberAccess = "none"
@@ -75,6 +79,8 @@ reportUndefinedVariable = "error"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# Vendored verbatim from the XY-Cut++ authors; see its header.
+extend-exclude = ["app/pipeline/xycut_plus_plus.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP"]

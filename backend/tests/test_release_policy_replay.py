@@ -31,7 +31,7 @@ def test_replay_uses_named_verdicts_instead_of_old_blocking_flags(tmp_path):
 
     result = replay(tmp_path)
 
-    assert result["summary"]["total"]["after"] == {"manual_remediation": 5, "complete": 3}
+    assert result["summary"]["total"]["after"] == {"manual_remediation": 6, "complete": 2}
     released = {row["document"] for row in result["documents"] if row["after"] == "complete"}
-    assert released == {"figure_warning", "order_failure", "coverage_warning"}
+    assert released == {"figure_warning", "coverage_warning"}
     assert all(path.read_text() == text for path, text in files.items())

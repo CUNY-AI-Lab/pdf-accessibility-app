@@ -187,3 +187,11 @@ async def test_nested_ordinary_forms_recover_words_before_the_page_vote(tmp_path
     assert diagnostic["order_used"] == "drawing"
     assert result.unowned_words_by_page[0]["before"] > 0
     assert result.unowned_words_by_page[0]["after"] == 0
+
+
+async def test_a_page_the_model_settled_keeps_its_order(tmp_path):
+    drawn = _columns(3)
+    decided = [{**drawn[i], "reading_order_source": "model"} for row in range(3) for i in (row, 3 + row)]
+    heard, diagnostic = await _tag_and_hear(tmp_path, drawn, decided)
+    assert heard.strip() == _heard_text(decided)
+    assert diagnostic["order_used"] == "model"

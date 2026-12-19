@@ -107,13 +107,13 @@ What is still partial:
 ### Reading order on complex layouts
 
 What is strong:
-- page/block-level semantic adjudication
-- model reading-order decisions on hard pages
-- deterministic structure apply paths before tagging
+- an independent layout order, XY-Cut++ (Liu, Li and Wei, arXiv:2504.10258, run through the authors' code), checked against Docling's on every page
+- model reading-order and heading decisions, from the page image, on pages where the two orders disagree; confident answers are applied before tagging, and the tagger keeps them
+- a fidelity check that compares the tagged reading with the model's order or the layout order, not with Docling's, and holds the job when the model could not settle a page
 
 What is still partial:
-- multi-column pages with dense sidebars or callouts
-- some dense layouts still depend on upstream extraction quality and fidelity backstops
+- multi-column pages with dense sidebars or callouts: the model is often unsure where a sidebar belongs, so those jobs are held for a person
+- pages where Docling and XY-Cut++ agree are not reviewed, even when both are wrong
 
 ### Figure semantics
 

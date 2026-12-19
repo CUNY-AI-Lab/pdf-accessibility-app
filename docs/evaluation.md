@@ -652,6 +652,37 @@ documents are not, and the established auto-taggers (Adobe,
 opendataloader-pdf with XY-Cut++) order by layout too. A better layout
 order, not drawing order, is the fix.
 
+### Reading order: disputed pages settled by the model
+
+XY-Cut++ (Liu, Li and Wei, arXiv:2504.10258), run through the authors' code
+(PaddleXrc 7873ab3, vendored in `xycut_plus_plus.py`), does not beat
+Docling's order on its own: with every page in XY-Cut++ order, NID falls
+from 0.871 to 0.869 on gold and from 0.964 to 0.959 on CUNY, and on a sample
+of pages where the two disagree each is wrong on some (XY-Cut++ reads a
+two-column list or a page of name columns row by row). A disagreement is
+therefore treated as doubt for the model to settle from the page image.
+Over the 196 documents, 528 pages in 113 documents disagree by at least a
+text fragment (18 characters). With aside-placement guidance in the prompt
+(WTPDF 1.0 8.2.5.9 Aside; BPG: Syntax 4.2.2.3 — added after the first run
+and measured on the same documents), the first model (`inkling-2-small`)
+settled 507 pages (403 applied, 104 confirmed), was uncertain on 17, and
+failed on 4. Escalating those 21 unsettled pages to `kimi-k2.5`
+(`LLM_REVIEW_MODEL`) settled 13 more (12 applied, 1 confirmed), leaving 8
+unsettled pages across 6 documents (5 uncertain, 3 failed). With these
+answers, gold NID 0.871 → 0.883 and MHS 0.617 → 0.646 (MHS-S 0.777 → 0.824,
+MHS-L 0.460 → 0.486); CUNY NID 0.964 → 0.964, MHS 0.516 → 0.519. No page
+renders differently and no word is lost; 274 pages in 79 documents are read
+in a different order. On those 79 changed documents (78 scored by PDFKit),
+`screen_reader_check.py pdfkit` gives mean score 0.930 → 0.930 and order
+score 0.988 → 0.987. The reading-order check holds 15 documents (down from
+46): 6 with unsettled pages (8 pages) and 9 whose tagged order departs from
+the model's decided order (12 pages). On a random sample of 40 applied pages
+checked by eye, 39 are better (33 order, 6 role-only), 1 is the same, and 0
+are worse; on all 8 remaining unsettled pages, Docling's order or block
+extraction is genuinely broken on all 8. List-price cost is $3.88 for the
+first model ($0.0073/page) plus ~$0.12 for the 21 escalated pages
+($0.0055/page), or $4.00 total ($0.020/document over all 196).
+
 ### What established tools do
 
 - **opendataloader-pdf** splits a text operator between glyphs where it
