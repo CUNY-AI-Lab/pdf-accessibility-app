@@ -381,20 +381,21 @@ def test_complete_table_grid_cells_adds_empty_placeholders_only():
     assert any(cell["text"] == "Value" for cell in completed)
 
 
-def test_table_summary_uses_confirmed_summary_then_dimension_fallback():
-    assert (
-        _table_summary_text(
-            {
-                "caption": "Ignored caption",
-                "table_llm_confirmed": True,
-                "table_llm_summary": "Confirmed table purpose.",
-            },
-            num_rows=2,
-            num_cols=3,
-        )
-        == "Table with 2 rows and 3 columns. Confirmed table purpose."
-    )
-    assert _table_summary_text({}, num_rows=1, num_cols=1) == "Table with 1 row and 1 column."
+def test_table_summary_keeps_only_what_is_not_read_elsewhere():
+    # A summary given with the table that says something of its own is kept.
+    assert _table_summary_text({
+        "caption": "Table 2: Rates",
+        "table_summary": "Rates by facility, per year.",
+    }) == "Rates by facility, per year."
+    # The caption is read as the table's Caption, so a summary that only
+    # repeats it adds nothing; the table review's note on its header
+    # decision is not addressed to a reader.
+    assert _table_summary_text({"caption": "Table 2: Results", "summary": "Table 2 - results"}) == ""
+    assert _table_summary_text({
+        "table_llm_confirmed": True,
+        "table_llm_summary": "Current header row is sufficient.",
+    }) == ""
+    assert _table_summary_text({}) == ""
 
 
 def _build_source_alt_figure_pdf(path: Path) -> None:
@@ -724,7 +725,6 @@ async def test_tag_pdf_tags_page_level_ocr_table_cells(tmp_path):
 
         assert result.tables_tagged == 1
         assert table is not None
-        assert str(table["/A"]["/Summary"]) == "Table with 2 rows and 2 columns."
         assert "/Table" in struct_types
         assert "/TR" in struct_types
         assert "/TH" in struct_types
@@ -1236,7 +1236,7 @@ async def test_tag_pdf_artifacts_visually_blank_image_only_pages(monkeypatch, tm
 
     with pikepdf.open(output_pdf) as pdf:
         stream = bytes(pdf.pages[0].Contents.read_bytes())
-        assert b"/Artifact BMC" in stream
+        assert b"/Artifact" in stream
         assert b"/OCR0 Do" in stream
         assert b"/Im0 Do" in stream
 
@@ -1263,7 +1263,7 @@ async def test_tag_pdf_artifacts_ocr_noise_only_pages(monkeypatch, tmp_path):
 
     with pikepdf.open(output_pdf) as pdf:
         stream = bytes(pdf.pages[0].Contents.read_bytes())
-        assert b"/Artifact BMC" in stream
+        assert b"/Artifact" in stream
         assert b"/Im0 Do" in stream
 
 
@@ -1289,10 +1289,10 @@ async def test_tag_pdf_does_not_artifact_nonblank_ocr_noise_only_pages(monkeypat
 
     with pikepdf.open(output_pdf) as pdf:
         stream = bytes(pdf.pages[0].Contents.read_bytes())
-        assert b"/Artifact BMC" not in stream
+        assert b"/Artifact" not in stream
 
 
-def test_resolved_heading_text_is_the_heading_elements_actualtext():
+def test_resolved_heading_text_is_actualtext_on_a_span_in_the_heading():
     pdf = pikepdf.new()
     page = pdf.add_blank_page(page_size=(200, 200))
     builder = StructTreeBuilder(pdf)
@@ -1308,10 +1308,14 @@ def test_resolved_heading_text_is_the_heading_elements_actualtext():
     )
     builder.finalize()
 
-    heading = builder.doc_elem["/K"][0]
+    (heading,) = builder.doc_elem["/K"][0]["/K"]
     assert tag == "H2"
     assert bdc_text is None
-    assert str(heading["/ActualText"]) == "ABSTRACT"
+    # On a Span holding the heading's content, not on the heading.
+    assert "/ActualText" not in heading
+    (span,) = heading.K
+    assert span.S == "/Span" and str(span.ActualText) == "ABSTRACT"
+    assert span.K[0].MCID == _mcid
 
 @pytest.mark.asyncio
 async def test_a_drawn_path_is_marked_whole_construction_and_paint(tmp_path):

@@ -15,7 +15,7 @@ from app.pipeline.tagger_tables import _infer_table_headers
 from app.services.structure_text import screen_reader_text
 from app.services.table_decisions import queue_table_decisions
 from tests.pdf_fixtures import rendered
-from tests.test_tagger_tables import _assert_table, _fixture, _tables, _tag
+from tests.test_tagger_tables import _assert_table, _fixture, _rows, _tables, _tag
 
 
 def signature(path):
@@ -116,13 +116,12 @@ async def test_cross_page_rows_keep_mcrs_and_header_associations(
         assert len(tables) == expected
         if expected == 1:
             table = tables[0]
-            assert len(table.K) == (7 if change == "chain" else 5)
-            assert "Table with " + str(len(table.K)) + " rows" in str(table.A.Summary)
-            for row in list(table.K)[3:]:
-                assert row.P == table
+            assert len(_rows(table)) == (7 if change == "chain" else 5)
+            for row in _rows(table)[3:]:
+                assert table in (row.P, row.P.P)
                 for col, cell in enumerate(row.K):
                     assert cell.S == "/TD"
-                    assert table.K[0].K[col].ID in cell.A.Headers
+                    assert _rows(table)[0].K[col].ID in cell.A.Headers
     assert ("alpha" if change == "unreadable" else "Next") in screen_reader_text(after)
     with pikepdf.open(before) as tagged:
         assert len(list(_tables(tagged.Root.StructTreeRoot))) == (3 if change == "chain" else 2)
@@ -183,16 +182,16 @@ async def test_bold_headings_outside_grid_become_column_headers(
     _, after = await paired(tmp_path, source, structure, monkeypatch)
     with pikepdf.open(after) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        assert len(table.K) == (3 if change in {"recover", "isolated"} else 2)
+        assert len(_rows(table)) == (3 if change in {"recover", "isolated"} else 2)
         if change in {"recover", "isolated"}:
             with pdf.open_outline() as outline:
                 assert not any(str(item.title) in headings for item in outline.root)
         if change in {"recover", "isolated"}:
-            for cell in table.K[0].K:
+            for cell in _rows(table)[0].K:
                 assert cell.S == "/TH"
                 assert cell.A.Scope == "/Column"
-            for col, cell in enumerate(table.K[1].K):
-                assert table.K[0].K[col].ID in cell.A.Headers
+            for col, cell in enumerate(_rows(table)[1].K):
+                assert _rows(table)[0].K[col].ID in cell.A.Headers
     if change in {"recover", "isolated"}:
         heard = screen_reader_text(after, markdown=True)
         assert "<th>Learning outcomes</th>" in heard
@@ -578,12 +577,12 @@ async def test_continued_rows_join_the_table_and_take_its_model_headers(tmp_path
     with pikepdf.open(output) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
         pages = [page.obj.objgen for page in pdf.pages]
-        assert len(table.K) == 5
-        header = table.K[0]
+        assert len(_rows(table)) == 5
+        header = _rows(table)[0]
         assert [str(c.S) for c in header.K] == ["/TH", "/TH"]
         assert all(c.A.Scope == "/Column" for c in header.K)
-        for index, row in enumerate(table.K):
-            assert row.P == table
+        for index, row in enumerate(_rows(table)):
+            assert table in (row.P, row.P.P)
             assert {mcr.Pg.objgen for cell in row.K for mcr in cell.K} == {
                 pages[0] if index < 3 else pages[1]
             }

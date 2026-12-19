@@ -81,12 +81,11 @@ def _attach_glyph_text(pages_elements: dict[int, list[dict]], pdfium_text: Pdfiu
                 raw = pdfium_text.in_boxes(page_index, boxes)
                 text = readable(raw)
                 if accounts_for(text, str(elem.get("text") or "")):
+                    # Glyphs that read otherwise (a ligature, an accent
+                    # drawn after its letter) get their reading on Span
+                    # marked content around them (see _glyph_corrections),
+                    # not on the whole element.
                     elem["glyph_text"] = text
-                    if text != unicodedata.normalize("NFC", raw):
-                        # The glyphs read differently (an accent drawn as its
-                        # own glyph after the letter): the readable text is
-                        # a correction.
-                        elem["resolved_text"] = elem.get("resolved_text") or text
             elif (
                 elem.get("type") == "formula"
                 and isinstance(boxes[0], dict)

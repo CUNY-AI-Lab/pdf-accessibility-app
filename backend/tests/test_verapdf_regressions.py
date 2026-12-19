@@ -394,7 +394,15 @@ async def test_unowned_heading_does_not_leave_gap_in_emitted_outline(tmp_path):
     assert "Deep" in screen_reader_text(after)
     assert rendered(before) == rendered(after)
     with pikepdf.open(after) as pdf:
-        assert [str(k.S) for k in pdf.Root.StructTreeRoot.K[0].K] == ["/H1", "/H2", "/H3", "/H3"]
+        def roles(node):
+            if isinstance(node, pikepdf.Array):
+                return [role for kid in node for role in roles(kid)]
+            if not isinstance(node, pikepdf.Dictionary) or node.get("/Type") != "/StructElem":
+                return []
+            return [str(node.S)] + roles(node.get("/K"))
+
+        headings = [role for role in roles(pdf.Root.StructTreeRoot.K) if role.startswith("/H")]
+        assert headings == ["/H1", "/H2", "/H3", "/H3"]
         assert [item.title for item in pdf.open_outline().root] == ["Title"]
 
 

@@ -1,13 +1,14 @@
 """Checking an element's glyph text against its structure text, and making
 text readable.
 
-The tagger gives each element its text as /ActualText so that it reads in
-one piece wherever its glyphs fall in the content stream. Docling's text for
-the element straightens curly quotes and runs words together where the PDF
-spaces them by position, so the tagger prefers the text pdfium extracts from
-the element's own glyphs (see pdfium_text) when it accounts for Docling's.
-Either text gets ligatures read as letters and TeX's separate accent glyphs
-put on their letters, which pdfium does not do for the accents.
+Where the tagger needs an element's text (a heading's bookmark, a formula's
+replacement text), Docling's text straightens curly quotes and runs words
+together where the PDF spaces them by position, so the tagger prefers the
+text pdfium extracts from the element's own glyphs (see pdfium_text) when it
+accounts for Docling's. Either text gets ligatures read as letters and TeX's
+separate accent glyphs put on their letters, which pdfium does not do for
+the accents. In the content itself, those glyphs get the same reading on
+Span marked content around them (see tagger_content._glyph_corrections).
 """
 
 from __future__ import annotations

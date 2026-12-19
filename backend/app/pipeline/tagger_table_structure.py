@@ -337,7 +337,6 @@ def _associate_columns(node) -> None:
 def _finish_table_structure(builder: "StructTreeBuilder", pages: dict[int, list[dict]]) -> int:
     """Reparent existing owners; ParentTree entries and MCRs stay intact."""
     nodes = {}
-    changed = {}
     for elems in pages.values():
         for table in elems:
             if (
@@ -378,7 +377,6 @@ def _finish_table_structure(builder: "StructTreeBuilder", pages: dict[int, list[
                 owner.A = pikepdf.Dictionary(O=pikepdf.Name.Table, Scope=pikepdf.Name.Column)
                 row.K.append(owner)
             node.K = pikepdf.Array([row, *list(node.K)])
-            changed[node.objgen] = node
             for heading in headings:
                 heading["_table_header_recovered"] = True
             builder._headings = [
@@ -406,18 +404,7 @@ def _finish_table_structure(builder: "StructTreeBuilder", pages: dict[int, list[
             b.K = pikepdf.Array([])
             builder.doc_elem.K = pikepdf.Array([k for k in builder.doc_elem.K if k != b])
             nodes[id(table)] = a
-            changed[a.objgen] = a
             table["_joined_table"] = True
             merged += 1
             _associate_columns(a)
-    for node in changed.values():
-        attrs = node.get("/A", {})
-        if attrs.get("/Summary"):
-            attrs["/Summary"] = pikepdf.String(
-                re.sub(
-                    r"^Table with \d+ rows? and",
-                    f"Table with {len(node.K)} rows and",
-                    str(attrs["/Summary"]),
-                )
-            )
     return merged

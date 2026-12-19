@@ -16,7 +16,7 @@ from app.services.structure_text import screen_reader_text
 from app.services.table_decisions import queue_table_decisions
 from tests.pdf_fixtures import rendered
 from tests.test_tagger_table_recovery import signature
-from tests.test_tagger_tables import _fixture, _tables
+from tests.test_tagger_tables import _fixture, _rows, _tables
 
 # Content turned a quarter turn counterclockwise (text runs up the page) or
 # clockwise (down), kept inside the page, and how each moves a box.
@@ -136,7 +136,7 @@ async def test_table_gridded_across_its_text_keeps_td_cells_and_visible_hold(
         assert result.table_intelligence_audit[0]["status"] == "blocked_unreadable_table"
     with pikepdf.open(after) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        assert all(cell.S == "/TD" for row in table.K for cell in row.K)
+        assert all(cell.S == "/TD" for row in _rows(table) for cell in row.K)
     report, tasks = assess_fidelity(
         input_pdf=source,
         output_pdf=after,
@@ -201,7 +201,7 @@ async def test_sideways_extractor_headers_survive_without_a_hold(tmp_path):
     assert result.table_readability == []
     with pikepdf.open(after) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
-        assert all(c.S == "/TH" and c.A.Scope == "/Column" for c in table.K[0].K)
+        assert all(c.S == "/TH" and c.A.Scope == "/Column" for c in _rows(table)[0].K)
 
 
 @pytest.mark.parametrize("scrambled", [False, True])

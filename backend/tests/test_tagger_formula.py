@@ -20,17 +20,23 @@ def _builder() -> tuple[StructTreeBuilder, pikepdf.Object]:
 
 def test_formula_elements_get_formula_tag_with_alt_text():
     builder, page = _builder()
+    formula = {"type": "formula", "text": "E = mc^2"}
 
-    tag, _mcid, actual_text = _allocate_fragment_mcid(
-        builder, {"type": "formula", "text": "E = mc^2"}, 0, page, {}, set()
-    )
+    tag, first, actual_text = _allocate_fragment_mcid(builder, formula, 0, page, {}, set())
+    # A later fragment of the same formula joins its Span, so it is read once.
+    _tag, second, _text = _allocate_fragment_mcid(builder, formula, 0, page, {}, set())
     builder.finalize()
 
     assert tag == "Formula"
-    assert actual_text == "E = mc^2"
     formula_elem = builder.doc_elem["/K"][0]
     assert formula_elem.get("/S") == pikepdf.Name("/Formula")
     assert str(formula_elem.get("/Alt")) == "E equals m c squared"
+    # The raw text replaces the formula's content on a Span holding it (BPG
+    # 4.3.2.1, Example B), not on the Formula or on its marked content.
+    assert actual_text is None and "/ActualText" not in formula_elem
+    (span,) = formula_elem.K
+    assert span.S == "/Span" and str(span.ActualText) == "E = mc^2"
+    assert [mcr.MCID for mcr in span.K] == [first, second]
 
 
 def test_formula_alt_text_speaks_subscripts_superscripts_and_symbols():
@@ -115,4 +121,5 @@ async def test_formula_without_structure_text_reads_its_own_glyphs(tmp_path):
     with pikepdf.open(output) as tagged:
         [formula] = formulas(tagged.Root.StructTreeRoot.K)
         assert str(formula.get("/Alt")) == _formula_alt_text("E = mc2 + ab")
-        assert b"/ActualText" in tagged.pages[0].Contents.read_bytes()
+        (span,) = formula.K
+        assert span.S == "/Span" and str(span.ActualText) == "E = mc2 + ab"
