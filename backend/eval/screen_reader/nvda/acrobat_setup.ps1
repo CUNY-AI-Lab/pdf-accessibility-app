@@ -27,6 +27,8 @@ foreach ($root in @(
   Set-Dword $lock "bToggleFTE" 1
   Set-Dword $lock "bWhatsNewExp" 1
   Set-Dword $lock "bAcroSuppressUpsell" 1
+  # Lock the default PDF handler.
+  Set-Dword $lock "bDisablePDFHandlerSwitching" 1
   # No online services, updates or notifications.
   Set-Dword "$lock\cServices" "bUpdater" 0
   Set-Dword "$lock\cServices" "bToggleNotifications" 1
@@ -35,6 +37,12 @@ foreach ($root in @(
 # Reader opens its Accessibility Setup Assistant the first time it runs with
 # a screen reader. Marking it as already run keeps Reader's defaults.
 Set-Dword "HKCU:\SOFTWARE\Adobe\Acrobat Reader\DC\Accessibility" "iWizardRun" 1
+# Do not ask to become the default PDF application (Adobe's "Disable the
+# prompt to set Acrobat as the default PDF application"; key path as
+# corrected on Adobe's community forum).
+foreach ($name in "iAppDoNotTakePDFOwnershipAtLaunch", "iAppDoNotTakePDFOwnershipAtLaunchWin10") {
+  Set-Dword "HKCU:\SOFTWARE\Adobe\Acrobat Reader\DC\AVAlert\cCheckbox" $name 1
+}
 
 Get-ChildItem "C:\Program Files\Adobe", "C:\Program Files (x86)\Adobe" -Recurse -Include Acrobat.exe, AcroRd32.exe -ErrorAction SilentlyContinue |
   ForEach-Object { "{0} {1}" -f $_.FullName, $_.VersionInfo.ProductVersion }

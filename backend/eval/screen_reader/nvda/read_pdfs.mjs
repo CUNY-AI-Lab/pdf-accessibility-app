@@ -149,14 +149,20 @@ function mainWindow(viewer) {
   return match ? { id: Number(match[1]), title: match[2] } : null;
 }
 
-// The title of the window in front, whatever process it belongs to.
-function foregroundTitle() {
-  return powershell(
+// The window in front, whatever process it belongs to: its process name and
+// title.
+function foreground() {
+  const out = powershell(
     "Add-Type -Namespace W -Name U -MemberDefinition '" +
       "[DllImport(\"user32.dll\")] public static extern System.IntPtr GetForegroundWindow();" +
+      "[DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint p);" +
       "[DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] public static extern int GetWindowText(System.IntPtr h, System.Text.StringBuilder s, int n);'; " +
-      "$s = New-Object System.Text.StringBuilder 512; [void][W.U]::GetWindowText([W.U]::GetForegroundWindow(), $s, 512); $s.ToString()",
+      "$h = [W.U]::GetForegroundWindow(); $p = [uint32]0; [void][W.U]::GetWindowThreadProcessId($h, [ref]$p); " +
+      "$s = New-Object System.Text.StringBuilder 512; [void][W.U]::GetWindowText($h, $s, 512); " +
+      "(Get-Process -Id $p).ProcessName + [char]9 + $s.ToString()",
   );
+  const [process = "", title = ""] = out.split("\t");
+  return { process, title };
 }
 
 async function waitFor(what, check, timeout) {
@@ -179,10 +185,15 @@ async function activate(viewer) {
   return window;
 }
 
+// Keys that close a viewer's dialog, tried in turn: Escape, then Alt+F4 for a
+// dialog that ignores Escape (Reader's web-based prompts).
+const CLOSE_DIALOG = ["Escape", "Alt+F4", "Alt+F4"];
+
 // Launch the viewer on the PDF, wait until its window shows the document's
-// title, and bring it to the front. While another window (a first-run screen, a
-// prompt) is in front instead, press Escape and look again, at most three
-// times. Returns what NVDA said while opening and the windows found in front.
+// title, and bring it to the front. While another window of the viewer (a
+// first-run screen, a prompt) is in front instead, close it and look again.
+// Keys go only to the viewer's own windows. Returns what NVDA said while
+// opening and the windows found in front.
 async function openDocument(viewer, pdf) {
   const profile = mkdtempSync(join(tmpdir(), `${basename(viewer.exe)}-`));
   if (viewer.prefs) {
@@ -206,14 +217,20 @@ async function openDocument(viewer, pdf) {
     LOAD_TIMEOUT,
   );
   await activate(viewer);
-  const inFront = [foregroundTitle()];
-  for (let attempt = 0; attempt < 3 && inFront.at(-1) !== window.title; attempt++) {
-    await nvda.press("Escape");
-    await delay(2000);
+  const inFront = [foreground()];
+  const isDocument = (front) => front.title === window.title;
+  for (const key of CLOSE_DIALOG) {
+    const front = inFront.at(-1);
+    if (isDocument(front)) break;
+    if (viewer.processes.some((name) => name.toLowerCase() === front.process.toLowerCase())) {
+      await nvda.press(key);
+      await delay(2000);
+    }
     await activate(viewer);
-    inFront.push(foregroundTitle());
+    inFront.push(foreground());
   }
-  if (inFront.at(-1) !== window.title) throw new Error(`"${inFront.at(-1)}" stays in front`);
+  const front = inFront.at(-1);
+  if (!isDocument(front)) throw new Error(`${front.process} "${front.title}" stays in front`);
   // Time for NVDA to build its browse-mode view of the document.
   await delay(4000);
   return { opening: [...(await nvda.spokenPhraseLog())], inFront };
