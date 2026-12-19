@@ -171,7 +171,7 @@ from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.alt_text_cache import usable_description
 from app.services.applied_changes import add_applied_change
 from app.services.auto_structure_apply import auto_apply_structure_tasks
-from app.services.bookmark_intelligence import enhance_bookmark_structure_with_intelligence
+from app.services.bookmark_intelligence import review_author_outline_with_intelligence
 from app.services.candidate_state import (
     AdjudicationState,
     CandidateDecision,
@@ -183,9 +183,6 @@ from app.services.candidate_state import (
 from app.services.docling_escalation import (
     docling_pretag_ambiguity_router,
     docling_structure_escalation_plan,
-)
-from app.services.early_pages_intelligence import (
-    enhance_document_title_and_front_matter_with_intelligence,
 )
 from app.services.figure_state import resolve_figure_for_storage, set_figure_status
 from app.services.file_storage import create_job_dir, get_output_path
@@ -2281,7 +2278,6 @@ async def _run_pipeline(
                 "attempted": False,
                 "applied": False,
                 "reason": "disabled",
-                "selected_heading_count": 0,
                 "llm_usage": _empty_llm_usage(),
             }
             structure_intelligence_llm_usage = _empty_llm_usage()
@@ -2292,9 +2288,6 @@ async def _run_pipeline(
             ):
                 llm_client = make_llm_client(settings)
                 try:
-                    combined_early_pages_used = False
-                    prefetched_front_matter_entries: list[dict[str, Any]] | None = None
-                    prefetched_front_matter_audit: dict[str, Any] | None = None
                     if settings.assist_toc_with_llm:
                         with track_llm_usage() as usage:
                             try:
@@ -2329,9 +2322,6 @@ async def _run_pipeline(
                         docling_escalation_plan.get("title", {}).get("decision") != "docling"
                         or needs_title_judgment(structure.document_json)
                     )
-                    bookmarks_need_llm = (
-                        docling_escalation_plan.get("bookmarks", {}).get("decision") != "docling"
-                    )
                     if settings.assist_title_with_llm and not title_needs_llm:
                         title_intelligence_assist = {
                             "attempted": False,
@@ -2341,116 +2331,57 @@ async def _run_pipeline(
                             ),
                             "llm_usage": _empty_llm_usage(),
                         }
-                    if settings.assist_bookmarks_with_llm and not bookmarks_need_llm:
-                        bookmark_intelligence_assist = {
-                            "attempted": False,
-                            "applied": False,
-                            "reason": docling_escalation_plan.get("bookmarks", {}).get(
-                                "reason", "docling"
-                            ),
-                            "selected_heading_count": 0,
-                            "llm_usage": _empty_llm_usage(),
-                        }
-                    if (
-                        settings.assist_title_with_llm
-                        and settings.assist_bookmarks_with_llm
-                        and title_needs_llm
-                        and bookmarks_need_llm
-                    ):
+                    if settings.assist_title_with_llm and title_needs_llm:
                         with track_llm_usage() as usage:
                             try:
                                 (
                                     structure.document_json,
-                                    combined_title_assist,
-                                    prefetched_front_matter_entries,
-                                    prefetched_front_matter_audit,
-                                ) = await enhance_document_title_and_front_matter_with_intelligence(
+                                    title_intelligence_assist,
+                                ) = await enhance_document_title_with_intelligence(
                                     pdf_path=working_pdf,
                                     structure_json=structure.document_json,
                                     original_filename=job.original_filename or input_path.name,
                                     llm_client=llm_client,
                                 )
-                                combined_early_pages_used = bool(
-                                    combined_title_assist.get("attempted", False)
-                                ) or bool(
-                                    (prefetched_front_matter_audit or {}).get("attempted", False)
-                                )
-                                if combined_early_pages_used:
-                                    title_intelligence_assist = combined_title_assist
                             except Exception as exc:
                                 logger.warning(
-                                    f"Early-pages intelligence assist failed for {job.original_filename}: {exc}"
+                                    f"Title intelligence assist failed for {job.original_filename}: {exc}"
                                 )
-                                combined_early_pages_used = False
-                                prefetched_front_matter_entries = None
-                                prefetched_front_matter_audit = None
-                            if combined_early_pages_used:
-                                title_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
-                                _accumulate_llm_usage(
-                                    structure_intelligence_llm_usage,
-                                    title_intelligence_assist.get("llm_usage"),
-                                )
-                    if settings.assist_title_with_llm:
-                        if title_needs_llm and not combined_early_pages_used:
-                            with track_llm_usage() as usage:
-                                try:
-                                    (
-                                        structure.document_json,
-                                        title_intelligence_assist,
-                                    ) = await enhance_document_title_with_intelligence(
-                                        pdf_path=working_pdf,
-                                        structure_json=structure.document_json,
-                                        original_filename=job.original_filename or input_path.name,
-                                        llm_client=llm_client,
-                                    )
-                                except Exception as exc:
-                                    logger.warning(
-                                        f"Title intelligence assist failed for {job.original_filename}: {exc}"
-                                    )
-                                    title_intelligence_assist = {
-                                        "attempted": True,
-                                        "applied": False,
-                                        "reason": str(exc),
-                                    }
-                                title_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
-                                _accumulate_llm_usage(
-                                    structure_intelligence_llm_usage,
-                                    title_intelligence_assist.get("llm_usage"),
-                                )
+                                title_intelligence_assist = {
+                                    "attempted": True,
+                                    "applied": False,
+                                    "reason": str(exc),
+                                }
+                            title_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
+                            _accumulate_llm_usage(
+                                structure_intelligence_llm_usage,
+                                title_intelligence_assist.get("llm_usage"),
+                            )
                     if title_intelligence_assist.get("applied") and structure.document_json.get("title"):
                         # The tagger keeps the model's decision over typography.
                         record_title_decision(structure.document_json)
-                    if settings.assist_bookmarks_with_llm and bookmarks_need_llm:
+                    if settings.assist_bookmarks_with_llm:
+                        # Which of the source outline's entries are junk is the
+                        # model's judgment (services/bookmark_intelligence.py).
                         with track_llm_usage() as usage:
                             try:
                                 (
                                     structure.document_json,
                                     bookmark_intelligence_assist,
-                                ) = await enhance_bookmark_structure_with_intelligence(
+                                ) = await review_author_outline_with_intelligence(
                                     pdf_path=working_pdf,
                                     structure_json=structure.document_json,
                                     original_filename=job.original_filename or input_path.name,
                                     llm_client=llm_client,
-                                    prefetched_front_matter_entries=(
-                                        prefetched_front_matter_entries
-                                        if combined_early_pages_used
-                                        else None
-                                    ),
-                                    prefetched_front_matter_audit=(
-                                        prefetched_front_matter_audit
-                                        if combined_early_pages_used
-                                        else None
-                                    ),
                                 )
                             except Exception as exc:
                                 logger.warning(
-                                    f"Bookmark intelligence assist failed for {job.original_filename}: {exc}"
+                                    f"Outline review failed for {job.original_filename}: {exc}"
                                 )
                                 bookmark_intelligence_assist = {
                                     "attempted": True,
                                     "applied": False,
                                     "reason": str(exc),
-                                    "selected_heading_count": 0,
                                 }
                             bookmark_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
                             _accumulate_llm_usage(

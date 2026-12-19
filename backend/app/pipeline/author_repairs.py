@@ -58,7 +58,10 @@ def repair_author_pdf(input_path: Path, output_path: Path, evidence: dict) -> li
             pdf.Root['/Lang'] = pikepdf.String(evidence['language'])
         if evidence.get('title'):
             pdf.docinfo['/Title'] = pikepdf.String(evidence['title'])
-            with pdf.open_metadata() as metadata:
+            # Info /Title is set above. Syncing Info from XMP would delete the
+            # author's Producer, Author and dates where XMP lacks them, and
+            # pikepdf's default editor stamp would claim the Producer.
+            with pdf.open_metadata(set_pikepdf_as_editor=False, update_docinfo=False) as metadata:
                 metadata['dc:title'] = evidence['title']
         pdf.save(output_path)
     return audit

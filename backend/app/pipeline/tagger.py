@@ -856,11 +856,10 @@ async def tag_pdf(
             ]
             builder.finalize()
 
-            # 6. Add bookmarks from headings
+            # 6. Bookmarks: the author's outline less broken and junk entries, else the headings
+            review = structure_json.get("author_outline_review")
             bookmarks_added, bookmarks_source = _add_bookmarks(
-                pdf,
-                builder.headings,
-                lambda page_index: " ".join(word for word, _ in pdfium_text.words(page_index)),
+                pdf, builder.headings, review.get("drop") if isinstance(review, dict) else None,
             )
             _sanitize_outline_leaf_counts(pdf)
             page_labels = apply_page_labels(pdf, enriched.get("elements", []))

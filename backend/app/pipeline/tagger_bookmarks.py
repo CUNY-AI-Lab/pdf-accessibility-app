@@ -1,18 +1,21 @@
-"""Bookmarks: keep a working author outline, otherwise follow the tagged headings.
+"""Bookmarks: keep the author's outline, less its broken and junk entries.
 
 The Tagged PDF Best Practice Guide (7.2) recommends that outlines follow the
 document's headings and that the default view of a document with an outline
-shows it; WTPDF 1.0 8.12.2 asks longer documents for an outline. A PDF has one
-outline, so the output never shows the author's next to a generated one.
+shows it; WTPDF 1.0 8.12.2 asks longer documents for an outline whose entries
+each lead somewhere. A PDF has one outline, so the output never shows the
+author's next to a generated one.
 
-The author's outline is kept when every entry still works: it opens a page of
-this document (or a web address), and its title is text printed on that page
-or the page before or after it. One failing entry means the outline as a whole
-is not the author's navigation of this document (an outline exported from file
-names, one Acrobat built from a structure tree the tagger replaces, labels a
-tool made up), so it is replaced by one built from the tagged headings, at
-their final levels and in reading order. Kept entries lose /SE, which points
-into the replaced structure tree.
+The author's outline is kept. An entry whose destination does not resolve to
+a page of this document or a web address is dropped, as is an entry with no
+readable title; its children move up into its place. Whether a working entry
+is a real label ("Cover") or something a tool left behind ("Structure
+Bookmarks", a temporary file name) is a judgment, which the model makes
+before tagging (services/bookmark_intelligence.py); the entries it is
+confident are junk are dropped too. When no entry is left, or the outline
+cannot be read, the outline is built from the tagged headings, at their final
+levels and in reading order. Kept entries lose /SE, which points into the
+replaced structure tree.
 """
 
 import logging
@@ -106,11 +109,24 @@ def _outline_target(
     return None
 
 
-def _author_outline_problem(pdf: pikepdf.Pdf, page_text: Callable[[int], str]) -> str | None:
-    """Why the author's outline cannot be kept, or None when every entry works."""
-    items = _outline_items(pdf)
-    if not items:
-        return "absent"
+# Deeper than any real outline; pikepdf's default (15) would drop deeper entries.
+OUTLINE_MAX_DEPTH = 64
+
+
+def _read_outline(pdf: pikepdf.Pdf) -> tuple[Any, list[pikepdf.OutlineItem] | None]:
+    """The outline and its top-level items; None for items when it cannot be read."""
+    try:
+        outline = pdf.open_outline(max_depth=OUTLINE_MAX_DEPTH)
+        return outline, outline.root
+    except Exception as e:
+        logger.warning(f"Could not read the source outline: {e}")
+        return None, None
+
+
+def _walk_outline(
+    pdf: pikepdf.Pdf, root: list[pikepdf.OutlineItem], page_text: Callable[[int], str] | None = None,
+) -> list[tuple[pikepdf.OutlineItem, dict[str, Any]]]:
+    """Each outline item with its entry, in reading order (each item before its children)."""
     pages = {page.obj.objgen: index for index, page in enumerate(pdf.pages)}
     page_count = len(pdf.pages)
     named = _named_destinations(pdf)
@@ -121,20 +137,85 @@ def _author_outline_problem(pdf: pikepdf.Pdf, page_text: Callable[[int], str]) -
             max(0, page_index - TITLE_PAGE_TOLERANCE), min(page_count, page_index + TITLE_PAGE_TOLERANCE + 1)
         )
         for index in indexes:
-            if index not in page_keys:
+            if index not in page_keys and page_text is not None:
                 page_keys[index] = _text_key(page_text(index))
-        return "".join(page_keys[index] for index in indexes)
+        return "".join(page_keys.get(index, "") for index in indexes)
 
-    for item in items:
-        title = _text_key(author_text(item.get("/Title")))
-        if not title:
-            return "untitled_entry"
-        target = _outline_target(item, pages, named, page_count)
-        if target is None:
-            return "entry_without_destination"
-        if target != "uri" and title not in nearby_text(target):
-            return "title_not_on_page"
-    return None
+    found: list[tuple[pikepdf.OutlineItem, dict[str, Any]]] = []
+
+    def walk(items: list[pikepdf.OutlineItem], level: int) -> None:
+        for item in items:
+            obj = item.obj
+            title = " ".join(author_text(obj.get("/Title")).split()) if obj is not None else ""
+            target = _outline_target(obj, pages, named, page_count) if obj is not None else None
+            page_index = target if isinstance(target, int) else None
+            found.append((item, {
+                "index": len(found), "level": level, "title": title, "page_index": page_index,
+                "uri": target == "uri",
+                "on_page": (
+                    _text_key(title) in nearby_text(page_index)
+                    if page_text is not None and page_index is not None and _text_key(title) else None
+                ),
+            }))
+            walk(item.children, level + 1)
+
+    walk(root, 1)
+    return found
+
+
+def _entry_works(entry: dict[str, Any]) -> bool:
+    """A readable title that leads to a page of this document or a web address."""
+    return bool(_text_key(entry["title"])) and (entry["page_index"] is not None or entry["uri"])
+
+
+def outline_entries(pdf: pikepdf.Pdf, page_text: Callable[[int], str] | None = None) -> list[dict[str, Any]]:
+    """The author's outline entries in reading order: index, level, title,
+    target page index (None for a web address or a broken destination), and,
+    given ``page_text``, whether the title is printed on or next to that page."""
+    _, root = _read_outline(pdf)
+    return [entry for _, entry in _walk_outline(pdf, root or [], page_text)]
+
+
+def _keep_author_outline(pdf: pikepdf.Pdf, drop: list[dict[str, Any]]) -> int | None:
+    """Prune the author's outline in place; the number of entries kept, or None
+    when the outline cannot be read. ``drop`` names entries by index and title."""
+    outline, root = _read_outline(pdf)
+    if root is None:
+        return None
+    pairs = _walk_outline(pdf, root)
+    junk = {
+        (int(entry["index"]), _text_key(entry.get("title")))
+        for entry in drop if isinstance(entry, dict) and isinstance(entry.get("index"), int)
+    }
+    removed = {
+        id(item) for item, entry in pairs
+        if not _entry_works(entry) or (entry["index"], _text_key(entry["title"])) in junk
+    }
+
+    def prune(items: list[pikepdf.OutlineItem]) -> list[pikepdf.OutlineItem]:
+        kept: list[pikepdf.OutlineItem] = []
+        for item in items:
+            children = prune(item.children)
+            if id(item) in removed:
+                kept.extend(children)
+                continue
+            item.children[:] = children
+            item.structure_element = None
+            kept.append(item)
+        return kept
+
+    kept = prune(root)
+    if removed:
+        logger.info(f"Dropping {len(removed)} of {len(pairs)} source outline entries")
+    if not kept:
+        return 0
+    try:
+        with outline:
+            outline.root[:] = kept
+    except Exception as e:
+        logger.warning(f"Could not rewrite the source outline: {e}")
+        return None
+    return len(pairs) - len(removed)
 
 
 def heading_outline_entries(headings: list[dict], page_count: int) -> list[dict[str, Any]]:
@@ -170,24 +251,17 @@ def _write_outline(pdf: pikepdf.Pdf, entries: list[dict[str, Any]]) -> int:
 
 
 def _add_bookmarks(
-    pdf: pikepdf.Pdf, headings: list[dict], page_text: Callable[[int], str],
+    pdf: pikepdf.Pdf, headings: list[dict], drop: list[dict[str, Any]] | None = None,
 ) -> tuple[int, str]:
-    """Keep the author's outline or replace it with the headings' outline.
+    """Keep the author's outline, less broken entries and the junk in ``drop``,
+    or build one from the headings.
 
-    ``page_text`` returns the text printed on a page. Returns the number of
-    bookmarks in the output and where they came from: "author", "headings",
-    or "" when the output has no outline.
+    Returns the number of bookmarks in the output and where they came from:
+    "author", "headings", or "" when the output has no outline.
     """
-    problem = _author_outline_problem(pdf, page_text)
-    if problem is None:
-        items = _outline_items(pdf)
-        for item in items:
-            if "/SE" in item:
-                del item["/SE"]
-        count, source = len(items), "author"
-    else:
-        if problem != "absent":
-            logger.info(f"Replacing the source outline: {problem}")
+    count = _keep_author_outline(pdf, drop or []) if "/Outlines" in pdf.Root else 0
+    source = "author" if count else ""
+    if not count:
         if "/Outlines" in pdf.Root:
             del pdf.Root["/Outlines"]
         count = _write_outline(pdf, heading_outline_entries(headings, len(pdf.pages)))

@@ -8,15 +8,23 @@ says labels should match the visible page numbers.
 
 The printed numbers are read from the page-number artifacts (running headers
 and footers) the structure step found. A number is a page number only where it
-belongs to a run: three or more pages whose numbers advance one per page, at a
-fixed offset from the page index, in one style (arabic or roman) after one
-prefix (the "3-" of "3-12"). A year, a "Page 3 of 38" total or a volume number
-stays the same from page to page, so it never forms a run. Unnumbered pages
-between two numbered pages of a run take the run's number; a run counts back
-over the unnumbered pages before it, and pages after the last run continue it.
-Leading pages that a run cannot count back to (a cover before page 1) get roman
-numerals, the usual labels of unnumbered front matter, in a case the run does
-not use.
+belongs to a run: pages whose numbers advance one per page, at a fixed offset
+from the page index, in one style (arabic or roman) after one prefix (the "3-"
+of "3-12"). A run needs three pages, or two adjacent pages that show no other
+number: two pages can agree by chance when each shows several numbers. A year,
+a "Page 3 of 38" total or a volume number stays the same from page to page, so
+it never forms a run.
+
+Labels never extrapolate a number past the printed ones. Unnumbered pages
+between two numbered pages of a run take the run's number. Before a run's
+first printed number, the run counts back only to its own number 1, the
+convention of a title page counted as page 1 but left unnumbered. Every other
+unnumbered page (a repository cover before an offprint's page 18, a back
+cover) is labelled as unnumbered matter: one roman sequence, in a case no run
+uses, continued across all such pages so that no two share a label. When
+every printed number already equals its page's position, no labels are
+written: WTPDF requires them only where the two differ, and a viewer's own
+numbering then matches the print.
 """
 
 from __future__ import annotations
@@ -34,10 +42,12 @@ _ROMAN_VALUES = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000
 _COMPOUND_RE = re.compile(r"(?:[^\W_]+[-‐-―.:])*[^\W_]+")
 PAGE_NUMBER_ARTIFACT_TYPES = frozenset({"page_header", "page_footer"})
 # Two pages can agree by chance (each page of a two-page spread shows two
-# numbers); a sequence needs a third.
+# numbers); a sequence needs a third, unless each of two adjacent pages shows
+# only its one number.
 MIN_RUN_PAGES = 3
-# Arabic "/D", lowercase roman "/r", uppercase roman "/R" (ISO 32000-1 12.4.2).
-DECIMAL, LOWER_ROMAN, UPPER_ROMAN = "/D", "/r", "/R"
+# Arabic "/D", lowercase and uppercase roman "/r" "/R", lowercase letters "/a"
+# (ISO 32000-1 12.4.2).
+DECIMAL, LOWER_ROMAN, UPPER_ROMAN, LOWER_LETTERS = "/D", "/r", "/R", "/a"
 
 Number = tuple[str, str, int]  # prefix, style, value
 
@@ -117,15 +127,22 @@ def _split(pages: list[int], taken: list[tuple[int, int]]) -> list[list[int]]:
     return runs
 
 
+def _is_run(run: list[int], numbers: list[set[Number]]) -> bool:
+    if len(run) >= MIN_RUN_PAGES:
+        return True
+    return len(run) == 2 and run[1] == run[0] + 1 and all(len(numbers[page]) == 1 for page in run)
+
+
 def detect_label_ranges(numbers: list[set[Number]]) -> list[LabelRange]:
     """Label ranges that reproduce the printed numbering, or [] with no run.
 
-    A run is three or more pages showing numbers with one prefix and style at
-    one offset (number minus page index). The longest run is placed first and
-    claims the pages from its first to its last; the next longest run among
-    the pages still free is placed next, and so on. Each run's numbers count
-    back over the unnumbered pages before it, down to 1 or to the previous
-    run's last numbered page.
+    A run is pages showing numbers with one prefix and style at one offset
+    (number minus page index). The longest run is placed first and claims the
+    pages from its first to its last; the next longest run among the pages
+    still free is placed next, and so on. A run counts back over the
+    unnumbered pages before it only to its number 1, and never past the
+    previous run's last numbered page; other unnumbered pages are labelled as
+    unnumbered matter.
     """
     support: dict[tuple[str, str, int], list[int]] = {}
     for page, candidates in enumerate(numbers):
@@ -138,31 +155,49 @@ def detect_label_ranges(numbers: list[set[Number]]) -> list[LabelRange]:
         for numbering, pages in support.items():
             free = [page for page in pages if not any(first <= page <= last for first, last in taken)]
             for run in _split(free, taken):
-                if len(run) >= MIN_RUN_PAGES and (best is None or (len(run), -run[0]) > (len(best[1]), -best[1][0])):
+                if _is_run(run, numbers) and (best is None or (len(run), -run[0]) > (len(best[1]), -best[1][0])):
                     best = (numbering, run)
         if best is None:
             break
         placed.append(best)
         taken.append((best[1][0], best[1][-1]))
-    ranges: list[LabelRange] = []
-    previous_last = -1
+    if not placed:
+        return []
+    # Each numbering's pages: from its count-back start to its last printed page.
+    spans: list[list[Any]] = []  # [start, end, prefix, style, offset]
     for (prefix, style, offset), pages in sorted(placed, key=lambda run: run[1][0]):
-        start = max(previous_last + 1, 1 - offset)
-        previous_last = pages[-1]
-        last = ranges[-1] if ranges else None
-        if last and (last.prefix, last.style, last.first - last.start) == (prefix, style, offset):
-            continue  # the same numbering resumes after a gap
-        if last is None and start > 0:
-            # Pages before number 1 get roman numerals in a case the run
-            # does not use, so no two pages share a label.
-            ranges.append(LabelRange(0, UPPER_ROMAN if style == LOWER_ROMAN else LOWER_ROMAN, 1))
+        previous_end = spans[-1][1] if spans else -1
+        one_at = 1 - offset  # the page that number 1 would fall on
+        start = one_at if previous_end < one_at <= pages[0] else pages[0]
+        if spans and spans[-1][2:] == [prefix, style, offset]:
+            spans[-1][1] = pages[-1]  # the same numbering resumes after a gap
+            continue
+        spans.append([start, pages[-1], prefix, style, offset])
+    used = {span[3] for span in spans}
+    unnumbered_style = next(
+        (style for style in (LOWER_ROMAN, UPPER_ROMAN) if style not in used), LOWER_LETTERS
+    )
+    ranges: list[LabelRange] = []
+    unnumbered_next, page = 1, 0
+    for start, end, prefix, style, offset in spans:
+        if page < start:
+            ranges.append(LabelRange(page, unnumbered_style, unnumbered_next))
+            unnumbered_next += start - page
         ranges.append(LabelRange(start, style, start + offset, prefix))
+        page = end + 1
+    if page < len(numbers):  # pages after the last printed number
+        ranges.append(LabelRange(page, unnumbered_style, unnumbered_next))
     return ranges
 
 
 def _format(label_range: LabelRange, page: int) -> str:
     value = label_range.first + page - label_range.start
-    number = str(value) if label_range.style == DECIMAL else _to_roman(value)
+    if label_range.style == DECIMAL:
+        number = str(value)
+    elif label_range.style == LOWER_LETTERS:
+        number = chr(ord("a") + (value - 1) % 26) * ((value - 1) // 26 + 1)
+    else:
+        number = _to_roman(value)
     return label_range.prefix + (number.upper() if label_range.style == UPPER_ROMAN else number)
 
 
@@ -185,8 +220,8 @@ def apply_page_labels(pdf: pikepdf.Pdf, elements: list[dict[str, Any]]) -> str:
     """Write /PageLabels for printed numbering that differs from index + 1.
 
     Existing labels stay when every numbered page's label shows its printed
-    number. Returns what happened: "written", "kept", "default" (the printed
-    numbers are the page indexes plus one) or "none" (no printed numbering).
+    number. Returns what happened: "written", "kept", "default" (every printed
+    number is its page's index plus one) or "none" (no printed numbering).
     """
     page_count = len(pdf.pages)
     numbers = printed_numbers(elements, page_count)
@@ -203,7 +238,7 @@ def apply_page_labels(pdf: pikepdf.Pdf, elements: list[dict[str, Any]]) -> str:
         if existing and all(_shows(existing[page], numbers[page]) for page in numbered):
             return "kept"
         del pdf.Root["/PageLabels"]
-    if wanted == [str(page + 1) for page in range(page_count)]:
+    if all(wanted[page] == str(page + 1) for page in numbered):
         return "default"
     nums = pikepdf.Array()
     for label_range in ranges:

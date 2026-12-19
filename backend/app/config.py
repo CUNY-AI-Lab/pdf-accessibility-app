@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     auto_apply_form_intelligence: bool = True
     assist_toc_with_llm: bool = True
     assist_title_with_llm: bool = True
+    # The model reviews the source outline for junk entries (bookmark_intelligence).
     assist_bookmarks_with_llm: bool = True
 
     # veraPDF

@@ -148,3 +148,18 @@ async def test_metadata_that_cannot_be_kept_still_gets_the_title_pdf_ua_requires
 
     assert xmp[f"{{{DC}}}title"] == info["/Title"] == "Water Quality Report"
     assert xmp["{http://www.aiim.org/pdfua/ns/id/}part"] == "1"
+
+
+def test_author_repairs_keep_the_authors_producer(tmp_path):
+    from app.pipeline.author_repairs import repair_author_pdf
+
+    source = _source(tmp_path / "source.pdf")
+    repair_author_pdf(source, tmp_path / "repaired.pdf", {"title": "Water Quality Report 2025"})
+
+    with pikepdf.open(tmp_path / "repaired.pdf") as pdf:
+        assert str(pdf.docinfo["/Producer"]) == "macOS Quartz PDFContext"
+        assert str(pdf.docinfo["/Author"]).rstrip("\x00") == "Office of Sustainability"
+        assert str(pdf.docinfo["/Title"]) == "Water Quality Report 2025"
+        with pdf.open_metadata(set_pikepdf_as_editor=False, update_docinfo=False) as meta:
+            assert meta["dc:title"] == "Water Quality Report 2025"
+            assert "pikepdf" not in str(meta.get("pdf:Producer", ""))
