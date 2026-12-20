@@ -50,6 +50,7 @@ from app.services.structure_text import screen_reader_page_markdown
 from app.services.table_writing import (
     Glyph,
     cell_boxes,
+    item_boxes,
     parse_table,
     place_words,
 )
@@ -1582,6 +1583,10 @@ class RemediationPlan:
             }
             made |= {"row": cell.row, "col": cell.col, "row_span": cell.row_span, "col_span": cell.col_span}
             made["text"] = cell.spoken
+            if listed := item_boxes(cell):
+                # Words spoken as one piece could not be a list.
+                made["items"] = listed
+                made.pop("actual_text", None)
             if marked:
                 made["column_header"] = cell.header == "column"
                 made["row_header"] = cell.header == "row"

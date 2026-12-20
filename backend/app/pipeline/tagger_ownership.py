@@ -56,6 +56,11 @@ def _content_targets(elements: list[dict]) -> list[ContentTarget]:
                         _as_positive_int(cell.get("col", 0), default=0),
                     )
                     targets += _passage_targets(idx, cell, key)
+                    targets += [
+                        ContentTarget(idx, key, part, cell, item=(item["list"], number))
+                        for number, item in enumerate(cell.get("items") or [])
+                        for part in item["boxes"]
+                    ]
                     targets.append(ContentTarget(idx, key, box, cell))
                     targets += [
                         ContentTarget(idx, key, more, cell) for more in cell.get("extra_bboxes") or []
@@ -105,7 +110,7 @@ def _owner_of(
     width = box["r"] - box["l"]
     best: ContentTarget | None = None
     best_area = math.inf
-    passages: list[tuple[float, ContentTarget]] = []
+    inside: list[tuple[float, ContentTarget]] = []
     for target in targets:
         target_box = _upright(target.box, turn)
         if not target_box["b"] <= middle <= target_box["t"]:
@@ -118,8 +123,8 @@ def _owner_of(
         area = _bbox_area(target_box)
         if share < 0.5:
             continue
-        if target.passage is not None:
-            passages.append((area, target))
+        if target.passage is not None or target.item is not None:
+            inside.append((area, target))
             continue
         if (
             best is not None and target.cell is not None and best.cell is not None
@@ -137,12 +142,11 @@ def _owner_of(
         if better:
             best, best_area = target, area
     if best is not None:
-        best_passage, best_passage_area = None, math.inf
-        for area, target in passages:
-            if (target.elem_idx, target.cell_key) == (best.elem_idx, best.cell_key) and area < best_passage_area:
-                best_passage, best_passage_area = target, area
-        if best_passage is not None:
-            return best_passage
+        for _, target in sorted(inside, key=lambda held: -held[0]):
+            if (target.elem_idx, target.cell_key) == (best.elem_idx, best.cell_key):
+                best = dataclasses.replace(
+                    best, passage=target.passage or best.passage, item=target.item or best.item
+                )
     return best
 
 
@@ -220,7 +224,7 @@ def _word_owners(
     written = [
         target
         for target in targets
-        if target.cell is not None and target.passage is None
+        if target.cell is not None and target.passage is None and target.item is None
         and elements is not None and elements[target.elem_idx].get("cells_written")
     ]
     words, spaces = _measured_words(measured, stream_starts, written)
@@ -292,7 +296,7 @@ def _give_links_their_words(
     over one of the next word, does not cut the word. Only where that leaves a
     link in the word with none, as in "9,42" with a link on each number, is
     the word shared by letter. A link has one place in the tags, so it is
-    in the element or cell with most of its letters, and any words of another
+    in the element, cell or item with most of its letters, and any words of another
     stay there as text. Silent text stays silent."""
     if not links:
         return {}
@@ -320,7 +324,7 @@ def _give_links_their_words(
             elements[owner.elem_idx].get("type") not in LINK_TEXT_ELEMENT_TYPES | {"table"}
         ):
             return None
-        return owner.elem_idx, owner.cell_key
+        return owner.elem_idx, owner.cell_key, owner.item
 
     def give(glyph: MeasuredGlyph, link: ContentTarget) -> None:
         if (owner := owners.get(_glyph_key(glyph))) is not None:

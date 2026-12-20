@@ -59,6 +59,7 @@ with a close-up and the file's own letters, because a model reads past an author
   can write the table out as HTML, the way the page prints it. Each word is then found on the
   page, and the cells are made from the file's own text. The HTML only says which words share a
   cell. If the page has words the fixer left out, nothing changes and it is told which ones.
+  A list inside a cell is written with `<ul>` and `<li>`, and becomes a real list in that cell.
 - **Lists.** A list is whatever list items follow one another in the decided order. A heading or
   picture between two items ends one list and starts another.
   An item's level says how deep its list is, so a list can sit inside another.

@@ -12,6 +12,7 @@ import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
+from itertools import zip_longest
 from statistics import median
 from typing import Any
 
@@ -25,6 +26,11 @@ MAX_SPAN = 200
 # falls inside a word of the page, is worth when choosing between places.
 NEIGHBOR = 3.0
 ROUNDS = 8
+# Where an item of a list begins in a cell's text as written, and where the
+# list ends. Unicode keeps these two for a program's own use.
+_ITEM, _LIST_END = "\ufdd0", "\ufdd1"
+# An item of a cell's list: which of the cell's lists, and which of its items.
+Item = tuple[int, int]
 
 
 def squeezed(text: str) -> str:
@@ -58,9 +64,13 @@ class Cell:
     col_span: int
     text: str
     header: str | None = None
+    # The item of a list each word of the text is in, if any.
+    items: list[Item | None] = field(default_factory=list)
     # What the page has for it: the characters, line by line, and as text.
     lines: list[list[Glyph]] = field(default_factory=list)
     spoken: str = ""
+    # The same characters, line by line, for each item of its lists.
+    listed: dict[Item, list[list[Glyph]]] = field(default_factory=dict)
 
     @property
     def glyphs(self) -> list[Glyph]:
@@ -91,6 +101,7 @@ class _Reader(HTMLParser):
         self.rows: list[list[dict[str, Any]]] = []
         self.cell: dict[str, Any] | None = None
         self.tables = 0
+        self.lists = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "table":
@@ -115,16 +126,42 @@ class _Reader(HTMLParser):
                 "text": "",
             }
             self.rows[-1].append(self.cell)
+            self.lists = 0
+        elif self.cell is not None and tag in {"ul", "ol"}:
+            self.lists += 1
+        elif self.cell is not None and tag == "li" and self.lists:
+            self.cell["text"] += f" {_ITEM} "
         elif self.cell is not None and tag in {"br", "p", "li", "div"}:
             self.cell["text"] += " "
 
     def handle_endtag(self, tag: str) -> None:
         if tag in {"td", "th", "tr", "table"}:
             self.cell = None
+        elif self.cell is not None and tag in {"ul", "ol"} and self.lists:
+            self.lists -= 1
+            if not self.lists:
+                self.cell["text"] += f" {_LIST_END} "
 
     def handle_data(self, data: str) -> None:
         if self.cell is not None:
             self.cell["text"] += data
+
+
+def _words_and_items(text: str) -> tuple[list[str], list[Item | None]]:
+    """A cell's words as written, and the list item each is in."""
+    words: list[str] = []
+    items: list[Item | None] = []
+    item: Item | None = None
+    lists = 0
+    for word in text.split():
+        if word == _ITEM:
+            item = (item[0], item[1] + 1) if item else (lists, 0)
+        elif word == _LIST_END:
+            lists, item = lists + 1, None
+        else:
+            words.append(word)
+            items.append(item)
+    return words, items
 
 
 def parse_table(html: str) -> Table:
@@ -153,9 +190,8 @@ def parse_table(html: str) -> Table:
                     not made["scope"].startswith("col") and not all_headers
                 )
                 header = "row" if by_row else "column"
-            cells.append(
-                Cell(r, col, row_span, made["cols"], " ".join(made["text"].split()), header)
-            )
+            words, items = _words_and_items(made["text"])
+            cells.append(Cell(r, col, row_span, made["cols"], " ".join(words), header, items))
             col += made["cols"]
     return Table(cells, len(rows), 1 + max(col for _, col in taken))
 
@@ -337,8 +373,13 @@ def place_words(table: Table, drawn: list[Glyph]) -> Found:
     # Each word written: its cell, its place there, and the cell's words.
     slots: list[tuple[Cell, int, list[str]]] = []
     as_written: list[str] = []
+    slot_items: list[Item | None] = []
     for cell in table.cells:
-        own = [word for word in cell.text.split() if squeezed(word)]
+        own = []
+        for word, item in zip_longest(cell.text.split(), cell.items):
+            if squeezed(word):
+                own.append(word)
+                slot_items.append(item)
         as_written += own
         words = [squeezed(word) for word in own]
         slots += [(cell, at, words) for at in range(len(words))]
@@ -396,14 +437,17 @@ def place_words(table: Table, drawn: list[Glyph]) -> Found:
             break
 
     owner: list[Cell | None] = [None] * len(glyphs)
+    within: dict[int, Item | None] = {}
     for i, s in chosen.items():
         for g in range(places[i].start, places[i].end):
             owner[g] = slots[s][0]
+            within[g] = slot_items[s]
     matched = sum(len(places[i].word) for i in chosen)
     found.share = matched / written if written else 0.0
     used = set(chosen.values())
     missing = [(slots[s][0], word) for s, word in enumerate(as_written) if s not in used]
     _place_the_rest(table, glyphs, owner, grid(), found)
+    _list_the_rest(glyphs, owner, within)
     for i, cell in enumerate(owner):
         if cell is None:
             continue
@@ -414,6 +458,11 @@ def place_words(table: Table, drawn: list[Glyph]) -> Found:
             cell.spoken += " "
         cell.lines[-1].append(drawn[i])
         cell.spoken += drawn[i].text
+        if (item := within.get(i)) is not None:
+            listed = cell.listed.setdefault(item, [])
+            if apart or within.get(i - 1) != item or _new_line(glyphs[i - 1], glyphs[i]):
+                listed.append([])
+            listed[-1].append(drawn[i])
     for cell, word in missing:
         # A word broken over two lines may be there with another hyphen.
         if _bare(word) not in _bare(cell.spoken):
@@ -470,21 +519,43 @@ def _place_the_rest(
         start = end
 
 
+def _list_the_rest(
+    glyphs: list[Glyph], owner: list[Cell | None], within: dict[int, Item | None]
+) -> None:
+    """Put what a cell has but nobody wrote in its lists. An item's bullet is
+    before its first word on the line; anything else goes with what it follows."""
+    for i in range(len(glyphs) - 2, -1, -1):
+        if i not in within and i + 1 in within and owner[i] is owner[i + 1] is not None:
+            if not _new_line(glyphs[i], glyphs[i + 1]):
+                within[i] = within[i + 1]
+    for i in range(1, len(glyphs)):
+        if i not in within and owner[i] is owner[i - 1] is not None:
+            within[i] = within.get(i - 1)
+
+
+def _around(glyphs: list[Glyph]) -> Box:
+    return {
+        "l": round(min(g.box["l"] for g in glyphs), 2),
+        "b": round(min(g.box["b"] for g in glyphs), 2),
+        "r": round(max(g.box["r"] for g in glyphs), 2),
+        "t": round(max(g.box["t"] for g in glyphs), 2),
+    }
+
+
+def item_boxes(cell: Cell) -> list[dict[str, Any]]:
+    """The items of a cell's lists, each with a box for each of its lines."""
+    return [
+        {"list": number, "boxes": [_around(line) for line in lines]}
+        for (number, _), lines in sorted(cell.listed.items())
+    ]
+
+
 def cell_boxes(cells: list[Cell]) -> list[list[Box]]:
     """One box for each cell's words, or one for each of its lines when a
     single box would take in another cell's."""
-
-    def around(glyphs: list[Glyph]) -> Box:
-        return {
-            "l": round(min(g.box["l"] for g in glyphs), 2),
-            "b": round(min(g.box["b"] for g in glyphs), 2),
-            "r": round(max(g.box["r"] for g in glyphs), 2),
-            "t": round(max(g.box["t"] for g in glyphs), 2),
-        }
-
     boxes = []
     for cell in cells:
-        whole = around(cell.glyphs)
+        whole = _around(cell.glyphs)
         crowded = any(
             whole["l"] < g.x < whole["r"] and whole["b"] < g.y < whole["t"]
             for other in cells
@@ -494,5 +565,5 @@ def cell_boxes(cells: list[Cell]) -> list[list[Box]]:
         if not crowded:
             boxes.append([whole])
             continue
-        boxes.append([around(line) for line in cell.lines])
+        boxes.append([_around(line) for line in cell.lines])
     return boxes

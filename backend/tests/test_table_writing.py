@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from app.pipeline.tagger import tag_pdf
 from app.services.table_writing import Glyph, cell_boxes, parse_table, place_words
 from tests.test_model_led_remediation import BODY, _compiled, _element, _pdf, _structure
 
@@ -177,3 +178,86 @@ def test_words_that_repeat_are_told_apart_by_where_they_are(way: str) -> None:
     for cell in table.cells:
         assert cell.spoken == grid[cell.row][cell.col] and len(cell.lines) == 1
     assert all(len(boxes) == 1 for boxes in cell_boxes(table.cells))
+
+
+DUTIES = [
+    [("Role", 72), ("Duties", 222)],
+    [("Editor", 72), ("Before print:", 222)],
+    [("- Check the", 222)],
+    [("proofs", 232)],
+    [("- Sign off", 222)],
+    [("Then archive it.", 222)],
+    [("Printer", 72), ("Prints it", 222)],
+]
+DUTIES_WRITTEN = (
+    "<table><tr><th>Role</th><th>Duties</th></tr>"
+    "<tr><td>Editor</td><td>Before print:<ul><li>Check the proofs</li><li>Sign off</li></ul>Then archive it.</td></tr>"
+    "<tr><td>Printer</td><td>Prints it</td></tr></table>"
+)
+
+
+def _duties() -> dict[str, Any]:
+    table = _element("table", "", 640, size=12)
+    words = [["Role", "Duties"], ["Editor Printer", "Before print: - Check the proofs - Sign off Then archive it. Prints it"]]
+    return {
+        **table,
+        "bbox": {"l": 70.0, "b": 576.0, "r": 400.0, "t": 712.0},
+        "num_rows": 2,
+        "num_cols": 2,
+        "cells": [
+            {
+                "row": r,
+                "col": c,
+                "text": words[r][c],
+                "bbox": {"l": 70.0 + 150 * c, "b": 696.0 if r == 0 else 576.0, "r": 210.0 + 190 * c, "t": 712.0 if r == 0 else 692.0},
+            }
+            for r in range(2)
+            for c in range(2)
+        ],
+    }
+
+
+async def test_a_list_inside_a_cell_is_spoken_as_a_list(tmp_path: Path) -> None:
+    import pikepdf
+
+    path = _draw(tmp_path / "t.pdf", DUTIES)
+    plan = await _compiled(path, _structure([_duties()]))
+    assert (await plan.handle_write_table([0], DUTIES_WRITTEN))["ok"]
+    checked = await plan.handle_compile_and_verify()
+    spoken = " ".join(plan.reading(0).split())
+    cell = spoken[spoken.index("Before print:") : spoken.index("</td>", spoken.index("Before print:"))]
+    assert cell.count("<ul>") == 1 and cell.count("<li>") == 2
+    assert cell.index("<li>- Check the proofs") < cell.index("<li>- Sign off") < cell.index("Then archive it.")
+    assert cell.endswith("</ul> Then archive it.") or cell.endswith("</ul>Then archive it.")
+    assert "<td>Prints it</td>" in spoken
+    assert not checked["verapdf"]["failed_rules"]
+
+    structure, descriptions, _ = plan.export_clean_plan()
+    tagged = tmp_path / "tagged.pdf"
+    await tag_pdf(
+        input_path=path, output_path=tagged, structure_json=structure,
+        alt_texts=descriptions, original_filename="t.pdf",
+    )
+    with pikepdf.open(tagged) as pdf:
+        kinds: list[tuple[str, str]] = []
+
+        def walk(node: Any, parent: str) -> None:
+            if isinstance(node, pikepdf.Array):
+                for kid in node:
+                    walk(kid, parent)
+            elif isinstance(node, pikepdf.Dictionary) and "/S" in node:
+                kinds.append((parent, str(node.S)))
+                walk(node.get("/K"), str(node.S))
+
+        walk(pdf.Root.StructTreeRoot.K, "")
+    assert kinds.count(("/TD", "/L")) == 1 and kinds.count(("/L", "/LI")) == 2
+    assert kinds.count(("/LI", "/LBody")) == 2
+
+
+def test_the_words_of_each_list_item_are_told_apart() -> None:
+    table = parse_table(
+        "<table><tr><td>a<ul><li>b<ul><li>c</li></ul></li></ul>d<ol><li>e</li></ol></td><td><li>f</li></td></tr></table>"
+    )
+    assert table.cells[0].text == "a b c d e"
+    assert table.cells[0].items == [None, (0, 0), (0, 1), None, (1, 0)]
+    assert table.cells[1].items == [None]

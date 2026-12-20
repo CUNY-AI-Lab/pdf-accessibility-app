@@ -74,6 +74,7 @@ Rules for what a screen reader should speak:
 SPOKEN_FORM = """\
 In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " marks a list item and
 its bullet, set in by two spaces for each list around its own; <table> marks a table, and <table continued> one that began on the page before;
+<ul> and <li> mark a list in a cell;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
 lang="es" a table, row or cell, as being in that language. The words come from the file itself.
 Except on a scanned page, its letters and digits are what the author typed, whatever small print
@@ -82,6 +83,8 @@ seems to show in the picture. Files garble symbols, and now and then lose letter
 NOT_PROBLEMS = """\
 - page numbers, and headers or footers listed as repeating, being silent
 - a sidebar spoken before or after the text beside it, if it is whole
+- a paragraph that began on the page before being finished before a picture or box printed above
+  the rest of it, which keeps the paragraph whole
 - spacing, hyphens and line breaks left over from text extraction
 - a picture's words being spoken as its description, when it is listed as holding no text. That
   is the only way to speak them, even when it shows a table
@@ -211,7 +214,9 @@ def spoken_for_review(text: str) -> str:
 
 
 def without_marks(text: str) -> str:
-    """Spoken text without the marks that show its links and languages."""
+    """Spoken text without the marks that show its links and languages, and
+    the lists in its cells."""
+    text = re.sub(r"\s*</?(?:ul|li)>\s*", " ", text)
     return re.sub(r"</?link>|<lang [^>]*>|</lang>", "", text)
 
 

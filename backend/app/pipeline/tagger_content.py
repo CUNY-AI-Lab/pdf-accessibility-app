@@ -1006,6 +1006,8 @@ def _rewrite_content_stream(
                     page_index, page_ref, elem, mark.cell, stream_owner=stream_owner
                 )
                 allocated = (*cell, None) if cell is not None else None
+                if cell is not None and mark.item is not None:
+                    builder.put_mcid_in_cell_item(stream_owner or page_ref, cell[1], mark.item)
             else:
                 allocated = _allocate_fragment_mcid(
                     builder,

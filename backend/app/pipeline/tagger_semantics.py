@@ -48,8 +48,8 @@ def _elements_in_user_space(elements: list[dict], frames: list[PageFrame]) -> li
             for owner in [element, *(element.get("cells") or [])]:
                 if isinstance(owner.get("bbox"), dict):
                     owner["bbox"] = frame.to_user_space(owner["bbox"])
-                for passage in owner.get("passages") or []:
-                    passage["boxes"] = [frame.to_user_space(box) for box in passage["boxes"]]
+                for part in (*(owner.get("passages") or []), *(owner.get("items") or [])):
+                    part["boxes"] = [frame.to_user_space(box) for box in part["boxes"]]
                 if owner.get("extra_bboxes"):
                     owner["extra_bboxes"] = [
                         frame.to_user_space(box) for box in owner["extra_bboxes"]

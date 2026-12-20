@@ -110,7 +110,7 @@ class StructTreeBuilder:
         # The element each of those spans speaks for.
         self._replaced_by_span: dict[tuple[int, int], pikepdf.Object] = {}
         # Spans inside an element, by the element and what each is for.
-        self._inline_spans: dict[tuple[tuple[int, int], Any], pikepdf.Object] = {}
+        self._inside: dict[tuple[Any, ...], pikepdf.Object] = {}
         # Links that cover the whole element they are in.
         self.whole_links: set[tuple[int, int]] = set()
         self._source_element_structs: dict[Any, pikepdf.Object] = {}
@@ -1009,11 +1009,34 @@ class StructTreeBuilder:
             # A link in this part goes beside the Span, where it can be heard.
             self._replaced_by_span[span.objgen] = whole
 
+    def put_mcid_in_cell_item(
+        self, owner: pikepdf.Object, mcid: int, item: tuple[int, int]
+    ) -> None:
+        """Move a just-allocated text fragment of a table cell into an item of
+        a list in that cell."""
+        cell = self._struct_elem_for_mcid(owner, mcid)
+        if cell is None:
+            return
+        self._put_mcid_inside(
+            owner, mcid,
+            [("L", (cell.objgen, "list", item[0]), {}), ("LI", (cell.objgen, "item", item), {}),
+             ("LBody", (cell.objgen, "body", item), {})],
+        )
+
     def _put_mcid_in_span(
         self, owner: pikepdf.Object, mcid: int, key: Any, attributes: dict[str, str]
     ) -> None:
-        """Move a just-allocated text fragment into its parent's Span for `key`,
-        at that fragment's position among the parent's children."""
+        """Move a just-allocated text fragment into its parent's Span for `key`."""
+        parent = self._struct_elem_for_mcid(owner, mcid)
+        if parent is not None:
+            self._put_mcid_inside(owner, mcid, [("Span", (parent.objgen, key), attributes)])
+
+    def _put_mcid_inside(
+        self, owner: pikepdf.Object, mcid: int, path: list[tuple[str, Any, dict[str, str]]]
+    ) -> None:
+        """Move a just-allocated text fragment into elements inside its parent,
+        each in the one before, made at that fragment's position among the
+        parent's children when there is none yet for the key."""
         parent = self._struct_elem_for_mcid(owner, mcid)
         if parent is None or "/ActualText" in parent:
             return
@@ -1022,23 +1045,24 @@ class StructTreeBuilder:
         # The allocator just appended this MCR; earlier fragments stay put.
         mcr = kids.pop()
         parent["/K"] = pikepdf.Array(kids)
-        if (parent.objgen, key) not in self._inline_spans:
-            span = self.pdf.make_indirect(pikepdf.Dictionary({
-                "/Type": pikepdf.Name.StructElem, "/S": pikepdf.Name.Span,
-                "/P": parent, "/K": pikepdf.Array([]),
-                **{name: pikepdf.String(value) for name, value in attributes.items()},
-            }))
-            if isinstance(mcr, pikepdf.Dictionary) and "/Pg" in mcr:
-                span["/Pg"] = mcr.Pg
-            self._append_child(parent, span)
-            self._inline_spans[(parent.objgen, key)] = span
-            self._struct_elems_created += 1
-        span = self._inline_spans[(parent.objgen, key)]
-        span.K.append(mcr)
+        for role, key, attributes in path:
+            if key not in self._inside:
+                made = self.pdf.make_indirect(pikepdf.Dictionary({
+                    "/Type": pikepdf.Name.StructElem, "/S": pikepdf.Name(f"/{role}"),
+                    "/P": parent, "/K": pikepdf.Array([]),
+                    **{name: pikepdf.String(value) for name, value in attributes.items()},
+                }))
+                if isinstance(mcr, pikepdf.Dictionary) and "/Pg" in mcr:
+                    made["/Pg"] = mcr.Pg
+                self._append_child(parent, made)
+                self._inside[key] = made
+                self._struct_elems_created += 1
+            parent = self._inside[key]
+        parent.K.append(mcr)
         entries = self._content_owner_entries[self._content_owner_key(owner)]["mcids"]
         for index, (registered_mcid, _elem) in enumerate(entries):
             if registered_mcid == mcid:
-                entries[index] = (mcid, span)
+                entries[index] = (mcid, parent)
                 break
 
     def add_widget_annotation(self, page_ref: pikepdf.Object, annotation: pikepdf.Object, *, parent=None) -> bool:

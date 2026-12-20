@@ -189,7 +189,7 @@ def screen_reader_text_with_pages(pdf_path: Path) -> tuple[str, list[str]]:
     return text, pages
 
 
-_MARK = re.compile(r"&lt;(/?link|lang [\w-]+|/lang)&gt;")
+_MARK = re.compile(r"&lt;(/?link|/?ul|/?li|lang [\w-]+|/lang)&gt;")
 # A bullet, or a dash used as one.
 _BULLET = re.compile(r"^((?: {2})*- )(?:[\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25a1\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?|[\u2013\u2014-] )", re.MULTILINE)
 
@@ -296,6 +296,8 @@ def _screen_reader_text(
 
         # How many lists the text being read is inside.
         lists_around = [0]
+        # Whether it is inside a table cell, where a list is written as HTML.
+        in_cell = [False]
         # The languages being read, so that what is inside is marked once.
         marked: list[str] = [str(pdf.Root.get("/Lang") or "")]
 
@@ -384,6 +386,12 @@ def _screen_reader_text(
                 if text:
                     emit(f"\n\n{'#' * HEADING_LEVELS[role]} {text}\n\n", page if page is not None else first_page(node), out)
                 return
+            if in_cell[0] and role in {"L", "LI"}:
+                tag = "ul" if role == "L" else "li"
+                where = page if page is not None else first_page(node)
+                emit(f" <{tag}>", where, out)
+                emit(f"{inline(node, page)}</{tag}>", where, out)
+                return
             if markdown and role == "LI":
                 text = inline(node, page)
                 if text:
@@ -397,7 +405,9 @@ def _screen_reader_text(
                 spoken_in = f' lang="{language}"' if language else ""
                 if tag in ("th", "td"):
                     # The page's own characters are escaped, not the marks.
+                    in_cell[0] = True
                     text = _MARK.sub(r"<\1>", html.escape(inline(node, page)))
+                    in_cell[0] = False
                     where = page if page is not None else first_page(node)
                     emit(
                         f"<{tag}{_cell_spans(node)}{spoken_in}>{text}</{tag}>",

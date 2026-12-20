@@ -420,8 +420,8 @@ def _element_boxes(item: dict[str, Any]) -> list[dict[str, float]]:
 class ContentTarget:
     """A box content can belong to: one of a text or artifact element's
     boxes, a table cell, or a link or a passage in another language nested
-    inside either. Targets of the same element, cell, link and passage are the
-    same owner."""
+    inside either, or an item of a list in a cell. Targets of the same element,
+    cell, item, link and passage are the same owner."""
 
     elem_idx: int
     cell_key: tuple[int, int] | None = None
@@ -432,6 +432,8 @@ class ContentTarget:
     annotation: pikepdf.Object | None = field(default=None, compare=False, hash=False)
     # Which of its owner's passages in another language, and the language.
     passage: tuple[int, str] | None = None
+    # Which of its cell's lists, and which item of them all.
+    item: tuple[int, int] | None = None
 
 
 def _glyph_key(glyph: MeasuredGlyph) -> tuple:

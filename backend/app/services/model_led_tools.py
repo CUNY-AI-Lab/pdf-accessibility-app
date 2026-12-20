@@ -146,7 +146,7 @@ PAGE_TOOLS = [
         "place, or rows missing. It can also make one table of elements that aren't one yet. `ids` "
         "are all the elements that hold its words. `html` is the whole table as this page prints "
         "it, with <table>, <tr>, <th>, <td>, colspan and rowspan; on a <th> that heads its row, put "
-        'scope="row". Copy every word into its cell and leave empty cells empty. What is spoken is '
+        'scope="row". Write a list inside a cell as <ul><li>, without its bullets. Copy every word into its cell and leave empty cells empty. What is spoken is '
         "still the file's own text: your words only show which cell each belongs in.",
         {"ids": {**_list(INTEGER), "minItems": 1}, "html": TEXT},
         "ids",
