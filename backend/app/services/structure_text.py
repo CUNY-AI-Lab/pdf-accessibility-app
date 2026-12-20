@@ -101,6 +101,13 @@ def _form_paths(page: pikepdf.Object) -> dict[tuple[int, int], StreamKey]:
 HEADING_LEVELS = {"Title": 1, "H": 1, **{f"H{level}": level for level in range(1, 7)}}
 
 
+def _kids(node: pikepdf.Dictionary) -> list:
+    kids = node.get("/K")
+    if kids is None:
+        return []
+    return list(kids) if isinstance(kids, pikepdf.Array) else [kids]
+
+
 def _standard_role(node: pikepdf.Dictionary, role_map) -> str:
     """The structure type after following the role map (and, in PDF 2.0,
     the element's namespace role map)."""
@@ -197,12 +204,21 @@ _BULLET_MARK = r"(?:[\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25a1\u25e6\u20
 _BULLET = re.compile(rf"^((?: {{2}})*- ){_BULLET_MARK}", re.MULTILINE)
 
 
+# Set in before a list item's later paragraph by the reader, apart from any
+# blanks in the file's own text, which are made one.
+_ITEM_SET_IN = "\ue000"
+
+
 def _tidied(text: str) -> str:
-    """Without extra blanks, except those that set in a list inside another."""
+    """Without extra blanks, except those that set in a list inside another,
+    or a list item's later paragraph."""
     text = re.sub(r"\n\s*\n+", "\n\n", text)
-    text = re.sub(r"^((?: {2})+)(?=- )|[ \t]+", lambda blanks: blanks[1] or " ", text, flags=re.MULTILINE)
+    text = re.sub(
+        rf"^((?: {{2}})+)(?=- |{_ITEM_SET_IN})|[ \t]+", lambda blanks: blanks[1] or " ", text, flags=re.MULTILINE
+    )
+    text = re.sub(rf"^((?: {{2}})*){_ITEM_SET_IN} ?", r"\1  ", text, flags=re.MULTILINE)
     # A page can begin inside a list.
-    begins = re.match(r"(?:\s*\n)?((?: {2})+- )", text)
+    begins = re.match(r"(?:\s*\n)?((?: {2})+(?:- |\S))", text)
     return text[begins.start(1):].rstrip() if begins else text.strip()
 
 
@@ -355,11 +371,29 @@ def _screen_reader_text(
 
         def walk(node, page, out: list[str]) -> None:
             begun = len(out)
-            speak(node, page, out)
+            # A list item's own words end before the blocks it holds.
+            own_end = speak(node, page, out)
             if held is not None and isinstance(node, pikepdf.Dictionary) and PLAN_ID in node:
-                held[int(node[PLAN_ID])] = "".join(out[begun:])
+                held[int(node[PLAN_ID])] = "".join(out[begun:own_end])
 
-        def speak(node, page, out: list[str]) -> None:
+        def item_parts(node) -> tuple[list, list]:
+            """A list item's own words (its label, and its body up to the first
+            block after the body's first part), and the blocks from there on:
+            its later paragraphs, pictures and lists (ISO 32000-1 14.8.4.3.3)."""
+            own: list = []
+            later: list = []
+            for kid in _kids(node):
+                if not (isinstance(kid, pikepdf.Dictionary) and _standard_role(kid, role_map) == "LBody"):
+                    (later if later else own).append(kid)
+                    continue
+                for place, part in enumerate(_kids(kid)):
+                    is_block = isinstance(part, pikepdf.Dictionary) and (
+                        _standard_role(part, role_map) in BLOCK_ROLES | {"L", "Figure", "Table", "Div"}
+                    )
+                    (later if later or (place and is_block) else own).append(part)
+            return own, later
+
+        def speak(node, page, out: list[str]) -> int | None:
             if isinstance(node, pikepdf.Array):
                 for kid in node:
                     walk(kid, page, out)
@@ -425,11 +459,30 @@ def _screen_reader_text(
                 emit(f"{text}</{tag}>", where, out)
                 return
             if markdown and role == "LI":
-                text = inline(node, page)
+                set_in = "  " * max(0, lists_around[0] - 1)
+                own, later = ([node], []) if "/ActualText" in node else item_parts(node)
+                parts = []
+                for part in own:
+                    if part is node:
+                        parts.append(inline(node, page))
+                    else:
+                        walk(part, page, parts)
+                text = " ".join("".join(parts).split())
                 if text:
-                    set_in = "  " * max(0, lists_around[0] - 1)
                     emit(f"\n{set_in}- {text}\n", page if page is not None else first_page(node), out)
-                return
+                # The item's words end a block, as its body's end would.
+                reader.last_read = None
+                own_end = len(out)
+                for block in later:
+                    if isinstance(block, pikepdf.Dictionary) and _standard_role(block, role_map) == "L":
+                        walk(block, page, out)
+                        continue
+                    parts = []
+                    walk(block, page, parts)
+                    if words := " ".join("".join(parts).split()):
+                        where = first_page(block) if isinstance(block, pikepdf.Dictionary) else None
+                        emit(f"\n{set_in}{_ITEM_SET_IN}{words}\n", where if where is not None else page, out)
+                return own_end
             if markdown and role in TABLE_HTML:
                 tag = TABLE_HTML[role]
                 language = other_language(node) if figure_descriptions else None

@@ -1564,8 +1564,8 @@ async def test_a_paragraph_inside_a_list_item_keeps_the_list_open(
     assert plan.handle_update_elements([{"id": answer, "level": 1}, {"id": numbered, "level": 2}])["ok"]
     await plan.read_back()
 
-    spoken = plan.reading(0)
-    assert spoken.index("What is uncertain?") < spoken.index("Some data are lacking.") < spoken.index("  - 1. More")
+    assert plan.reading(0) == "- What is uncertain?\n\n  Some data are lacking.\n\n  - 1. More length data."
+    assert [e["text"] for e in plan.elements] == [text for _, text in lines]
     with pikepdf.open(kept) as pdf:
         def lists(node: Any) -> list[Any]:
             kids = node.get("/K") if isinstance(node, pikepdf.Dictionary) else node
