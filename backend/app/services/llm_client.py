@@ -586,11 +586,14 @@ def make_llm_client_with_overrides(
     rpm_limit: int | None = None,
 ) -> LlmClient:
     endpoint = current_model_endpoint(settings)
-    resolved_rpm = (
-        int(getattr(settings, "llm_model_rpm_limit", 0) or 0)
-        if rpm_limit is None
-        else int(rpm_limit)
-    )
+    resolved_model = settings.llm_model if model is None else model
+    unpaced = str(getattr(settings, "llm_unpaced_models", "") or "").split(",")
+    if rpm_limit is not None:
+        resolved_rpm = int(rpm_limit)
+    elif resolved_model in {name.strip() for name in unpaced}:
+        resolved_rpm = 0
+    else:
+        resolved_rpm = int(getattr(settings, "llm_model_rpm_limit", 0) or 0)
     return LlmClient(
         base_url=endpoint.base_url,
         api_key="",
@@ -598,7 +601,7 @@ def make_llm_client_with_overrides(
         capability_scope=endpoint.capability_scope,
         json_schema=bool(getattr(settings, "llm_json_schema", False)),
         cache_breakpoints=bool(getattr(settings, "llm_cache_breakpoints", False)),
-        model=settings.llm_model if model is None else model,
+        model=resolved_model,
         max_request_bytes=getattr(settings, "llm_max_request_bytes", DEFAULT_LLM_MAX_REQUEST_BYTES),
         timeout=settings.llm_timeout if timeout is None else timeout,
         max_retries=settings.llm_max_retries if max_retries is None else max_retries,

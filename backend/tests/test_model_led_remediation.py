@@ -18,7 +18,7 @@ from app.config import Settings
 from app.pipeline.validator import ValidationResult
 from app.services import model_led_plan
 from app.services.figure_state import FigureStatus
-from app.services.llm_client import ModelAccessRefused
+from app.services.llm_client import ModelAccessRefused, make_llm_client_with_overrides
 from app.services.model_led_plan import RemediationPlan
 from app.services.model_led_remediation import remediate_with_harness
 from app.services.model_led_review import (
@@ -1284,6 +1284,14 @@ async def test_refused_model_access_stops_the_job(tmp_path: Path) -> None:
 
     with pytest.raises(ModelAccessRefused):
         await _run(path, structure, Model("fixer", refuse), [_happy("a")])
+
+
+async def test_only_models_with_a_cap_are_paced() -> None:
+    settings = Settings(llm_model="capped", llm_model_rpm_limit=18, llm_unpaced_models="open, other")
+    clients = [make_llm_client_with_overrides(settings, model=name) for name in (None, "open", "other")]
+    assert [client.rpm_limit for client in clients] == [18, 0, 0]
+    for client in clients:
+        await client.close()
 
 
 @pytest.mark.asyncio

@@ -80,6 +80,8 @@ class Settings(BaseSettings):
     # Process-wide per-model requests-per-minute ceiling across concurrent jobs (0 = off).
     # Leaves headroom under Cloudflare Workers AI's 20 RPM per-model cap.
     llm_model_rpm_limit: int = 18
+    # Models with no such cap, separated by commas, such as those AWS Bedrock Mantle serves.
+    llm_unpaced_models: str = ""
 
     # veraPDF
     verapdf_path: str = "verapdf"
