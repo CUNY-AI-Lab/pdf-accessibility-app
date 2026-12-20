@@ -333,6 +333,10 @@ class TaggingResult:
     # Tables tagged as rows of the table they continue on the page before.
     tables_joined: list[dict[str, Any]] = field(default_factory=list)
     author_structure_audit: list[dict[str, Any]] = field(default_factory=list)
+    # With a ``plan_id`` on the elements given: each page's elements in the
+    # order used, as that id, or as the box (in user space) of a paragraph
+    # added for text no element held.
+    page_plans: dict[int, list[int | dict[str, float]]] = field(default_factory=dict)
 
 
 def _render_page_ink_ratio(pdf_path: Path, page_number: int) -> float | None:
@@ -452,6 +456,12 @@ _PAGE_LABEL_STYLES = {
 }
 
 
+def annotation_rect(annot: pikepdf.Dictionary) -> list[float]:
+    """An annotation's box to a tenth of a point, to recognize it by."""
+    rect = annot.get("/Rect")
+    return [round(float(x), 1) for x in rect] if isinstance(rect, pikepdf.Array) else []
+
+
 def _apply_harness_pdf_overrides(pdf: pikepdf.Pdf, structure_json: dict) -> None:
     """Apply optional model-led overrides for page labels, link labels, and form tooltips."""
     # 1. Page labels (/PageLabels number tree)
@@ -482,50 +492,29 @@ def _apply_harness_pdf_overrides(pdf: pikepdf.Pdf, structure_json: dict) -> None
         if nums:
             pdf.Root["/PageLabels"] = pikepdf.Dictionary({"/Nums": pikepdf.Array(nums)})
 
-    # 2. Link /Contents overrides
-    link_overrides = structure_json.get("link_label_overrides")
-    if isinstance(link_overrides, list) and link_overrides:
-        by_page: dict[int, dict[int, str]] = {}
-        for item in link_overrides:
-            if not isinstance(item, dict):
+    # 2. What is spoken for links (/Contents) and form fields (/TU), each
+    # matched to its annotation by its box.
+    for store, subtype, spoken in (
+        ("link_label_overrides", "/Link", "label"),
+        ("form_field_overrides", "/Widget", "tooltip"),
+    ):
+        for item in structure_json.get(store) or []:
+            if not 0 <= item["page"] < len(pdf.pages):
                 continue
-            p, idx, label = item.get("page"), item.get("index"), str(item.get("label") or "").strip()
-            if isinstance(p, int) and isinstance(idx, int) and label:
-                by_page.setdefault(p, {})[idx] = label
-        for p, mapping in by_page.items():
-            if not (0 <= p < len(pdf.pages)):
-                continue
-            annots = pdf.pages[p].get("/Annots") or []
-            link_idx = 0
-            for annot in annots:
-                if isinstance(annot, pikepdf.Dictionary) and str(annot.get("/Subtype") or "") == "/Link":
-                    if link_idx in mapping:
-                        annot["/Contents"] = pikepdf.String(mapping[link_idx])
-                    link_idx += 1
-
-    # 3. Form-field /TU tooltip overrides
-    form_overrides = structure_json.get("form_field_overrides")
-    if isinstance(form_overrides, list) and form_overrides:
-        by_page_f: dict[int, dict[int, str]] = {}
-        for item in form_overrides:
-            if not isinstance(item, dict):
-                continue
-            p, idx, tip = item.get("page"), item.get("index"), str(item.get("tooltip") or "").strip()
-            if isinstance(p, int) and isinstance(idx, int) and tip:
-                by_page_f.setdefault(p, {})[idx] = tip
-        for p, mapping in by_page_f.items():
-            if not (0 <= p < len(pdf.pages)):
-                continue
-            annots = pdf.pages[p].get("/Annots") or []
-            widget_idx = 0
-            for annot in annots:
-                if isinstance(annot, pikepdf.Dictionary) and str(annot.get("/Subtype") or "") == "/Widget":
-                    if widget_idx in mapping:
-                        annot["/TU"] = pikepdf.String(mapping[widget_idx])
-                        parent = annot.get("/Parent")
-                        if isinstance(parent, pikepdf.Dictionary) and not str(parent.get("/TU") or "").strip():
-                            parent["/TU"] = pikepdf.String(mapping[widget_idx])
-                    widget_idx += 1
+            for annot in pdf.pages[item["page"]].get("/Annots") or []:
+                if (
+                    not isinstance(annot, pikepdf.Dictionary)
+                    or annot.get("/Subtype") != subtype
+                    or annotation_rect(annot) != item["rect"]
+                ):
+                    continue
+                if subtype == "/Link":
+                    annot["/Contents"] = pikepdf.String(item[spoken])
+                    continue
+                annot["/TU"] = pikepdf.String(item[spoken])
+                parent = annot.get("/Parent")
+                if isinstance(parent, pikepdf.Dictionary) and not str(parent.get("/TU") or "").strip():
+                    parent["/TU"] = pikepdf.String(item[spoken])
 
 
 async def tag_pdf(
@@ -562,11 +551,13 @@ async def tag_pdf(
             pikepdf.open(str(input_path)) as pdf,
         ):
             frames = [PageFrame.of(page) for page in pdfium_text.document]
-            try:
-                author_evidence = read_author_structure(input_path)
-            except Exception:
-                logger.warning("Could not read source semantics before tagging", exc_info=True)
-                author_evidence = {}
+            author_evidence = {}
+            # A decided plan already weighed the source's own tags.
+            if not structure_json.get("plan_decided"):
+                try:
+                    author_evidence = read_author_structure(input_path)
+                except Exception:
+                    logger.warning("Could not read source semantics before tagging", exc_info=True)
             enriched = apply_author_structure(structure_json, author_evidence) if author_evidence else structure_json
             elements = _elements_in_user_space(enriched.get("elements", []), frames)
             # A structure stored before author text was cleaned on reading.
@@ -647,6 +638,7 @@ async def tag_pdf(
             table_readability = []
             reading_order_diagnostics = []
             unowned_words_by_page = []
+            page_plans: dict[int, list[int | dict[str, float]]] = {}
             page_owners = {}
             nonsemantic_pages = set()
             for page_index, page in enumerate(pdf.pages):
@@ -736,8 +728,14 @@ async def tag_pdf(
                         frames[page_index],
                         decorative_figures,
                         word_owners=owners,
+                        decided=bool(structure_json.get("plan_decided")),
                     )
                 )
+                page_plans[page_index] = [
+                    elem["plan_id"] if "plan_id" in elem else elem["bbox"]
+                    for elem in page_elems
+                    if "plan_id" in elem or elem.get("fallback")
+                ]
                 page_owners[page_index] = owners
                 unowned_words_by_page.append(diagnostic)
             elements = [elem for pg in sorted(pages_elements) for elem in pages_elements[pg]]
@@ -1028,6 +1026,7 @@ async def tag_pdf(
             bookmarks_added=bookmarks_added,
             title_set=title_set,
             reading_order_diagnostics=reading_order_diagnostics,
+            page_plans=page_plans,
             unowned_words_by_page=unowned_words_by_page,
             table_intelligence_audit=table_intelligence_audit,
             table_readability=table_readability,

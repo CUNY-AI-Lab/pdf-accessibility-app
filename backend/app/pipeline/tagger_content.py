@@ -750,8 +750,12 @@ def _page_reading_order(
     page_ops: dict[tuple[str, ...], list[MeasuredTextOp]], frame: PageFrame,
     decorative_figures: set[int],
     *, word_owners: dict[tuple, ContentTarget | None] | None = None,
+    decided: bool = False,
 ) -> dict:
     """Vote before building any structure or normalizing heading levels.
+
+    ``decided`` keeps the order given: a model that saw the page already
+    settled it (see model_led_remediation), starting from this vote.
 
     Forms are placed at their page invocation, not after page content. The
     preparation pass is discarded per page to bound memory; the rewrite
@@ -801,6 +805,11 @@ def _page_reading_order(
                 (*prefix, region.start_idx), _mat_multiply(call.initial_ctm, initial_ctm),
                 ancestors | {call.stream.objgen},
             )
+
+    if decided:
+        for order, elem in enumerate(elements):
+            elem["reading_order"] = order
+        return {"page": page_index, "order_used": "decided", "element_count": len(elements)}
 
     visit(page)
 

@@ -72,8 +72,12 @@ def _set_document_title(
     *, pdf_path: Path | None = None,
 ):
     """Write one evidence-based title to Info and XMP before enabling display."""
-    decision = select_document_title(pdf_path, structure_json, original_filename, source_pdf=pdf)
-    title = decision["title"]
+    title = author_text(structure_json.get("title_decided"))
+    if not title:
+        decision = select_document_title(
+            pdf_path, structure_json, original_filename, source_pdf=pdf
+        )
+        title = decision["title"]
     # Read XMP's title before dropping potentially malformed source metadata.
     _reset_xmp_metadata(pdf)
 

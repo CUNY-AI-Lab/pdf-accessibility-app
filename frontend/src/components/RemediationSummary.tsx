@@ -126,10 +126,13 @@ export default function RemediationSummary({
     remediation.model_led_harness && typeof remediation.model_led_harness === "object"
       ? (remediation.model_led_harness as Record<string, unknown>)
       : null;
-  const harnessSummary =
-    harness && typeof harness.summary === "string" ? harness.summary.trim() : "";
-  const criticVerdict =
-    harness && typeof harness.critic_verdict === "string" ? harness.critic_verdict : null;
+  const everyPagePassed = harness?.review === "passed";
+  const leftSilent =
+    harness && Array.isArray(harness.left_silent)
+      ? (harness.left_silent as Array<{ page?: unknown; text?: unknown; reason?: unknown }>).filter(
+          (item) => typeof item?.text === "string" && typeof item?.reason === "string",
+        )
+      : [];
   const harnessHeadings =
     harness && Array.isArray(harness.headings)
       ? (harness.headings as Array<{ level?: unknown; text?: unknown }>).filter(
@@ -143,7 +146,7 @@ export default function RemediationSummary({
         )
       : [];
 
-  if (lines.length === 0 && !harnessSummary) return null;
+  if (lines.length === 0 && !everyPagePassed && leftSilent.length === 0) return null;
 
   return (
     <div className="rounded-xl border border-ink/6 bg-cream p-5 animate-slide-up">
@@ -151,15 +154,12 @@ export default function RemediationSummary({
         <h3 className="font-display text-lg text-ink">
           What we did
         </h3>
-        {criticVerdict === "approve" && (
+        {everyPagePassed && (
           <span className="text-xs font-medium text-success bg-success/10 px-2.5 py-0.5 rounded-full">
-            Independent QA verified
+            Every page reviewed
           </span>
         )}
       </div>
-      {harnessSummary && (
-        <p className="text-sm text-ink leading-relaxed mb-3.5">{harnessSummary}</p>
-      )}
       {lines.length > 0 && (
         <ul className="space-y-2.5">
           {lines.map((line) => (
@@ -172,7 +172,7 @@ export default function RemediationSummary({
           ))}
         </ul>
       )}
-      {(harnessHeadings.length > 0 || harnessFigures.length > 0) && (
+      {(harnessHeadings.length > 0 || harnessFigures.length > 0 || leftSilent.length > 0) && (
         <details className="mt-4 pt-3 border-t border-ink/8">
           <summary className="text-xs font-semibold text-ink cursor-pointer select-none">
             What a screen reader hears ({harnessHeadings.length} {pluralize(harnessHeadings.length, "heading")}
@@ -208,6 +208,20 @@ export default function RemediationSummary({
                 <ul className="space-y-1 list-disc pl-4">
                   {harnessFigures.map((f, idx) => (
                     <li key={idx}>{String(f.alt)}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {leftSilent.length > 0 && (
+              <div>
+                <p className="font-semibold text-ink-muted uppercase tracking-wide mb-1.5">
+                  Text it skips on purpose
+                </p>
+                <ul className="space-y-1 list-disc pl-4">
+                  {leftSilent.map((item, idx) => (
+                    <li key={idx}>
+                      “{String(item.text)}” on page {String(item.page)}: {String(item.reason)}
+                    </li>
                   ))}
                 </ul>
               </div>

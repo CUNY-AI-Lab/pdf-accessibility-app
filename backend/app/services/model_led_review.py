@@ -1,0 +1,315 @@
+"""Independent review of a tagged PDF: what each page shows beside what it says.
+
+Reviewers have no memory of how the file was made. Each one sees every page's
+picture next to the exact words a screen reader speaks for it, read back from
+the compiled file. Two models review separately because they miss different
+things: in a December 2026 test on planted mistakes, each caught about 24 of
+31 and together they caught 29.
+
+A page passes when no reviewer names a problem. An answer that can't be read is
+asked for again and is never counted as a pass.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.services.llm_client import LlmClient, ModelAccessRefused
+from app.services.unspoken_text import UnspokenLine, line_key
+
+logger = logging.getLogger(__name__)
+
+# Both sides work from the same rules, so a fixer is never failed for
+# something it was not told. Sources: PDF Association, Tagged PDF Best Practice
+# Guide 1.0.1 and Matterhorn Protocol 1.1; W3C WCAG 2.2 PDF techniques; ICT
+# Testing Baseline for Electronic Documents 1.0.
+ACCESSIBILITY_RULES = """\
+Rules for what a screen reader should speak:
+- Everything real on the page is spoken once. Only three things stay silent: page numbers,
+  running headers and footers that repeat across pages, and pure decoration (rules, borders,
+  backgrounds, ornaments). Text that appears once is never decoration: cover-page notices,
+  contact and copyright lines, dates, captions, photo credits, form instructions.
+- Order follows how a sighted reader takes the page in. Finish a column before the next one.
+  A sidebar, callout or box is read whole, where it belongs or after the text it goes with. A
+  caption sits beside its picture or table. A footnote comes right after the paragraph that
+  cites it, or at the end of the page.
+- Every visible section heading is a heading, and nothing else is. The document's title is
+  level 1 and its sections start at level 2. Headings that look alike and do the same job get
+  the same level. Levels never skip on the way down. A bold lead-in that names its section is a
+  heading when its siblings are. Authors, dates, subtitles, pull quotes and captions are not.
+- Visual lists are lists: one list item per bullet or number, with its marker.
+- A data table has its header row and header column marked. A grid used only for layout is not
+  a table. Cells stay in their own row and column.
+- A picture's description says what it means here, including any words, numbers or web address
+  it shows. One or two sentences; for a chart, what is plotted and what it shows. No "image
+  of". Don't repeat the caption. Don't guess who a person is or anything the picture doesn't
+  show. A logo is the organization's name plus "logo". Words drawn as a picture are described
+  by exactly those words. A picture that adds nothing is decorative and stays silent.
+- A link says where it goes and includes its visible words. A form field's name is its visible
+  label, plus any format or "required"; a checkbox or radio button names the question and the
+  option.
+- Footnotes and endnotes are notes. Displayed equations are formulas, read as a person would
+  say them.
+- A passage in another language is marked with that language.
+- The words on the page are never changed, corrected, translated or summarized."""
+
+PROBLEM_KINDS = (
+    "missing_text",
+    "order",
+    "heading",
+    "picture",
+    "list",
+    "table",
+    "link",
+    "form_field",
+    "note",
+    "math",
+    "language",
+    "wrong_words",
+    "title",
+    "bookmarks",
+    "other",
+)
+
+PAGE_REVIEW_PROMPT = f"""\
+You check pages of a PDF for a blind reader. For each page you get a picture of it and the
+exact words a screen reader speaks for it, in order. In the spoken text, # marks a level 1
+heading, ## level 2 and so on; "- " marks a list item; <table> marks a table; [Picture: ...] is
+a picture's description.
+
+{ACCESSIBILITY_RULES}
+
+Compare the picture with the spoken text line by line, from the top of the page to the bottom,
+including the edges, boxes and small print. Report a problem only when it would cost a listener
+something: words they never hear, words in an order that confuses, a section they can't jump
+to, a picture or table they can't follow, or something that misleads them.
+
+Not problems:
+- page numbers, and headers or footers listed as repeating, being silent
+- a sidebar spoken before or after the text beside it, if it is whole
+- spacing, hyphens and line breaks left over from text extraction
+- \u25af in the spoken text: a symbol a later step repairs
+- wording or level choices that are a matter of taste
+
+Reply with only JSON:
+{{"problems": [{{"page": 3, "kind": "{'" | "'.join(PROBLEM_KINDS)}", "quote": "the exact words on
+the page it concerns", "problem": "what a listener gets wrong", "fix": "what should be spoken
+instead"}}]}}
+An empty list means every page passes."""
+
+DOCUMENT_REVIEW_PROMPT = f"""\
+You check the document-wide parts of a PDF for a blind reader: its title, its language, its
+heading outline and its bookmarks. You get the first page's picture, the whole outline, and the
+bookmarks.
+
+{ACCESSIBILITY_RULES}
+
+Report a problem only when it would cost a listener something: a title that doesn't identify the
+document (a file name, the wrong title, run-together words), the wrong language, an outline
+where sections of the same rank have different levels or a part sits under the wrong section,
+or headings that are clearly not headings. Matters of taste are not problems.
+
+Reply with only JSON:
+{{"problems": [{{"page": 1, "kind": "title" | "language" | "heading" | "bookmarks" | "other",
+"quote": "the exact words it concerns", "problem": "what is wrong", "fix": "what it should be"}}]}}
+An empty list means it passes."""
+
+ARBITER_PROMPT = f"""\
+A reviewer reported a problem with a PDF for a blind reader. You have not seen it before. Decide
+whether it is real, from the page's picture and the exact words a screen reader speaks for it.
+
+{ACCESSIBILITY_RULES}
+
+Reply with only JSON: {{"real": true or false, "why": "one sentence"}}
+"real" is true if leaving it as it is would cost a listener something."""
+
+_UNREADABLE_SYMBOL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd\ufffe\ufeff\ue000-\uf8ff]+")
+
+
+@dataclass
+class Problem:
+    """One thing a reviewer says a listener would get wrong."""
+
+    page: int | None  # zero-based; None for the document as a whole
+    kind: str
+    quote: str
+    problem: str
+    fix: str
+    models: set[str] = field(default_factory=set)
+    id: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "page": None if self.page is None else self.page + 1,
+            "kind": self.kind,
+            "quote": self.quote,
+            "problem": self.problem,
+            "fix": self.fix,
+            "models": sorted(self.models),
+        }
+
+
+class ReviewUnreadable(Exception):
+    """No reviewer gave an answer that could be read."""
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", line_key(text)))
+
+
+def spoken_for_review(text: str) -> str:
+    """The spoken text with symbols the font step repairs later shown as one mark."""
+    return _UNREADABLE_SYMBOL.sub("\u25af", text)
+
+
+def page_digest(*parts: object) -> str:
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def read_json(text: str) -> dict[str, Any] | None:
+    """The first JSON object in a reply, or None."""
+    start = text.find("{")
+    while start != -1:
+        try:
+            parsed, _ = json.JSONDecoder().raw_decode(text[start:])
+        except json.JSONDecodeError:
+            start = text.find("{", start + 1)
+            continue
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def parse_problems(
+    text: str, *, pages: list[int] | None, model: str
+) -> list[Problem] | None:
+    """The problems in a reviewer's reply; None when the reply can't be used."""
+    parsed = read_json(text)
+    raw = parsed.get("problems") if parsed is not None else None
+    if not isinstance(raw, list):
+        return None
+    problems = []
+    for item in raw:
+        if not isinstance(item, dict) or not str(item.get("problem") or "").strip():
+            return None
+        page: int | None = None
+        if pages is not None:
+            number = item.get("page")
+            page = number - 1 if isinstance(number, int) else None
+            if page not in pages:
+                if len(pages) > 1:
+                    return None
+                page = pages[0]
+        kind = str(item.get("kind") or "other")
+        problems.append(
+            Problem(
+                page=page,
+                kind=kind if kind in PROBLEM_KINDS else "other",
+                quote=str(item.get("quote") or "").strip(),
+                problem=str(item["problem"]).strip(),
+                fix=str(item.get("fix") or "").strip(),
+                models={model},
+            )
+        )
+    return problems
+
+
+def is_false_alarm(problem: Problem, spoken: str, silent: Iterable[UnspokenLine]) -> bool:
+    """Whether the file itself disproves a claim that text is never spoken.
+
+    Words found in the spoken text are spoken. Page numbers and running headers
+    are silent on purpose. Anything the file can't settle stays a problem.
+    """
+    if problem.kind != "missing_text":
+        return False
+    quote = _words(problem.quote)
+    if not quote:
+        return False
+    if len(quote.split()) >= 3 and f" {quote} " in f" {_words(spoken)} ":
+        return True
+    expected = [_words(line.text) for line in silent if line.kind != "unexplained"]
+    return any(quote == text or f" {quote} " in f" {text} " for text in expected if text)
+
+
+def same_problem(one: Problem, other: Problem) -> bool:
+    """Whether two reports are about the same thing on the same words."""
+    if (one.page, one.kind) != (other.page, other.kind):
+        return False
+    mine, theirs = _words(one.quote), _words(other.quote)
+    if not mine or not theirs:
+        return mine == theirs and _words(one.problem) == _words(other.problem)
+    return mine in theirs or theirs in mine
+
+
+def merge_problems(found: Iterable[Problem]) -> list[Problem]:
+    """One entry for a problem two reviewers describe about the same words."""
+    merged: list[Problem] = []
+    for problem in found:
+        match = next((other for other in merged if same_problem(problem, other)), None)
+        if match is None:
+            merged.append(problem)
+        else:
+            match.models |= problem.models
+    return merged
+
+
+def pages_per_request(page_count: int) -> int:
+    """Long documents put a few pages in each request, to stay inside the
+    provider's requests-per-minute limit without waiting on it."""
+    return 1 if page_count <= 16 else 2 if page_count <= 48 else 3
+
+
+async def ask(client: LlmClient, system: str, content: list[dict[str, Any]]) -> str:
+    response = await client.chat_completion(
+        [{"role": "system", "content": system}, {"role": "user", "content": content}],
+        temperature=0.0,
+    )
+    return str(response["choices"][0]["message"].get("content") or "")
+
+
+READ_ATTEMPTS = 3
+
+
+async def review_with(
+    client: LlmClient, system: str, content: list[dict[str, Any]], *, pages: list[int] | None
+) -> list[Problem] | None:
+    """One reviewer's problems, or None when it gave no usable answer."""
+    for attempt in range(READ_ATTEMPTS):
+        blocks = content if attempt == 0 else [
+            *content,
+            {"type": "text", "text": "Reply with only the JSON object described, and nothing else."},
+        ]
+        try:
+            problems = parse_problems(await ask(client, system, blocks), pages=pages, model=client.model)
+        except (ModelAccessRefused, asyncio.CancelledError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # The client has already retried what can be retried.
+            logger.warning("Reviewer %s failed: %r", client.model, exc)
+            return None
+        if problems is not None:
+            return problems
+    logger.warning("Reviewer %s gave no readable answer", client.model)
+    return None
+
+
+async def arbitrate(client: LlmClient, content: list[dict[str, Any]]) -> tuple[bool, str]:
+    """Whether a disputed problem is real. No readable answer keeps it."""
+    for _ in range(READ_ATTEMPTS):
+        try:
+            parsed = read_json(await ask(client, ARBITER_PROMPT, content))
+        except (ModelAccessRefused, asyncio.CancelledError):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Arbiter %s failed: %r", client.model, exc)
+            break
+        if parsed is not None and isinstance(parsed.get("real"), bool):
+            return parsed["real"], str(parsed.get("why") or "")
+    return True, "no readable answer"

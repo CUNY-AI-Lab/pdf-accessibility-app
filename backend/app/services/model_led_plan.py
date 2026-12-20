@@ -1,0 +1,1525 @@
+"""The plan a model edits to tag a PDF, and what the file it makes says.
+
+The plan is the structure step's element list. The first compile turns it into
+the tagger's own draft (its reading order, and a paragraph for any text the
+structure step missed); from then on the plan decides and the tagger follows.
+Every compile is read back from the finished file: what each page says, what it
+shows but never says, and how the PDF/UA check and the page pictures come out.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import copy
+import io
+import logging
+import re
+import tempfile
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+import pikepdf
+import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
+from PIL import Image, ImageChops, ImageDraw, ImageFont
+
+from app.config import Settings
+from app.pdfium_guard import PDFIUM_LOCK
+from app.pipeline.alt_text import AltTextResult
+from app.pipeline.author_structure import apply_author_structure, read_author_structure
+from app.pipeline.fidelity import _output_figures
+from app.pipeline.page_frame import PageFrame
+from app.pipeline.pdfium_text import PdfiumText
+from app.pipeline.qr_codes import qr_destinations
+from app.pipeline.tagger import annotation_rect, tag_pdf
+from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
+from app.pipeline.validator import validate_pdf
+from app.services.figure_state import FigureStatus
+from app.services.model_led_review import Problem, page_digest, spoken_for_review
+from app.services.pdf_inspection import inspection_pdf
+from app.services.structure_text import screen_reader_page_markdown
+from app.services.thread_work import to_thread
+from app.services.unspoken_text import UnspokenLine, find_unspoken_text, line_key
+
+logger = logging.getLogger(__name__)
+
+MAX_MAP_ITEMS = 400
+# Who found a problem the file itself shows, beside the reviewing models.
+CHECKS = "check"
+
+VALID_TYPES = frozenset(
+    {
+        "heading",
+        "paragraph",
+        "list_item",
+        "caption",
+        "artifact",
+        "figure",
+        "note",
+        "code",
+        "formula",
+        "table",
+        "toc_item",
+        "toc_caption",
+    }
+)
+
+ROLE_COLORS: dict[str, tuple[int, int, int]] = {
+    "heading": (210, 40, 40),
+    "paragraph": (30, 100, 210),
+    "list_item": (30, 145, 90),
+    "figure": (165, 50, 195),
+    "table": (210, 120, 15),
+    "artifact": (130, 130, 130),
+    "caption": (0, 145, 165),
+    "formula": (180, 30, 120),
+    "note": (120, 90, 40),
+}
+
+
+def _render_page_image_sync(
+    pdf_path: Path,
+    page_index: int,
+    page_elements: list[tuple[int, dict[str, Any]]] | None = None,
+    dpi: int = 110,
+) -> str:
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(str(pdf_path))
+        try:
+            page = doc[page_index]
+            pw, ph = page.get_size()
+            img = page.render(scale=dpi / 72.0).to_pil().convert("RGB")
+        finally:
+            doc.close()
+
+    if page_elements is not None:
+        draw = ImageDraw.Draw(img)
+        iw, ih = img.size
+        sx = iw / pw if pw else 1.0
+        sy = ih / ph if ph else 1.0
+        font = ImageFont.load_default()
+        for elem_id, elem in page_elements:
+            bbox = elem.get("bbox")
+            if not isinstance(bbox, dict):
+                continue
+            x0 = max(0, min(iw - 1, int(float(bbox.get("l", 0.0)) * sx)))
+            x1 = max(0, min(iw - 1, int(float(bbox.get("r", 0.0)) * sx)))
+            y0 = max(0, min(ih - 1, int((ph - float(bbox.get("t", 0.0))) * sy)))
+            y1 = max(0, min(ih - 1, int((ph - float(bbox.get("b", 0.0))) * sy)))
+            if x1 <= x0:
+                x1 = min(iw - 1, x0 + 2)
+            if y1 <= y0:
+                y1 = min(ih - 1, y0 + 2)
+            etype = str(elem.get("type", "paragraph"))
+            color = ROLE_COLORS.get(etype, (60, 60, 60))
+            draw.rectangle([x0, y0, x1, y1], outline=color, width=2)
+            label = (
+                f"{elem_id}:H{elem['level']}"
+                if etype == "heading" and elem.get("level")
+                else f"{elem_id}:{etype[:3]}"
+            )
+            tw = len(label) * 6 + 6
+            th = 13
+            ly = max(0, y0 - th)
+            draw.rectangle([x0, ly, min(iw - 1, x0 + tw), ly + th], fill=color)
+            draw.text((x0 + 3, ly + 1), label, fill=(255, 255, 255), font=font)
+
+    if max(img.size) > 1280:
+        img.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+    return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+
+
+def _decode_figure_qr_urls_sync(pdf_path: Path, page_index: int, bbox: dict[str, Any]) -> list[str]:
+    """Decode any QR code URLs inside a figure's bounding box."""
+    try:
+        with PDFIUM_LOCK:
+            doc = pdfium.PdfDocument(str(pdf_path))
+            try:
+                page = doc[page_index]
+                pw, ph = page.get_size()
+                img = page.render(scale=200 / 72.0).to_pil().convert("RGB")
+            finally:
+                doc.close()
+        iw, ih = img.size
+        sx, sy = (iw / pw if pw else 1.0), (ih / ph if ph else 1.0)
+        x0 = max(0, int((float(bbox.get("l", 0.0)) - 12) * sx))
+        x1 = min(iw, int((float(bbox.get("r", pw)) + 12) * sx))
+        y0 = max(0, int((ph - float(bbox.get("t", ph)) - 12) * sy))
+        y1 = min(ih, int((ph - float(bbox.get("b", 0.0)) + 12) * sy))
+        if x1 <= x0 + 8 or y1 <= y0 + 8:
+            return []
+        crop = img.crop((x0, y0, x1, y1))
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
+            crop.save(tmp.name, format="PNG")
+            return list(qr_destinations(Path(tmp.name)))
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _render_element_crop_sync(
+    pdf_path: Path, page_index: int, bbox: dict[str, Any], padding: int = 24, dpi: int = 200
+) -> str:
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(str(pdf_path))
+        try:
+            page = doc[page_index]
+            pw, ph = page.get_size()
+            img = page.render(scale=dpi / 72.0).to_pil().convert("RGB")
+        finally:
+            doc.close()
+
+    iw, ih = img.size
+    sx = iw / pw if pw else 1.0
+    sy = ih / ph if ph else 1.0
+    x0 = max(0, int((float(bbox.get("l", 0.0)) - padding) * sx))
+    x1 = min(iw, int((float(bbox.get("r", pw)) + padding) * sx))
+    y0 = max(0, int((ph - float(bbox.get("t", ph)) - padding) * sy))
+    y1 = min(ih, int((ph - float(bbox.get("b", 0.0)) + padding) * sy))
+    if x1 <= x0 + 4:
+        x1 = min(iw, x0 + 40)
+    if y1 <= y0 + 4:
+        y1 = min(ih, y0 + 40)
+    crop = img.crop((x0, y0, x1, y1))
+    if max(crop.size) > 1024:
+        crop.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    crop.save(buf, format="JPEG", quality=85)
+    return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+
+
+def _check_visual_fidelity_sync(
+    input_pdf: Path, output_pdf: Path, sample_pages: list[int]
+) -> dict[str, Any]:
+    with PDFIUM_LOCK:
+        in_doc = pdfium.PdfDocument(str(input_pdf))
+        out_doc = pdfium.PdfDocument(str(output_pdf))
+        try:
+            if len(in_doc) != len(out_doc):
+                return {
+                    "zero_diff": False,
+                    "reason": f"page count changed {len(in_doc)} -> {len(out_doc)}",
+                }
+            checked = [p for p in sample_pages if 0 <= p < len(in_doc)][:6] or [0]
+            diff_pages = []
+            for p in checked:
+                im1 = in_doc[p].render(scale=1.0).to_pil().convert("RGB")
+                im2 = out_doc[p].render(scale=1.0).to_pil().convert("RGB")
+                if im1.size != im2.size or ImageChops.difference(im1, im2).getbbox() is not None:
+                    diff_pages.append(p)
+            return {
+                "zero_diff": len(diff_pages) == 0,
+                "checked_pages": checked,
+                "diff_pages": diff_pages,
+            }
+        finally:
+            in_doc.close()
+            out_doc.close()
+
+
+@dataclass
+class ReadBack:
+    """What the compiled file says, read from the file itself."""
+
+    readings: list[str]
+    silent: list[list[UnspokenLine]]
+    annotations: list[dict[str, list[dict[str, Any]]]]
+    bookmarks: list[dict[str, Any]]
+    figures: list[dict[str, Any]]
+
+
+def _read_back_sync(pdf_path: Path) -> ReadBack:
+    return ReadBack(
+        readings=screen_reader_page_markdown(pdf_path),
+        silent=find_unspoken_text(pdf_path),
+        annotations=_read_annotations_sync(pdf_path),
+        bookmarks=_read_bookmarks_sync(pdf_path),
+        figures=[
+            {
+                "alt": next(iter(f["descriptions"]), ""),
+                "page": f["page"] - 1 if isinstance(f.get("page"), int) else None,
+            }
+            for f in _output_figures(pdf_path)
+        ],
+    )
+
+
+_FIELD_TYPES = {"/Tx": "text", "/Btn": "button", "/Ch": "choice", "/Sig": "signature"}
+
+
+def _read_annotations_sync(pdf_path: Path) -> list[dict[str, list[dict[str, Any]]]]:
+    """Each page's links and form fields as announced, numbered as the label
+    tools number them."""
+
+    def inherited(node: Any, key: str) -> Any:
+        for _ in range(8):
+            if not isinstance(node, pikepdf.Dictionary):
+                return None
+            if key in node:
+                return node[key]
+            node = node.get("/Parent")
+        return None
+
+    pages = []
+    with inspection_pdf(pdf_path) as pdf:
+        page_index = {page.obj.objgen: idx for idx, page in enumerate(pdf.pages)}
+        for page in pdf.pages:
+            links: list[dict[str, Any]] = []
+            fields: list[dict[str, Any]] = []
+            for annot in page.get("/Annots") or []:
+                if not isinstance(annot, pikepdf.Dictionary):
+                    continue
+                subtype = str(annot.get("/Subtype") or "")
+                box = annotation_rect(annot)
+                if subtype == "/Link":
+                    action = annot.get("/A")
+                    target = str(action.get("/URI") or "") if isinstance(action, pikepdf.Dictionary) else ""
+                    if not target:
+                        dest = annot.get("/Dest") or (
+                            action.get("/D") if isinstance(action, pikepdf.Dictionary) else None
+                        )
+                        first = dest[0] if isinstance(dest, pikepdf.Array) and len(dest) else None
+                        number = page_index.get(getattr(first, "objgen", None))
+                        target = f"page {number + 1} of this document" if number is not None else "a place in this document"
+                    links.append(
+                        {
+                            "index": len(links),
+                            "label": str(annot.get("/Contents") or "").strip(),
+                            "target": target[:300],
+                            "rect": box,
+                        }
+                    )
+                elif subtype == "/Widget":
+                    fields.append(
+                        {
+                            "index": len(fields),
+                            "field_type": _FIELD_TYPES.get(str(inherited(annot, "/FT") or ""), "field"),
+                            "field_name": str(inherited(annot, "/T") or ""),
+                            "label": str(inherited(annot, "/TU") or "").strip(),
+                            "rect": box,
+                        }
+                    )
+            pages.append({"links": links, "fields": fields})
+    return pages
+
+
+def _read_bookmarks_sync(pdf_path: Path) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    with inspection_pdf(pdf_path) as pdf:
+        page_index = {page.obj.objgen: idx for idx, page in enumerate(pdf.pages)}
+
+        def walk(items: Any, level: int) -> None:
+            for item in items:
+                dest = item.destination
+                if dest is None and item.action is not None:
+                    dest = item.action.get("/D")
+                target = dest[0] if isinstance(dest, pikepdf.Array) and len(dest) else dest
+                page = page_index.get(getattr(target, "objgen", None))
+                entries.append(
+                    {
+                        "title": str(item.title or "").strip(),
+                        "page": page,
+                        "level": min(6, level),
+                        "broken_destination": page is None,
+                    }
+                )
+                walk(item.children, level + 1)
+
+        with pdf.open_outline() as outline:
+            walk(outline.root, 1)
+    return entries
+
+
+def _area(box: dict[str, float]) -> float:
+    return max(0.0, box["r"] - box["l"]) * max(0.0, box["t"] - box["b"])
+
+
+def _share_of(inner: dict[str, float], outer: dict[str, float]) -> float:
+    """How much of ``inner`` lies in ``outer``; a hairline counts by its length."""
+    share = 1.0
+    for low, high in (("l", "r"), ("b", "t")):
+        extent = inner[high] - inner[low]
+        inside = min(inner[high], outer[high]) - max(inner[low], outer[low])
+        if extent > 0:
+            share *= max(0.0, inside) / extent
+        elif inside < 0:
+            return 0.0
+    return share
+
+
+def _drawn_boxes_sync(pdf_path: Path, page_index: int) -> list[dict[str, float]]:
+    """Where shapes and images are painted on a page, in PDF user space."""
+    boxes: list[dict[str, float]] = []
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(str(pdf_path))
+        try:
+            matrices: dict[int, pdfium.PdfMatrix] = {}
+            for obj in cast(Any, doc[page_index].get_objects(max_depth=15)):
+                parent = matrices[obj.level - 1] if obj.level else pdfium.PdfMatrix()
+                if obj.type == pdfium_c.FPDF_PAGEOBJ_FORM:
+                    matrices[obj.level] = obj.get_matrix().multiply(parent)
+                    continue
+                if obj.type == pdfium_c.FPDF_PAGEOBJ_TEXT:
+                    continue
+                left, bottom, right, top = parent.on_rect(*obj.get_bounds())
+                boxes.append({"l": left, "b": bottom, "r": right, "t": top})
+        finally:
+            doc.close()
+    return boxes
+
+
+def _compute_split_bboxes_sync(
+    input_pdf: Path,
+    page_index: int,
+    bbox: dict[str, Any],
+    first_text: str,
+    second_text: str,
+) -> tuple[dict[str, float], dict[str, float]]:
+    l0, b0, r0, t0 = float(bbox["l"]), float(bbox["b"]), float(bbox["r"]), float(bbox["t"])
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(str(input_pdf))
+        try:
+            tp = doc[page_index].get_textpage()
+            in_box: list[tuple[str, tuple[float, float, float, float]]] = []
+            for i in range(tp.count_chars()):
+                ch = tp.get_text_range(i, 1)
+                cl, cb, cr, ct = tp.get_charbox(i, loose=True)
+                cx, cy = 0.5 * (cl + cr), 0.5 * (cb + ct)
+                if (l0 - 3) <= cx <= (r0 + 3) and (b0 - 3) <= cy <= (t0 + 3):
+                    in_box.append((ch, (cl, cb, cr, ct)))
+        finally:
+            doc.close()
+
+    out_chars, idx_map = [], []
+    for idx, (ch, _) in enumerate(in_box):
+        if not ch.isspace():
+            out_chars.append(ch.lower())
+            idx_map.append(idx)
+    norm_all = "".join(out_chars)
+    norm_second = "".join(c.lower() for c in second_text if not c.isspace())[:24]
+    split_at = norm_all.find(norm_second) if norm_second else -1
+    if 0 < split_at < len(idx_map):
+        cut = idx_map[split_at]
+        fb_list = [bx for ch, bx in in_box[:cut] if not ch.isspace()]
+        sb_list = [bx for ch, bx in in_box[cut:] if not ch.isspace()]
+        if fb_list and sb_list:
+            return (
+                {
+                    "l": round(min(x[0] for x in fb_list), 2),
+                    "b": round(min(x[1] for x in fb_list), 2),
+                    "r": round(max(x[2] for x in fb_list), 2),
+                    "t": round(max(x[3] for x in fb_list), 2),
+                },
+                {
+                    "l": round(min(x[0] for x in sb_list), 2),
+                    "b": round(min(x[1] for x in sb_list), 2),
+                    "r": round(max(x[2] for x in sb_list), 2),
+                    "t": round(max(x[3] for x in sb_list), 2),
+                },
+            )
+    frac = max(0.15, min(0.85, len(first_text) / max(1, len(first_text) + len(second_text))))
+    mid_y = round(t0 - (t0 - b0) * frac, 2)
+    return ({"l": l0, "b": mid_y, "r": r0, "t": t0}, {"l": l0, "b": b0, "r": r0, "t": mid_y})
+
+
+class RemediationPlan:
+    """Mutable semantic plan + deterministic tool handlers for one PDF job."""
+
+    def __init__(
+        self,
+        input_pdf: Path,
+        structure_json: dict[str, Any],
+        original_filename: str,
+        settings: Settings,
+        existing_alt_texts: list[dict[str, Any]] | None = None,
+    ):
+        self.input_pdf = input_pdf
+        self.original_filename = original_filename
+        self.settings = settings
+        self.structure: dict[str, Any] = copy.deepcopy(structure_json)
+        self.elements: list[dict[str, Any]] = self.structure.setdefault("elements", [])
+        # Never reused, so a page restored to an earlier version can't clash.
+        self._next_id = 0
+        for elem in self.elements:
+            elem["_id"] = self._new_id()
+        # The tagger finds a figure's description by this number, whatever
+        # order the figures are in or whichever of them are dropped.
+        used = [e["figure_index"] for e in self.elements if isinstance(e.get("figure_index"), int)]
+        self._next_figure = max(used, default=-1) + 1
+        figures: dict[int, dict[str, Any]] = {}
+        for elem in self.elements:
+            if elem.get("type") == "figure":
+                if not isinstance(elem.get("figure_index"), int) or elem["figure_index"] in figures:
+                    self._number_figure(elem)
+                figures[elem["figure_index"]] = elem
+        # Element id -> its picture's description, or that it is decoration.
+        self.figure_overrides: dict[int, dict[str, Any]] = {}
+        for alt in existing_alt_texts or []:
+            fi = alt.get("figure_index")
+            if isinstance(fi, int) and fi in figures:
+                self.figure_overrides[figures[fi]["_id"]] = {
+                    "text": str(alt.get("text") or ""),
+                    "decorative": bool(alt.get("decorative")) or alt.get("status") == "rejected",
+                }
+        self.last_verify: dict[str, Any] | None = None
+        self.dirty_since_verify = True
+        self.edits_count = 0
+        self.edited_pages: set[int] = set()
+        # What the last compiled file says, page by page (zero-based).
+        self.readings: list[str] = []
+        self.silent: list[list[UnspokenLine]] = []
+        self.annotations: list[dict[str, list[dict[str, Any]]]] = []
+        self.bookmarks: list[dict[str, Any]] = []
+        self.lines_by_id: dict[str, UnspokenLine] = {}
+        # Text the fixer decided stays silent, and why: (page, line) -> reason.
+        self.kept_silent: dict[tuple[int, str], str] = {}
+        # Silent lines given an element since the last compile.
+        self._claimed: set[str] = set()
+        self._images: dict[tuple[int, int], str] = {}
+        self._frames: list[PageFrame] | None = None
+
+    def _new_id(self) -> int:
+        self._next_id += 1
+        return self._next_id - 1
+
+    def _number_figure(self, elem: dict[str, Any]) -> None:
+        elem["figure_index"] = self._next_figure
+        self._next_figure += 1
+
+    def _set_type(self, elem: dict[str, Any], new_type: str) -> None:
+        elem["type"] = new_type
+        if new_type != "heading":
+            elem.pop("level", None)
+        elif not elem.get("level"):
+            elem["level"] = 2
+        if new_type != "artifact":
+            elem.pop("artifact_type", None)
+        if new_type == "figure" and not isinstance(elem.get("figure_index"), int):
+            self._number_figure(elem)
+
+    def _touched(self, page: int) -> None:
+        self.edits_count += 1
+        self.edited_pages.add(page)
+        self.dirty_since_verify = True
+
+    @property
+    def page_count(self) -> int:
+        return len(self.frames())
+
+    def frames(self) -> list[PageFrame]:
+        if self._frames is None:
+            with PDFIUM_LOCK:
+                doc = pdfium.PdfDocument(str(self.input_pdf))
+                try:
+                    self._frames = [PageFrame.of(page) for page in doc]
+                finally:
+                    doc.close()
+        return self._frames
+
+    async def clean_image(self, page: int, dpi: int = 110) -> str:
+        """The page as anyone sees it. The input never changes, so draw it once."""
+        if (page, dpi) not in self._images:
+            self._images[(page, dpi)] = await to_thread(
+                _render_page_image_sync, self.input_pdf, page, None, dpi
+            )
+        return self._images[(page, dpi)]
+
+    def page_snapshot(self, page: int) -> dict[str, Any]:
+        """Everything that decides how one page is read."""
+        ids = {eid for eid, _ in self.page_elements(page)}
+        return copy.deepcopy(
+            {
+                "elements": [e for e in self.elements if int(e.get("page", 0)) == page],
+                "figures": {i: ov for i, ov in self.figure_overrides.items() if i in ids},
+                "silent": {k: why for k, why in self.kept_silent.items() if k[0] == page},
+                **{
+                    key: [item for item in self.structure.get(key, []) if item.get("page") == page]
+                    for key in ("link_label_overrides", "form_field_overrides")
+                },
+            }
+        )
+
+    def restore_page(self, page: int, snapshot: dict[str, Any]) -> None:
+        snapshot = copy.deepcopy(snapshot)
+        current = {eid for eid, _ in self.page_elements(page)}
+        start = next(
+            (i for i, e in enumerate(self.elements) if int(e.get("page", 0)) >= page),
+            len(self.elements),
+        )
+        others = [e for e in self.elements if int(e.get("page", 0)) != page]
+        self.elements[:] = [*others[:start], *snapshot["elements"], *others[start:]]
+        for eid in current:
+            self.figure_overrides.pop(eid, None)
+        self.figure_overrides.update(snapshot["figures"])
+        for key in [k for k in self.kept_silent if k[0] == page]:
+            del self.kept_silent[key]
+        self.kept_silent.update(snapshot["silent"])
+        for key in ("link_label_overrides", "form_field_overrides"):
+            if key in self.structure:
+                self.structure[key] = [
+                    *(item for item in self.structure[key] if item.get("page") != page),
+                    *snapshot[key],
+                ]
+        self.dirty_since_verify = True
+
+    def plan_digest(self, pages: Iterable[int] | None = None) -> str:
+        """The same for the same plan, to notice a fixer going in circles."""
+        if pages is None:
+            return page_digest(
+                self.structure, self.figure_overrides, sorted(self.kept_silent.items())
+            )
+        snapshots = [self.page_snapshot(page) for page in sorted(pages)]
+        return page_digest([{**s, "silent": sorted(s["silent"].items())} for s in snapshots])
+
+    def page_review_digest(self, page: int) -> str:
+        """Changes exactly when what a reviewer would see of the page changes."""
+        return page_digest(self.reading(page), self.silent_note(page), self.annotation_note(page))
+
+    def reading(self, page: int) -> str:
+        return spoken_for_review(self.readings[page]) if page < len(self.readings) else ""
+
+    def undecided_lines(self, page: int | None = None) -> dict[str, UnspokenLine]:
+        """Text a listener never hears and nobody has accounted for."""
+        return {
+            key: line
+            for key, line in self.lines_by_id.items()
+            if (page is None or line.page == page)
+            and key not in self._claimed
+            and (line.page, line_key(line.text)) not in self.kept_silent
+        }
+
+    def silent_note(self, page: int) -> str:
+        """What the page shows that is not spoken, and why, for a reviewer."""
+        notes = []
+        for line in self.silent[page] if page < len(self.silent) else []:
+            reason = self.kept_silent.get((line.page, line_key(line.text)))
+            why = (
+                "page number"
+                if line.kind == "page_number"
+                else "repeats on other pages"
+                if line.kind == "running"
+                else f"left silent on purpose: {reason}"
+                if reason
+                else "nobody has decided this should be silent"
+            )
+            notes.append(f'- "{line.text}" ({why})')
+        return "\n".join(notes)
+
+    def annotation_note(self, page: int) -> str:
+        found = self.annotations[page] if page < len(self.annotations) else {}
+        return "\n".join(
+            [
+                *(
+                    f'- link {item["index"]}: spoken "{item["label"]}", goes to {item["target"]}'
+                    for item in found.get("links", [])[:80]
+                ),
+                *(
+                    f'- form field {item["index"]} ({item["field_type"]}): spoken "{item["label"]}"'
+                    for item in found.get("fields", [])[:80]
+                ),
+            ]
+        )
+
+    def outline(self) -> list[dict[str, Any]]:
+        """The compiled file's headings, in the order spoken (zero-based pages)."""
+        return [
+            {"page": page, "level": len(match[1]), "text": match[2].strip()}
+            for page, reading in enumerate(self.readings)
+            for match in re.finditer(r"^(#{1,6}) (.+)$", spoken_for_review(reading), re.MULTILINE)
+        ]
+
+    def _adopt_author_tags(self) -> None:
+        """Start from what the author already tagged: header cells, heading
+        levels and descriptions. A fixer can change any of it."""
+        try:
+            evidence = read_author_structure(self.input_pdf)
+        except Exception:  # noqa: BLE001
+            logger.warning("Could not read the source's own tags", exc_info=True)
+            return
+        if not evidence:
+            return
+        self.structure = apply_author_structure(self.structure, evidence)
+        self.elements = self.structure["elements"]
+        for elem in self.elements:
+            text = elem.get("author_alt") or elem.get("author_actual_text")
+            if elem.get("type") == "figure" and text and not _is_weak_figure_alt_text(text):
+                self.figure_overrides[elem["_id"]] = {"text": text, "decorative": False}
+
+    def adopt_page_plans(self, plans: dict[int, list[int | dict[str, float]]]) -> None:
+        """Start from the tagger's own draft: its reading order, and a paragraph
+        for each line of text the layout step missed. From here the plan's order
+        is the order spoken, so an edit is never overruled by the tagger."""
+        with PdfiumText(self.input_pdf) as words:
+            for page, plan in plans.items():
+                current = dict(self.page_elements(page))
+                ordered: list[dict[str, Any]] = []
+                for entry in plan:
+                    if isinstance(entry, dict):
+                        elem = {
+                            "_id": self._new_id(),
+                            "type": "paragraph",
+                            "text": words.in_boxes(page, [entry]),
+                            "page": page,
+                            "bbox": self.frames()[page].to_docling(
+                                {side: round(float(entry[side]), 2) for side in "lbrt"}
+                            ),
+                        }
+                        ordered.append(elem)
+                    elif entry in current:
+                        ordered.append(current.pop(entry))
+                if not ordered:
+                    continue
+                snapshot = self.page_snapshot(page)
+                snapshot["elements"] = [*ordered, *current.values()]
+                self.restore_page(page, snapshot)
+        self.structure["plan_decided"] = True
+
+    def _by_id(self) -> dict[int, dict[str, Any]]:
+        return {e["_id"]: e for e in self.elements}
+
+    def page_elements(self, page: int) -> list[tuple[int, dict[str, Any]]]:
+        return [(e["_id"], e) for e in self.elements if int(e.get("page", 0)) == page]
+
+    def handle_get_document_map(self) -> dict[str, Any]:
+        pc = self.page_count
+        headings, figures, tables = [], [], []
+        text_pages: dict[str, set[int]] = {}
+
+        for e in self.elements:
+            p = int(e.get("page", 0))
+            t = str(e.get("type", ""))
+            txt = str(e.get("text") or "").strip()
+            if t == "heading":
+                headings.append({"id": e["_id"], "page": p, "level": e.get("level"), "text": txt})
+            elif t == "figure":
+                ov = self.figure_overrides.get(e["_id"], {})
+                figures.append(
+                    {
+                        "id": e["_id"],
+                        "page": p,
+                        "alt_text": ov.get("text"),
+                        "decorative": ov.get("decorative"),
+                    }
+                )
+            elif t == "table":
+                tables.append(
+                    {"id": e["_id"], "page": p, "rows": e.get("num_rows"), "cols": e.get("num_cols")}
+                )
+            if txt and len(txt) <= 100:
+                text_pages.setdefault(txt, set()).add(p)
+
+        repeated = [
+            {"text": txt, "page_count": len(pages), "sample_pages": sorted(pages)[:6]}
+            for txt, pages in text_pages.items()
+            if len(pages) >= 3
+        ]
+        repeated.sort(key=lambda r: -r["page_count"])
+
+        return {
+            "page_count": pc,
+            "title": self.structure.get("title"),
+            "language": self.structure.get("language"),
+            "headings_count": len(headings),
+            "headings": headings[:MAX_MAP_ITEMS],
+            "figures_count": len(figures),
+            "figures": figures[:MAX_MAP_ITEMS],
+            "tables_count": len(tables),
+            "tables": tables[:MAX_MAP_ITEMS],
+            "repeated_texts_across_3plus_pages": repeated[:40],
+        }
+
+    def _page_size(self, page: int) -> tuple[float, float]:
+        frame = self.frames()[page]
+        width, height = frame.right - frame.left, frame.top - frame.bottom
+        return (height, width) if frame.rotation % 180 else (width, height)
+
+    def _box_shown(self, page: int, box: dict[str, float]) -> list[int]:
+        """[left, top, right, bottom] from 0 to 1000, as a model sees the page."""
+        width, height = self._page_size(page)
+        return [
+            round(1000 * box["l"] / width),
+            round(1000 * (height - box["t"]) / height),
+            round(1000 * box["r"] / width),
+            round(1000 * (height - box["b"]) / height),
+        ]
+
+    def serialize_page_elements(self, page: int) -> list[dict[str, Any]]:
+        items = []
+        for eid, elem in self.page_elements(page):
+            ov = self.figure_overrides.get(eid, {})
+            entry: dict[str, Any] = {
+                "id": eid,
+                "type": elem.get("type"),
+                "level": elem.get("level"),
+                "text": str(elem.get("text") or "")[:400],
+            }
+            if isinstance(elem.get("bbox"), dict):
+                entry["box"] = self._box_shown(page, elem["bbox"])
+            for key in ("actual_text", "lang", "caption"):
+                if elem.get(key):
+                    entry[key] = elem[key]
+            if elem.get("type") == "figure":
+                entry["alt_text"] = ov.get("text")
+                entry["decorative"] = ov.get("decorative")
+            if elem.get("type") == "table":
+                entry["num_rows"] = elem.get("num_rows")
+                entry["num_cols"] = elem.get("num_cols")
+            items.append(entry)
+        return items
+
+    async def page_view(self, page: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """A page's elements, and its picture with each one boxed and numbered."""
+        elements = self.serialize_page_elements(page)
+        by_id = self._by_id()
+        for item in elements:
+            box = by_id[item["id"]].get("bbox")
+            if item["type"] == "figure" and isinstance(box, dict):
+                urls = await to_thread(_decode_figure_qr_urls_sync, self.input_pdf, page, box)
+                if urls:
+                    item["qr_urls"] = urls
+        uri = await to_thread(
+            _render_page_image_sync, self.input_pdf, page, self.page_elements(page), 110
+        )
+        return elements, {"type": "image_url", "image_url": {"url": uri}}
+
+    async def handle_inspect_pages(
+        self, pages: list[int]
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        shown, images = [], []
+        for page in [p for p in pages if isinstance(p, int) and 0 <= p < self.page_count][:4]:
+            elements, image = await self.page_view(page)
+            shown.append({"page": page, "elements": elements})
+            images += [{"type": "text", "text": f"Page {page}:"}, image]
+        return {"pages": shown}, images
+
+    async def handle_zoom_element(
+        self, elem_id: int, padding: int = 24
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        elem = self._by_id().get(elem_id)
+        if not elem or not isinstance(elem.get("bbox"), dict):
+            return {"ok": False, "error": f"Element {elem_id} not found or has no bbox"}, []
+        page = int(elem.get("page", 0))
+        uri = await to_thread(
+            _render_element_crop_sync, self.input_pdf, page, elem["bbox"], padding, 200
+        )
+        return (
+            {"ok": True, "id": elem_id, "page": page, "type": elem.get("type")},
+            [
+                {"type": "text", "text": f"200-DPI zoom crop of element {elem_id} (page {page}):"},
+                {"type": "image_url", "image_url": {"url": uri}},
+            ],
+        )
+
+    def handle_set_metadata(self, title: str | None, language: str | None) -> dict[str, Any]:
+        if title is not None and title.strip():
+            self.structure["title"] = title.strip()
+            self.structure["title_decided"] = title.strip()
+            self.edits_count += 1
+            self.dirty_since_verify = True
+        if language is not None and language.strip():
+            self.structure["language"] = language.strip()
+            self.edits_count += 1
+            self.dirty_since_verify = True
+        return {
+            "ok": True,
+            "title": self.structure.get("title"),
+            "language": self.structure.get("language"),
+        }
+
+    def handle_reorder_page(self, page: int, element_ids: list[int]) -> dict[str, Any]:
+        """Put a page's elements in this order. An element left out stays after
+        the one it already follows, so a forgotten artifact loses nothing."""
+        current = dict(self.page_elements(page))
+        wanted = list(dict.fromkeys(i for i in element_ids if i in current))
+        if not wanted:
+            return {"ok": False, "error": f"None of those ids are on page {page}"}
+        missing = [i for i in current if i not in wanted]
+        before = list(current)
+        for eid in missing:
+            index = before.index(eid)
+            at = wanted.index(before[index - 1]) + 1 if index and before[index - 1] in wanted else 0
+            wanted.insert(at, eid)
+        it = iter([current[eid] for eid in wanted])
+        self.elements[:] = [next(it) if int(e.get("page", 0)) == page else e for e in self.elements]
+        self._touched(page)
+        return {"ok": True, "page": page, "order": wanted, "kept_in_place": missing}
+
+    def handle_update_elements(self, edits: list[dict[str, Any]]) -> dict[str, Any]:
+        id_map = self._by_id()
+        applied = 0
+        errors = []
+        for ed in edits:
+            eid = ed.get("id")
+            if eid not in id_map:
+                errors.append(f"unknown id {eid}")
+                continue
+            elem = id_map[eid]
+            self.edited_pages.add(int(elem.get("page", 0)))
+            if "type" in ed and ed["type"] in VALID_TYPES:
+                self._set_type(elem, ed["type"])
+                applied += 1
+            if "level" in ed and isinstance(ed["level"], int) and 1 <= ed["level"] <= 6:
+                if elem.get("type") != "heading":
+                    errors.append(f"element {eid} is not a heading")
+                    continue
+                elem["level"] = ed["level"]
+                elem.pop("author_heading_level", None)
+                applied += 1
+            if ("alt_text" in ed or "decorative" in ed) and elem.get("type") != "figure":
+                errors.append(f"element {eid} is not a figure")
+            elif "alt_text" in ed or "decorative" in ed:
+                ov = self.figure_overrides.setdefault(eid, {})
+                elem.pop("author_alt", None)
+                elem.pop("author_actual_text", None)
+                if "alt_text" in ed:
+                    ov["text"] = str(ed["alt_text"] or "").strip()
+                    ov["decorative"] = False
+                if ed.get("decorative") is True:
+                    ov["decorative"] = True
+                    ov["text"] = ""
+                elif ed.get("decorative") is False:
+                    ov["decorative"] = False
+                applied += 1
+            if "actual_text" in ed:
+                txt = str(ed["actual_text"] or "").strip()
+                if txt:
+                    elem["actual_text"] = txt
+                else:
+                    elem.pop("actual_text", None)
+                applied += 1
+            if "lang" in ed:
+                lg = str(ed["lang"] or "").strip()
+                if lg:
+                    elem["lang"] = lg
+                else:
+                    elem.pop("lang", None)
+                applied += 1
+        if applied:
+            self.edits_count += applied
+            self.dirty_since_verify = True
+        return {"ok": applied > 0 or not errors, "applied": applied, "errors": errors}
+
+    def handle_bulk_update(self, flt: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
+        matched_ids = []
+        for e in self.elements:
+            p = int(e.get("page", 0))
+            if "min_page" in flt and p < int(flt["min_page"]):
+                continue
+            if "max_page" in flt and p > int(flt["max_page"]):
+                continue
+            if "type" in flt and e.get("type") != flt["type"]:
+                continue
+            txt = str(e.get("text") or "").strip()
+            if "text_exact" in flt and txt != str(flt["text_exact"]).strip():
+                continue
+            if "text_contains" in flt and str(flt["text_contains"]).lower() not in txt.lower():
+                continue
+            matched_ids.append(e["_id"])
+        res = self.handle_update_elements([{"id": eid, **updates} for eid in matched_ids])
+        res["matched_count"] = len(matched_ids)
+        return res
+
+    def handle_update_table(
+        self,
+        elem_id: int,
+        header_rows: int | None = None,
+        header_cols: int | None = None,
+        caption: str | None = None,
+        is_layout_table: bool | None = None,
+    ) -> dict[str, Any]:
+        elem = self._by_id().get(elem_id)
+        if not elem or elem.get("type") != "table":
+            return {"ok": False, "error": f"Element {elem_id} is not a table"}
+        updated = 0
+        for cell in elem.get("cells") or []:
+            if header_rows is not None or header_cols is not None or is_layout_table:
+                cell.pop("author_header", None)
+                cell.pop("author_scope", None)
+        if is_layout_table is True:
+            for cell in elem.get("cells") or []:
+                cell["column_header"] = False
+                cell["row_header"] = False
+                cell["is_header"] = False
+                updated += 1
+            elem["table_llm_decisions"] = [
+                {
+                    "suggested_action": "reclassify_region",
+                    "resolved_kind": "layout_grid",
+                    "confidence": "high",
+                }
+            ]
+        else:
+            if is_layout_table is False:
+                elem.pop("table_llm_decisions", None)
+            for cell in elem.get("cells") or []:
+                r = int(cell.get("row", 0))
+                c = int(cell.get("col", 0))
+                if header_rows is not None:
+                    cell["column_header"] = r < header_rows
+                    updated += 1
+                if header_cols is not None:
+                    cell["row_header"] = c < header_cols
+                    updated += 1
+                if header_rows is not None or header_cols is not None:
+                    cell["is_header"] = bool(cell.get("column_header") or cell.get("row_header"))
+        if caption is not None:
+            elem["caption"] = caption.strip()
+        self.edits_count += 1
+        self.edited_pages.add(int(elem.get("page", 0)))
+        self.dirty_since_verify = True
+        return {"ok": True, "id": elem_id, "cells_updated": updated, "is_layout_table": bool(is_layout_table)}
+
+    def _set_labels(
+        self, store: str, kind: str, field: str, updates: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Labels are kept with the link's or field's own box, so they stay with
+        it if a later step removes another one from the page."""
+        kept = self.structure.setdefault(store, [])
+        updated, errors = 0, []
+        for item in updates:
+            page, index = item.get("page"), item.get("index")
+            label = str(item.get(field) or "").strip()
+            known = (
+                self.annotations[page][kind]
+                if isinstance(page, int) and 0 <= page < len(self.annotations)
+                else []
+            )
+            if not isinstance(index, int) or not 0 <= index < len(known) or not label:
+                errors.append(f"no {kind[:-1]} {index} on page {page}, or no label given")
+                continue
+            kept[:] = [k for k in kept if (k["page"], k["index"]) != (page, index)]
+            kept.append({"page": page, "index": index, "rect": known[index]["rect"], field: label})
+            self._touched(page)
+            updated += 1
+        return {"ok": updated > 0, "updated": updated, "errors": errors}
+
+    def handle_set_link_labels(self, updates: list[dict[str, Any]]) -> dict[str, Any]:
+        return self._set_labels("link_label_overrides", "links", "label", updates)
+
+    def handle_set_form_field_labels(self, updates: list[dict[str, Any]]) -> dict[str, Any]:
+        return self._set_labels("form_field_overrides", "fields", "tooltip", updates)
+
+    def handle_set_page_labels(self, ranges: list[dict[str, Any]]) -> dict[str, Any]:
+        pc = self.page_count
+        cleaned = []
+        for item in ranges:
+            sp = item.get("start_page")
+            style = str(item.get("style") or "").lower()
+            if not isinstance(sp, int) or sp < 0 or (pc > 0 and sp >= pc):
+                continue
+            entry: dict[str, Any] = {"start_page": sp, "style": style}
+            if item.get("prefix"):
+                entry["prefix"] = str(item["prefix"])
+            if isinstance(item.get("start_num"), int) and item["start_num"] >= 1:
+                entry["start_num"] = int(item["start_num"])
+            cleaned.append(entry)
+        self.structure["page_label_ranges"] = cleaned
+        self.edits_count += 1
+        self.dirty_since_verify = True
+        return {"ok": True, "ranges_count": len(cleaned)}
+
+    def handle_inspect_bookmarks(self) -> dict[str, Any]:
+        entries = _read_bookmarks_sync(self.input_pdf)
+        return {"ok": True, "count": len(entries), "entries": entries[:MAX_MAP_ITEMS]}
+
+    def handle_preview_page_reading(self, page: int) -> dict[str, Any]:
+        """What the last compiled file says on this page."""
+        if not 0 <= page < len(self.readings):
+            return {"ok": False, "error": f"Page {page} out of range"}
+        return {
+            "ok": True,
+            "page": page,
+            "edited_since": self.dirty_since_verify,
+            "spoken": self.reading(page),
+            "silent": self.silent_note(page),
+        }
+
+    def _insert(self, page: int, elem: dict[str, Any], after_id: int | None) -> None:
+        on_page = [i for i, e in enumerate(self.elements) if int(e.get("page", 0)) == page]
+        after = next(
+            (i for i in on_page if after_id is not None and self.elements[i]["_id"] == after_id), None
+        )
+        if after is not None:
+            at = after + 1
+        elif after_id is not None and after_id < 0 and on_page:
+            at = on_page[0]
+        else:
+            # After the last element that starts above it.
+            top = elem["bbox"]["t"]
+            above = [
+                i
+                for i in on_page
+                if isinstance(self.elements[i].get("bbox"), dict)
+                and float(self.elements[i]["bbox"]["t"]) >= top
+            ]
+            at = above[-1] + 1 if above else on_page[0] if on_page else len(self.elements)
+        self.elements.insert(at, elem)
+
+    def handle_speak_text(
+        self,
+        line_ids: list[str],
+        new_type: str,
+        level: int | None = None,
+        after_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Give silent lines an element, so they are spoken."""
+        lines = [self.lines_by_id[i] for i in map(str, line_ids) if i in self.lines_by_id]
+        if not lines or len(lines) != len(line_ids):
+            return {"ok": False, "error": f"Unknown line ids in {line_ids}"}
+        if len({line.page for line in lines}) != 1:
+            return {"ok": False, "error": "Those lines are on different pages"}
+        if new_type not in VALID_TYPES - {"artifact", "figure", "table"}:
+            return {"ok": False, "error": f"Text can't be a {new_type}"}
+        page = lines[0].page
+        box = self.frames()[page].to_docling(
+            {
+                "l": min(line.bbox["l"] for line in lines) - 0.5,
+                "b": min(line.bbox["b"] for line in lines) - 0.5,
+                "r": max(line.bbox["r"] for line in lines) + 0.5,
+                "t": max(line.bbox["t"] for line in lines) + 0.5,
+            }
+        )
+        words = set(" ".join(line.text for line in lines).casefold().split())
+        # What hid them would go on hiding them: text belongs to the smallest box.
+        hiding = [
+            e
+            for _, e in self.page_elements(page)
+            if isinstance(e.get("bbox"), dict)
+            and self._is_hidden(e)
+            and _share_of(e["bbox"], box) >= 0.8
+        ]
+        for elem in hiding:
+            other = set(str(elem.get("text") or "").casefold().split()) - words
+            if elem.get("type") == "artifact" and len(other) > 2:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Element {elem['_id']} hides these lines together with others. Include "
+                        "all its lines, or change that element's type with update_elements."
+                    ),
+                }
+        elem = {
+            "_id": self._new_id(),
+            "type": new_type,
+            "text": " ".join(line.text for line in lines),
+            "page": page,
+            "bbox": {side: round(value, 2) for side, value in box.items()},
+        }
+        if new_type == "heading":
+            elem["level"] = level if level and 1 <= level <= 6 else 2
+        self._insert(page, elem, after_id)
+        self._claimed.update(map(str, line_ids))
+        drop = {e["_id"] for e in hiding if e.get("type") == "artifact"}
+        self.elements[:] = [e for e in self.elements if e["_id"] not in drop]
+        self._touched(page)
+        return {"ok": True, "id": elem["_id"], "page": page, "type": new_type}
+
+    def _is_hidden(self, elem: dict[str, Any]) -> bool:
+        return elem.get("type") == "artifact" or (
+            elem.get("type") == "figure"
+            and bool(self.figure_overrides.get(elem["_id"], {}).get("decorative"))
+        )
+
+    def handle_keep_silent(self, line_ids: list[str], reason: str) -> dict[str, Any]:
+        """Record why visible text should not be spoken. A reviewer reads the reason."""
+        lines = [self.lines_by_id[i] for i in map(str, line_ids) if i in self.lines_by_id]
+        if not lines or len(lines) != len(line_ids):
+            return {"ok": False, "error": f"Unknown line ids in {line_ids}"}
+        if len(reason.split()) < 3:
+            return {"ok": False, "error": "Say why a listener loses nothing"}
+        for line in lines:
+            self.kept_silent[(line.page, line_key(line.text))] = reason.strip()
+            self.edited_pages.add(line.page)
+        self.edits_count += 1
+        return {"ok": True, "silent": len(lines)}
+
+    def handle_add_picture(
+        self, page: int, box: list[float], alt_text: str, after_id: int | None = None
+    ) -> dict[str, Any]:
+        """Tag something drawn on the page that has no element yet: a picture
+        the layout step missed, or words drawn as shapes rather than as text."""
+        if not 0 <= page < self.page_count:
+            return {"ok": False, "error": f"Page {page} out of range"}
+        if len(box) != 4 or not alt_text.strip():
+            return {"ok": False, "error": "Give box [left, top, right, bottom] and alt_text"}
+        left, top, right, bottom = (max(0.0, min(1000.0, float(v))) for v in box)
+        frame = self.frames()[page]
+        width, height = self._page_size(page)
+        asked = {
+            "l": left * width / 1000,
+            "r": right * width / 1000,
+            "t": height - top * height / 1000,
+            "b": height - bottom * height / 1000,
+        }
+        if asked["r"] <= asked["l"] or asked["t"] <= asked["b"]:
+            return {"ok": False, "error": "That box is empty"}
+        spoken = {
+            eid: e["bbox"]
+            for eid, e in self.page_elements(page)
+            if e.get("type") == "figure" and isinstance(e.get("bbox"), dict)
+        }
+        for eid, other in spoken.items():
+            if _share_of(asked, other) >= 0.8 and _share_of(other, asked) >= 0.5:
+                return {
+                    "ok": False,
+                    "error": f"Figure {eid} already covers that. Set its alt_text with update_elements.",
+                }
+        drawn = [
+            found
+            for found in (frame.to_docling(b) for b in _drawn_boxes_sync(self.input_pdf, page))
+            if _share_of(found, asked) >= 0.6
+            and not any(_share_of(found, other) >= 0.9 for other in spoken.values())
+        ]
+        if not drawn:
+            return {"ok": False, "error": "Nothing undescribed is drawn inside that box"}
+        elem: dict[str, Any] = {
+            "_id": self._new_id(),
+            "type": "figure",
+            "text": "",
+            "page": page,
+            "bbox": {
+                "l": round(min(b["l"] for b in drawn) - 0.5, 2),
+                "b": round(min(b["b"] for b in drawn) - 0.5, 2),
+                "r": round(max(b["r"] for b in drawn) + 0.5, 2),
+                "t": round(max(b["t"] for b in drawn) + 0.5, 2),
+            },
+            "added_by_model": True,
+        }
+        self._number_figure(elem)
+        self._insert(page, elem, after_id)
+        self.figure_overrides[elem["_id"]] = {"text": alt_text.strip(), "decorative": False}
+        self._touched(page)
+        return {"ok": True, "id": elem["_id"], "page": page, "shapes": len(drawn)}
+
+    def handle_set_bookmark_plan(self, entries: list[dict[str, Any]]) -> dict[str, Any]:
+        cleaned = []
+        pc = self.page_count
+        for item in entries:
+            title = str(item.get("title") or "").strip()
+            page = int(item.get("page", 0))
+            level = max(1, min(6, int(item.get("level", 1))))
+            if title and (pc == 0 or 0 <= page < pc):
+                cleaned.append({"title": title, "page": page, "level": level})
+        self.structure["bookmark_plan"] = {"entries": cleaned, "source": "model_led_harness"}
+        self.edits_count += 1
+        self.dirty_since_verify = True
+        return {"ok": True, "count": len(cleaned)}
+
+    async def handle_split_element(
+        self,
+        elem_id: int,
+        split_before_text: str,
+        first_type: str,
+        second_type: str,
+        first_level: int | None = None,
+        second_level: int | None = None,
+    ) -> dict[str, Any]:
+        pos = next((i for i, e in enumerate(self.elements) if e["_id"] == elem_id), None)
+        if pos is None:
+            return {"ok": False, "error": f"Unknown element id {elem_id}"}
+        elem = self.elements[pos]
+        full_text = str(elem.get("text") or "")
+        needle = split_before_text.strip()
+        if not needle:
+            return {"ok": False, "error": "split_before_text must be non-empty"}
+        idx = full_text.find(needle)
+        if idx == -1:
+            idx = full_text.lower().find(needle.lower())
+        if idx <= 0:
+            return {"ok": False, "error": f"Could not find {needle!r} after start of element text"}
+        first_text, second_text = full_text[:idx].strip(), full_text[idx:].strip()
+        if not first_text or not second_text:
+            return {"ok": False, "error": "Split would produce an empty half"}
+
+        page = int(elem.get("page", 0))
+        bbox = elem.get("bbox")
+        if isinstance(bbox, dict):
+            fb, sb = await to_thread(
+                _compute_split_bboxes_sync, self.input_pdf, page, bbox, first_text, second_text
+            )
+        else:
+            fb, sb = bbox, bbox
+
+        # Another page's fixer may have edited the list while boxes were measured.
+        pos = next((i for i, e in enumerate(self.elements) if e is elem), None)
+        if pos is None:
+            return {"ok": False, "error": f"Element {elem_id} was changed meanwhile"}
+        next_id = self._new_id()
+        first_elem = copy.deepcopy(elem)
+        first_elem.update({"text": first_text, "type": first_type, "bbox": fb})
+        if first_type == "heading" and first_level:
+            first_elem["level"] = first_level
+        elif first_type != "heading":
+            first_elem.pop("level", None)
+
+        second_elem = copy.deepcopy(elem)
+        second_elem.update({"_id": next_id, "text": second_text, "type": second_type, "bbox": sb})
+        if second_type == "heading" and second_level:
+            second_elem["level"] = second_level
+        elif second_type != "heading":
+            second_elem.pop("level", None)
+
+        second_elem.pop("figure_index", None)
+        for half, half_type in ((first_elem, first_type), (second_elem, second_type)):
+            self._set_type(half, half_type)
+        self.elements[pos : pos + 1] = [first_elem, second_elem]
+        self.edits_count += 1
+        self.edited_pages.add(page)
+        self.dirty_since_verify = True
+        return {
+            "ok": True,
+            "first": {"id": first_elem["_id"], "type": first_type, "text": first_text[:100]},
+            "second": {"id": second_elem["_id"], "type": second_type, "text": second_text[:100]},
+        }
+
+    def handle_merge_elements(
+        self, ids: list[int], new_type: str | None = None, level: int | None = None
+    ) -> dict[str, Any]:
+        if len(ids) < 2:
+            return {"ok": False, "error": "Need >=2 ids"}
+        id_map = self._by_id()
+        if any(i not in id_map for i in ids):
+            return {"ok": False, "error": "Unknown id in merge"}
+        targets = [id_map[i] for i in ids]
+        pages = {int(e.get("page", 0)) for e in targets}
+        if len(pages) != 1:
+            return {"ok": False, "error": f"Different pages: {sorted(pages)}"}
+        page = next(iter(pages))
+        keep_id, drop_ids = ids[0], set(ids[1:])
+        merged = id_map[keep_id]
+        merged["text"] = " ".join(
+            str(e.get("text") or "").strip() for e in targets if str(e.get("text") or "").strip()
+        )
+        bboxes = [e["bbox"] for e in targets if isinstance(e.get("bbox"), dict)]
+        if bboxes:
+            merged["bbox"] = {
+                "l": round(min(float(b["l"]) for b in bboxes), 2),
+                "b": round(min(float(b["b"]) for b in bboxes), 2),
+                "r": round(max(float(b["r"]) for b in bboxes), 2),
+                "t": round(max(float(b["t"]) for b in bboxes), 2),
+            }
+        if new_type and new_type in VALID_TYPES:
+            self._set_type(merged, new_type)
+        if level and 1 <= level <= 6:
+            merged["level"] = level
+        self.elements[:] = [e for e in self.elements if e["_id"] not in drop_ids]
+        self.edits_count += 1
+        self.edited_pages.add(page)
+        self.dirty_since_verify = True
+        return {"ok": True, "merged_id": keep_id, "dropped_ids": sorted(drop_ids)}
+
+    def export_clean_plan(
+        self, *, with_ids: bool = False
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[AltTextResult]]:
+        """The structure for the tagger, its alt texts, and one result per figure."""
+        clean_structure = copy.deepcopy(self.structure)
+        alt_dicts: list[dict[str, Any]] = []
+        alt_results: list[AltTextResult] = []
+        for e in clean_structure.get("elements", []):
+            eid = e.pop("_id")
+            if with_ids:
+                e["plan_id"] = eid
+            fig_idx = e.get("figure_index")
+            if not isinstance(fig_idx, int) or e.get("type") not in {"figure", "artifact"}:
+                # A picture re-read as text or a table needs no description.
+                continue
+            ov = self.figure_overrides.get(eid, {})
+            text = str(ov.get("text") or "").strip()
+            if e["type"] == "artifact" or ov.get("decorative"):
+                alt_dicts.append(
+                    {"figure_index": fig_idx, "status": "rejected", "decorative": True, "text": ""}
+                )
+                status, action, confidence = FigureStatus.DECORATIVE, "mark_decorative", "high"
+                text = ""
+            elif text:
+                alt_dicts.append(
+                    {"figure_index": fig_idx, "status": "approved", "decorative": False, "text": text}
+                )
+                status, action, confidence = FigureStatus.DESCRIPTION, "set_alt_text", "high"
+            else:
+                status, action, confidence = FigureStatus.NEEDS_DESCRIPTION, "set_alt_text", "low"
+            alt_results.append(
+                AltTextResult(
+                    figure_index=fig_idx,
+                    generated_text=text,
+                    status=status,
+                    suggested_action=action,
+                    confidence=confidence,
+                    reviewable=True,
+                )
+            )
+        clean_structure["figures_count"] = sum(
+            e.get("type") == "figure" for e in clean_structure.get("elements", [])
+        )
+        return clean_structure, alt_dicts, alt_results
+
+    async def handle_compile_and_verify(self, *, adopt: bool = False) -> dict[str, Any]:
+        """Build the real file and read it back: the PDF/UA check, a picture
+        comparison, what each page says, and what it shows but doesn't say."""
+        with tempfile.TemporaryDirectory(prefix="model-led-verify-") as tmpdir:
+            out_pdf = Path(tmpdir) / "compiled.pdf"
+
+            async def tag() -> Any:
+                structure, alts, _ = self.export_clean_plan(with_ids=True)
+                return await tag_pdf(
+                    input_path=self.input_pdf,
+                    output_path=out_pdf,
+                    structure_json=structure,
+                    alt_texts=alts,
+                    original_filename=self.original_filename,
+                )
+
+            if adopt:
+                await to_thread(self._adopt_author_tags)
+            tagged = await tag()
+            if adopt:
+                await to_thread(self.adopt_page_plans, tagged.page_plans)
+                await tag()
+            sample_pages = sorted({0, *sorted(self.edited_pages)[:5]})
+            validation, read_back, vf = await asyncio.gather(
+                validate_pdf(
+                    pdf_path=out_pdf,
+                    verapdf_path=self.settings.verapdf_path,
+                    flavour=self.settings.verapdf_flavour,
+                    timeout_seconds=self.settings.subprocess_timeout_validation,
+                ),
+                to_thread(_read_back_sync, out_pdf),
+                to_thread(_check_visual_fidelity_sync, self.input_pdf, out_pdf, sample_pages),
+            )
+        self.readings = read_back.readings
+        self.silent = read_back.silent
+        self.annotations = read_back.annotations
+        self.bookmarks = read_back.bookmarks
+        self._claimed.clear()
+        self.lines_by_id = {
+            f"{page}:{number}": line
+            for page, lines in enumerate(self.silent)
+            for number, line in enumerate(line for line in lines if line.kind == "unexplained")
+        }
+        # Fonts are repaired after this step, so their rules are not judged here.
+        failures = [
+            v for v in validation.violations
+            if v.severity == "error" and "-7.21." not in v.rule_id
+        ]
+        headings = self.outline()
+        levels = [h["level"] for h in headings]
+        result = {
+            "ok": True,
+            "verapdf": {
+                "compliant": validation.compliant,
+                "error": validation.error,
+                "non_font_failed_checks": sum(v.count or 1 for v in failures),
+                "failed_rules": [
+                    {"rule": v.rule_id, "description": v.description[:200], "count": v.count}
+                    for v in failures[:10]
+                ],
+            },
+            "visual_fidelity": vf,
+            "screen_reader": {
+                "headings_count": len(headings),
+                "headings": headings,
+                "has_h1": 1 in levels,
+                "skipped_heading_levels": [
+                    f"H{a}->H{b}" for a, b in zip(levels, levels[1:]) if b > a + 1
+                ],
+                "figures_count": len(read_back.figures),
+                "undescribed_figures": sum(1 for f in read_back.figures if not f["alt"]),
+                "undescribed_on_pages": sorted(
+                    {f["page"] for f in read_back.figures if not f["alt"] and f["page"] is not None}
+                ),
+                "figures": read_back.figures,
+            },
+        }
+        self.last_verify = result
+        self.dirty_since_verify = False
+        return result
+
+    def verification_note(self) -> dict[str, Any]:
+        """The last check, without the parts a model is already given."""
+        verify = self.last_verify or {}
+        reader = verify.get("screen_reader") or {}
+        return {
+            **{k: v for k, v in verify.items() if k != "screen_reader"},
+            "screen_reader": {k: v for k, v in reader.items() if k not in {"headings", "figures"}},
+            "text_nobody_hears": self.undecided_note(),
+        }
+
+    def undecided_note(self, page: int | None = None) -> list[dict[str, Any]]:
+        notes = []
+        for key, line in self.undecided_lines(page).items():
+            box = self.frames()[line.page].to_docling(line.bbox)
+            holder = min(
+                (
+                    (_area(e["bbox"]), eid)
+                    for eid, e in self.page_elements(line.page)
+                    if isinstance(e.get("bbox"), dict)
+                    and self._is_hidden(e)
+                    and _share_of(box, e["bbox"]) >= 0.5
+                ),
+                default=None,
+            )
+            notes.append(
+                {
+                    "line_id": key,
+                    "page": line.page,
+                    "text": line.text,
+                    "hidden_by_element": holder[1] if holder else None,
+                }
+            )
+        return notes
+
+    def found_by_checks(self) -> list[Problem]:
+        """What the last compiled file itself shows to be wrong."""
+        verify = self.last_verify or {}
+        standard = verify.get("verapdf") or {}
+        pictures = verify.get("visual_fidelity") or {}
+        reader = verify.get("screen_reader") or {}
+        problems = [
+            Problem(
+                page=line.page,
+                kind="missing_text",
+                quote=line.text,
+                problem=f"This is on the page but never spoken (line {key}).",
+                fix="Speak it with speak_text, or say why not with keep_silent.",
+                models={CHECKS},
+            )
+            for key, line in self.undecided_lines().items()
+        ]
+        problems += [
+            Problem(
+                page=page,
+                kind="picture",
+                quote="",
+                problem="A picture on this page has no description.",
+                fix="Describe it, or mark it decorative.",
+                models={CHECKS},
+            )
+            for page in reader.get("undescribed_on_pages") or []
+        ]
+        problems += [
+            Problem(
+                page=None,
+                kind="standard",
+                quote=rule["rule"],
+                problem=f"The PDF/UA check failed: {rule['description']}",
+                fix="",
+                models={CHECKS},
+            )
+            for rule in standard.get("failed_rules") or []
+        ]
+        if pictures and not pictures.get("zero_diff", True):
+            problems.append(
+                Problem(
+                    page=None,
+                    kind="standard",
+                    quote="",
+                    problem=f"These pages no longer look the same: {pictures.get('diff_pages')}",
+                    fix="",
+                    models={CHECKS},
+                )
+            )
+        return problems

@@ -39,6 +39,7 @@ def read_author_structure(path: Path) -> dict:
         with PdfGlyphReader(path) as glyphs, PdfiumText(path) as visual:
             reader = MarkedContentReader(pdf, glyphs, read_page_text(path))
             paths = {}
+            marked = {}
             painted = {}
             frames = [PageFrame.of(p) for p in visual.document]
 
@@ -69,7 +70,10 @@ def read_author_structure(path: Path) -> dict:
                 if page not in paths:
                     paths[page] = _form_paths(pdf.pages[page].obj)
                 stream_path = () if stream is None else paths[page].get(stream.objgen)
-                boxes = [g.bbox for g in glyphs.page(page).marked.get((stream_path, mcid), [])
+                if page not in marked:
+                    # Reading a page's glyphs parses all of it: once per page, not per tag.
+                    marked[page] = glyphs.page(page).marked
+                boxes = [g.bbox for g in marked[page].get((stream_path, mcid), [])
                          if not isinstance(g, str)]
                 if not boxes:
                     if page not in painted:

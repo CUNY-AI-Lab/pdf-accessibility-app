@@ -188,6 +188,15 @@ def screen_reader_text_with_pages(pdf_path: Path) -> tuple[str, list[str]]:
     return text, pages
 
 
+def screen_reader_page_markdown(pdf_path: Path) -> list[str]:
+    """What a listener hears on each page, in order: headings as ``#`` lines,
+    list items as ``-`` lines, tables as HTML and pictures as their description."""
+    pages = _screen_reader_text(pdf_path, markdown=True, figure_descriptions=True)[1]
+    return [
+        re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", page)).strip() for page in pages
+    ]
+
+
 def screen_reader_coverage_text(
     pdf_path: Path,
 ) -> tuple[str, list[str], list[set[int]], list[set[int]]]:
@@ -204,7 +213,7 @@ def screen_reader_coverage_text(
 
 def _screen_reader_text(
     pdf_path: Path, *, figure_text: bool = False, markdown: bool = False,
-    exclude_figure_interiors: bool = False,
+    exclude_figure_interiors: bool = False, figure_descriptions: bool = False,
 ) -> tuple[str, list[str], list[set[int]], list[set[int]]]:
     with PdfGlyphReader(pdf_path) as glyphs, inspection_pdf(pdf_path) as pdf:
         page_index = {page.obj.objgen: index for index, page in enumerate(pdf.pages)}
@@ -283,29 +292,36 @@ def _screen_reader_text(
             if markdown and role in HEADING_LEVELS:
                 text = inline(node, page)
                 if text:
-                    out.append(f"\n\n{'#' * HEADING_LEVELS[role]} {text}\n\n")
+                    emit(f"\n\n{'#' * HEADING_LEVELS[role]} {text}\n\n", page if page is not None else first_page(node), out)
                 return
             if markdown and role == "LI":
                 text = inline(node, page)
                 if text:
-                    out.append(f"\n- {text}\n")
+                    emit(f"\n- {text}\n", page if page is not None else first_page(node), out)
                 return
             if markdown and role in TABLE_HTML:
                 tag = TABLE_HTML[role]
                 if tag in ("th", "td"):
                     text = html.escape(inline(node, page))
-                    out.append(f"<{tag}{_cell_spans(node)}>{text}</{tag}>")
+                    emit(f"<{tag}{_cell_spans(node)}>{text}</{tag}>", page if page is not None else first_page(node), out)
                 else:
-                    out.append(f"\n<{tag}>")
+                    emit(f"\n<{tag}>", page if page is not None else first_page(node), out)
                     if node.get("/K") is not None:
                         walk(node.K, page, out)
-                    out.append(f"</{tag}>\n")
+                    emit(f"</{tag}>\n", page if page is not None else first_page(node), out)
                 return
             if "/ActualText" in node:
                 emit(str(node.ActualText), page if page is not None else first_page(node), out)
                 reader.last_read = None
                 if role in BLOCK_ROLES:
                     emit("\n", page if page is not None else first_page(node), out)
+                return
+            if figure_descriptions and role == "Figure" and str(node.get("/Alt") or "").strip():
+                emit(
+                    f"\n\n[Picture: {str(node.Alt).strip()}]\n\n",
+                    page if page is not None else first_page(node), out,
+                )
+                reader.last_read = None
                 return
             if role == "Artifact" or (
                 role == "Figure" and not (figure_text and "/Alt" not in node)
