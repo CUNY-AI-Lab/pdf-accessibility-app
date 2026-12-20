@@ -1111,25 +1111,33 @@ async def test_only_pages_that_changed_are_read_again(tmp_path: Path) -> None:
     assert (read.count(True), read.count(False)) == (1, 2)
 
 
-async def test_the_second_reviewer_reads_a_page_the_first_has_passed(tmp_path: Path) -> None:
-    path = _pdf(tmp_path / "body.pdf", [[(BODY, 12, 600)]])
-    problem = {"page": 1, "kind": "heading", "quote": BODY, "problem": "Should be a heading"}
+async def test_a_fixer_hears_what_every_reviewer_found_at_once(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "two.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
 
-    def first(text: str) -> dict[str, Any]:
-        return _found() if _is_document_review(text) or f"# {BODY}" in text else _found(problem)
+    def wants_heading(words: str) -> Any:
+        problem = {"page": 1, "kind": "heading", "quote": words, "problem": f"Not a heading: {words}"}
+
+        def review(text: str) -> dict[str, Any]:
+            return _found() if _is_document_review(text) or f"# {words}" in text else _found(problem)
+
+        return review
 
     fixer = Model(
         "fixer",
-        _script(_say("Looks right."), _call(("update_elements", {"edits": [{"id": 0, "type": "heading"}]}))),
+        _script(
+            _say("Looks right."),
+            _call(
+                ("update_elements", {"edits": [{"id": n, "type": "heading"} for n in (0, 1)]}),
+                ("finish", {"summary": "Made both headings."}),
+            ),
+        ),
     )
-    second = _happy("b")
-    result = await _run(
-        path, _structure([_element("paragraph", BODY, 600)]), fixer, [Model("a", first), second]
-    )
+    reviewers = [Model("a", wants_heading(BODY)), Model("b", wants_heading(NOTICE))]
+    structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])
+    result = await _run(path, structure, fixer, reviewers)
 
-    assert result.audit["review"] == "passed"
-    [page] = [text for text in second.sent if not _is_document_review(text)]
-    assert f"# {BODY}" in page
+    assert f"Not a heading: {BODY}" in fixer.sent[1] and f"Not a heading: {NOTICE}" in fixer.sent[1]
+    assert (result.audit["review"], result.audit["rounds"]) == ("passed", 1)
 
 
 async def test_a_new_heading_level_is_not_a_reason_to_read_the_page_again(tmp_path: Path) -> None:

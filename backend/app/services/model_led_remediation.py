@@ -146,8 +146,7 @@ Section = tuple[Place, ...]
 class Best:
     """A section's best version so far, and how long ago it was reached."""
 
-    # Reviews still to pass, then problems. Passing one reviewer is progress
-    # even when the next finds more.
+    # Reviews still to pass, then problems.
     score: tuple[int, int]
     pages: dict[int, dict[str, Any]]
     rounds_since: int = 0
@@ -214,23 +213,18 @@ class Reviewers:
         """Places no model has given a readable answer about."""
         return [p for p in self.places() if not self.verdicts(p)] if self.clients else []
 
-    async def review(self, places: Iterable[Place], *, regardless: bool = False) -> None:
-        """Have the models read these places, one after another.
-
-        The next model reads a place only when nothing is wrong with it so far:
-        what it says about any other would be out of date once that is fixed.
-        """
+    async def review(self, places: Iterable[Place]) -> None:
+        """Have every model read these places, all at the same time: a round
+        then waits only for the slowest, and a fixer hears everything that is
+        wrong at once."""
+        reading = []
         for client in self.clients:
-            found = self.problems(places)
-            unread = [
-                p for p in places
-                if client.model not in self.verdicts(p) and (regardless or not found.get(p))
-            ]
-            pages = [p for p in unread if p is not None]
-            await asyncio.gather(
-                *([self._review_pages(client, pages)] if pages else []),
-                *([self._review_document(client)] if None in unread else []),
-            )
+            unread = [p for p in places if client.model not in self.verdicts(p)]
+            if pages := [p for p in unread if p is not None]:
+                reading.append(self._review_pages(client, pages))
+            if None in unread:
+                reading.append(self._review_document(client))
+        await asyncio.gather(*reading)
 
     def score(self, places: Iterable[Place]) -> tuple[int, int]:
         found = self.problems(places)
@@ -762,11 +756,8 @@ async def remediate_with_harness(
             await work.settle(whole)
         if plan.unchecked:
             await plan.handle_compile_and_verify()
-        # Whoever finishes a page by hand should know everything wrong with it.
-        # This also asks again about any page the service was too busy for.
-        await asyncio.gather(
-            *(reviewers.review(section, regardless=True) for section in [*sections, whole])
-        )
+        # Ask again about any page the service was too busy for.
+        await asyncio.gather(*(reviewers.review(section) for section in [*sections, whole]))
         tell("complete", "Every page has been checked")
     finally:
         for client in opened:
@@ -811,8 +802,6 @@ class _Work:
             problems = _listed(reviewers.problems(section))
             if known := [p for p in problems if any(same_problem(p, was) for was in seen)]:
                 await reviewers.confirm(known)
-                # A page that is now cleared goes on to the next reviewer.
-                await reviewers.review(section)
                 problems = _listed(reviewers.problems(section))
             if not problems:
                 return
