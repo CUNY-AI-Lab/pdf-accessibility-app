@@ -236,11 +236,11 @@ class Reviewers:
         """Places no model has given a readable answer about."""
         return [p for p in self.places() if not self.verdicts(p)] if self.clients else []
 
-    async def review(self, places: Iterable[Place]) -> None:
+    async def review(self, places: Iterable[Place], *, first_only: bool = False) -> None:
         """Have these places read, each reader starting once nothing the ones
         before it found is left."""
         places = list(places)
-        for reader in range(len(self.clients)):
+        for reader in range(min(1, len(self.clients)) if first_only else len(self.clients)):
             await asyncio.gather(
                 *(self._read(reader, place) for place in places if reader not in self.verdicts(place))
             )
@@ -784,6 +784,7 @@ async def remediate_with_harness(
         existing_alt_texts=existing_alt_texts,
     )
     opened: list[LlmClient] = []
+    working: list[asyncio.Task[None]] = []
 
     def connect(model: str) -> LlmClient:
         client = make_llm_client_with_overrides(
@@ -811,28 +812,36 @@ async def remediate_with_harness(
         user_instructions.strip(),
         settings.llm_harness_fixer_effort,
     )
-    work = _Work(plan, reviewers, fixers)
     sections = _sections(plan.page_count)
     whole: Section = (None,) if sections else (0, None)
+    work = _Work(plan, reviewers, fixers, [*sections, whole])
     try:
         tell("draft", "Making a first draft")
         await plan.handle_compile_and_verify(adopt=True)
 
         done = 0
+        read_once = {section: asyncio.Event() for section in sections}
 
         async def work_through(section: Section) -> None:
             nonlocal done
-            await work.settle(section, fix_first=True)
+            await work.settle(section, fix_first=True, read_once=read_once[section])
             done += len(section)
             tell("fixing", f"{done} of {plan.page_count} pages fixed and checked")
+            if done == plan.page_count:
+                tell("reviewing", "Checking the title and headings of the whole document")
+
+        async def work_through_headings() -> None:
+            # By then most pages have the headings they will keep. A page that
+            # takes longer need not hold up the rest. Later readers look only
+            # once, so they wait for the headings every page ends up with.
+            await asyncio.gather(*(event.wait() for event in read_once.values()))
+            await work.settle(whole, fix_first=True, first_reader_only=bool(sections))
 
         count = plan.page_count
         tell("fixing", f"Fixing and checking {count} {'page' if count == 1 else 'pages'}")
-        await asyncio.gather(*(work_through(section) for section in sections))
-
-        if sections:
-            tell("reviewing", "Checking the title and headings of the whole document")
-        await work.settle(whole, fix_first=True)
+        working += [asyncio.create_task(work_through(section)) for section in sections]
+        working.append(asyncio.create_task(work_through_headings()))
+        await asyncio.gather(*working)
         # What suits the outline can be wrong on a page, and the other way
         # round. If they still disagree after this, a person decides.
         for _ in range(STUCK_ROUNDS):
@@ -849,6 +858,9 @@ async def remediate_with_harness(
         await asyncio.gather(*(reviewers.review(section) for section in [*sections, whole]))
         tell("complete", "Every page has been checked")
     finally:
+        for task in working:
+            task.cancel()
+        await asyncio.gather(*working, return_exceptions=True)
         for client in opened:
             await client.close()
 
@@ -861,27 +873,37 @@ async def remediate_with_harness(
 class _Work:
     """Takes sections through fixing and review until they pass or stop improving."""
 
-    def __init__(self, plan: RemediationPlan, reviewers: Reviewers, fixers: Fixers):
+    def __init__(
+        self, plan: RemediationPlan, reviewers: Reviewers, fixers: Fixers, sections: list[Section]
+    ):
         self.plan = plan
         self.reviewers = reviewers
         self.fixers = fixers
+        self.sections = sections
         self.stuck: set[Section] = set()
         # The most times any section went back to a fixer.
         self.rounds = 0
 
-    async def _read(self, section: Section) -> None:
+    async def _read(self, section: Section, first_reader_only: bool = False) -> None:
         plan, reviewers = self.plan, self.reviewers
         await plan.read_back()
-        await reviewers.review(section)
+        await reviewers.review(section, first_only=first_reader_only)
         # The document's own checks include the PDF/UA rules. They take the
-        # whole file, so they wait until nothing else is known to be wrong.
+        # whole file, so they wait until nothing else in it is left to do.
         if None in section and plan.unchecked and all(
-            p.kind == "standard" for p in _listed(reviewers.problems(section))
+            reviewers.score(s) == (0, 0) for s in self.sections if s not in self.stuck
         ):
             await plan.handle_compile_and_verify()
             await reviewers.review(section)
 
-    async def settle(self, section: Section, *, fix_first: bool = False) -> None:
+    async def settle(
+        self,
+        section: Section,
+        *,
+        fix_first: bool = False,
+        first_reader_only: bool = False,
+        read_once: asyncio.Event | None = None,
+    ) -> None:
         plan, reviewers = self.plan, self.reviewers
         best: Best | None = None
         # Everything found here so far. A problem that is new was not there, or
@@ -891,7 +913,9 @@ class _Work:
         run = await self.fixers.fix(section) if fix_first else None
         rounds = 0
         while True:
-            await self._read(section)
+            await self._read(section, first_reader_only)
+            if read_once is not None:
+                read_once.set()
             problems = _listed(reviewers.problems(section))
             doubtful = [
                 p for p in problems if reviewers.earlier(p) or any(same_problem(p, was) for was in seen)
@@ -924,7 +948,7 @@ class _Work:
             if best.rounds_since >= STUCK_ROUNDS:
                 for page, snapshot in best.pages.items():
                     plan.restore_page(page, snapshot)
-                await self._read(section)
+                await self._read(section, first_reader_only)
                 self.stuck.add(section)
                 return
             rounds += 1

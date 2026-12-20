@@ -2272,8 +2272,8 @@ class RemediationPlan:
 
     def found_by_checks(self) -> list[Problem]:
         """What the file itself shows to be wrong: what it says, as last read
-        back, and what its last full check found."""
-        verify = self.last_verify or {}
+        back, and what the full check found if nothing has changed since."""
+        verify = {} if self.unchecked else self.last_verify or {}
         standard = verify.get("verapdf") or {}
         pictures = verify.get("visual_fidelity") or {}
         problems = [

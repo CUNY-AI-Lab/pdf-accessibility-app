@@ -1275,6 +1275,50 @@ async def test_a_later_reader_reads_what_the_first_one_passed(tmp_path: Path) ->
     assert len(pages) == 2 and f"# {BODY}" in next(t for t in pages if "Page 1, as a" in t)
 
 
+async def test_a_page_that_takes_longer_does_not_hold_up_the_headings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """And the whole file is checked once, after both are done."""
+    path = _pdf(tmp_path / "two.pdf", [[(BODY, 12, 600)], [(NOTICE, 12, 600)]])
+    structure = _structure(
+        [_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 600, page=1)], pages=2
+    )
+    headings_started = asyncio.Event()
+    checks: list[str] = []
+
+    async def check(**_: Any) -> ValidationResult:
+        checks.append("draft" if not fixer.sent else "finished" if headings_started.is_set() else "early")
+        return ValidationResult(compliant=True, violations=[], raw_report={})
+
+    monkeypatch.setattr(model_led_plan, "validate_pdf", check)
+
+    class Fixer(Model):
+        async def chat_completion(self, messages: list[dict[str, Any]], **options: Any) -> dict[str, Any]:
+            if "Not a heading" in _shown(messages):
+                await headings_started.wait()
+            return await super().chat_completion(messages, **options)
+
+    def fix(text: str) -> dict[str, Any]:
+        if "Your job is the document as a whole" in text:
+            headings_started.set()
+        elif "Not a heading" in text:
+            return _call(("update_elements", {"edits": [{"id": 1, "type": "heading"}]}))
+        return _call(("finish", {"summary": "Looks right."}))
+
+    def review(text: str) -> dict[str, Any]:
+        wrong = "Page 2, as a" in text and f"# {NOTICE}" not in text
+        problem = {"page": 2, "kind": "heading", "quote": NOTICE, "problem": "Not a heading"}
+        return _found(problem) if wrong else _found()
+
+    fixer = Fixer("fixer", fix)
+    async with asyncio.timeout(60):
+        result = await _run(path, structure, fixer, [Model("a", review)])
+
+    assert result.audit["review"] == "passed"
+    assert result.structure_json["elements"][1]["type"] == "heading"
+    assert checks == ["draft", "finished"]
+
+
 async def test_one_model_can_read_every_page_twice(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "one.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
     structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])

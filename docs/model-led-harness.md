@@ -19,11 +19,12 @@ Text recognition, layout, tagging, the PDF/UA check and the fidelity checks stay
    reviewer compares the page's picture with its spoken text, without being told how the page
    was made. When it finds nothing, the page is read a second time. Anything only the second
    reading finds is checked once more before a fixer gets it. The PDF/UA check needs the whole
-   file, so it waits until nothing else is known to be wrong.
+   file, so it runs when everything else has passed.
 4. **Fix again.** Every problem goes to a fixer, with what was tried before. This repeats until
    the page passes.
-5. **Document.** The title, language, heading levels and bookmarks are settled the same way.
-   Pages this changed are read again.
+5. **Document.** The title, language, heading levels and bookmarks are settled the same way. This
+   starts when every page has been fixed and read once, so a page that takes longer doesn't hold it
+   up. The second reading waits until every page is done. Pages this changed are read again.
 
 ## When it stops
 
