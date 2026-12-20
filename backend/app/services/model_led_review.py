@@ -66,13 +66,16 @@ Rules for what a screen reader should speak:
 - A passage in another language is marked with that language. Names, and words borrowed into a
   sentence, need no mark.
 - The words on the page are never changed, corrected, translated or summarized, and nothing is
-  added to them. A blank line to write on is not called a field when the file has no field there."""
+  added to them: a misspelling is spoken as it is printed, and a column with no printed heading
+  has none. A blank line to write on is not called a field when the file has no field there."""
 
 SPOKEN_FORM = """\
 In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " marks a list item and
 its bullet; <table> marks a table, and <table continued> one that began on the page before;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
-lang="es" a table, row or cell, as being in that language."""
+lang="es" a table, row or cell, as being in that language. The words come from the file itself.
+Except on a scanned page, its letters and digits are what the author typed, whatever small print
+seems to show in the picture. Files garble symbols, and now and then lose letters."""
 
 NOT_PROBLEMS = """\
 - page numbers, and headers or footers listed as repeating, being silent

@@ -17,6 +17,7 @@ import logging
 import math
 import re
 import tempfile
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -479,6 +480,13 @@ def _squeezed(text: str) -> str:
     return "".join(text.lower().translate(_PLAIN).split())
 
 
+def _left_out(own: str, spoken: str) -> list[str]:
+    """Words of the file's own text that its replacement no longer says."""
+    said = _squeezed(unicodedata.normalize("NFKC", spoken))
+    words = re.findall(r"[^\W\d_]{4,}", unicodedata.normalize("NFKC", own))
+    return [word for word in dict.fromkeys(words) if _squeezed(word) not in said]
+
+
 def _characters_in_sync(
     input_pdf: Path, page_index: int, boxes: list[dict[str, float]]
 ) -> list[Shown]:
@@ -620,6 +628,9 @@ class RemediationPlan:
         # Pictures that are real text in a plain box: the text is spoken, and
         # the description is not used.
         self.read_as_text: set[int] = set()
+        # Replacements that leave out words of the author's, and were
+        # questioned once: sent again, they are meant.
+        self._questioned: set[tuple[str, str]] = set()
         # Pages with a picture nobody has described.
         self.undescribed_on: set[int] = set()
         # Pictures with no text of the file's own inside.
@@ -647,6 +658,19 @@ class RemediationPlan:
             elem.pop("artifact_type", None)
         if new_type == "figure" and not isinstance(elem.get("figure_index"), int):
             self._number_figure(elem)
+
+    def _question(self, where: str, owner: dict[str, Any], spoken: str) -> str | None:
+        """Why a replacement may be wrong, the first time it is sent."""
+        left_out = _left_out(str(owner.get("text") or ""), spoken) if spoken else []
+        if not left_out or owner.get("type") == "formula" or (where, spoken) in self._questioned:
+            return None
+        self._questioned.add((where, spoken))
+        words = ", ".join(f'"{word}"' for word in left_out[:8])
+        return (
+            f"{where} would no longer say {words}, so this was not applied. The author's words are "
+            "never corrected or left out, misspellings included. If the file's text is garbled and "
+            "yours is exactly what is printed, send the same words again."
+        )
 
     def _cannot_be(self, elem: dict[str, Any], new_type: str) -> str | None:
         """Why a change of type would leave an element with nothing to speak."""
@@ -783,6 +807,22 @@ class RemediationPlan:
             f'- "{str(self.figure_overrides.get(eid, {}).get("text") or "")[:80]}"'
             for eid, elem in self.page_elements(page)
             if eid in self.wordless and not self._is_hidden(elem)
+        )
+
+    def replaced_note(self, page: int) -> str:
+        """Where something other than the file's own text is spoken."""
+        owners = [
+            owner
+            for _, elem in self.page_elements(page)
+            if not self._is_hidden(elem)
+            for owner in [elem, *(elem.get("cells") or [])]
+        ]
+        return "\n".join(
+            f'- the file has "{spoken_for_review(own[:300])}", spoken as "{spoken[:300]}"'
+            for owner in owners
+            if (own := str(owner.get("text") or "").strip())
+            and (spoken := str(owner.get("actual_text") or "").strip())
+            and _squeezed(own) != _squeezed(spoken)
         )
 
     def _find_wordless(self) -> set[int]:
@@ -1139,6 +1179,9 @@ class RemediationPlan:
                 )
             elif "actual_text" in ed:
                 txt = str(ed["actual_text"] or "").strip()
+                if question := self._question(f"Element {eid}", elem, txt):
+                    errors.append(question)
+                    continue
                 if txt:
                     elem["actual_text"] = txt
                 else:
@@ -1154,7 +1197,7 @@ class RemediationPlan:
         if applied:
             self.edits_count += applied
             self.revision += 1
-        return {"ok": applied > 0 or not errors, "applied": applied, "errors": errors}
+        return {"ok": not errors, "applied": applied, "errors": errors}
 
     def handle_bulk_update(self, flt: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
         matched_ids = []
@@ -1263,6 +1306,10 @@ class RemediationPlan:
                 for key in ("lang", "actual_text"):
                     if key in ed:
                         value = str(ed[key] or "").strip()
+                        at = f"The cell at row {cell.get('row')}, column {cell.get('col')} of {elem_id}"
+                        if key == "actual_text" and (question := self._question(at, cell, value)):
+                            errors.append(question)
+                            continue
                         if value:
                             cell[key] = value
                         else:

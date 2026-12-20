@@ -3,9 +3,9 @@
 1. The tagger makes a draft, and the file it makes is read back.
 2. Each page, or few pages of a long document, goes at its own pace. A fixer
    sees it and changes the plan with tools, as many calls as it needs. The file
-   is made again and read back. Its own checks look first, then one reviewing
-   model, and then, once that one finds nothing wrong, the other. Neither knows
-   how the page was made. Every problem goes back to a fixer.
+   is made again and read back. Its own checks and two reviewing models look at
+   the same time. Neither model knows how the page was made. Every problem goes
+   back to a fixer.
 3. The whole document's title, language and outline go the same way. Pages that
    this changed are read again.
 
@@ -243,6 +243,11 @@ class Reviewers:
             notes.append(f"On page {page + 1} but not spoken:\n{silent}")
         if annotations := plan.annotation_note(page):
             notes.append(f"Links and form fields on page {page + 1}:\n{annotations}")
+        if replaced := plan.replaced_note(page):
+            notes.append(
+                f"On page {page + 1}, these words replace the file's own text. Only garbled symbols, "
+                f"lost letters and math read aloud should differ:\n{replaced}"
+            )
         if pictures := plan.picture_note(page):
             notes.append(
                 f"Pictures on page {page + 1} that hold no text in the file, so any words in them "

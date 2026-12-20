@@ -619,14 +619,14 @@ async def test_replacing_words_on_one_page_leaves_the_rest_of_the_paragraph(tmp_
     plan = await _compiled(path, structure)
     assert [plan._by_id()[i]["text"] for i in (1, 2)] == [first, rest]
 
-    plan.handle_update_elements([{"id": 1, "actual_text": "The 1960s drought was the worst"}])
+    plan.handle_update_elements([{"id": 1, "actual_text": "The drought of the sixties was clearly the worst"}])
     await plan.read_back()
-    assert "The 1960s drought was the worst" in plan.reading(0) and first not in plan.reading(0)
+    assert "The drought of the sixties was clearly the worst" in plan.reading(0) and first not in plan.reading(0)
     assert rest in plan.reading(1)
 
     plan.handle_update_elements([{"id": 2, "actual_text": "on record for this basin."}])
     checked = await plan.handle_compile_and_verify()
-    assert "The 1960s drought was the worst" in plan.reading(0)
+    assert "The drought of the sixties was clearly the worst" in plan.reading(0)
     assert "on record for this basin." in plan.reading(1) and rest not in plan.reading(1)
     assert checked["visual_fidelity"]["zero_diff"]
 
@@ -739,10 +739,10 @@ async def test_words_given_to_a_whole_link_are_spoken_once_as_the_link(tmp_path:
     box = element["bbox"]
     _add_links(path, ([box["l"], box["b"], box["r"], box["t"]], "https://example.edu/boats"))
     plan = await _compiled(path, _structure([element, _element("paragraph", NOTICE, 400)]))
-    plan.handle_update_elements([{"id": 0, "actual_text": "The count of boats"}])
+    plan.handle_update_elements([{"id": 0, "actual_text": f"{BODY} Today."}])
     await plan.handle_compile_and_verify()
-    assert "<link>The count of boats</link>" in plan.reading(0)
-    assert without_marks(plan.reading(0)).count("The count of boats") == 1
+    assert f"<link>{BODY} Today.</link>" in plan.reading(0)
+    assert without_marks(plan.reading(0)).count(f"{BODY} Today.") == 1
     assert "example.edu" not in plan.reading(0)
 
 
@@ -1109,6 +1109,45 @@ async def test_only_pages_that_changed_are_read_again(tmp_path: Path) -> None:
     assert result.audit["review"] == "passed"
     read = ["Page 1, as a screen reader" in t for t in reviewer.sent if not _is_document_review(t)]
     assert (read.count(True), read.count(False)) == (1, 2)
+
+
+async def test_dropping_an_authors_word_has_to_be_meant(tmp_path: Path) -> None:
+    text = "Repaso final and Presentationes in May"
+    path = _pdf(tmp_path / "words.pdf", [[(text, 12, 600), (BODY, 12, 400)]])
+    plan = await _compiled(path, _structure([_element("paragraph", text, 600), _element("paragraph", BODY, 400)]))
+    corrected = [{"id": 0, "actual_text": text.replace("tationes", "taciones")}, {"id": 1, "lang": "en"}]
+
+    first = plan.handle_update_elements(corrected)
+    assert not first["ok"] and first["applied"] == 1 and '"Presentationes"' in first["errors"][0]
+    await plan.read_back()
+    assert text in plan.reading(0)
+    assert plan.handle_update_elements(corrected)["ok"]
+    # Saying more than the file's garbled text does is not questioned.
+    assert plan.handle_update_elements([{"id": 1, "actual_text": f"{BODY} Today."}])["ok"]
+
+
+async def test_a_fixer_can_send_questioned_words_again(tmp_path: Path) -> None:
+    garbled, printed = "Academic orks of the Cqllege", "Academic Works of the College"
+    path = _pdf(tmp_path / "garbled.pdf", [[(garbled, 12, 600)]])
+    change = _call(("update_elements", {"edits": [{"id": 0, "actual_text": printed}]}))
+    fixer = Model("fixer", _script(change, change))
+    result = await _run(path, _structure([_element("paragraph", garbled, 600)]), fixer, [_happy("a")])
+
+    assert "Cqllege" in fixer.sent[1]
+    assert [run["ended"] for run in result.audit["fixers"]] == ["finished"]
+    assert result.structure_json["elements"][0]["actual_text"] == printed
+
+
+async def test_reviewers_see_what_the_file_says_where_other_words_are_spoken(tmp_path: Path) -> None:
+    text = "Suppose f(xn) did converge."
+    path = _pdf(tmp_path / "math.pdf", [[(text, 12, 600)]])
+    spoken = "Suppose f of x sub n did converge."
+    fixer = Model("fixer", _script(_call(("update_elements", {"edits": [{"id": 0, "actual_text": spoken}]}))))
+    reviewer = _happy("a")
+    await _run(path, _structure([_element("paragraph", text, 600)]), fixer, [reviewer])
+
+    [page] = [sent for sent in reviewer.sent if not _is_document_review(sent)]
+    assert f'the file has "{text}", spoken as "{spoken}"' in page
 
 
 async def test_a_fixer_hears_what_every_reviewer_found_at_once(tmp_path: Path) -> None:
