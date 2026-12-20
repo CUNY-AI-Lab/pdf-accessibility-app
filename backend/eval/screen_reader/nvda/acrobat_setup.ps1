@@ -69,9 +69,16 @@ $exe = Get-ChildItem "C:\Program Files\Adobe", "C:\Program Files (x86)\Adobe" -R
   Select-Object -First 1
 if ($exe) {
   "{0} {1}" -f $exe.FullName, $exe.VersionInfo.ProductVersion
-  # First launch initializes Reader's user profile and caches; running it once
-  # here avoids first-launch stalls on the first test document.
-  Start-Process -FilePath $exe.FullName | Out-Null
+  # First document open in Classic UI shows a one-time "Try the new Acrobat
+  # Reader" coachmark and initializes caches. Opening and closing one PDF here
+  # clears it before NVDA reads the test suite.
+  $warmupPdf = Get-ChildItem "../out/reference_suite/*.tagged.pdf" -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+  if ($warmupPdf) {
+    Start-Process -FilePath $exe.FullName -ArgumentList $warmupPdf.FullName | Out-Null
+  } else {
+    Start-Process -FilePath $exe.FullName | Out-Null
+  }
   $deadline = (Get-Date).AddSeconds(30)
   while ((Get-Date) -lt $deadline) {
     $win = Get-Process -Name Acrobat, AcroRd32 -ErrorAction SilentlyContinue |
@@ -79,7 +86,7 @@ if ($exe) {
     if ($win) { break }
     Start-Sleep -Seconds 1
   }
-  Start-Sleep -Seconds 8
+  Start-Sleep -Seconds 10
   Get-Process -Name Acrobat, AcroRd32 -ErrorAction SilentlyContinue | ForEach-Object {
     [void]$_.CloseMainWindow()
   }
