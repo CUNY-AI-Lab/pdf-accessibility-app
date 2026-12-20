@@ -68,6 +68,11 @@ class Settings(BaseSettings):
     assist_toc_with_llm: bool = True
     assist_title_with_llm: bool = True
     assist_bookmarks_with_llm: bool = True
+    # Model-led PDF remediation harness (replaces legacy micro-LLM passes when enabled)
+    use_model_led_harness: bool = False
+    llm_harness_workers: int = 4
+    llm_harness_max_turns: int = 10
+    llm_harness_critic_enabled: bool = True
 
     # veraPDF
     verapdf_path: str = "verapdf"

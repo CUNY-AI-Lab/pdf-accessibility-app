@@ -238,6 +238,7 @@ from app.services.llm_client import (
     raise_if_model_access_refused,
     track_llm_usage,
 )
+from app.services.model_led_remediation import remediate_with_harness
 from app.services.page_intelligence import collect_grounded_text_candidates
 from app.services.pipeline_progress import ProgressReporter
 from app.services.release_policy import apply_release_policy
@@ -2522,8 +2523,57 @@ async def _run_pipeline(
 
             raise_if_model_access_refused()
 
-            # ── Step 4: Alt Text Generation ──
+            # ── Step 4: Model-Led Remediation Harness (feature-flagged) or Alt Text ──
             current_step = "alt_text"
+            if settings.use_model_led_harness and not settings.skip_alt_text_generation:
+                await _update_step(db, job_id, "alt_text", "running")
+                job_manager.emit_progress(job_id, step="alt_text", status="running")
+                with track_llm_usage() as usage:
+                    harness_result = await remediate_with_harness(
+                        input_pdf=working_pdf,
+                        structure_json=structure.document_json,
+                        original_filename=job.original_filename or "",
+                        settings=settings,
+                    )
+                alt_text_llm_usage = _llm_usage_snapshot(usage)
+                structure.document_json = harness_result.structure_json
+                job.structure_json = json.dumps(structure.document_json)
+                figure_outcomes = _record_figure_decisions(
+                    db,
+                    job_id,
+                    harness_result.alt_texts,
+                    structure.figures,
+                    removed_indexes=[],
+                    auto_approve=settings.auto_approve_generated_alt_text,
+                )
+                await db.commit()
+                harness_step_result = _alt_text_step_result(
+                    count=len(harness_result.alt_texts),
+                    approved=figure_outcomes["approved"],
+                    rejected=figure_outcomes["rejected"],
+                    reviewable_changes=len(harness_result.alt_texts),
+                    reclassified=figure_outcomes["reclassified"],
+                    auto_approve_enabled=settings.auto_approve_generated_alt_text,
+                    llm_usage=alt_text_llm_usage,
+                )
+                await _update_step(
+                    db,
+                    job_id,
+                    "alt_text",
+                    "complete",
+                    result=harness_step_result,
+                )
+                job_manager.emit_progress(
+                    job_id,
+                    step="alt_text",
+                    status="complete",
+                    result=harness_step_result,
+                )
+                await run_tagging_and_validation(
+                    job_id, db, settings, job_manager, working_pdf, structure.document_json
+                )
+                return
+
             if structure.figures:
                 if settings.skip_alt_text_generation:
                     skip_result = _alt_text_step_result(
