@@ -177,6 +177,8 @@ RUN mkdir -p /app/data/uploads /app/data/processing /app/data/output /app/data/d
 
 RUN /app/backend/.venv/bin/python /usr/local/libexec/check_ca_trust.py
 
+# Without this, every worker thread that handles a long PDF keeps about 1 GB.
+ENV MALLOC_ARENA_MAX=2
 ENV PATH="/app/backend/.venv/bin:${PATH}" \
     RUNNER_ALIVE_FILE=/tmp/runner-alive \
     HOME=/home/app \
