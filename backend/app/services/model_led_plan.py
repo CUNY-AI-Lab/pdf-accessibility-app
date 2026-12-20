@@ -260,12 +260,13 @@ class ReadBack:
 def _read_back_sync(pdf_path: Path, only_pages: Collection[int] | None = None) -> ReadBack:
     held: dict[int, str] = {}
     links: dict[tuple[int, int], str] = {}
-    readings, in_figures, marked = screen_reader_page_markdown(pdf_path, only_pages, held, links)
+    owners: dict[tuple[int, int], int] = {}
+    readings, in_figures, marked = screen_reader_page_markdown(pdf_path, only_pages, held, links, owners)
     return ReadBack(
         held=held,
         readings=readings,
         silent=unspoken_lines(pdf_path, in_figures, marked, only_pages),
-        annotations=_read_annotations_sync(pdf_path, links),
+        annotations=_read_annotations_sync(pdf_path, links, owners),
         bookmarks=_read_bookmarks_sync(pdf_path),
         figures=[
             {
@@ -328,11 +329,14 @@ def _destination_page(dest: Any, named: dict[str, Any], page_index: dict[Any, in
 
 
 def _read_annotations_sync(
-    pdf_path: Path, said: dict[tuple[int, int], str] | None = None
+    pdf_path: Path,
+    said: dict[tuple[int, int], str] | None = None,
+    owners: dict[tuple[int, int], int] | None = None,
 ) -> list[dict[str, list[dict[str, Any]]]]:
     """Each page's links and form fields as announced, numbered as the label
     tools number them. ``said`` is the words of the page's own each link
-    speaks (see screen_reader_page_markdown), which its label may not be."""
+    speaks (see screen_reader_page_markdown), which its label may not be, and
+    ``owners`` the element of the plan each is spoken in."""
 
     def inherited(node: Any, key: str) -> Any:
         for _ in range(8):
@@ -372,6 +376,7 @@ def _read_annotations_sync(
                             "target": target[:300],
                             "own_words": annot.objgen in speaking,
                             "words": (said or {}).get(annot.objgen, ""),
+                            "in_element": (owners or {}).get(annot.objgen),
                             "rect": box,
                             "hidden": bool(int(annot.get("/F", 0)) & 2),
                         }
@@ -1308,7 +1313,7 @@ class RemediationPlan:
                     entry["note"] = (
                         "This is real text in a plain box, so its text is spoken and its "
                         "description is not used. Keep the text in it spoken, give its lines their "
-                        "own elements with speak_text, or set text_in_description if the "
+                        "own elements with add_element, or set text_in_description if the "
                         "description should be heard instead."
                     )
             if elem.get("type") == "table":
@@ -1500,18 +1505,15 @@ class RemediationPlan:
         )
 
     def _links_speaking_in(self, elem: dict[str, Any]) -> list[int]:
-        """The links on an element's page, by index, that speak words in its boxes."""
+        """The links on an element's page, by index, that the file as last made
+        speaks inside it."""
         page = int(elem.get("page", 0))
         if page >= len(self.annotations):
             return []
-        boxes = [self.frames()[page].to_user_space(box) for box in _boxes_of(elem)]
         return [
             link["index"]
             for link in self.annotations[page].get("links", [])
-            if link.get("own_words") and not link.get("hidden")
-            and any(
-                _share_of(dict(zip("lbrt", link["rect"], strict=True)), box) >= 0.5 for box in boxes
-            )
+            if link.get("own_words") and not link.get("hidden") and link.get("in_element") == elem["_id"]
         ]
 
     def handle_bulk_update(self, flt: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
@@ -1766,7 +1768,7 @@ class RemediationPlan:
         if found.outside:
             result["left_out"] = (
                 f"These are outside the table you wrote, so no element has them now: "
-                f"{_some(found.outside)}. Give them one with speak_text."
+                f"{_some(found.outside)}. Give them one with add_element."
             )
         return result
 
@@ -2001,7 +2003,7 @@ class RemediationPlan:
         return (
             f"{unknown} are not line ids from a never-spoken list. If those words are in no such "
             "list and in no element, the file holds no text for them: they are drawn as shapes, "
-            "or part of an image. Use speak_drawn_words or add_picture, with a box around them."
+            "or part of an image. Use add_element with a box around them."
         )
 
     def _is_hidden(self, elem: dict[str, Any]) -> bool:
@@ -2019,7 +2021,7 @@ class RemediationPlan:
                 "ok": False,
                 "error": f"Figure {spoken[0]} speaks those lines, after its description. To stop all "
                 "its text being spoken, set its text_in_description. To stop some of it, give those "
-                "lines an element with speak_text and make that an artifact.",
+                "lines an element with add_element and make that an artifact.",
             }
         lines = [self.lines_by_id[i] for i in map(str, line_ids) if i in self.lines_by_id]
         if not lines or len(lines) != len(line_ids):
@@ -2075,7 +2077,7 @@ class RemediationPlan:
                 "Nothing without an element is drawn inside that box"
                 if images
                 else "No shapes are drawn inside that box. If the words are part of an image, "
-                "describe it with add_picture."
+                "describe it with add_element, as a figure."
             )
         return {
             "l": round(min(b["l"] for b in drawn) - 0.5, 2),
@@ -2154,18 +2156,12 @@ class RemediationPlan:
         self.revision += 1
         return {"ok": True, "count": len(cleaned)}
 
-    async def handle_split_element(
-        self,
-        elem_id: int,
-        split_before: str | list[str],
-        first_type: str,
-        second_type: str,
-        first_level: int | None = None,
-        second_level: int | None = None,
-    ) -> dict[str, Any]:
-        """Split an element into parts, each after the first starting at the
-        next of ``split_before``, in reading order."""
-        needles = [split_before] if isinstance(split_before, str) else list(split_before)
+    async def handle_split_element(self, elem_id: int, parts: list[dict[str, Any]]) -> dict[str, Any]:
+        """Split an element into parts in reading order, each after the first
+        starting at its ``starts_with``, each of its own type and level."""
+        if len(parts) < 2 or any(not str(part.get("starts_with") or "").strip() for part in parts[1:]):
+            return {"ok": False, "error": "Give two parts or more, and the words every part after the first starts with."}
+        needles = [str(part["starts_with"]) for part in parts[1:]]
         elem = next((e for e in self.elements if e["_id"] == elem_id), None)
         if elem is None:
             return {"ok": False, "error": f"Unknown element id {elem_id}"}
@@ -2176,17 +2172,17 @@ class RemediationPlan:
                 where = "after the start of the element's text" if at == 0 else f"after {text[at:at + 40]!r}"
                 return {"ok": False, "error": f"Could not find {needle.strip()!r} {where}"}
             at = found
-        parts = [{"id": elem_id, "type": first_type}]
-        for needle in needles:
+        made = [{"id": elem_id}]
+        for this, after in zip(parts, parts[1:], strict=False):
             result = await self._split_once(
-                parts[-1]["id"], needle.strip(), parts[-1]["type"], second_type,
-                first_level if len(parts) == 1 else second_level, second_level,
+                made[-1]["id"], str(after["starts_with"]).strip(), str(this["type"]), str(after["type"]),
+                this.get("level"), after.get("level"),
             )
             if not result["ok"]:
-                return {**result, "parts": parts}
-            parts[-1] = result["first"]
-            parts.append(result["second"])
-        return {"ok": True, "parts": parts}
+                return {**result, "parts": made}
+            made[-1] = result["first"]
+            made.append(result["second"])
+        return {"ok": True, "parts": made}
 
     async def _split_once(
         self,
@@ -2584,7 +2580,7 @@ class RemediationPlan:
                 kind="missing_text",
                 quote=line.text,
                 problem=f"This is on the page but never spoken (line {key}).",
-                fix="Speak it with speak_text, or say why not with keep_silent.",
+                fix="Speak it with add_element, or say why not with keep_silent.",
                 models={CHECKS},
             )
             for key, line in self.undecided_lines().items()

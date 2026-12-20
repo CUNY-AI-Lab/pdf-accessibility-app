@@ -13,8 +13,8 @@ TEXT = {"type": "string"}
 FLAG = {"type": "boolean"}
 LEVEL = {"type": "integer", "minimum": 1, "maximum": 6}
 TYPE = {"type": "string", "enum": sorted(VALID_TYPES)}
-# A table, a picture and silence each need their own tool.
-SPOKEN_TYPE = {"type": "string", "enum": sorted(VALID_TYPES - {"artifact", "figure", "table"})}
+# A table and silence each have a tool of their own.
+ADDED_TYPE = {"type": "string", "enum": sorted(VALID_TYPES - {"artifact", "table"})}
 
 
 def _list(items: dict[str, Any]) -> dict[str, Any]:
@@ -49,17 +49,14 @@ PAGE_TOOLS = [
     ),
     _tool(
         "update_elements",
-        "Change what elements are. `artifact` is silent. `level` is for headings, and for list items: "
-        "1 in a main list, 2 in a list inside one of its items, and so on. A paragraph, figure or "
-        "formula that belongs inside the list item before it, such as its second paragraph, takes "
-        "the `level` of that item, and the list goes on after it. `alt_text` and "
-        "`decorative` are for figures. `lang` is a BCP-47 code for a passage in another language. "
-        "`actual_text` is spoken instead of the characters in the file: use it to say a formula "
-        "aloud, or to give the words as printed when the file's own characters are garbled; "
-        "send an empty string to remove it. It is spoken exactly as written, so markup in it is "
-        "read out as characters, and it replaces every word of the element, a link's words too. The text inside a figure, such as a chart's labels, is "
-        "spoken after its description, and listed as its `text_inside`. Set `text_in_description` "
-        "when the description already says what it says, or it is garbled.",
+        "Change what elements are. `type`: `artifact` is silent. `level`: how deep a heading or a "
+        "list item is (1 in a main list, 2 in a list inside one of its items), or for a paragraph, "
+        "figure or formula, the level of the list item it belongs inside. `alt_text`, `decorative`: "
+        "for figures. `text_in_description`: a figure's description already says the text inside "
+        "it, its `text_inside`, which is otherwise spoken after the description. `lang`: a BCP-47 "
+        "code, for an element in another language. `actual_text`: spoken in place of the "
+        "element's own characters, exactly as written, such as a formula said aloud or words "
+        "whose characters are garbled; an empty string removes it.",
         {
             "edits": _list(
                 _object(
@@ -81,22 +78,18 @@ PAGE_TOOLS = [
     ),
     _tool(
         "split_element",
-        "Split one element that holds several things, such as a heading run together with its "
-        "paragraph, or list items run together as one paragraph. Each new part starts at the next "
-        "words in `split_before`, in reading order: one for two parts, more for more. The first "
-        "part takes `first_type`, and every later part `second_type`.",
+        "Split one element that holds several things into its parts, in reading order, such as "
+        "a heading run together with its paragraph. Give each part its `type` and `level`; every "
+        "part after the first also gives the words it `starts_with`.",
         {
             "id": INTEGER,
-            "split_before": {**_list(TEXT), "minItems": 1},
-            "first_type": TYPE,
-            "first_level": LEVEL,
-            "second_type": TYPE,
-            "second_level": LEVEL,
+            "parts": {
+                **_list(_object({"starts_with": TEXT, "type": TYPE, "level": LEVEL}, "type")),
+                "minItems": 2,
+            },
         },
         "id",
-        "split_before",
-        "first_type",
-        "second_type",
+        "parts",
     ),
     _tool(
         "merge_elements",
@@ -171,12 +164,24 @@ PAGE_TOOLS = [
         "lang",
     ),
     _tool(
-        "speak_text",
-        "Give lines that have no element one of their own: text that is never spoken, or a figure's "
-        "`text_inside` that is not part of the picture, such as a headline printed over a photo. "
-        "Lines that belong together go in one call. It is placed by its position on the page unless you give `after_id` (-1 for first).",
-        {"line_ids": _list(TEXT), "type": SPOKEN_TYPE, "level": LEVEL, "after_id": INTEGER},
-        "line_ids",
+        "add_element",
+        "Give something on the page that has no element one of its own. For text the file holds, "
+        "such as lines that are never spoken or a figure's `text_inside` that is not part of the "
+        "picture, give its `line_ids`; lines that belong together go in one call. For what the "
+        "file holds no text for, give its `page` and a `box` around it, [left, top, right, "
+        "bottom] from 0 to 1000 measured from the page's top left corner: a picture, as a "
+        "`figure` with `alt_text`, or words drawn as shapes, with the `words` exactly as drawn. "
+        "It is placed by its position on the page unless you give `after_id` (-1 for first).",
+        {
+            "type": ADDED_TYPE,
+            "level": LEVEL,
+            "line_ids": _list(TEXT),
+            "page": PAGE,
+            "box": BOX,
+            "words": TEXT,
+            "alt_text": TEXT,
+            "after_id": INTEGER,
+        },
         "type",
     ),
     _tool(
@@ -186,33 +191,6 @@ PAGE_TOOLS = [
         {"line_ids": _list(TEXT), "reason": TEXT},
         "line_ids",
         "reason",
-    ),
-    _tool(
-        "add_picture",
-        "Tag a picture on the page that has no element. `box` is [left, top, right, bottom] from "
-        "0 to 1000, measured from the page's top left corner.",
-        {"page": PAGE, "box": BOX, "alt_text": TEXT, "after_id": INTEGER},
-        "page",
-        "box",
-        "alt_text",
-    ),
-    _tool(
-        "speak_drawn_words",
-        "Speak words you can see that are in no element and no never-spoken list. The file holds no "
-        "text for them, because they are drawn as shapes. `box` goes around them, as for "
-        "add_picture; `words` is exactly what they say.",
-        {
-            "page": PAGE,
-            "box": BOX,
-            "words": TEXT,
-            "type": SPOKEN_TYPE,
-            "level": LEVEL,
-            "after_id": INTEGER,
-        },
-        "page",
-        "box",
-        "words",
-        "type",
     ),
     _tool(
         "set_link_labels",
@@ -370,14 +348,7 @@ async def run_tool(
     if name == "zoom_element":
         return await plan.handle_zoom_element(int(args["id"]), int(args.get("padding", 24)))
     if name == "split_element":
-        return await plan.handle_split_element(
-            int(args["id"]),
-            [str(words) for words in args["split_before"]],
-            str(args["first_type"]),
-            str(args["second_type"]),
-            args.get("first_level"),
-            args.get("second_level"),
-        ), []
+        return await plan.handle_split_element(int(args["id"]), list(args["parts"])), []
     if name == "write_table":
         return await plan.handle_write_table([int(i) for i in args["ids"]], str(args["html"])), []
     if name == "mark_language":
@@ -387,6 +358,18 @@ async def run_tool(
     if name == "read_page":
         await plan.read_back()
     return _run_plain(plan, name, args), []
+
+
+def _add_element(plan: RemediationPlan, args: dict[str, Any]) -> dict[str, Any]:
+    kind, level, after = str(args["type"]), args.get("level"), args.get("after_id")
+    if args.get("line_ids"):
+        return plan.handle_speak_text(list(args["line_ids"]), kind, level, after)
+    if not isinstance(args.get("page"), int) or not args.get("box"):
+        return {"ok": False, "error": "Give `line_ids`, or a `page` and a `box`."}
+    page, box = int(args["page"]), list(args["box"])
+    if kind == "figure":
+        return plan.handle_add_picture(page, box, str(args.get("alt_text") or ""), after)
+    return plan.handle_speak_drawn_words(page, box, str(args.get("words") or ""), kind, level, after)
 
 
 def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -407,25 +390,10 @@ def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[s
             )
         case "update_cells":
             return plan.handle_update_cells(int(args["id"]), list(args["cells"]))
-        case "speak_text":
-            return plan.handle_speak_text(
-                list(args["line_ids"]), str(args["type"]), args.get("level"), args.get("after_id")
-            )
+        case "add_element":
+            return _add_element(plan, args)
         case "keep_silent":
             return plan.handle_keep_silent(list(args["line_ids"]), str(args["reason"]))
-        case "add_picture":
-            return plan.handle_add_picture(
-                int(args["page"]), list(args["box"]), str(args["alt_text"]), args.get("after_id")
-            )
-        case "speak_drawn_words":
-            return plan.handle_speak_drawn_words(
-                int(args["page"]),
-                list(args["box"]),
-                str(args["words"]),
-                str(args["type"]),
-                args.get("level"),
-                args.get("after_id"),
-            )
         case "set_link_labels":
             return plan.handle_set_link_labels(list(args["updates"]))
         case "set_form_field_labels":

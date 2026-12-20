@@ -256,7 +256,7 @@ async def test_words_drawn_as_shapes_get_a_heading_that_says_them(tmp_path: Path
     around = [100, 320, 270, 380]
 
     wrong = plan.handle_speak_text(["OFFICE HOURS"], "heading", 2)
-    assert not wrong["ok"] and "speak_drawn_words" in wrong["error"]
+    assert not wrong["ok"] and "add_element" in wrong["error"]
     assert not plan.handle_speak_drawn_words(0, [0, 0, 90, 90], "OFFICE HOURS", "heading", 2)["ok"]
     assert plan.handle_speak_drawn_words(0, around, "OFFICE HOURS", "heading", 2)["ok"]
     assert not plan.handle_speak_drawn_words(0, around, "OFFICE HOURS", "heading", 2)["ok"]
@@ -354,7 +354,7 @@ async def test_an_element_shows_the_words_it_speaks(tmp_path: Path) -> None:
     plan = await _compiled(path, _structure([both, _element("list_item", "Walk home", 500)]))
     assert [e["text"] for e in plan.serialize_page_elements(0)] == ["Sound 8 Metadata 9", "2. Walk home"]
 
-    split = await plan.handle_split_element(0, "Metadata", "paragraph", "paragraph")
+    split = await plan.handle_split_element(0, [{"type": "paragraph"}, {"starts_with": "Metadata", "type": "paragraph"}])
     assert split["ok"]
     await plan.read_back()
     assert plan.reading(0).split("\n\n") == ["Sound 8", "Metadata 9", "- 2. Walk home"]
@@ -380,13 +380,13 @@ async def test_one_split_makes_as_many_parts_as_it_is_given(tmp_path: Path) -> N
     glossary["bbox"]["t"] = 614.0
     plan = await _compiled(path, _structure([glossary]))
 
-    split = await plan.handle_split_element(0, ["GARFO", "NEFSC"], "list_item", "list_item")
+    split = await plan.handle_split_element(0, [{"type": "list_item"}, {"starts_with": "GARFO", "type": "list_item"}, {"starts_with": "NEFSC", "type": "list_item"}])
     assert split["ok"] and len(split["parts"]) == 3
     await plan.read_back()
     assert plan.reading(0).split() == " ".join(f"- {text}" for text, _ in terms).split()
     assert plan.reading(0).count("- ") == 3
 
-    wrong_order = await plan.handle_split_element(split["parts"][0]["id"], ["Commission", "ASMFC"], "list_item", "list_item")
+    wrong_order = await plan.handle_split_element(split["parts"][0]["id"], [{"type": "list_item"}, {"starts_with": "Commission", "type": "list_item"}, {"starts_with": "ASMFC", "type": "list_item"}])
     assert not wrong_order["ok"] and len(plan.elements) == 3
 
 
@@ -483,7 +483,7 @@ async def test_split_then_merge(tmp_path: Path) -> None:
     plan = await _compiled(path, _structure([_element("paragraph", joined, 600)]))
     [(only, _)] = plan.page_elements(0)
 
-    split = await plan.handle_split_element(only, "The survey", "heading", "paragraph", 2)
+    split = await plan.handle_split_element(only, [{"type": "heading", "level": 2}, {"starts_with": "The survey", "type": "paragraph"}])
     await plan.handle_compile_and_verify()
     assert [h["text"] for h in plan.outline()] == ["Findings"]
 
@@ -509,15 +509,27 @@ async def test_splitting_text_laid_out_in_two_places_gives_each_half_its_own(tmp
     joined["extra_bboxes"] = [{"l": 298.0, "b": 581.0, "r": 500.0, "t": 612.0}]
     plan = await _compiled(path, _structure([joined]))
 
-    split = await plan.handle_split_element(0, "Attendance is required", "heading", "paragraph", 1)
+    split = await plan.handle_split_element(0, [{"type": "heading", "level": 1}, {"starts_with": "Attendance is required", "type": "paragraph"}])
     await plan.read_back()
     assert " ".join(plan.reading(0).split()) == f"# {label} {body}"
 
     # Cut in the middle of a line.
-    await plan.handle_split_element(split["parts"][1]["id"], "Ask if unsure", "paragraph", "note")
+    await plan.handle_split_element(split["parts"][1]["id"], [{"type": "paragraph"}, {"starts_with": "Ask if unsure", "type": "note"}])
     await plan.read_back()
     assert " ".join(plan.reading(0).split()) == f"# {label} {body}"
     assert [e["type"] for _, e in plan.page_elements(0)] == ["heading", "paragraph", "note"]
+
+    # The same in one call, each part of its own type.
+    again = _element("paragraph", f"{label} {body}", 600)
+    again["bbox"], again["extra_bboxes"] = dict(joined["bbox"]), list(joined["extra_bboxes"])
+    once = await _compiled(path, _structure([again]))
+    parts = [
+        {"type": "heading", "level": 1},
+        {"starts_with": "Attendance is required", "type": "paragraph"},
+        {"starts_with": "Ask if unsure", "type": "note"},
+    ]
+    assert (await once.handle_split_element(0, parts))["ok"]
+    assert [e["type"] for _, e in once.page_elements(0)] == ["heading", "paragraph", "note"]
 
 
 async def test_restoring_a_page_leaves_the_others_alone(tmp_path: Path) -> None:
@@ -714,7 +726,7 @@ async def test_replacing_words_on_one_page_leaves_the_rest_of_the_paragraph(tmp_
 async def test_part_of_a_paragraph_can_be_split_off_or_made_something_else(tmp_path: Path) -> None:
     path, structure, first, rest = _over_two_pages(tmp_path)
     plan = await _compiled(path, structure)
-    await plan.handle_split_element(2, "for the basin.", "paragraph", "paragraph")
+    await plan.handle_split_element(2, [{"type": "paragraph"}, {"starts_with": "for the basin.", "type": "paragraph"}])
     await plan.read_back()
     assert "of any on record\n\nfor the basin." in plan.reading(1)
     assert first in plan.reading(0)
@@ -1052,7 +1064,7 @@ async def test_changes_and_finish_take_one_turn(tmp_path: Path) -> None:
         "fixer",
         _script(
             _call(
-                ("speak_text", {"line_ids": ["0:0"], "type": "paragraph"}),
+                ("add_element", {"line_ids": ["0:0"], "type": "paragraph"}),
                 ("finish", {"summary": "Spoke the notice."}),
             )
         ),
@@ -1072,7 +1084,7 @@ async def test_a_fixer_cannot_finish_with_text_unaccounted_for(tmp_path: Path) -
         _script(
             _call(("finish", {"summary": "All good."})),
             _call(
-                ("speak_text", {"line_ids": ["0:0"], "type": "paragraph"}), ("finish", {"summary": "Spoken."})
+                ("add_element", {"line_ids": ["0:0"], "type": "paragraph"}), ("finish", {"summary": "Spoken."})
             ),
         ),
     )
@@ -1085,7 +1097,7 @@ async def test_a_fixer_cannot_finish_with_text_unaccounted_for(tmp_path: Path) -
 async def test_a_fixer_that_goes_on_sees_what_its_changes_did(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
     fixer = Model(
-        "fixer", _script(_call(("speak_text", {"line_ids": ["0:0"], "type": "heading", "level": 2})))
+        "fixer", _script(_call(("add_element", {"line_ids": ["0:0"], "type": "heading", "level": 2})))
     )
     await _run(path, structure, fixer, [_happy("a")])
 
@@ -1209,7 +1221,7 @@ async def test_a_fixer_that_only_repeats_itself_is_ended(tmp_path: Path) -> None
 async def test_what_cannot_be_fixed_is_left_for_a_person_by_name(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
     problem = {"page": 1, "kind": "order", "quote": BODY, "problem": "Read too late"}
-    speak = _call(("speak_text", {"line_ids": ["0:0"], "type": "paragraph"}))
+    speak = _call(("add_element", {"line_ids": ["0:0"], "type": "paragraph"}))
     fixer = Model("fixer", _script(speak))
     result = await _run(path, structure, fixer, [_content_with("a", problem, BODY), _happy("b")])
 
@@ -1220,7 +1232,7 @@ async def test_what_cannot_be_fixed_is_left_for_a_person_by_name(tmp_path: Path)
 async def test_a_reviewers_mistake_does_not_hold_a_document(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
     problem = {"page": 1, "kind": "order", "quote": BODY, "problem": "Read too late"}
-    speak = _call(("speak_text", {"line_ids": ["0:0"], "type": "paragraph"}))
+    speak = _call(("add_element", {"line_ids": ["0:0"], "type": "paragraph"}))
     fresh = Model(
         "b",
         lambda text: _say('{"real": false, "why": "it is read in order"}') if _is_arbiter(text) else _found(),
@@ -1281,7 +1293,7 @@ async def test_a_fixer_with_two_problems_is_asked_about_both(tmp_path: Path) -> 
 async def test_a_fixer_can_dispute_a_problem(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
     problem = {"page": 1, "kind": "order", "quote": BODY, "problem": "Read too late"}
-    speak = _call(("speak_text", {"line_ids": ["0:0"], "type": "paragraph"}))
+    speak = _call(("add_element", {"line_ids": ["0:0"], "type": "paragraph"}))
 
     def fix(text: str) -> dict[str, Any]:
         if "Problems to fix or dispute" not in text:
@@ -1821,7 +1833,7 @@ async def test_a_fixer_that_fails_leaves_its_pages_to_review(tmp_path: Path) -> 
         return (
             _say("Done.")
             if '"ok": true' in text
-            else _call(("speak_text", {"line_ids": ["0:0"], "type": "paragraph"}))
+            else _call(("add_element", {"line_ids": ["0:0"], "type": "paragraph"}))
         )
 
     result = await _run(path, structure, Model("fixer", fix), [_happy("a")])

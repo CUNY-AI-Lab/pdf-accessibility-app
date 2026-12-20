@@ -225,6 +225,7 @@ def _tidied(text: str) -> str:
 def screen_reader_page_markdown(
     pdf_path: Path, only_pages: Collection[int] | None = None, held: dict[int, str] | None = None,
     links: dict[tuple[int, int], str] | None = None,
+    link_owners: dict[tuple[int, int], int] | None = None,
 ) -> tuple[list[str], list[set[int]], list[set[int]]]:
     """What a listener hears on each page, in order: headings as ``#`` lines,
     list items as ``-`` lines, tables as HTML and pictures as their description.
@@ -236,8 +237,9 @@ def screen_reader_page_markdown(
     Then, for each page, its characters inside Figures and Formulas and its
     marked characters (see screen_reader_coverage_text). With ``only_pages``,
     the other pages are left empty. ``held`` is given what each element of the
-    plan speaks, for those that carry its number (see TaggingResult), and ``links``
-    the words of the page's own each link annotation speaks, by its object number."""
+    plan speaks, for those that carry its number (see TaggingResult), ``links``
+    the words of the page's own each link annotation speaks, by its object number,
+    and ``link_owners`` the number of the plan's element each is spoken in."""
     _, pages, in_figures, marked = _screen_reader_text(
         pdf_path,
         markdown=True,
@@ -246,6 +248,7 @@ def screen_reader_page_markdown(
         only_pages=only_pages,
         held=held,
         links=links,
+        link_owners=link_owners,
     )
     for number, text in (held or {}).items():
         held[number] = _BULLET.sub(r"\1", _tidied(text))
@@ -278,6 +281,7 @@ def _screen_reader_text(
     exclude_figure_interiors: bool = False, figure_descriptions: bool = False,
     only_pages: Collection[int] | None = None, held: dict[int, str] | None = None,
     links: dict[tuple[int, int], str] | None = None,
+    link_owners: dict[tuple[int, int], int] | None = None,
 ) -> tuple[str, list[str], list[set[int]], list[set[int]]]:
     with PdfGlyphReader(pdf_path) as glyphs, inspection_pdf(pdf_path) as pdf:
         page_index = {page.obj.objgen: index for index, page in enumerate(pdf.pages)}
@@ -369,11 +373,18 @@ def _screen_reader_text(
                 return index, kid.get("/Stm"), int(kid.MCID)
             return None
 
+        # The plan's elements being read, innermost last.
+        within: list[int] = []
+
         def walk(node, page, out: list[str]) -> None:
             begun = len(out)
+            planned = isinstance(node, pikepdf.Dictionary) and PLAN_ID in node
+            within.extend([int(node[PLAN_ID])] if planned else [])
             # A list item's own words end before the blocks it holds.
             own_end = speak(node, page, out)
-            if held is not None and isinstance(node, pikepdf.Dictionary) and PLAN_ID in node:
+            if planned:
+                within.pop()
+            if held is not None and planned:
                 held[int(node[PLAN_ID])] = "".join(out[begun:own_end])
 
         def item_parts(node) -> tuple[list, list]:
@@ -436,6 +447,8 @@ def _screen_reader_text(
                 if links is not None and inside.strip() and annotation is not None:
                     own = html.unescape(inside) if in_cell[0] else inside
                     links[annotation.objgen] = " ".join(own.split())
+                if link_owners is not None and inside.strip() and annotation is not None and within:
+                    link_owners[annotation.objgen] = within[-1]
                 if words:
                     emit(
                         f"{' ' if inside[:1].isspace() or not inside.strip() else ''}"

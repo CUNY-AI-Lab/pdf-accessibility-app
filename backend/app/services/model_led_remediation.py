@@ -119,7 +119,7 @@ How to work:
   of your changes first, ask for it with `inspect_pages` in the same turn. You can take as many
   turns as you need.
 - Account for every line listed as never spoken: speak it, or say why it should stay silent.
-  Words you can see that are in no list and no element are drawn as shapes: speak_drawn_words.
+  Words you can see that are in no list and no element are drawn as shapes: add_element with a box.
 - Zoom in when you can't read something. Never guess at words, numbers or names.
 - The first heading in the file is always spoken as level 1, and a skipped level is closed up,
   so set the levels you mean and check the result.
