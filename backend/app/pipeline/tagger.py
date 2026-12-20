@@ -286,6 +286,7 @@ from app.pipeline.tagger_semantics import _spoken_formula_exponent as _spoken_fo
 from app.pipeline.tagger_semantics import is_placeholder_alt_text as is_placeholder_alt_text
 from app.pipeline.tagger_structure import StructTreeBuilder as StructTreeBuilder
 from app.pipeline.tagger_structure import _source_key as _source_key
+from app.pipeline.tagger_structure import group_lists_in_order
 from app.pipeline.tagger_table_intelligence import _apply_model_table_headers, _model_table_layout
 from app.pipeline.tagger_table_readability import _mark_unreadable_tables
 from app.pipeline.tagger_table_structure import (
@@ -760,6 +761,8 @@ async def tag_pdf(
                 page_owners[page_index] = owners
                 unowned_words_by_page.append(diagnostic)
             elements = [elem for pg in sorted(pages_elements) for elem in pages_elements[pg]]
+            if structure_json.get("plan_decided"):
+                group_lists_in_order(elements, decorative_figures)
             _normalize_heading_hierarchy(
                 [elem for elem in elements if not elem.get("continuation")]
             )

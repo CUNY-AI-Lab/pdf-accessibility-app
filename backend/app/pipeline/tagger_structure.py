@@ -26,6 +26,51 @@ def _source_key(source_element: dict[str, Any]) -> Any:
     return source_element.get("continued_ref") or id(source_element)
 
 
+def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> None:
+    """Make each list, and each table of contents, the entries that follow one
+    another in ``elements``, which are in the order decided for them. The
+    layout step's groups were made before that: one holding entries from both
+    sides of a heading would be read whole, before or after it."""
+    count = 0
+    # The lists open at this point, outermost first, or the contents: the
+    # layout step's group and the one it is given here.
+    lists: list[tuple[Any, str]] = []
+    contents: tuple[Any, str] | None = None
+    for elem in elements:
+        kind = elem.get("type")
+        if kind == "artifact" or (
+            kind == "figure" and elem.get("figure_index") in decorative_figures
+        ):
+            continue
+        if kind in {"toc_caption", "toc_item", "toc_item_table"}:
+            lists, group = [], elem.get("toc_group_ref")
+            if contents is None or kind == "toc_caption" or (
+                group is not None and contents[0] is not None and group != contents[0]
+            ):
+                count += 1
+                contents = (group, f"contents-{count}")
+            elem["toc_group_ref"] = contents[1]
+            continue
+        contents = None
+        if kind != "list_item":
+            lists = []
+            continue
+        group, around = elem.get("list_group_ref"), elem.get("parent_list_group_ref")
+        refs = [ref for ref, _ in lists]
+        if group is not None and group in refs:
+            del lists[refs.index(group) + 1:]
+        elif not lists or (group is not None and refs[-1] is not None):
+            # A new list: inside an open one, or after the last.
+            del lists[refs.index(around) + 1 if around is not None and around in refs else 0:]
+            count += 1
+            lists.append((group, f"list-{count}"))
+        elif group is not None and refs[-1] is None:
+            # Begun by an entry the layout step had in no list.
+            lists[-1] = (group, lists[-1][1])
+        elem["list_group_ref"] = lists[-1][1]
+        elem["parent_list_group_ref"] = lists[-2][1] if len(lists) > 1 else None
+
+
 class StructTreeBuilder:
     """Manages MCID allocation, StructElem creation, and ParentTree construction."""
 
@@ -66,6 +111,10 @@ class StructTreeBuilder:
         self._table_counter = 0
         self._fragmented_table_cache: dict[int, dict[tuple[int, int], pikepdf.Object]] = {}
         self._toc_cache: dict[str, pikepdf.Object] = {}
+        # Lists and contents that this page added entries to, and how many
+        # they had before; and the lists it began inside another, by that one.
+        self._added_to: dict[tuple[int, int], tuple[pikepdf.Object, int]] = {}
+        self._begun_inside: list[tuple[pikepdf.Object, str]] = []
 
     @property
     def headings(self) -> list[dict]:
@@ -174,6 +223,9 @@ class StructTreeBuilder:
         if self.reading_order is not None:
             self._reading_order_of[child.objgen] = self.reading_order
         parent_k = parent.get("/K")
+        if child.get("/S") in ("/LI", "/TOCI"):
+            before = len(parent_k) if isinstance(parent_k, pikepdf.Array) else 0
+            self._added_to.setdefault(parent.objgen, (parent, before))
         if isinstance(parent_k, pikepdf.Array):
             parent_k.append(child)
         elif parent_k is not None:
@@ -186,21 +238,22 @@ class StructTreeBuilder:
         page's) in reading order. The content stream draws them in whatever
         order its producer chose; the page vote selects their reading order. An
         element without a position keeps its place after the one before it.
+        A list or contents keeps the entries it had from earlier pages first.
         """
+        for parent, before in self._added_to.values():
+            entries = list(parent.K)
+            parent.K = pikepdf.Array(entries[:before] + sorted(
+                entries[before:], key=lambda kid: self._reading_order_of.get(kid.objgen, -1)
+            ))
+        self._put_lists_inside()
         kids = self.doc_elem.get("/K")
         if not isinstance(kids, pikepdf.Array):
             return
         def position(kid):
-            order = self._reading_order_of.get(kid.objgen)
-            if kid.get("/S") == "/L":
-                items = list(kid.get("/K") or [])
-                items.sort(key=lambda item: self._reading_order_of.get(item.objgen, -1))
-                kid["/K"] = pikepdf.Array(items)
-                positions = [position(item) for item in items]
-                positions = [value for value in positions if value is not None]
-                if positions:
-                    order = min(positions)
-            return order
+            if (added := self._added_to.get(kid.objgen)) is None:
+                return self._reading_order_of.get(kid.objgen)
+            positions = [position(entry) for entry in list(added[0].K)[added[1]:]]
+            return min((value for value in positions if value is not None), default=None)
 
         page_kids = [kids[i] for i in range(start, len(kids))]
         keys: list[float] = []
@@ -209,6 +262,29 @@ class StructTreeBuilder:
             keys.append(order if order is not None else (keys[-1] if keys else -1))
         ordered = [kid for _key, _i, kid in sorted(zip(keys, range(len(keys)), page_kids))]
         self.doc_elem["/K"] = pikepdf.Array([kids[i] for i in range(start)] + ordered)
+        self._added_to = {}
+
+    def _put_lists_inside(self) -> None:
+        """Hang each list begun inside another on the entry read before it,
+        whichever of them the page drew first."""
+        def first(inner):
+            return min((self._reading_order_of.get(kid.objgen, -1) for kid in inner.K), default=-1)
+
+        for inner, outer in sorted(self._begun_inside, key=lambda begun: first(begun[0])):
+            if outer not in self._list_cache:
+                continue
+            outer_list = self._list_cache[outer][0]
+            _, before = self._added_to.get(outer_list.objgen, (None, len(outer_list.K)))
+            entry = None
+            for place, item in enumerate(outer_list.K):
+                if place < before or self._reading_order_of.get(item.objgen, -1) < first(inner):
+                    entry = item
+            if entry is None or inner.P.objgen == entry.objgen:
+                continue
+            inner.P.K = pikepdf.Array([kid for kid in inner.P.K if kid.objgen != inner.objgen])
+            entry.K.append(inner)
+            inner.P = entry
+        self._begun_inside = []
 
     def _struct_elem_for_mcid(self, owner: pikepdf.Object, mcid: int) -> pikepdf.Object | None:
         owner_key = self._content_owner_key(owner)
@@ -487,6 +563,8 @@ class StructTreeBuilder:
             toc_elem["/K"] = pikepdf.Array([caption_elem, *list(toc_k)])
         else:
             toc_elem["/K"] = pikepdf.Array([caption_elem])
+        if (added := self._added_to.get(toc_elem.objgen)) is not None:
+            self._added_to[toc_elem.objgen] = (toc_elem, added[1] + 1)
         self._register_mcid(owner=owner, page_index=page_index, mcid=mcid, elem=caption_elem)
         self._struct_elems_created += 1
         return mcid
@@ -778,6 +856,8 @@ class StructTreeBuilder:
                 _, parent_last_li = self._list_cache[parent_list_group_ref]
                 if parent_last_li is not None:
                     attach_parent = parent_last_li
+            if parent_list_group_ref:
+                self._begun_inside.append((list_elem, parent_list_group_ref))
 
             list_elem["/P"] = attach_parent
             self._append_child(attach_parent, list_elem)

@@ -188,13 +188,17 @@ def _tables_in_line(
 def pages_made_together(
     wanted: Iterable[int], pages: dict[int, list[dict]], frames: list[PageFrame]
 ) -> set[int]:
-    """``wanted``, with every page that a table or a paragraph on them may run
-    on from or to: their tags are one structure, so they are made together."""
+    """``wanted``, with every page that a table, a paragraph or a list inside
+    another may run on from or to: their tags are one structure, so they are
+    made together."""
     tied: dict[int, set[int]] = defaultdict(set)
     parts: dict[object, list[int]] = defaultdict(list)
     for number, elements in pages.items():
         if _tables_in_line(pages.get(number - 1, []), elements, (frames[number - 1], frames[number])):
             parts[number].extend((number - 1, number))
+        begins = next((elem for elem in elements if elem.get("type") != "artifact"), {})
+        if number and begins.get("type") == "list_item" and begins.get("parent_list_group_ref"):
+            parts[("list", number)].extend((number - 1, number))
         for ref in {elem["continued_ref"] for elem in elements if elem.get("continued_ref")}:
             parts[("text", ref)].append(number)
     for group in parts.values():
