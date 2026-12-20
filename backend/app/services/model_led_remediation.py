@@ -1,20 +1,22 @@
 """Model-led remediation: fix every page, have two models check it, and repeat.
 
 1. The tagger makes a draft, and the file it makes is read back.
-2. Each page, or few pages of a long document, goes at its own pace. A fixer
-   sees it and changes the plan with tools, as many calls as it needs. The file
-   is made again and read back. Its own checks and two reviewing models look at
-   the same time. Neither model knows how the page was made. Every problem goes
-   back to a fixer.
-3. The whole document's title, language and outline go the same way. Pages that
-   this changed are read again.
+2. Each page goes at its own pace. A fixer sees it and changes the plan with
+   tools, as many calls as it needs. The file is made again and read back. Its
+   own checks and a fast reviewing model look at it, and every problem goes back
+   to a fixer. The model does not know how the page was made.
+3. The whole document's title, language and outline go the same way.
+4. A second, slower model reads every finished page and the outline. What it
+   finds is checked by the first model, and then fixed and read again by both.
 
 There is no limit on turns or rounds. Work stops only when it stops helping: a
 fixer that keeps repeating the same call from the same state is ended, and a
 page that keeps a problem through three rounds without improving goes to a person
-in its best form, with what is still wrong named. A problem that outlives a fix is first confirmed
-by a reader who has not seen it before, so a reviewer's mistake cannot hold a
-document.
+in its best form, with what is still wrong named.
+
+A reviewer's mistake cannot hold a document. A problem that outlives a fix is
+confirmed by a model that did not report it. So is one that would undo an
+earlier fix: that decides between the two, and both sides are told.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ import json
 import logging
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -48,9 +50,9 @@ from app.services.model_led_review import (
     is_false_alarm,
     merge_problems,
     page_digest,
-    pages_per_request,
     review_with,
     same_problem,
+    same_words,
 )
 from app.services.model_led_tools import (
     DISPUTE_TOOL,
@@ -70,6 +72,9 @@ REPEATS = 3
 # Pictures in one conversation before it restarts from the current state.
 MAX_IMAGES = 16
 EMPTY_REPLIES = 3
+# Tries after a model says it is too busy, waiting longer each time: up to a
+# minute in all, which is as far back as a provider counts requests.
+BUSY_RETRIES = 6
 # Calls that need no answer before the next step. The others show something, or
 # make an element whose id a later call may need.
 COMPLETE_IN_ONE_TURN = {
@@ -177,6 +182,10 @@ def _json(value: Any) -> str:
 class Reviewers:
     """The models that check the file, and what each has said so far.
 
+    The first reader works alongside the fixers. The others read what it has
+    passed, once the pages and the outline are finished, so nobody waits for a
+    slow model while there is still something to fix.
+
     A verdict belongs to the exact words and silences it was given for, so a
     page is read again only when what a listener hears on it has changed.
     """
@@ -184,11 +193,16 @@ class Reviewers:
     def __init__(self, plan: RemediationPlan, clients: list[LlmClient], effort: str):
         self.plan = plan
         self.clients = clients
+        self.readers = clients[:1]
         self.effort = effort
         self._verdicts: dict[tuple[Place, str, str], list[Problem]] = {}
         # Problems a fresh reader decided were real, or were not.
         self.confirmed: list[Problem] = []
         self.settled: list[Problem] = []
+        # Every problem a fixer has been given.
+        self.worked_on: list[Problem] = []
+        # What has been decided, by page, so it is not reported again.
+        self.decisions: list[tuple[Place, str]] = []
 
     def _digest(self, place: Place) -> str:
         if place is not None:
@@ -214,24 +228,32 @@ class Reviewers:
         return [p for p in self.places() if not self.verdicts(p)] if self.clients else []
 
     async def review(self, places: Iterable[Place]) -> None:
-        """Have every model read these places, all at the same time: a round
-        then waits only for the slowest, and a fixer hears everything that is
-        wrong at once."""
-        reading = []
-        for client in self.clients:
-            unread = [p for p in places if client.model not in self.verdicts(p)]
-            if pages := [p for p in unread if p is not None]:
-                reading.append(self._review_pages(client, pages))
-            if None in unread:
-                reading.append(self._review_document(client))
-        await asyncio.gather(*reading)
+        """Have these places read, each reader starting once nothing the ones
+        before it found is left. What only a later reader reports gets a second
+        opinion first: in December 2026 trials four in five were mistaken, and
+        each would have cost a round of fixing and reading."""
+        places = list(places)
+        for client in self.readers:
+            await asyncio.gather(
+                *(
+                    self._review_document(client) if place is None else self._review_page(client, place)
+                    for place in places
+                    if client.model not in self.verdicts(place)
+                )
+            )
+            found = _listed(self.problems(places))
+            if client is not self.clients[0]:
+                await self.confirm(p for p in found if p.models == {client.model})
+                found = _listed(self.problems(places))
+            if found:
+                return
 
     def score(self, places: Iterable[Place]) -> tuple[int, int]:
         found = self.problems(places)
         to_pass = sum(
             1
             for place in places
-            for client in self.clients
+            for client in self.readers
             if found.get(place) or client.model not in self.verdicts(place)
         )
         return to_pass, sum(map(len, found.values()))
@@ -253,11 +275,17 @@ class Reviewers:
                 f"Pictures on page {page + 1} that hold no text in the file, so any words in them "
                 f"can only be spoken as a description:\n{pictures}"
             )
+        notes += self.decided(page)
         return [
             _text(f"Page {page + 1}, as it looks:"),
             _image(await plan.clean_image(page)),
             _text("\n\n".join(notes)),
         ]
+
+    def decided(self, place: Place) -> list[str]:
+        """What has been decided here, as a note for whoever reads it next."""
+        here = [text for page, text in self.decisions if place is None or page in (place, None)]
+        return ["Already decided, so not to be reported again:\n" + "\n".join(here)] if here else []
 
     async def document_content(self) -> list[dict[str, Any]]:
         plan = self.plan
@@ -279,24 +307,19 @@ class Reviewers:
                 f"Heading outline:\n{outline or '(no headings)'}\n\n"
                 f"Bookmarks:\n{bookmarks or '(none)'}"
             ),
+            *map(_text, self.decided(None)),
         ]
 
-    async def _review_pages(self, client: LlmClient, pages: list[int]) -> None:
-        digests = {page: self._digest(page) for page in pages}
-        content = [block for page in pages for block in await self.page_content(page)]
+    async def _review_page(self, client: LlmClient, page: int) -> None:
+        digest = self._digest(page)
         found = await review_with(
-            client, PAGE_REVIEW_PROMPT, content, pages=pages, effort=self.effort
+            client, PAGE_REVIEW_PROMPT, await self.page_content(page), pages=[page], effort=self.effort
         )
-        if found is None:
-            if len(pages) > 1:
-                # One difficult page must not cost the others their review.
-                await asyncio.gather(*(self._review_pages(client, [page]) for page in pages))
-            return
-        for page in pages:
+        if found is not None:
             spoken = self.plan.reading(page)
             silent = self.plan.silent[page] if page < len(self.plan.silent) else []
-            self._verdicts[(page, digests[page], client.model)] = [
-                p for p in found if p.page == page and not is_false_alarm(p, spoken, silent)
+            self._verdicts[(page, digest, client.model)] = [
+                p for p in found if not is_false_alarm(p, spoken, silent)
             ]
 
     async def _review_document(self, client: LlmClient) -> None:
@@ -320,7 +343,7 @@ class Reviewers:
         for place in places:
             raised = merge_problems(
                 # Copies: merging must not edit a stored verdict.
-                Problem(p.page, p.kind, p.quote, p.problem, p.fix, set(p.models))
+                replace(p, models=set(p.models))
                 for verdict in self.verdicts(place).values()
                 for p in verdict
             )
@@ -338,34 +361,61 @@ class Reviewers:
                 problem.id = f"P{number}"
         return found
 
+    def earlier(self, problem: Problem) -> list[Problem]:
+        """Other problems with the same words, which a fixer has been given."""
+        return [
+            was
+            for was in self.worked_on
+            if same_words(was, problem)
+            and not same_problem(was, problem)
+            and not any(same_problem(was, s) for s in self.settled)
+        ]
+
     async def second_opinion(self, problem: Problem, objection: str = "") -> tuple[bool, str]:
-        """Whether a problem is real, decided by a model that did not raise it."""
+        """Whether a problem is real, decided by a model that did not raise it.
+
+        When putting it right would undo an earlier fix, this decides between
+        the two, and the one that loses is not raised again.
+        """
         if any(same_problem(problem, s) for s in self.settled):
             return False, "already decided"
         fresh = next((c for c in self.clients if c.model not in problem.models), self.clients[0])
-        content = (
-            await self.page_content(problem.page)
-            if problem.page is not None
-            else await self.document_content()
-        )
-        claim = (
-            f"The reported problem ({problem.kind.replace('_', ' ')}), about "
-            f'"{problem.quote}": {problem.problem}'
-        )
+        content = await self.document_content() if problem.page is None else []
+        if problem.where is not None and problem.where < self.plan.page_count:
+            content += await self.page_content(problem.where)
+        about = f'"{problem.quote}": {problem.problem}'
+        claim = f"The reported problem ({problem.kind.replace('_', ' ')}), about {about}"
+        if problem.fix:
+            claim += f"\nIt asks for: {problem.fix}"
+        earlier = self.earlier(problem)
+        if earlier:
+            claim += "\n\nEarlier changes were made to the same words because of these reports:\n" + "\n".join(
+                f"- {was.problem} It asked for: {was.fix or 'a correction'}" for was in earlier
+            )
         if objection:
             claim += f"\n\nThe person fixing it says: {objection}"
-        real, why = await arbitrate(fresh, [*content, _text(claim)], effort=self.effort)
-        (self.confirmed if real else self.settled).append(problem)
-        return real, why
+        opinion = await arbitrate(fresh, [*content, _text(claim)], effort=self.effort)
+        if opinion.real:
+            self.confirmed.append(problem)
+            if earlier and opinion.undoes:
+                self.settled += earlier
+                self.decisions.append(
+                    (problem.where, f"- {about} This is right, and stays: {problem.fix or opinion.why}")
+                )
+        else:
+            self.settled.append(problem)
+            self.decisions.append((problem.where, f"- {about} This is not a problem: {opinion.why}"))
+        return opinion.real, opinion.why
 
     async def confirm(self, problems: Iterable[Problem]) -> None:
-        """Get a second opinion on problems only one model has vouched for."""
+        """Get a second opinion on problems only one model has vouched for, and
+        on any that a fix for something else may have made."""
         await asyncio.gather(
             *(
                 self.second_opinion(p)
                 for p in problems
                 if CHECKS not in p.models
-                and len(p.models) == 1
+                and (len(p.models) == 1 or self.earlier(p))
                 and not any(same_problem(p, c) for c in self.confirmed)
             )
         )
@@ -410,7 +460,7 @@ class Fixers:
             notes.append(f"On page {page} but never spoken:\n{_json(unspoken)}")
         if annotations := plan.annotation_note(page):
             notes.append(f"Links and form fields on page {page}:\n{annotations}")
-        return "\n\n".join(notes)
+        return "\n\n".join([*notes, *self.reviewers.decided(page)])
 
     def _document_now(self) -> str:
         return (
@@ -480,7 +530,7 @@ class Fixers:
             blocks += await self._document_brief(with_image=0 not in pages)
         if problems:
             listed = [
-                {**p.as_dict(), "page": p.page, "found_by": "the file itself" if CHECKS in p.models else "a reviewer"}
+                {**p.as_dict(), "page": p.where, "found_by": "the file itself" if CHECKS in p.models else "a reviewer"}
                 for p in problems
             ]
             for item in listed:
@@ -662,12 +712,9 @@ def _summary(arguments: str) -> str:
 
 
 def _sections(page_count: int) -> list[Section]:
-    """The pages to work on before the document as a whole. A single page is
-    the whole document, and is done with it."""
-    if page_count == 1:
-        return []
-    size = pages_per_request(page_count)
-    return [tuple(range(i, min(i + size, page_count))) for i in range(0, page_count, size)]
+    """The pages to work on before the document as a whole, each by itself. A
+    single page is the whole document, and is done with it."""
+    return [(page,) for page in range(page_count)] if page_count > 1 else []
 
 
 def _reviewer_models(settings: Settings) -> list[str]:
@@ -707,6 +754,7 @@ async def remediate_with_harness(
             settings,
             model=model,
             timeout=ANSWER_SECONDS,
+            max_retries=BUSY_RETRIES,
             max_concurrency=max(1, int(settings.llm_harness_workers)),
         )
         opened.append(client)
@@ -749,6 +797,10 @@ async def remediate_with_harness(
         if sections:
             tell("reviewing", "Checking the title and headings of the whole document")
         await work.settle(whole, fix_first=True)
+        if len(reviewers.clients) > 1:
+            tell("reviewing", "Reading every finished page again")
+            reviewers.readers = reviewers.clients
+            await asyncio.gather(*(reviewers.review([place]) for place in reviewers.places()))
         # What suits the outline can be wrong on a page, and the other way
         # round. If they still disagree after this, a person decides.
         for _ in range(STUCK_ROUNDS):
@@ -807,10 +859,15 @@ class _Work:
         while True:
             await self._read(section)
             problems = _listed(reviewers.problems(section))
-            if known := [p for p in problems if any(same_problem(p, was) for was in seen)]:
-                await reviewers.confirm(known)
+            doubtful = [
+                p for p in problems if reviewers.earlier(p) or any(same_problem(p, was) for was in seen)
+            ]
+            if doubtful:
+                await reviewers.confirm(doubtful)
                 problems = _listed(reviewers.problems(section))
             if not problems:
+                if doubtful:
+                    continue  # the next reader may still have to look
                 return
             score = reviewers.score(section)
             back = any(same_problem(p, was) for p in problems for was in seen)
@@ -839,6 +896,7 @@ class _Work:
             rounds += 1
             self.rounds = max(self.rounds, rounds)
             seen += [p for p in problems if not any(same_problem(p, was) for was in seen)]
+            reviewers.worked_on += [p for p in problems if CHECKS not in p.models]
             run = await self.fixers.fix(section, problems, attempts)
 
 

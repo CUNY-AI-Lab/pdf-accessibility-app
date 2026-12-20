@@ -40,7 +40,8 @@ _RPM_WINDOW_SECONDS = 60.0
 
 
 class _ModelRatePacer:
-    """Process-wide sliding-window RPM pacer shared across concurrent jobs for one model."""
+    """Holds back requests to one model, over every job in the process: for as
+    long as it asked after refusing one, and to a set pace if there is one."""
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
@@ -48,14 +49,14 @@ class _ModelRatePacer:
         self._blocked_until: float = 0.0
 
     async def acquire(self, rpm_limit: int) -> None:
-        if rpm_limit <= 0:
-            return
         while True:
             wait_seconds = 0.0
             async with self._lock:
                 now = time.monotonic()
                 if now < self._blocked_until:
                     wait_seconds = self._blocked_until - now
+                elif rpm_limit <= 0:
+                    return
                 else:
                     cutoff = now - _RPM_WINDOW_SECONDS
                     while self._dispatches and self._dispatches[0] <= cutoff:
@@ -509,11 +510,7 @@ class LlmClient:
                         retry_backoff_base=self.retry_backoff_base,
                         max_backoff_seconds=self.max_backoff_seconds,
                     )
-                    if (
-                        isinstance(exc, httpx.HTTPStatusError)
-                        and exc.response.status_code == 429
-                        and self.rpm_limit > 0
-                    ):
+                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
                         _pacer_for(self.capability_scope, self.model).pause(delay)
                     logger.warning("LLM request failed (%s), retrying in %.1fs [%s/%s]",
                                    type(exc).__name__, delay, attempt.attempts, attempt.max_attempts)
@@ -532,8 +529,7 @@ class LlmClient:
         raise_if_model_access_refused()
         async with self._semaphore:
             raise_if_model_access_refused()
-            if self.rpm_limit > 0:
-                await _pacer_for(self.capability_scope, self.model).acquire(self.rpm_limit)
+            await _pacer_for(self.capability_scope, self.model).acquire(self.rpm_limit)
             response = await self.client.post(
                 "/chat/completions",
                 json={"model": self.model, "messages": messages, **kwargs},
@@ -583,17 +579,9 @@ def make_llm_client_with_overrides(
     retry_backoff_base: float | None = None,
     max_backoff_seconds: float | None = None,
     max_concurrency: int | None = None,
-    rpm_limit: int | None = None,
 ) -> LlmClient:
     endpoint = current_model_endpoint(settings)
     resolved_model = settings.llm_model if model is None else model
-    unpaced = str(getattr(settings, "llm_unpaced_models", "") or "").split(",")
-    if rpm_limit is not None:
-        resolved_rpm = int(rpm_limit)
-    elif resolved_model in {name.strip() for name in unpaced}:
-        resolved_rpm = 0
-    else:
-        resolved_rpm = int(getattr(settings, "llm_model_rpm_limit", 0) or 0)
     return LlmClient(
         base_url=endpoint.base_url,
         api_key="",
@@ -614,5 +602,5 @@ def make_llm_client_with_overrides(
             else max_backoff_seconds
         ),
         max_concurrency=settings.llm_max_concurrency if max_concurrency is None else max_concurrency,
-        rpm_limit=resolved_rpm,
+        rpm_limit=int(getattr(settings, "llm_model_rpm_limit", 0) or 0),
     )

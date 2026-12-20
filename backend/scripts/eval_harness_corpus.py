@@ -223,7 +223,6 @@ async def run_all(opts: argparse.Namespace) -> None:
         llm_harness_fixer_effort=opts.fixer_effort,
         llm_harness_review_effort=opts.review_effort,
         llm_model_rpm_limit=opts.rpm_limit,
-        llm_unpaced_models=opts.unpaced,
     )
     record_model_calls()
     sem = asyncio.Semaphore(max(1, opts.doc_concurrency))
@@ -252,10 +251,9 @@ def main() -> None:
     parser.add_argument("--fixer-effort", default="low")
     parser.add_argument("--review-effort", default="low")
     parser.add_argument("--reviewers", default="inkling-2-small,deepseek-v4.1-flash-1214")
-    parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--workers", type=int, default=24)
     parser.add_argument("--doc-concurrency", type=int, default=2)
-    parser.add_argument("--rpm-limit", type=int, default=18)
-    parser.add_argument("--unpaced", default="kimi-k2.5,mistral-large-3-675b-instruct")
+    parser.add_argument("--rpm-limit", type=int, default=0)
     parser.add_argument("docs", nargs="+")
     opts = parser.parse_args()
     asyncio.run(run_all(opts))

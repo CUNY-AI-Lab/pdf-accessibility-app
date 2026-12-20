@@ -158,8 +158,9 @@ whether it is real, from the page's picture and the exact words a screen reader 
 These are not real problems on a page:
 {NOT_PROBLEMS}
 
-Reply with only JSON: {{"real": true or false, "why": "one sentence"}}
-"real" is true if leaving it as it is would cost a listener something."""
+Reply with only JSON: {{"real": true or false, "undoes": true or false, "why": "one sentence"}}
+"real" is true if leaving it as it is would cost a listener something. "undoes" is true if fixing
+it would undo an earlier change you are told about."""
 
 _UNREADABLE_SYMBOL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd\ufffe\ufeff\ue000-\uf8ff]+")
 
@@ -175,6 +176,12 @@ class Problem:
     fix: str
     models: set[str] = field(default_factory=set)
     id: str = ""
+    # The page named in a report about the document as a whole.
+    about: int | None = None
+
+    @property
+    def where(self) -> int | None:
+        return self.about if self.page is None else self.page
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -235,10 +242,11 @@ def parse_problems(
     for item in raw:
         if not isinstance(item, dict) or not str(item.get("problem") or "").strip():
             return None
+        number = item.get("page")
+        named = number - 1 if isinstance(number, int) else None
         page: int | None = None
         if pages is not None:
-            number = item.get("page")
-            page = number - 1 if isinstance(number, int) else None
+            page = named
             if page not in pages:
                 if len(pages) > 1:
                     return None
@@ -252,6 +260,7 @@ def parse_problems(
                 problem=str(item["problem"]).strip(),
                 fix=str(item.get("fix") or "").strip(),
                 models={model},
+                about=named if pages is None else None,
             )
         )
     return problems
@@ -284,6 +293,14 @@ def same_problem(one: Problem, other: Problem) -> bool:
     return mine in theirs or theirs in mine
 
 
+def same_words(one: Problem, other: Problem) -> bool:
+    """Whether two reports are about the same words in the same part of the document."""
+    if None not in (one.where, other.where) and one.where != other.where:
+        return False
+    mine, theirs = _words(one.quote), _words(other.quote)
+    return bool(mine and theirs) and (mine in theirs or theirs in mine)
+
+
 def merge_problems(found: Iterable[Problem]) -> list[Problem]:
     """One entry for a problem two reviewers describe about the same words."""
     merged: list[Problem] = []
@@ -294,12 +311,6 @@ def merge_problems(found: Iterable[Problem]) -> list[Problem]:
         else:
             match.models |= problem.models
     return merged
-
-
-def pages_per_request(page_count: int) -> int:
-    """Long documents put a few pages in each request, to stay inside the
-    provider's requests-per-minute limit without waiting on it."""
-    return 1 if page_count <= 16 else 2 if page_count <= 48 else 3
 
 
 # In a December 2026 test, every answer that came at all at low effort came in
@@ -368,9 +379,18 @@ async def review_with(
     return None
 
 
+@dataclass(frozen=True)
+class Opinion:
+    """What a model that did not report a problem makes of it."""
+
+    real: bool
+    why: str
+    undoes: bool = False  # whether fixing it would undo an earlier change
+
+
 async def arbitrate(
     client: LlmClient, content: list[dict[str, Any]], *, effort: str
-) -> tuple[bool, str]:
+) -> Opinion:
     """Whether a disputed problem is real. No readable answer keeps it."""
     for _ in range(READ_ATTEMPTS):
         try:
@@ -381,5 +401,5 @@ async def arbitrate(
             logger.warning("Arbiter %s failed: %r", client.model, exc)
             break
         if parsed is not None and isinstance(parsed.get("real"), bool):
-            return parsed["real"], str(parsed.get("why") or "")
-    return True, "no readable answer"
+            return Opinion(parsed["real"], str(parsed.get("why") or ""), parsed.get("undoes") is True)
+    return Opinion(True, "no readable answer")

@@ -5,7 +5,9 @@ Models are scripted here; tagging, veraPDF's stand-in and reading back are real.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -1209,33 +1211,88 @@ async def test_reviewers_see_what_the_file_says_where_other_words_are_spoken(tmp
     assert f'the file has "{text}", spoken as "{spoken}"' in page
 
 
-async def test_a_fixer_hears_what_every_reviewer_found_at_once(tmp_path: Path) -> None:
-    path = _pdf(tmp_path / "two.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
-
-    def wants_heading(words: str) -> Any:
-        problem = {"page": 1, "kind": "heading", "quote": words, "problem": f"Not a heading: {words}"}
-
-        def review(text: str) -> dict[str, Any]:
-            return _found() if _is_document_review(text) or f"# {words}" in text else _found(problem)
-
-        return review
-
-    fixer = Model(
-        "fixer",
-        _script(
-            _say("Looks right."),
-            _call(
-                ("update_elements", {"edits": [{"id": n, "type": "heading"} for n in (0, 1)]}),
-                ("finish", {"summary": "Made both headings."}),
-            ),
-        ),
+async def test_a_later_reader_reads_what_the_first_one_passed(tmp_path: Path) -> None:
+    """It comes last, once for each page, and a fixer hears only what was checked."""
+    path = _pdf(tmp_path / "two.pdf", [[(BODY, 12, 600)], [(NOTICE, 12, 600), (TITLE, 12, 400)]])
+    structure = _structure(
+        [
+            _element("paragraph", BODY, 600),
+            _element("paragraph", NOTICE, 600, page=1),
+            _element("paragraph", TITLE, 400, page=1),
+        ],
+        pages=2,
     )
-    reviewers = [Model("a", wants_heading(BODY)), Model("b", wants_heading(NOTICE))]
-    structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])
-    result = await _run(path, structure, fixer, reviewers)
 
-    assert f"Not a heading: {BODY}" in fixer.sent[1] and f"Not a heading: {NOTICE}" in fixer.sent[1]
-    assert (result.audit["review"], result.audit["rounds"]) == ("passed", 1)
+    def wants(page: int, words: str) -> dict[str, Any]:
+        return {"page": page, "kind": "heading", "quote": words, "problem": f"Not a heading: {words}"}
+
+    def first(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            return _say(json.dumps({"real": NOTICE in text.rsplit("The reported problem", 1)[1], "why": "seen"}))
+        return _found(wants(1, BODY)) if "Page 1, as a" in text and f"# {BODY}" not in text else _found()
+
+    def later(text: str) -> dict[str, Any]:
+        if _is_document_review(text) or "Page 2, as a" not in text:
+            return _found()
+        return _found(*(wants(2, words) for words in (NOTICE, TITLE) if f"# {words}" not in text))
+
+    def heading(element: int) -> dict[str, Any]:
+        return _call(("update_elements", {"edits": [{"id": element, "type": "heading"}]}))
+
+    looks_right = _call(("finish", {"summary": "Looks right."}))
+    fixer = Model("fixer", _script(looks_right, looks_right, heading(0), looks_right, heading(1)))
+    slow = Model("b", later)
+    result = await _run(path, structure, fixer, [Model("a", first), slow])
+
+    assert result.audit["review"] == "passed"
+    assert [e["type"] for e in result.structure_json["elements"]] == ["heading", "heading", "paragraph"]
+    asked = "".join(text.partition("Problems to fix or dispute")[2] for text in fixer.sent)
+    assert [f"Not a heading: {words}" in asked for words in (BODY, NOTICE, TITLE)] == [True, True, False]
+    # It never saw the first page as it was before the first reader passed it.
+    pages = [text for text in slow.sent if "as a screen reader speaks it" in text]
+    assert sum("Page 1, as a" in text for text in pages) == 1 and all(f"# {BODY}" in t for t in pages if "Page 1, as a" in t)
+
+
+async def test_two_readers_who_want_different_things_are_settled(tmp_path: Path) -> None:
+    """One wants a heading and the other does not. One decision ends it."""
+    path = _pdf(tmp_path / "goals.pdf", [[(TITLE, 24, 700), (NOTICE, 12, 600)], [(BODY, 12, 600)]])
+    structure = _structure(
+        [
+            _element("heading", TITLE, 700, size=24, level=1),
+            _element("paragraph", NOTICE, 600),
+            _element("paragraph", BODY, 600, page=1),
+        ],
+        pages=2,
+    )
+
+    def first(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            claim = text.rsplit("The reported problem", 1)[1]
+            assert "Page 1, as a screen reader" in text and "Make it a heading" in claim
+            return _say('{"real": true, "undoes": true, "why": "it names no section"}')
+        if "Already decided" in text or "Page 1, as a" not in text or f"# {NOTICE}" in text:
+            return _found()
+        return _found(
+            {"page": 1, "kind": "list", "quote": NOTICE, "problem": "Cannot be jumped to", "fix": "Make it a heading"}
+        )
+
+    def later(text: str) -> dict[str, Any]:
+        if not _is_document_review(text) or f"# {NOTICE}" not in text:
+            return _found()
+        return _found(
+            {"page": 1, "kind": "heading", "quote": NOTICE, "problem": "Not a section", "fix": "Make it a paragraph"}
+        )
+
+    def fix(text: str) -> dict[str, Any]:
+        if "Problems to fix or dispute" not in text:
+            return _call(("finish", {"summary": "Looks right."}))
+        kind = {"type": "heading", "level": 2} if "Cannot be jumped to" in text else {"type": "paragraph"}
+        return _call(("update_elements", {"edits": [{"id": 1, **kind}]}))
+
+    result = await _run(path, structure, Model("fixer", fix), [Model("a", first), Model("b", later)])
+
+    assert result.audit["review"] == "passed"
+    assert result.structure_json["elements"][1]["type"] == "paragraph"
 
 
 async def test_a_new_heading_level_is_not_a_reason_to_read_the_page_again(tmp_path: Path) -> None:
@@ -1345,12 +1402,27 @@ async def test_refused_model_access_stops_the_job(tmp_path: Path) -> None:
         await _run(path, structure, Model("fixer", refuse), [_happy("a")])
 
 
-async def test_only_models_with_a_cap_are_paced() -> None:
-    settings = Settings(llm_model="capped", llm_model_rpm_limit=18, llm_unpaced_models="open, other")
-    clients = [make_llm_client_with_overrides(settings, model=name) for name in (None, "open", "other")]
-    assert [client.rpm_limit for client in clients] == [18, 0, 0]
-    for client in clients:
-        await client.close()
+async def test_when_a_model_is_too_busy_every_request_to_it_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = make_llm_client_with_overrides(Settings(llm_model="busy"), max_retries=1)
+    asked: list[float] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        asked.append(time.monotonic())
+        if len(asked) == 1:
+            return httpx.Response(429, headers={"retry-after": "0.2"}, request=request)
+        return httpx.Response(200, json=_say("Done."), request=request)
+
+    await client.client.aclose()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="https://gw.example/v1")
+    first = asyncio.create_task(client.chat_completion([{"role": "user", "content": "One"}]))
+    while not asked:
+        await asyncio.sleep(0)
+    await asyncio.sleep(0.02)
+    await asyncio.gather(first, *(client.chat_completion([{"role": "user", "content": "More"}]) for _ in range(3)))
+    await client.close()
+
+    assert len(asked) == 5
+    assert min(asked[1:]) - asked[0] >= 0.19
 
 
 @pytest.mark.asyncio
