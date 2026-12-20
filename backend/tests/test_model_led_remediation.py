@@ -187,15 +187,37 @@ def test_finish_gates_and_compaction(tmp_path: Path) -> None:
 
 
 def test_select_worker_batches_for_multipage(tmp_path: Path) -> None:
-    pdf_path = _make_blank_pdf(tmp_path / "long.pdf", pages=6)
-    struct = _sample_structure(page_count=6)
-    for p in range(1, 6):
+    pdf_path = _make_blank_pdf(tmp_path / "long.pdf", pages=8)
+    struct = _sample_structure(page_count=8)
+    for p in range(1, 8):
         struct["elements"].append(
             {"type": "figure", "text": "", "page": p, "bbox": {"l": 10, "b": 10, "r": 100, "t": 100}}
         )
     session = HarnessSession(pdf_path, struct, "long.pdf", _settings())
-    batches = select_worker_batches(session)
-    assert batches == [[0, 1, 2, 3], [4, 5]]
+    assert select_worker_batches(session) == [[0, 1, 2, 3, 4, 5], [6, 7]]
+    assert select_worker_batches(session, batch_size=4) == [[0, 1, 2, 3], [4, 5, 6, 7]]
+
+
+@pytest.mark.asyncio
+async def test_shared_model_rpm_pacer_spaces_requests_across_jobs() -> None:
+    import asyncio
+
+    from app.services.llm_client import _pacer_for, reset_model_pacers
+
+    reset_model_pacers()
+    p1 = _pacer_for("https://gw.example/v1", "deepseek-v4.1-flash-1214")
+    p2 = _pacer_for("https://gw.example/v1", "deepseek-v4.1-flash-1214")
+    p_other = _pacer_for("https://gw.example/v1", "inkling-2-small")
+    assert p1 is p2
+    assert p1 is not p_other
+
+    # Pausing p1 blocks p2 on the same model
+    p1.pause(0.05)
+    t0 = asyncio.get_running_loop().time()
+    await p2.acquire(18)
+    elapsed = asyncio.get_running_loop().time() - t0
+    assert elapsed >= 0.04
+    reset_model_pacers()
 
 
 @pytest.mark.asyncio

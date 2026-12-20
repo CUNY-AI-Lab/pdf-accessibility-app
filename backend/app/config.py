@@ -71,8 +71,14 @@ class Settings(BaseSettings):
     # Model-led PDF remediation harness (replaces legacy micro-LLM passes when enabled)
     use_model_led_harness: bool = False
     llm_harness_workers: int = 4
+    llm_harness_batch_pages: int = 6
     llm_harness_max_turns: int = 10
     llm_harness_critic_enabled: bool = True
+    # Optional separate model for the independent QA critic (empty = use llm_model).
+    llm_harness_critic_model: str = ""
+    # Process-wide per-model requests-per-minute ceiling across concurrent jobs (0 = off).
+    # Leaves headroom under Cloudflare Workers AI's 20 RPM per-model cap.
+    llm_model_rpm_limit: int = 18
 
     # veraPDF
     verapdf_path: str = "verapdf"

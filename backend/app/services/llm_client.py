@@ -16,6 +16,8 @@ A new job scope owns a new access latch; nested scopes share the outer latch.
 import asyncio
 import logging
 import random
+import time
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -34,6 +36,61 @@ logger = logging.getLogger(__name__)
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 DEFAULT_MAX_BACKOFF_SECONDS = 60.0
+_RPM_WINDOW_SECONDS = 60.0
+
+
+class _ModelRatePacer:
+    """Process-wide sliding-window RPM pacer shared across concurrent jobs for one model."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._dispatches: deque[float] = deque()
+        self._blocked_until: float = 0.0
+
+    async def acquire(self, rpm_limit: int) -> None:
+        if rpm_limit <= 0:
+            return
+        while True:
+            wait_seconds = 0.0
+            async with self._lock:
+                now = time.monotonic()
+                if now < self._blocked_until:
+                    wait_seconds = self._blocked_until - now
+                else:
+                    cutoff = now - _RPM_WINDOW_SECONDS
+                    while self._dispatches and self._dispatches[0] <= cutoff:
+                        self._dispatches.popleft()
+                    if len(self._dispatches) < rpm_limit:
+                        self._dispatches.append(now)
+                        return
+                    wait_seconds = max(0.01, (self._dispatches[0] + _RPM_WINDOW_SECONDS) - now)
+            await asyncio.sleep(wait_seconds)
+            raise_if_model_access_refused()
+
+    def pause(self, delay_seconds: float) -> None:
+        if delay_seconds <= 0:
+            return
+        until = time.monotonic() + delay_seconds
+        if until > self._blocked_until:
+            self._blocked_until = until
+
+
+_MODEL_PACERS: dict[tuple[int, str, str], _ModelRatePacer] = {}
+
+
+def _pacer_for(capability_scope: str, model: str) -> _ModelRatePacer:
+    loop_id = id(asyncio.get_running_loop())
+    key = (loop_id, capability_scope, model)
+    pacer = _MODEL_PACERS.get(key)
+    if pacer is None:
+        pacer = _ModelRatePacer()
+        _MODEL_PACERS[key] = pacer
+    return pacer
+
+
+def reset_model_pacers() -> None:
+    """Clear process-wide model rate pacers (for tests)."""
+    _MODEL_PACERS.clear()
 _ACTIVE_USAGE_RECORDER: ContextVar["LlmUsageRecorder | None"] = ContextVar(
     "active_llm_usage_recorder",
     default=None,
@@ -394,6 +451,7 @@ class LlmClient:
         capability_scope: str = "",
         json_schema: bool = True,
         cache_breakpoints: bool = False,
+        rpm_limit: int = 0,
     ):
         if headers is None:
             token = api_key.strip()
@@ -420,6 +478,7 @@ class LlmClient:
         self.cache_breakpoints = cache_breakpoints
         self.model = model
         self.max_request_bytes = max_request_bytes
+        self.rpm_limit = max(0, int(rpm_limit))
 
     async def prepare_request(self, messages: list[dict], **kwargs) -> dict:
         return await to_thread(
@@ -450,6 +509,12 @@ class LlmClient:
                         retry_backoff_base=self.retry_backoff_base,
                         max_backoff_seconds=self.max_backoff_seconds,
                     )
+                    if (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code == 429
+                        and self.rpm_limit > 0
+                    ):
+                        _pacer_for(self.capability_scope, self.model).pause(delay)
                     logger.warning("LLM request failed (%s), retrying in %.1fs [%s/%s]",
                                    type(exc).__name__, delay, attempt.attempts, attempt.max_attempts)
                     await asyncio.sleep(delay)
@@ -467,6 +532,8 @@ class LlmClient:
         raise_if_model_access_refused()
         async with self._semaphore:
             raise_if_model_access_refused()
+            if self.rpm_limit > 0:
+                await _pacer_for(self.capability_scope, self.model).acquire(self.rpm_limit)
             response = await self.client.post(
                 "/chat/completions",
                 json={"model": self.model, "messages": messages, **kwargs},
@@ -510,13 +577,20 @@ def make_llm_client(settings: Any) -> LlmClient:
 def make_llm_client_with_overrides(
     settings: Any,
     *,
+    model: str | None = None,
     timeout: int | None = None,
     max_retries: int | None = None,
     retry_backoff_base: float | None = None,
     max_backoff_seconds: float | None = None,
     max_concurrency: int | None = None,
+    rpm_limit: int | None = None,
 ) -> LlmClient:
     endpoint = current_model_endpoint(settings)
+    resolved_rpm = (
+        int(getattr(settings, "llm_model_rpm_limit", 0) or 0)
+        if rpm_limit is None
+        else int(rpm_limit)
+    )
     return LlmClient(
         base_url=endpoint.base_url,
         api_key="",
@@ -524,7 +598,7 @@ def make_llm_client_with_overrides(
         capability_scope=endpoint.capability_scope,
         json_schema=bool(getattr(settings, "llm_json_schema", False)),
         cache_breakpoints=bool(getattr(settings, "llm_cache_breakpoints", False)),
-        model=settings.llm_model,
+        model=settings.llm_model if model is None else model,
         max_request_bytes=getattr(settings, "llm_max_request_bytes", DEFAULT_LLM_MAX_REQUEST_BYTES),
         timeout=settings.llm_timeout if timeout is None else timeout,
         max_retries=settings.llm_max_retries if max_retries is None else max_retries,
@@ -537,4 +611,5 @@ def make_llm_client_with_overrides(
             else max_backoff_seconds
         ),
         max_concurrency=settings.llm_max_concurrency if max_concurrency is None else max_concurrency,
+        rpm_limit=resolved_rpm,
     )

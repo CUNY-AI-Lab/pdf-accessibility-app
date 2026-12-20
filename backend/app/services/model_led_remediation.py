@@ -1640,10 +1640,16 @@ def _compact_coordinator_messages(session: HarnessSession, note: str) -> list[di
     ]
 
 
-def select_worker_batches(session: HarnessSession, max_pages_to_inspect: int = 32) -> list[list[int]]:
+def select_worker_batches(
+    session: HarnessSession,
+    *,
+    batch_size: int = 6,
+    max_pages_to_inspect: int = 36,
+) -> list[list[int]]:
     pc = int(session.structure.get("page_count", 0))
     if pc <= 4:
         return []
+    step = max(1, min(8, int(batch_size)))
     doc_map = session.handle_get_document_map()
     priority: list[int] = [0]
     if pc > 1:
@@ -1657,7 +1663,7 @@ def select_worker_batches(session: HarnessSession, max_pages_to_inspect: int = 3
         if p not in priority:
             priority.append(p)
     selected = sorted(priority[:max_pages_to_inspect])
-    return [selected[i : i + 4] for i in range(0, len(selected), 4)]
+    return [selected[i : i + step] for i in range(0, len(selected), step)]
 
 
 async def apply_worker_patch(session: HarnessSession, patch: dict[str, Any]) -> int:
@@ -1931,15 +1937,23 @@ async def remediate_with_harness(
         settings,
         max_concurrency=max(1, int(getattr(settings, "llm_harness_workers", 4))),
     )
+    critic_model_name = str(getattr(settings, "llm_harness_critic_model", "") or "").strip()
+    owns_critic_client = owns_client and bool(critic_model_name) and critic_model_name != settings.llm_model
+    critic_client = (
+        make_llm_client_with_overrides(settings, model=critic_model_name, max_concurrency=2)
+        if owns_critic_client
+        else client
+    )
     max_turns = max(2, int(getattr(settings, "llm_harness_max_turns", 10)))
     critic_enabled = bool(getattr(settings, "llm_harness_critic_enabled", True))
+    batch_pages = max(1, int(getattr(settings, "llm_harness_batch_pages", 6)))
     instruction_note = (
         f"\n\nUser instruction (follow carefully): {user_instructions.strip()}"
         if user_instructions.strip()
         else ""
     )
 
-    worker_batches = select_worker_batches(session)
+    worker_batches = select_worker_batches(session, batch_size=batch_pages)
     worker_edits = 0
     coordinator_turns = 0
     critic_history: list[dict[str, Any]] = []
@@ -1996,7 +2010,7 @@ async def remediate_with_harness(
 
         if critic_enabled and not session.escalated:
             _emit("critic", "Running independent QA vision review...")
-            verdict = await _run_clean_critic(client, session)
+            verdict = await _run_clean_critic(critic_client, session)
             critic_history.append(verdict)
             if verdict.get("verdict") == "revise" and verdict.get("issues"):
                 _emit(
@@ -2016,7 +2030,7 @@ async def remediate_with_harness(
                     finish_summary = sum2
                 if session.dirty_since_verify:
                     await session.handle_compile_and_verify()
-                critic_history.append(await _run_clean_critic(client, session))
+                critic_history.append(await _run_clean_critic(critic_client, session))
             elif verdict.get("verdict") == "escalate":
                 session.escalated = {
                     "reason": "; ".join(verdict.get("issues") or ["Critic escalated"]),
@@ -2027,6 +2041,8 @@ async def remediate_with_harness(
     except ModelAccessRefused:
         raise
     finally:
+        if owns_critic_client:
+            await critic_client.close()
         if owns_client:
             await client.close()
 
