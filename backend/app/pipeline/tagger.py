@@ -660,6 +660,7 @@ async def tag_pdf(
             unowned_words_by_page = []
             page_plans: dict[int, list[int | dict[str, float]]] = {}
             page_owners = {}
+            glyphs_by_page = {}
             nonsemantic_pages = set()
             for page_index, page in enumerate(pdf.pages):
                 page_elems = pages_elements.setdefault(page_index, [])
@@ -672,7 +673,8 @@ async def tag_pdf(
                     nonsemantic_pages.add(page_index)
                 _prepare_link_targets(page, builder, page_elems)
                 eligible_ops, stream_starts = [], set()
-                for ops in glyph_reader.page(page_index).ops.values():
+                page_glyphs = glyphs_by_page[page_index] = glyph_reader.page(page_index)
+                for ops in page_glyphs.ops.values():
                     stream_starts.add(len(eligible_ops))
                     eligible_ops.extend(ops)
                 glyphs = [g for op in eligible_ops for g in op.glyphs]
@@ -746,7 +748,7 @@ async def tag_pdf(
                         page,
                         page_index,
                         page_elems,
-                        glyph_reader.page(page_index).ops,
+                        page_glyphs.ops,
                         frames[page_index],
                         decorative_figures,
                         word_owners=owners,
@@ -779,7 +781,7 @@ async def tag_pdf(
                 if page_index not in chosen:
                     continue
                 page_elems = pages_elements.get(page_index, [])
-                page_glyphs = glyph_reader.page(page_index)
+                page_glyphs = glyphs_by_page.pop(page_index)
                 page_words = _items_in_user_space(
                     _build_docling_parse_page_words(
                         parser_doc, page_index, docling_parse_word_cache
