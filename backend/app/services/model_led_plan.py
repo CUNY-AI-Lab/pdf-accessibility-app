@@ -46,6 +46,7 @@ from app.pipeline.tagger_bookmarks import _bookmark_plan_entries
 from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, place_by_position
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
+from app.pipeline.tagger_table_structure import GO_IN_LIST_ITEMS
 from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
 from app.services.model_led_review import Problem, page_digest, spoken_for_review, without_marks
@@ -476,12 +477,12 @@ def _read_with(pages: set[int], elements: list[dict[str, Any]]) -> set[int]:
         page = int(elem.get("page", 0))
         tables |= {page} if elem.get("type") == "table" else set()
         if elem.get("type") != "artifact":
-            begins.setdefault(page, elem.get("type"))
+            begins.setdefault(page, elem.get("type") == "list_item" or elem.get("list_level") is not None)
     return {
         near
         for page in pages
         for near in (page - 1, page + 1)
-        if near in tables or (near == page + 1 and begins.get(near) == "list_item")
+        if near in tables or (near == page + 1 and begins.get(near))
     }
 
 
@@ -868,13 +869,14 @@ class RemediationPlan:
             self._number_figure(elem)
 
     def _set_level(self, elem: dict[str, Any], level: int | None) -> bool:
-        """Set how deep a heading or a list item is. Other elements have no level."""
+        """Set how deep a heading or a list item is, or which list item a
+        paragraph, picture or formula belongs inside. Others have no level."""
         if not isinstance(level, int) or not 1 <= level <= 6:
             return False
         if elem.get("type") == "heading":
             elem["level"] = level
             elem.pop("author_heading_level", None)
-        elif elem.get("type") == "list_item":
+        elif elem.get("type") == "list_item" or elem.get("type") in GO_IN_LIST_ITEMS:
             elem["list_level"] = level
         else:
             return False
@@ -1438,7 +1440,7 @@ class RemediationPlan:
                 applied += 1
             if "level" in ed and isinstance(ed["level"], int) and 1 <= ed["level"] <= 6:
                 if not self._set_level(elem, ed["level"]):
-                    errors.append(f"element {eid} is not a heading or a list item")
+                    errors.append(f"element {eid} can have no level")
                     continue
                 applied += 1
             if ("alt_text" in ed or "decorative" in ed) and elem.get("type") != "figure":

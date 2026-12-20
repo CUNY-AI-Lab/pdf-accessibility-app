@@ -11,6 +11,7 @@ from app.pipeline.tagger_geometry import _as_positive_int, _obj_key
 from app.pipeline.tagger_layout_tables import BULLET, MARKER
 from app.pipeline.tagger_link_labels import _infer_link_contents
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy
+from app.pipeline.tagger_table_structure import GO_IN_LIST_ITEMS
 from app.pipeline.tagger_tables import (
     _complete_table_grid_cells,
     _set_list_numbering_attr,
@@ -34,7 +35,9 @@ def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> 
 
     An entry's ``list_level`` says how deep its list is, 1 being outermost. A
     list deeper than the entry before it is inside that entry's list. Entries
-    without one go by the layout step's groups."""
+    without one go by the layout step's groups. A paragraph, picture or formula
+    with a ``list_level`` goes on the last item of the open list that deep,
+    which stays open, and is marked ``in_list_item_of`` that list."""
     count = 0
     # The lists open at this point, outermost first, or the contents: how deep
     # it is, the layout step's group and the one it is given here.
@@ -56,7 +59,14 @@ def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> 
             elem["toc_group_ref"] = contents[1]
             continue
         contents = None
+        elem.pop("in_list_item_of", None)
         if kind != "list_item":
+            level = elem.get("list_level")
+            if kind in GO_IN_LIST_ITEMS and any(depth == level for depth, _, _ in lists):
+                while lists[-1][0] > level:
+                    lists.pop()
+                elem["in_list_item_of"] = lists[-1][2]
+                continue
             lists = []
             continue
         group, around = elem.get("list_group_ref"), elem.get("parent_list_group_ref")
@@ -104,6 +114,10 @@ class StructTreeBuilder:
             dict[str, Any],
         ] = {}
         self._content_owner_order = 0
+        # The body of each list's last item, and the one the blocks being
+        # added now go in (see group_lists_in_order), if not the document.
+        self._last_body: dict[str, pikepdf.Object] = {}
+        self.within: pikepdf.Object | None = None
         self._struct_parents_counter = 0
         self._object_parent_entries: list[tuple[pikepdf.Object, pikepdf.Object]] = []
         self._replacement_spans = {}
@@ -384,7 +398,7 @@ class StructTreeBuilder:
     ) -> int:
         """Create a StructElem and return its MCID."""
         if parent is None:
-            parent = self.doc_elem
+            parent = self.doc_elem if self.within is None else self.within
 
         owner = stream_owner or page_ref
         mcid = self._alloc_mcid(owner)
@@ -887,10 +901,17 @@ class StructTreeBuilder:
             "/K": self._make_mcr(mcid, page_ref, stream_owner=stream_owner),
         }))
         li_elem["/K"].append(lbody_elem)
+        if list_group_ref:
+            self._last_body[list_group_ref] = lbody_elem
         self._register_mcid(owner=owner, page_index=page_index, mcid=mcid, elem=lbody_elem)
         self._struct_elems_created += 1
 
         return mcid
+
+    def body_of_last_item(self, list_group_ref: str | None) -> pikepdf.Object | None:
+        """The body of the last item made so far in a list, which later
+        paragraphs of that item go in."""
+        return self._last_body.get(list_group_ref) if list_group_ref else None
 
     def add_link_annotation(
         self,

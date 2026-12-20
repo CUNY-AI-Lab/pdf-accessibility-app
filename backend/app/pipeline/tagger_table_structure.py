@@ -35,6 +35,10 @@ from app.pipeline.page_glyphs import MeasuredGlyph, union_bbox
 from app.pipeline.tagger_ownership import _content_targets, _owner_of
 from app.services.table_decisions import has_headers, header_selection, table_action
 
+# Blocks that can go on a list item, inside its body, after its first words:
+# its later paragraphs, or a picture or formula it holds.
+GO_IN_LIST_ITEMS = frozenset({"paragraph", "figure", "formula", "code"})
+
 if TYPE_CHECKING:
     from app.pipeline.tagger_structure import StructTreeBuilder
 
@@ -197,7 +201,7 @@ def pages_made_together(
         if _tables_in_line(pages.get(number - 1, []), elements, (frames[number - 1], frames[number])):
             parts[number].extend((number - 1, number))
         begins = next((elem for elem in elements if elem.get("type") != "artifact"), {})
-        if number and begins.get("type") == "list_item" and begins.get("parent_list_group_ref"):
+        if number and _begins_inside_a_list(begins):
             parts[("list", number)].extend((number - 1, number))
         for ref in {elem["continued_ref"] for elem in elements if elem.get("continued_ref")}:
             parts[("text", ref)].append(number)
@@ -211,6 +215,17 @@ def pages_made_together(
         together |= new
         waiting.extend(new)
     return together
+
+
+def _begins_inside_a_list(begins: dict) -> bool:
+    """Whether a page's first block goes on in a list from the page before:
+    an entry of a list inside another, or a block that belongs to an entry
+    (see group_lists_in_order). A level the fixer gave says so even when the
+    list references are those of an earlier make."""
+    level = begins.get("list_level")
+    if begins.get("type") == "list_item":
+        return bool(begins.get("parent_list_group_ref")) or (isinstance(level, int) and level > 1)
+    return begins.get("type") in GO_IN_LIST_ITEMS and level is not None
 
 
 def _continued_table(

@@ -1543,6 +1543,43 @@ async def test_a_list_inside_another_is_spoken_set_in(tmp_path: Path) -> None:
     assert plan.page_review_digest(0) != flat
 
 
+async def test_a_paragraph_inside_a_list_item_keeps_the_list_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A question in a list, its answer, and a numbered list the answer leads to."""
+    kept = tmp_path / "made.pdf"
+    read_back = model_led_plan._read_back_sync
+
+    def keeping(pdf_path: Path, *args: Any) -> Any:
+        kept.write_bytes(Path(pdf_path).read_bytes())
+        return read_back(pdf_path, *args)
+
+    monkeypatch.setattr(model_led_plan, "_read_back_sync", keeping)
+    lines = [("list_item", "What is uncertain?"), ("paragraph", "Some data are lacking."), ("list_item", "1. More length data.")]
+    path = _pdf(tmp_path / "answer.pdf", [[(text, 12, 600 - 40 * place) for place, (_, text) in enumerate(lines)]])
+    plan = await _compiled(
+        path, _structure([_element(kind, text, 600 - 40 * place) for place, (kind, text) in enumerate(lines)])
+    )
+    answer, numbered = (e["_id"] for e in plan.elements[1:3])
+    assert plan.handle_update_elements([{"id": answer, "level": 1}, {"id": numbered, "level": 2}])["ok"]
+    await plan.read_back()
+
+    spoken = plan.reading(0)
+    assert spoken.index("What is uncertain?") < spoken.index("Some data are lacking.") < spoken.index("  - 1. More")
+    with pikepdf.open(kept) as pdf:
+        def lists(node: Any) -> list[Any]:
+            kids = node.get("/K") if isinstance(node, pikepdf.Dictionary) else node
+            kids = kids if isinstance(kids, pikepdf.Array) else [kids]
+            here = [k for k in kids if isinstance(k, pikepdf.Dictionary) and k.get("/S") == "/L"]
+            return here or [found for k in kids if isinstance(k, pikepdf.Dictionary) for found in lists(k)]
+
+        [outer] = lists(pdf.Root.StructTreeRoot)
+        item, inner = outer.K
+        assert (item.S, inner.S) == ("/LI", "/L")
+        body = item.K[0] if isinstance(item.K, pikepdf.Array) else item.K
+        assert [kid.get("/S") for kid in body.K if isinstance(kid, pikepdf.Dictionary) and "/S" in kid] == ["/P"]
+
+
 async def test_a_page_that_begins_inside_a_list_is_made_with_the_page_before(tmp_path: Path) -> None:
     pages = [["Boats", "Sail"], ["Motor", "Docks"]]
     path = _pdf(

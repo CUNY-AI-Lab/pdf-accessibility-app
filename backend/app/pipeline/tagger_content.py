@@ -176,6 +176,28 @@ def _allocate_fragment_mcid(
             return "Span", mcid, None
         return tag, mcid, None
 
+    builder.within = builder.body_of_last_item(elem.get("in_list_item_of"))
+    try:
+        return _allocate_new_mcid(builder, elem, tag, elem_type, page_index, page_ref, alt_lookup,
+                                  decorative_figures, part_text, stream_owner=stream_owner)
+    finally:
+        builder.within = None
+
+
+def _allocate_new_mcid(
+    builder: StructTreeBuilder,
+    elem: dict,
+    tag: str,
+    elem_type: str,
+    page_index: int,
+    page_ref: pikepdf.Object,
+    alt_lookup: dict[int, str],
+    decorative_figures: set[int],
+    part_text: str | None,
+    *,
+    stream_owner: pikepdf.Object | None,
+) -> tuple[str, int, str | None] | None:
+    """The tag and MCID of the first content run of an element not yet tagged."""
     elem_lang = elem.get("lang")
     # A formula's glyphs are often a math font's, which a screen reader
     # cannot read, so its text is always its /ActualText.
