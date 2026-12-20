@@ -420,3 +420,34 @@ def test_annotations_page_labels_and_layout_table_tools(tmp_path: Path) -> None:
         annots = out_pdf.pages[0]["/Annots"]
         assert str(annots[0]["/Contents"]) == "CUNY Homepage"
         assert str(annots[1]["/TU"]) == "Student full name"
+
+
+def test_inspect_bookmarks_actual_text_lang_and_page_reading_preview(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "outlined.pdf"
+    pdf = pikepdf.Pdf.new()
+    pdf.add_blank_page(page_size=(612, 792))
+    pdf.add_blank_page(page_size=(612, 792))
+    with pdf.open_outline() as outline:
+        outline.root.append(pikepdf.OutlineItem("Cover", 0))
+        outline.root.append(pikepdf.OutlineItem("Chapter 1", 1))
+    pdf.save(pdf_path)
+    pdf.close()
+
+    session = HarnessSession(pdf_path, _sample_structure(page_count=2), "outlined.pdf", _settings())
+    bm = session.handle_inspect_bookmarks()
+    assert bm["ok"] is True and bm["count"] == 2
+    assert bm["entries"][0] == {"title": "Cover", "page": 0, "level": 1, "broken_destination": False}
+    assert bm["entries"][1]["page"] == 1
+
+    # Update actual_text, lang, and figure alt_text, then preview linear reading
+    upd = session.handle_update_elements(
+        [
+            {"id": 0, "type": "heading", "level": 1, "actual_text": "Spoken Title", "lang": "fr"},
+            {"id": 2, "alt_text": "Diagram of cell"},
+        ]
+    )
+    assert upd["ok"] is True
+    preview = session.handle_preview_page_reading(0)
+    assert preview["ok"] is True
+    assert preview["speech_outline"][0] == "[0] H1 [lang=fr]: Spoken Title"
+    assert any("Figure: Diagram of cell" in line for line in preview["speech_outline"])

@@ -582,6 +582,7 @@ def _build_validation_payload(
     tagging_result,
     llm_font_map_auto: dict[str, object] | None = None,
     unembedded_fonts: list[dict[str, object]] | None = None,
+    model_led_harness_audit: dict[str, object] | None = None,
 ) -> dict[str, object]:
     baseline_has_verapdf_report = bool(baseline_validation.raw_report.get("report"))
     baseline_validator_name = (
@@ -633,6 +634,27 @@ def _build_validation_payload(
     }
     if isinstance(llm_font_map_auto, dict):
         remediation_payload["llm_font_map_auto"] = llm_font_map_auto
+    if isinstance(model_led_harness_audit, dict):
+        critic_history = model_led_harness_audit.get("critic_history")
+        last_critic = (
+            critic_history[-1]
+            if isinstance(critic_history, list) and critic_history and isinstance(critic_history[-1], dict)
+            else None
+        )
+        last_verify = model_led_harness_audit.get("last_verify")
+        sr = (
+            last_verify.get("screen_reader")
+            if isinstance(last_verify, dict) and isinstance(last_verify.get("screen_reader"), dict)
+            else {}
+        )
+        remediation_payload["model_led_harness"] = {
+            "summary": str(model_led_harness_audit.get("finish_summary") or "").strip(),
+            "critic_verdict": last_critic.get("verdict") if last_critic else None,
+            "total_edits": model_led_harness_audit.get("total_edits", 0),
+            "escalated": model_led_harness_audit.get("escalated"),
+            "headings": sr.get("headings", [])[:30],
+            "figures": sr.get("figures", [])[:20],
+        }
 
     claims_payload: dict[str, object] = {
         "automated_validation_only": True,
@@ -2528,12 +2550,21 @@ async def _run_pipeline(
             if settings.use_model_led_harness and not settings.skip_alt_text_generation:
                 await _update_step(db, job_id, "alt_text", "running")
                 job_manager.emit_progress(job_id, step="alt_text", status="running")
+                def _emit_harness_progress(payload: dict[str, Any]) -> None:
+                    job_manager.emit_progress(
+                        job_id,
+                        step="alt_text",
+                        status="running",
+                        result={"phase": payload.get("phase"), "phase_message": payload.get("message")},
+                    )
+
                 with track_llm_usage() as usage:
                     harness_result = await remediate_with_harness(
                         input_pdf=working_pdf,
                         structure_json=structure.document_json,
                         original_filename=job.original_filename or "",
                         settings=settings,
+                        on_progress=_emit_harness_progress,
                     )
                 alt_text_llm_usage = _llm_usage_snapshot(usage)
                 structure.document_json = harness_result.structure_json
@@ -2914,6 +2945,11 @@ async def evaluate_candidate(
             tagging_result=tagging_result,
             llm_font_map_auto=llm_font_map_auto,
             unembedded_fonts=await _named_unembedded_fonts(validation, Path(output_path)),
+            model_led_harness_audit=(
+                structure_json.get("model_led_harness_audit")
+                if isinstance(structure_json, dict)
+                else None
+            ),
         ),
         fidelity_report={},
         tagging_result=tagging_result,
@@ -3200,6 +3236,11 @@ async def _retry_font_map_candidate(
         tagging_result=candidate.tagging_result,
         llm_font_map_auto=llm_font_map_auto,
         unembedded_fonts=await _named_unembedded_fonts(candidate.validation, candidate.output_path),
+        model_led_harness_audit=(
+            candidate.structure_json.get("model_led_harness_audit")
+            if isinstance(candidate.structure_json, dict)
+            else None
+        ),
     )
     return candidate, metadata_overrides
 

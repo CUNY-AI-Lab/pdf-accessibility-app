@@ -25,6 +25,7 @@ import io
 import json
 import logging
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ from app.pdfium_guard import PDFIUM_LOCK
 from app.pipeline.alt_text import AltTextResult
 from app.pipeline.page_glyphs import PdfGlyphReader
 from app.pipeline.pdfium_text import read_page_text
+from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import tag_pdf
 from app.pipeline.validator import validate_pdf
 from app.services.figure_state import FigureStatus
@@ -261,6 +263,8 @@ COORDINATOR_TOOLS: list[dict[str, Any]] = [
                                 "level": {"type": "integer", "minimum": 1, "maximum": 6},
                                 "alt_text": {"type": "string"},
                                 "decorative": {"type": "boolean"},
+                                "actual_text": {"type": "string"},
+                                "lang": {"type": "string"},
                             },
                             "required": ["id"],
                         },
@@ -458,6 +462,33 @@ COORDINATOR_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "inspect_bookmarks",
+            "description": (
+                "Read the PDF's existing author bookmark outline (title, 0-based target page "
+                "or null if broken, and nesting level 1..6) so you can preserve good author "
+                "entries and drop only junk or broken ones via set_bookmark_plan."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "preview_page_reading",
+            "description": (
+                "Fast (<5ms) linear screen-reader speech preview for a single 0-based page "
+                "showing exact reading order, heading levels, figure alt texts, and table sizes."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"page": {"type": "integer", "minimum": 0}},
+                "required": ["page"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "set_bookmark_plan",
             "description": "Set explicit bookmark outline entries (each with title, page, and level 1..6).",
             "parameters": {
@@ -609,6 +640,33 @@ def _render_page_image_sync(
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=80)
     return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+
+
+def _decode_figure_qr_urls_sync(pdf_path: Path, page_index: int, bbox: dict[str, Any]) -> list[str]:
+    """Decode any QR code URLs inside a figure's bounding box."""
+    try:
+        with PDFIUM_LOCK:
+            doc = pdfium.PdfDocument(str(pdf_path))
+            try:
+                page = doc[page_index]
+                pw, ph = page.get_size()
+                img = page.render(scale=200 / 72.0).to_pil().convert("RGB")
+            finally:
+                doc.close()
+        iw, ih = img.size
+        sx, sy = (iw / pw if pw else 1.0), (ih / ph if ph else 1.0)
+        x0 = max(0, int((float(bbox.get("l", 0.0)) - 12) * sx))
+        x1 = min(iw, int((float(bbox.get("r", pw)) + 12) * sx))
+        y0 = max(0, int((ph - float(bbox.get("t", ph)) - 12) * sy))
+        y1 = min(ih, int((ph - float(bbox.get("b", 0.0)) + 12) * sy))
+        if x1 <= x0 + 8 or y1 <= y0 + 8:
+            return []
+        crop = img.crop((x0, y0, x1, y1))
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
+            crop.save(tmp.name, format="PNG")
+            return list(qr_destinations(Path(tmp.name)))
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _render_element_crop_sync(
@@ -1007,7 +1065,13 @@ class HarnessSession:
             uri = await to_thread(_render_page_image_sync, self.input_pdf, p, pe, 110)
             image_blocks.append({"type": "text", "text": f"Annotated page {p} (0-based):"})
             image_blocks.append({"type": "image_url", "image_url": {"url": uri}})
-            result_pages.append({"page": p, "elements": self.serialize_page_elements(p)})
+            serialized = self.serialize_page_elements(p)
+            for item in serialized:
+                if item.get("type") == "figure" and isinstance(item.get("bbox"), dict):
+                    urls = await to_thread(_decode_figure_qr_urls_sync, self.input_pdf, p, item["bbox"])
+                    if urls:
+                        item["qr_urls"] = urls
+            result_pages.append({"page": p, "elements": serialized})
         return {"pages": result_pages}, image_blocks
 
     async def handle_zoom_element(
@@ -1086,6 +1150,20 @@ class HarnessSession:
                 if ed.get("decorative") is True:
                     ov["decorative"] = True
                     ov["text"] = ""
+                applied += 1
+            if "actual_text" in ed:
+                txt = str(ed["actual_text"] or "").strip()
+                if txt:
+                    elem["actual_text"] = txt
+                else:
+                    elem.pop("actual_text", None)
+                applied += 1
+            if "lang" in ed:
+                lg = str(ed["lang"] or "").strip()
+                if lg:
+                    elem["lang"] = lg
+                else:
+                    elem.pop("lang", None)
                 applied += 1
         if applied:
             self.edits_count += applied
@@ -1255,6 +1333,62 @@ class HarnessSession:
         self.edits_count += 1
         self.dirty_since_verify = True
         return {"ok": True, "ranges_count": len(cleaned)}
+
+    def handle_inspect_bookmarks(self) -> dict[str, Any]:
+        entries: list[dict[str, Any]] = []
+        with inspection_pdf(self.input_pdf) as pdf:
+            page_index = {page.obj.objgen: idx for idx, page in enumerate(pdf.pages)}
+            with pdf.open_outline() as outline:
+                def walk(items: Any, level: int) -> None:
+                    for item in items:
+                        dest = item.destination
+                        page_num: int | None = None
+                        if isinstance(dest, pikepdf.Array) and len(dest) > 0:
+                            target = dest[0]
+                            if hasattr(target, "objgen"):
+                                page_num = page_index.get(target.objgen)
+                        elif hasattr(dest, "objgen"):
+                            page_num = page_index.get(dest.objgen)
+                        entries.append(
+                            {
+                                "title": str(item.title or "").strip(),
+                                "page": page_num,
+                                "level": min(6, max(1, level)),
+                                "broken_destination": page_num is None,
+                            }
+                        )
+                        if item.children:
+                            walk(item.children, level + 1)
+
+                walk(outline.root, 1)
+        return {"ok": True, "count": len(entries), "entries": entries[:120]}
+
+    def handle_preview_page_reading(self, page: int) -> dict[str, Any]:
+        pc = int(self.structure.get("page_count", 0))
+        if page < 0 or (pc > 0 and page >= pc):
+            return {"ok": False, "error": f"Page {page} out of range"}
+        lines: list[str] = []
+        for eid, elem in self.page_elements(page):
+            etype = str(elem.get("type", "paragraph"))
+            if etype == "artifact":
+                continue
+            lang_tag = f" [lang={elem['lang']}]" if elem.get("lang") else ""
+            if etype == "heading":
+                txt = elem.get("actual_text") or elem.get("text") or ""
+                lines.append(f"[{eid}] H{elem.get('level', 2)}{lang_tag}: {str(txt).strip()}")
+            elif etype == "figure":
+                ov = self.figure_overrides.get(eid, {})
+                if ov.get("decorative"):
+                    continue
+                alt = str(ov.get("text") or "").strip() or "(UNDESCRIBED)"
+                lines.append(f"[{eid}] Figure: {alt}")
+            elif etype == "table":
+                cap = f" '{elem['caption']}'" if elem.get("caption") else ""
+                lines.append(f"[{eid}] Table ({elem.get('num_rows')}x{elem.get('num_cols')}){cap}")
+            else:
+                txt = elem.get("actual_text") or elem.get("text") or ""
+                lines.append(f"[{eid}] {etype}{lang_tag}: {str(txt).strip()[:200]}")
+        return {"ok": True, "page": page, "speech_outline": lines}
 
     def handle_set_bookmark_plan(self, entries: list[dict[str, Any]]) -> dict[str, Any]:
         cleaned = []
@@ -1720,6 +1854,10 @@ async def _run_coordinator_turns(
                 out = session.handle_set_form_field_labels(list(args.get("updates", [])))
             elif fn == "set_page_labels":
                 out = session.handle_set_page_labels(list(args.get("ranges", [])))
+            elif fn == "inspect_bookmarks":
+                out = await to_thread(session.handle_inspect_bookmarks)
+            elif fn == "preview_page_reading":
+                out = session.handle_preview_page_reading(int(args["page"]))
             elif fn == "set_bookmark_plan":
                 out = session.handle_set_bookmark_plan(list(args.get("entries", [])))
             elif fn == "save_checkpoint":
@@ -1770,8 +1908,17 @@ async def remediate_with_harness(
     *,
     llm_client: LlmClient | None = None,
     existing_alt_texts: list[dict[str, Any]] | None = None,
+    user_instructions: str = "",
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> HarnessRemediationResult:
     """Run the full model-led remediation loop (workers + coordinator + clean critic)."""
+    def _emit(phase: str, message: str) -> None:
+        if on_progress is not None:
+            try:
+                on_progress({"phase": phase, "message": message})
+            except Exception:  # noqa: BLE001
+                pass
+
     session = HarnessSession(
         input_pdf=input_pdf,
         structure_json=structure_json,
@@ -1786,6 +1933,11 @@ async def remediate_with_harness(
     )
     max_turns = max(2, int(getattr(settings, "llm_harness_max_turns", 10)))
     critic_enabled = bool(getattr(settings, "llm_harness_critic_enabled", True))
+    instruction_note = (
+        f"\n\nUser instruction (follow carefully): {user_instructions.strip()}"
+        if user_instructions.strip()
+        else ""
+    )
 
     worker_batches = select_worker_batches(session)
     worker_edits = 0
@@ -1795,9 +1947,11 @@ async def remediate_with_harness(
 
     try:
         if worker_batches:
+            _emit("workers", f"Inspecting pages in {len(worker_batches)} parallel batches...")
             doc_ctx = (
                 f"filename={original_filename}, "
                 f"title={session.structure.get('title')!r}, pages={session.structure.get('page_count')}"
+                f"{instruction_note}"
             )
             page_elem_map = {p: session.page_elements(p) for b in worker_batches for p in b}
             page_serialized = {p: session.serialize_page_elements(p) for b in worker_batches for p in b}
@@ -1819,6 +1973,7 @@ async def remediate_with_harness(
                 worker_edits += await apply_worker_patch(session, patch_by_batch.get(tuple(batch), {}))
 
         session.handle_save_checkpoint("post-workers")
+        _emit("coordinator", "Organizing headings, reading order, figures, tables, and metadata...")
 
         coord_messages: list[dict[str, Any]] = [
             {"role": "system", "content": COORDINATOR_SYSTEM_PROMPT},
@@ -1828,6 +1983,7 @@ async def remediate_with_harness(
                     f"Remediate and verify this PDF ({session.structure.get('page_count')} pages).\n"
                     f"Parallel page workers ran on {len(worker_batches)} batches ({worker_edits} edits applied).\n"
                     "Start by calling `get_document_map` (and `inspect_pages` if <=4 pages)."
+                    f"{instruction_note}"
                 ),
             },
         ]
@@ -1835,12 +1991,18 @@ async def remediate_with_harness(
         coordinator_turns += t1
 
         if session.last_verify is None or session.dirty_since_verify:
+            _emit("compile_verify", "Compiling tagged PDF and verifying with veraPDF & visual check...")
             await session.handle_compile_and_verify()
 
         if critic_enabled and not session.escalated:
+            _emit("critic", "Running independent QA vision review...")
             verdict = await _run_clean_critic(client, session)
             critic_history.append(verdict)
             if verdict.get("verdict") == "revise" and verdict.get("issues"):
+                _emit(
+                    "critic_revise",
+                    f"Independent QA review found {len(verdict['issues'])} issue(s); applying fixes...",
+                )
                 revise_messages = _compact_coordinator_messages(
                     session,
                     "An independent accessibility QA critic reviewed the clean rendered pages "
@@ -1861,6 +2023,7 @@ async def remediate_with_harness(
                     "pages": sorted(session.edited_pages),
                     "source": "critic",
                 }
+        _emit("complete", "Model-led remediation verified.")
     except ModelAccessRefused:
         raise
     finally:

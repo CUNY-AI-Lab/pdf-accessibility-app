@@ -122,23 +122,99 @@ export default function RemediationSummary({
     });
   }
 
-  if (lines.length === 0) return null;
+  const harness =
+    remediation.model_led_harness && typeof remediation.model_led_harness === "object"
+      ? (remediation.model_led_harness as Record<string, unknown>)
+      : null;
+  const harnessSummary =
+    harness && typeof harness.summary === "string" ? harness.summary.trim() : "";
+  const criticVerdict =
+    harness && typeof harness.critic_verdict === "string" ? harness.critic_verdict : null;
+  const harnessHeadings =
+    harness && Array.isArray(harness.headings)
+      ? (harness.headings as Array<{ level?: unknown; text?: unknown }>).filter(
+          (h) => typeof h?.level === "number" && typeof h?.text === "string" && h.text.trim(),
+        )
+      : [];
+  const harnessFigures =
+    harness && Array.isArray(harness.figures)
+      ? (harness.figures as Array<{ alt?: unknown }>).filter(
+          (f) => typeof f?.alt === "string" && f.alt.trim(),
+        )
+      : [];
+
+  if (lines.length === 0 && !harnessSummary) return null;
 
   return (
     <div className="rounded-xl border border-ink/6 bg-cream p-5 animate-slide-up">
-      <h3 className="font-display text-lg text-ink mb-3">
-        What we did
-      </h3>
-      <ul className="space-y-2.5">
-        {lines.map((line) => (
-          <li key={line.text} className="flex items-start gap-3">
-            <span className="w-7 h-7 rounded-lg bg-paper-warm text-ink-muted flex items-center justify-center shrink-0 mt-0.5">
-              <LineIcon name={line.icon} />
-            </span>
-            <span className="text-sm text-ink leading-relaxed">{line.text}</span>
-          </li>
-        ))}
-      </ul>
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h3 className="font-display text-lg text-ink">
+          What we did
+        </h3>
+        {criticVerdict === "approve" && (
+          <span className="text-xs font-medium text-success bg-success/10 px-2.5 py-0.5 rounded-full">
+            Independent QA verified
+          </span>
+        )}
+      </div>
+      {harnessSummary && (
+        <p className="text-sm text-ink leading-relaxed mb-3.5">{harnessSummary}</p>
+      )}
+      {lines.length > 0 && (
+        <ul className="space-y-2.5">
+          {lines.map((line) => (
+            <li key={line.text} className="flex items-start gap-3">
+              <span className="w-7 h-7 rounded-lg bg-paper-warm text-ink-muted flex items-center justify-center shrink-0 mt-0.5">
+                <LineIcon name={line.icon} />
+              </span>
+              <span className="text-sm text-ink leading-relaxed">{line.text}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {(harnessHeadings.length > 0 || harnessFigures.length > 0) && (
+        <details className="mt-4 pt-3 border-t border-ink/8">
+          <summary className="text-xs font-semibold text-ink cursor-pointer select-none">
+            What a screen reader hears ({harnessHeadings.length} {pluralize(harnessHeadings.length, "heading")}
+            {harnessFigures.length > 0
+              ? `, ${harnessFigures.length} ${pluralize(harnessFigures.length, "described image")}`
+              : ""}
+            )
+          </summary>
+          <div className="mt-3 space-y-3 text-xs text-ink">
+            {harnessHeadings.length > 0 && (
+              <div>
+                <p className="font-semibold text-ink-muted uppercase tracking-wide mb-1.5">
+                  Heading outline
+                </p>
+                <ol className="space-y-1">
+                  {harnessHeadings.map((h, idx) => {
+                    const lvl = Math.min(6, Math.max(1, Number(h.level)));
+                    return (
+                      <li key={`${lvl}-${idx}`} style={{ paddingLeft: `${(lvl - 1) * 12}px` }}>
+                        <span className="font-mono text-ink-muted mr-1.5">H{lvl}</span>
+                        <span>{String(h.text)}</span>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </div>
+            )}
+            {harnessFigures.length > 0 && (
+              <div>
+                <p className="font-semibold text-ink-muted uppercase tracking-wide mb-1.5">
+                  Image descriptions
+                </p>
+                <ul className="space-y-1 list-disc pl-4">
+                  {harnessFigures.map((f, idx) => (
+                    <li key={idx}>{String(f.alt)}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        </details>
+      )}
     </div>
   );
 }
