@@ -1781,6 +1781,13 @@ class RemediationPlan:
 
     def _unknown_lines(self, line_ids: list[str]) -> str:
         unknown = [i for i in map(str, line_ids) if i not in self.lines_by_id]
+        elements = [i for i in unknown if i.isdigit() and int(i) in self._by_id()]
+        if elements:
+            return (
+                f"{elements} are element ids, for words that have an element. To leave an element "
+                "silent, make it an artifact with update_elements. Its words then appear in the "
+                "never-spoken list with line ids, and keep_silent records the reason for those."
+            )
         return (
             f"{unknown} are not line ids from a never-spoken list. If those words are in no such "
             "list and in no element, the file holds no text for them: they are drawn as shapes, "

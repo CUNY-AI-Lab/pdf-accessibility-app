@@ -75,9 +75,9 @@ REPEATS = 3
 # Pictures in one conversation before it restarts from the current state.
 MAX_IMAGES = 16
 EMPTY_REPLIES = 3
-# Tries after a model says it is too busy, waiting longer each time: up to a
-# minute in all, which is as far back as a provider counts requests.
-BUSY_RETRIES = 6
+# Tries after a model says it is too busy. Requests wait their turn at a pace it
+# accepts, so being refused this often means the service is down.
+BUSY_RETRIES = 10
 # Calls that need no answer before the next step. The others show something, or
 # make an element whose id a later call may need.
 COMPLETE_IN_ONE_TURN = {

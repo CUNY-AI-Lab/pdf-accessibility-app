@@ -39,41 +39,66 @@ DEFAULT_MAX_BACKOFF_SECONDS = 60.0
 _RPM_WINDOW_SECONDS = 60.0
 
 
+# How far apart requests to a model go after it first refuses one, and how long
+# until that distance has halved again.
+_FIRST_GAP_SECONDS = 0.5
+_GAP_HALVES_SECONDS = 10.0
+
+
 class _ModelRatePacer:
-    """Holds back requests to one model, over every job in the process: for as
-    long as it asked after refusing one, and to a set pace if there is one."""
+    """Gives each request to one model its turn, over every job in the process.
+
+    Turns come in the order they were asked for. When the model refuses a
+    request, nothing goes out for as long as it asked, and after that requests
+    go out one at a time, twice as far apart as before. The distance shrinks
+    with time, so the pace settles near what the model accepts without anyone
+    having to know its limit. ``rpm_limit`` sets a pace from the start.
+    """
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._dispatches: deque[float] = deque()
         self._blocked_until: float = 0.0
+        self._next_turn: float = 0.0
+        self._gap: float = 0.0
+        self._slowed_at: float = float("-inf")
 
-    async def acquire(self, rpm_limit: int) -> None:
-        while True:
-            wait_seconds = 0.0
-            async with self._lock:
+    def _gap_at(self, now: float) -> float:
+        if not self._gap:
+            return 0.0
+        return self._gap * 0.5 ** ((now - self._slowed_at) / _GAP_HALVES_SECONDS)
+
+    async def acquire(self, rpm_limit: int) -> float:
+        """Wait for a turn, and say when it came."""
+        async with self._lock:
+            while True:
                 now = time.monotonic()
-                if now < self._blocked_until:
-                    wait_seconds = self._blocked_until - now
-                elif rpm_limit <= 0:
-                    return
-                else:
-                    cutoff = now - _RPM_WINDOW_SECONDS
-                    while self._dispatches and self._dispatches[0] <= cutoff:
+                ready = max(self._blocked_until, self._next_turn)
+                if rpm_limit > 0:
+                    while self._dispatches and self._dispatches[0] <= now - _RPM_WINDOW_SECONDS:
                         self._dispatches.popleft()
-                    if len(self._dispatches) < rpm_limit:
-                        self._dispatches.append(now)
-                        return
-                    wait_seconds = max(0.01, (self._dispatches[0] + _RPM_WINDOW_SECONDS) - now)
-            await asyncio.sleep(wait_seconds)
-            raise_if_model_access_refused()
+                    if len(self._dispatches) >= rpm_limit:
+                        ready = max(ready, self._dispatches[0] + _RPM_WINDOW_SECONDS)
+                if ready <= now:
+                    break
+                await asyncio.sleep(ready - now)
+                raise_if_model_access_refused()
+            if rpm_limit > 0:
+                self._dispatches.append(now)
+            self._next_turn = now + self._gap_at(now)
+            return now
 
     def pause(self, delay_seconds: float) -> None:
-        if delay_seconds <= 0:
+        self._blocked_until = max(self._blocked_until, time.monotonic() + delay_seconds)
+
+    def slow_down(self, sent_at: float) -> None:
+        """A request sent at this time was refused for coming too soon. Several
+        sent before the pace last changed say nothing about the new one."""
+        if sent_at < self._slowed_at:
             return
-        until = time.monotonic() + delay_seconds
-        if until > self._blocked_until:
-            self._blocked_until = until
+        now = time.monotonic()
+        self._gap = max(_FIRST_GAP_SECONDS, 2 * self._gap_at(now))
+        self._slowed_at = now
 
 
 _MODEL_PACERS: dict[tuple[int, str, str], _ModelRatePacer] = {}
@@ -529,11 +554,14 @@ class LlmClient:
         raise_if_model_access_refused()
         async with self._semaphore:
             raise_if_model_access_refused()
-            await _pacer_for(self.capability_scope, self.model).acquire(self.rpm_limit)
+            pacer = _pacer_for(self.capability_scope, self.model)
+            sent_at = await pacer.acquire(self.rpm_limit)
             response = await self.client.post(
                 "/chat/completions",
                 json={"model": self.model, "messages": messages, **kwargs},
             )
+            if response.status_code == 429:
+                pacer.slow_down(sent_at)
             if response.is_error:
                 logger.warning(
                     "LLM request to %s refused (%s): %s",

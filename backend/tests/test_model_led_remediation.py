@@ -18,7 +18,7 @@ import pytest
 
 from app.config import Settings
 from app.pipeline.validator import ValidationResult
-from app.services import model_led_plan
+from app.services import llm_client, model_led_plan
 from app.services.figure_state import FigureStatus
 from app.services.llm_client import ModelAccessRefused, make_llm_client_with_overrides
 from app.services.model_led_plan import RemediationPlan
@@ -1175,6 +1175,21 @@ async def test_only_pages_that_changed_are_read_again(tmp_path: Path) -> None:
     assert (read.count(True), read.count(False)) == (1, 2)
 
 
+async def test_silencing_an_element_by_its_id_says_how_to_do_it(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "blank.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
+    plan = await _compiled(
+        path, _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])
+    )
+    why = "It repeats what the page already says."
+    refused = plan.handle_keep_silent(["1"], why)
+    assert not refused["ok"] and "artifact" in refused["error"]
+
+    assert plan.handle_update_elements([{"id": 1, "type": "artifact"}])["ok"]
+    await plan.read_back()
+    [line] = plan.undecided_lines(0)
+    assert plan.handle_keep_silent([line], why)["ok"] and not plan.undecided_lines(0)
+
+
 async def test_dropping_an_authors_word_has_to_be_meant(tmp_path: Path) -> None:
     text = "Repaso final and Presentationes in May"
     path = _pdf(tmp_path / "words.pdf", [[(text, 12, 600), (BODY, 12, 400)]])
@@ -1486,6 +1501,36 @@ async def test_when_a_model_is_too_busy_every_request_to_it_waits(monkeypatch: p
 
     assert len(asked) == 5
     assert min(asked[1:]) - asked[0] >= 0.19
+
+
+async def test_requests_settle_at_a_pace_the_model_accepts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The model takes a burst of ten and then one each 20 ms, and says neither."""
+    monkeypatch.setattr(llm_client, "_FIRST_GAP_SECONDS", 0.01)
+    monkeypatch.setattr(llm_client, "_GAP_HALVES_SECONDS", 0.2)
+    client = make_llm_client_with_overrides(
+        Settings(llm_model="paced"), max_retries=10, max_concurrency=24
+    )
+    room, last, refused = 10.0, time.monotonic(), 0
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        nonlocal room, last, refused
+        now = time.monotonic()
+        room, last = min(10.0, room + (now - last) / 0.02), now
+        if room < 1:
+            refused += 1
+            return httpx.Response(429, headers={"retry-after": "0.02"}, request=request)
+        room -= 1
+        return httpx.Response(200, json=_say("Done."), request=request)
+
+    await client.client.aclose()
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="https://gw.example/v1")
+    answers = await asyncio.gather(
+        *(client.chat_completion([{"role": "user", "content": "One"}]) for _ in range(60))
+    )
+    await client.close()
+
+    assert len(answers) == 60
+    assert 0 < refused < 60
 
 
 @pytest.mark.asyncio
