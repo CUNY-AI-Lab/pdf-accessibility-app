@@ -902,6 +902,35 @@ async def test_words_quoted_with_the_readers_marks_are_found_close_up(tmp_path: 
     assert BODY in " ".join(str(block.get("text", "")).replace("\n", " ") for block in shown)
 
 
+async def test_a_link_to_a_named_place_says_which_page_it_goes_to(tmp_path: Path) -> None:
+    """A link may name its destination, which the file's table of names places."""
+    path = _pdf(tmp_path / "named.pdf", [[(BODY, 12, 600)], [(NOTICE, 12, 600)]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        second = pdf.pages[1].obj
+        place = pikepdf.Array([second, pikepdf.Name.XYZ, 0, 792, 0])
+        pdf.Root.Names = pikepdf.Dictionary(
+            Dests=pdf.make_indirect(pikepdf.Dictionary(Names=pikepdf.Array([pikepdf.String("section.1"), place])))
+        )
+        pdf.Root.Dests = pdf.make_indirect(pikepdf.Dictionary({"/notes": place}))
+        pdf.pages[0].Annots = pikepdf.Array(
+            pdf.make_indirect(
+                pikepdf.Dictionary(
+                    Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Link, Rect=[300, 700, 400, 760], **target
+                )
+            )
+            for target in (
+                {"A": pikepdf.Dictionary(S=pikepdf.Name.GoTo, D=pikepdf.String("section.1"))},
+                {"Dest": pikepdf.Name("/notes")},
+            )
+        )
+        pdf.save(path)
+    plan = await _compiled(
+        path,
+        _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 600, page=1)], pages=2),
+    )
+    assert plan.annotation_note(0).count("goes to page 2 of this document") == 2
+
+
 async def test_labels_reach_the_link_and_field_they_were_written_for(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "form.pdf", [[(BODY, 12, 600)]])
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:

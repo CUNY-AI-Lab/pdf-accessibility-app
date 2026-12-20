@@ -33,7 +33,11 @@ from app.config import Settings
 from app.pdfium_guard import PDFIUM_LOCK
 from app.pipeline.alt_text import AltTextResult
 from app.pipeline.author_structure import apply_author_structure
-from app.pipeline.fidelity import _output_figures
+from app.pipeline.fidelity import (
+    _canonical_named_destination,
+    _iter_name_tree_entries,
+    _output_figures,
+)
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.qr_codes import qr_destinations
@@ -296,6 +300,32 @@ def _links_with_words(pdf: pikepdf.Pdf) -> set[tuple[int, int]]:
     return found
 
 
+def _named_destinations(pdf: pikepdf.Pdf) -> dict[str, Any]:
+    """The file's named destinations: the catalog's /Dests dictionary and the
+    /Dests name tree (ISO 32000-1, 12.3.2.3)."""
+    named: dict[str, Any] = {}
+    dests = pdf.Root.get("/Dests")
+    if isinstance(dests, pikepdf.Dictionary):
+        for key in dests.keys():
+            if name := _canonical_named_destination(key):
+                named[name] = dests[key]
+    names = pdf.Root.get("/Names")
+    tree = names.get("/Dests") if isinstance(names, pikepdf.Dictionary) else None
+    if isinstance(tree, pikepdf.Dictionary):
+        named.update(_iter_name_tree_entries(tree))
+    return named
+
+
+def _destination_page(dest: Any, named: dict[str, Any], page_index: dict[Any, int]) -> int | None:
+    """The page a destination goes to, looking a named one up."""
+    if (name := _canonical_named_destination(dest)) is not None:
+        dest = named.get(name)
+    if isinstance(dest, pikepdf.Dictionary) and "/D" in dest:
+        dest = dest["/D"]
+    target = dest[0] if isinstance(dest, pikepdf.Array) and len(dest) else dest
+    return page_index.get(getattr(target, "objgen", None))
+
+
 def _read_annotations_sync(
     pdf_path: Path, said: dict[tuple[int, int], str] | None = None
 ) -> list[dict[str, list[dict[str, Any]]]]:
@@ -315,6 +345,7 @@ def _read_annotations_sync(
     pages = []
     with inspection_pdf(pdf_path) as pdf:
         page_index = {page.obj.objgen: idx for idx, page in enumerate(pdf.pages)}
+        named = _named_destinations(pdf)
         speaking = _links_with_words(pdf)
         for page in pdf.pages:
             links: list[dict[str, Any]] = []
@@ -331,8 +362,7 @@ def _read_annotations_sync(
                         dest = annot.get("/Dest") or (
                             action.get("/D") if isinstance(action, pikepdf.Dictionary) else None
                         )
-                        first = dest[0] if isinstance(dest, pikepdf.Array) and len(dest) else None
-                        number = page_index.get(getattr(first, "objgen", None))
+                        number = _destination_page(dest, named, page_index)
                         target = f"page {number + 1} of this document" if number is not None else "a place in this document"
                     links.append(
                         {
@@ -363,14 +393,14 @@ def _read_bookmarks_sync(pdf_path: Path) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     with inspection_pdf(pdf_path) as pdf:
         page_index = {page.obj.objgen: idx for idx, page in enumerate(pdf.pages)}
+        named = _named_destinations(pdf)
 
         def walk(items: Any, level: int) -> None:
             for item in items:
                 dest = item.destination
                 if dest is None and item.action is not None:
                     dest = item.action.get("/D")
-                target = dest[0] if isinstance(dest, pikepdf.Array) and len(dest) else dest
-                page = page_index.get(getattr(target, "objgen", None))
+                page = _destination_page(dest, named, page_index)
                 entries.append(
                     {
                         "title": str(item.title or "").strip(),
