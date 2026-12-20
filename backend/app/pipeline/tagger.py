@@ -443,6 +443,91 @@ def _should_artifact_nonsemantic_page_content(
 # ──────────────────────────────────────────────────────────────────────────────
 
 
+_PAGE_LABEL_STYLES = {
+    "decimal": pikepdf.Name("/D"),
+    "roman_upper": pikepdf.Name("/R"),
+    "roman_lower": pikepdf.Name("/r"),
+    "alpha_upper": pikepdf.Name("/A"),
+    "alpha_lower": pikepdf.Name("/a"),
+}
+
+
+def _apply_harness_pdf_overrides(pdf: pikepdf.Pdf, structure_json: dict) -> None:
+    """Apply optional model-led overrides for page labels, link labels, and form tooltips."""
+    # 1. Page labels (/PageLabels number tree)
+    label_ranges = structure_json.get("page_label_ranges")
+    if isinstance(label_ranges, list) and label_ranges:
+        nums: list[Any] = []
+        seen_starts: set[int] = set()
+        valid = sorted(
+            (r for r in label_ranges if isinstance(r, dict) and isinstance(r.get("start_page"), int)),
+            key=lambda r: int(r["start_page"]),
+        )
+        for item in valid:
+            sp = int(item["start_page"])
+            if sp < 0 or sp >= len(pdf.pages) or sp in seen_starts:
+                continue
+            seen_starts.add(sp)
+            entry = pikepdf.Dictionary()
+            style_name = _PAGE_LABEL_STYLES.get(str(item.get("style") or "").lower())
+            if style_name is not None:
+                entry["/S"] = style_name
+            prefix = str(item.get("prefix") or "")
+            if prefix:
+                entry["/P"] = pikepdf.String(prefix)
+            start_num = item.get("start_num")
+            if isinstance(start_num, int) and start_num >= 1:
+                entry["/St"] = start_num
+            nums.extend([sp, entry])
+        if nums:
+            pdf.Root["/PageLabels"] = pikepdf.Dictionary({"/Nums": pikepdf.Array(nums)})
+
+    # 2. Link /Contents overrides
+    link_overrides = structure_json.get("link_label_overrides")
+    if isinstance(link_overrides, list) and link_overrides:
+        by_page: dict[int, dict[int, str]] = {}
+        for item in link_overrides:
+            if not isinstance(item, dict):
+                continue
+            p, idx, label = item.get("page"), item.get("index"), str(item.get("label") or "").strip()
+            if isinstance(p, int) and isinstance(idx, int) and label:
+                by_page.setdefault(p, {})[idx] = label
+        for p, mapping in by_page.items():
+            if not (0 <= p < len(pdf.pages)):
+                continue
+            annots = pdf.pages[p].get("/Annots") or []
+            link_idx = 0
+            for annot in annots:
+                if isinstance(annot, pikepdf.Dictionary) and str(annot.get("/Subtype") or "") == "/Link":
+                    if link_idx in mapping:
+                        annot["/Contents"] = pikepdf.String(mapping[link_idx])
+                    link_idx += 1
+
+    # 3. Form-field /TU tooltip overrides
+    form_overrides = structure_json.get("form_field_overrides")
+    if isinstance(form_overrides, list) and form_overrides:
+        by_page_f: dict[int, dict[int, str]] = {}
+        for item in form_overrides:
+            if not isinstance(item, dict):
+                continue
+            p, idx, tip = item.get("page"), item.get("index"), str(item.get("tooltip") or "").strip()
+            if isinstance(p, int) and isinstance(idx, int) and tip:
+                by_page_f.setdefault(p, {})[idx] = tip
+        for p, mapping in by_page_f.items():
+            if not (0 <= p < len(pdf.pages)):
+                continue
+            annots = pdf.pages[p].get("/Annots") or []
+            widget_idx = 0
+            for annot in annots:
+                if isinstance(annot, pikepdf.Dictionary) and str(annot.get("/Subtype") or "") == "/Widget":
+                    if widget_idx in mapping:
+                        annot["/TU"] = pikepdf.String(mapping[widget_idx])
+                        parent = annot.get("/Parent")
+                        if isinstance(parent, pikepdf.Dictionary) and not str(parent.get("/TU") or "").strip():
+                            parent["/TU"] = pikepdf.String(mapping[widget_idx])
+                    widget_idx += 1
+
+
 async def tag_pdf(
     input_path: Path,
     output_path: Path,
@@ -915,6 +1000,7 @@ async def tag_pdf(
                     author_structure_audit.append(entry)
                 elif entry["kind"] == "language" and str(pdf.Root.get("/Lang")) == entry["value"]:
                     author_structure_audit.append(entry)
+            _apply_harness_pdf_overrides(pdf, structure_json)
             _save_pdf_for_viewer_compatibility(pdf, output_path)
 
         total_tags = tags_added + builder.struct_elems_created

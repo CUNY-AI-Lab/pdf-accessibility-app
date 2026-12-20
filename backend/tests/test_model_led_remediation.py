@@ -358,3 +358,65 @@ async def test_remediate_with_harness_propagates_model_access_refused(tmp_path: 
         await remediate_with_harness(
             pdf_path, _sample_structure(), "doc.pdf", _settings(), llm_client=mock_client
         )
+
+
+def test_annotations_page_labels_and_layout_table_tools(tmp_path: Path) -> None:
+    from app.pipeline.tagger import _apply_harness_pdf_overrides
+
+    pdf_path = tmp_path / "annotated.pdf"
+    pdf = pikepdf.Pdf.new()
+    pdf.add_blank_page(page_size=(612, 792))
+    pdf.add_blank_page(page_size=(612, 792))
+    link = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name("/Annot"),
+            Subtype=pikepdf.Name("/Link"),
+            Rect=pikepdf.Array([10, 10, 100, 30]),
+            A=pikepdf.Dictionary(S=pikepdf.Name("/URI"), URI=pikepdf.String("https://cuny.edu")),
+        )
+    )
+    widget = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name("/Annot"),
+            Subtype=pikepdf.Name("/Widget"),
+            FT=pikepdf.Name("/Tx"),
+            T=pikepdf.String("student_name"),
+            Rect=pikepdf.Array([10, 50, 200, 70]),
+        )
+    )
+    pdf.pages[0]["/Annots"] = pikepdf.Array([link, widget])
+    pdf.save(pdf_path)
+    pdf.close()
+
+    session = HarnessSession(pdf_path, _sample_structure(page_count=2), "annotated.pdf", _settings())
+
+    inspected = session.handle_inspect_annotations(0)
+    assert inspected["ok"] is True
+    assert len(inspected["links"]) == 1 and inspected["links"][0]["uri"] == "https://cuny.edu"
+    assert len(inspected["widgets"]) == 1 and inspected["widgets"][0]["field_name"] == "student_name"
+
+    assert session.handle_set_link_labels([{"page": 0, "index": 0, "label": "CUNY Homepage"}])["updated"] == 1
+    assert session.handle_set_form_field_labels([{"page": 0, "index": 0, "tooltip": "Student full name"}])["updated"] == 1
+    assert session.handle_set_page_labels(
+        [
+            {"start_page": 0, "style": "roman_lower", "start_num": 1},
+            {"start_page": 1, "style": "decimal", "start_num": 10},
+        ]
+    )["ranges_count"] == 2
+
+    # Layout table flag clears headers and emits reclassify_region
+    lt = session.handle_update_table(3, is_layout_table=True)
+    assert lt["is_layout_table"] is True
+    assert session._by_id()[3]["table_llm_decisions"][0]["suggested_action"] == "reclassify_region"
+
+    # Verify tagger compiler writes /PageLabels, /Contents, and /TU onto the real PDF
+    clean_structure, _, _ = session.export_clean_plan()
+    with pikepdf.open(pdf_path) as out_pdf:
+        _apply_harness_pdf_overrides(out_pdf, clean_structure)
+        assert "/PageLabels" in out_pdf.Root
+        nums = list(out_pdf.Root["/PageLabels"]["/Nums"])
+        assert nums[0] == 0 and str(nums[1]["/S"]) == "/r"
+        assert nums[2] == 1 and str(nums[3]["/S"]) == "/D" and int(nums[3]["/St"]) == 10
+        annots = out_pdf.pages[0]["/Annots"]
+        assert str(annots[0]["/Contents"]) == "CUNY Homepage"
+        assert str(annots[1]["/TU"]) == "Student full name"

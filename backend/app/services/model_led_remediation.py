@@ -36,6 +36,8 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont
 from app.config import Settings
 from app.pdfium_guard import PDFIUM_LOCK
 from app.pipeline.alt_text import AltTextResult
+from app.pipeline.page_glyphs import PdfGlyphReader
+from app.pipeline.pdfium_text import read_page_text
 from app.pipeline.tagger import tag_pdf
 from app.pipeline.validator import validate_pdf
 from app.services.figure_state import FigureStatus
@@ -45,7 +47,13 @@ from app.services.llm_client import (
     make_llm_client_with_overrides,
 )
 from app.services.pdf_inspection import inspection_pdf
-from app.services.structure_text import HEADING_LEVELS, _standard_role, screen_reader_text
+from app.services.pdf_objects import author_text, pdf_integer, pdf_page_key
+from app.services.structure_text import (
+    HEADING_LEVELS,
+    MarkedContentReader,
+    _standard_role,
+    screen_reader_text,
+)
 from app.services.thread_work import to_thread
 
 logger = logging.getLogger(__name__)
@@ -333,7 +341,10 @@ COORDINATOR_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "update_table",
-            "description": "Set header row count, header column count, or caption on a table element.",
+            "description": (
+                "Set header row count, header column count, caption, or mark a layout table "
+                "as non-tabular (`is_layout_table: true`) on a table element."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -341,8 +352,106 @@ COORDINATOR_TOOLS: list[dict[str, Any]] = [
                     "header_rows": {"type": "integer", "minimum": 0, "maximum": 5},
                     "header_cols": {"type": "integer", "minimum": 0, "maximum": 5},
                     "caption": {"type": "string"},
+                    "is_layout_table": {"type": "boolean"},
                 },
                 "required": ["id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_annotations",
+            "description": (
+                "List all /Link and /Widget (form field) annotations on a 0-based page, "
+                "including each annotation's index, URI or field name, current label/tooltip, and rect."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"page": {"type": "integer", "minimum": 0}},
+                "required": ["page"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_link_labels",
+            "description": "Set descriptive accessible names (/Contents) for link annotations by (page, index).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "updates": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "page": {"type": "integer", "minimum": 0},
+                                "index": {"type": "integer", "minimum": 0},
+                                "label": {"type": "string"},
+                            },
+                            "required": ["page", "index", "label"],
+                        },
+                    }
+                },
+                "required": ["updates"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_form_field_labels",
+            "description": "Set clear accessible tooltips (/TU) for form-field /Widget annotations by (page, index).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "updates": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "page": {"type": "integer", "minimum": 0},
+                                "index": {"type": "integer", "minimum": 0},
+                                "tooltip": {"type": "string"},
+                            },
+                            "required": ["page", "index", "tooltip"],
+                        },
+                    }
+                },
+                "required": ["updates"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_page_labels",
+            "description": (
+                "Set PDF /PageLabels ranges (e.g. roman_lower for unnumbered front matter/covers, "
+                "decimal starting at the printed page number for body pages)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ranges": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "start_page": {"type": "integer", "minimum": 0},
+                                "style": {
+                                    "type": "string",
+                                    "enum": ["decimal", "roman_lower", "roman_upper", "alpha_lower", "alpha_upper", "none"],
+                                },
+                                "prefix": {"type": "string"},
+                                "start_num": {"type": "integer", "minimum": 1},
+                            },
+                            "required": ["start_page", "style"],
+                        },
+                    }
+                },
+                "required": ["ranges"],
             },
         },
     },
@@ -563,35 +672,76 @@ def _check_visual_fidelity_sync(
 
 
 def _audit_compiled_structure_sync(pdf_path: Path) -> dict[str, Any]:
-    """Extract compiled headings, figure alt texts, and reading text from the tagged PDF."""
+    """Extract compiled headings (real MCID text), figure alt texts, and reading text."""
     reading_text = screen_reader_text(pdf_path)
     headings: list[dict[str, Any]] = []
     figures: list[dict[str, Any]] = []
 
-    with inspection_pdf(pdf_path) as pdf:
+    with PdfGlyphReader(pdf_path) as glyphs, inspection_pdf(pdf_path) as pdf:
         root = pdf.Root.get("/StructTreeRoot")
         if root is not None:
+            page_index = {page.obj.objgen: idx for idx, page in enumerate(pdf.pages)}
+            reader = MarkedContentReader(pdf, glyphs, read_page_text(pdf_path))
             role_map = root.get("/RoleMap")
 
-            def walk(node: Any) -> None:
-                if not isinstance(node, pikepdf.Dictionary):
-                    return
-                role = _standard_role(node, role_map)
-                if role in HEADING_LEVELS:
-                    level = HEADING_LEVELS[role]
-                    actual = str(node.get("/ActualText") or "").strip()
-                    alt = str(node.get("/Alt") or "").strip()
-                    headings.append({"level": level, "text": actual or alt})
-                elif role == "Figure":
-                    alt = str(node.get("/Alt") or "").strip()
-                    figures.append({"alt": alt})
+            def kids_of(node: Any) -> list[Any]:
                 kids = node.get("/K")
                 if kids is None:
-                    return
-                for kid in (list(kids) if isinstance(kids, pikepdf.Array) else [kids]):
-                    walk(kid)
+                    return []
+                return list(kids) if isinstance(kids, pikepdf.Array) else [kids]
 
-            walk(root)
+            def page_of(node: Any, page: int | None) -> int | None:
+                key = pdf_page_key(node.get("/Pg")) if isinstance(node, pikepdf.Dictionary) else None
+                return page_index.get(key, page) if key is not None else page
+
+            def text_of(node: Any, page: int | None) -> str:
+                parts: list[str] = []
+                reader.last_read = None
+
+                def visit(kid: Any, cur_page: int | None) -> None:
+                    if isinstance(kid, int):
+                        if cur_page is not None:
+                            parts.append(reader.read(cur_page, None, kid) or "")
+                        return
+                    if not isinstance(kid, pikepdf.Dictionary):
+                        return
+                    if kid.get("/Type") == "/MCR":
+                        owner = kid.get("/Pg")
+                        num = page_index.get(owner.objgen) if owner is not None else cur_page
+                        mcid = pdf_integer(kid.get("/MCID"))
+                        if num is not None and mcid is not None:
+                            parts.append(reader.read(num, kid.get("/Stm"), mcid) or "")
+                        return
+                    if kid.get("/Type") == "/OBJR":
+                        return
+                    actual = author_text(kid.get("/ActualText"))
+                    if actual:
+                        parts.append(actual)
+                        return
+                    next_page = page_of(kid, cur_page)
+                    for child in kids_of(kid):
+                        visit(child, next_page)
+
+                visit(node, page)
+                return " ".join(" ".join(parts).split())
+
+            def walk(node: Any, page: int | None) -> None:
+                if not isinstance(node, pikepdf.Dictionary):
+                    return
+                cur_page = page_of(node, page)
+                role = _standard_role(node, role_map)
+                if role in HEADING_LEVELS:
+                    headings.append({"level": HEADING_LEVELS[role], "text": text_of(node, cur_page)})
+                    return
+                if role == "Figure":
+                    alt = author_text(node.get("/Alt")) or author_text(node.get("/ActualText"))
+                    figures.append({"alt": alt})
+                    return
+                for kid in kids_of(node):
+                    walk(kid, cur_page)
+
+            for kid in kids_of(root):
+                walk(kid, None)
 
     levels = [int(h["level"]) for h in headings]
     skipped = [f"H{a}->H{b}" for a, b in zip(levels, levels[1:]) if b > a + 1]
@@ -968,28 +1118,143 @@ class HarnessSession:
         header_rows: int | None = None,
         header_cols: int | None = None,
         caption: str | None = None,
+        is_layout_table: bool | None = None,
     ) -> dict[str, Any]:
         elem = self._by_id().get(elem_id)
         if not elem or elem.get("type") != "table":
             return {"ok": False, "error": f"Element {elem_id} is not a table"}
         updated = 0
-        for cell in elem.get("cells") or []:
-            r = int(cell.get("row", 0))
-            c = int(cell.get("col", 0))
-            if header_rows is not None:
-                cell["column_header"] = r < header_rows
+        if is_layout_table is True:
+            for cell in elem.get("cells") or []:
+                cell["column_header"] = False
+                cell["row_header"] = False
+                cell["is_header"] = False
                 updated += 1
-            if header_cols is not None:
-                cell["row_header"] = c < header_cols
-                updated += 1
-            if header_rows is not None or header_cols is not None:
-                cell["is_header"] = bool(cell.get("column_header") or cell.get("row_header"))
+            elem["table_llm_decisions"] = [
+                {
+                    "suggested_action": "reclassify_region",
+                    "resolved_kind": "layout_grid",
+                    "confidence": "high",
+                }
+            ]
+        else:
+            if is_layout_table is False:
+                elem.pop("table_llm_decisions", None)
+            for cell in elem.get("cells") or []:
+                r = int(cell.get("row", 0))
+                c = int(cell.get("col", 0))
+                if header_rows is not None:
+                    cell["column_header"] = r < header_rows
+                    updated += 1
+                if header_cols is not None:
+                    cell["row_header"] = c < header_cols
+                    updated += 1
+                if header_rows is not None or header_cols is not None:
+                    cell["is_header"] = bool(cell.get("column_header") or cell.get("row_header"))
         if caption is not None:
             elem["caption"] = caption.strip()
         self.edits_count += 1
         self.edited_pages.add(int(elem.get("page", 0)))
         self.dirty_since_verify = True
-        return {"ok": True, "id": elem_id, "cells_updated": updated}
+        return {"ok": True, "id": elem_id, "cells_updated": updated, "is_layout_table": bool(is_layout_table)}
+
+    def handle_inspect_annotations(self, page: int) -> dict[str, Any]:
+        pc = int(self.structure.get("page_count", 0))
+        if page < 0 or (pc > 0 and page >= pc):
+            return {"ok": False, "error": f"Page {page} out of range (0..{pc - 1})"}
+        links: list[dict[str, Any]] = []
+        widgets: list[dict[str, Any]] = []
+        with inspection_pdf(self.input_pdf) as pdf:
+            if page >= len(pdf.pages):
+                return {"ok": False, "error": f"Page {page} out of range"}
+            annots = pdf.pages[page].get("/Annots") or []
+            l_idx = 0
+            w_idx = 0
+            for annot in annots:
+                if not isinstance(annot, pikepdf.Dictionary):
+                    continue
+                subtype = str(annot.get("/Subtype") or "")
+                rect_raw = annot.get("/Rect")
+                rect = [round(float(x), 1) for x in rect_raw] if isinstance(rect_raw, pikepdf.Array) else []
+                if subtype == "/Link":
+                    action = annot.get("/A")
+                    uri = str(action.get("/URI") or "") if isinstance(action, pikepdf.Dictionary) else ""
+                    links.append(
+                        {
+                            "index": l_idx,
+                            "uri": uri[:160],
+                            "contents": str(annot.get("/Contents") or "").strip(),
+                            "rect": rect,
+                        }
+                    )
+                    l_idx += 1
+                elif subtype == "/Widget":
+                    parent = annot.get("/Parent")
+                    field_name = str(annot.get("/T") or "") or (
+                        str(parent.get("/T") or "") if isinstance(parent, pikepdf.Dictionary) else ""
+                    )
+                    tooltip = str(annot.get("/TU") or "") or (
+                        str(parent.get("/TU") or "") if isinstance(parent, pikepdf.Dictionary) else ""
+                    )
+                    widgets.append(
+                        {
+                            "index": w_idx,
+                            "field_name": field_name.strip(),
+                            "tooltip": tooltip.strip(),
+                            "rect": rect,
+                        }
+                    )
+                    w_idx += 1
+        return {"ok": True, "page": page, "links": links, "widgets": widgets}
+
+    def handle_set_link_labels(self, updates: list[dict[str, Any]]) -> dict[str, Any]:
+        existing = self.structure.setdefault("link_label_overrides", [])
+        added = 0
+        for item in updates:
+            p, idx = item.get("page"), item.get("index")
+            label = str(item.get("label") or "").strip()
+            if isinstance(p, int) and isinstance(idx, int) and label:
+                existing.append({"page": p, "index": idx, "label": label})
+                self.edited_pages.add(p)
+                added += 1
+        if added:
+            self.edits_count += added
+            self.dirty_since_verify = True
+        return {"ok": True, "updated": added}
+
+    def handle_set_form_field_labels(self, updates: list[dict[str, Any]]) -> dict[str, Any]:
+        existing = self.structure.setdefault("form_field_overrides", [])
+        added = 0
+        for item in updates:
+            p, idx = item.get("page"), item.get("index")
+            tip = str(item.get("tooltip") or "").strip()
+            if isinstance(p, int) and isinstance(idx, int) and tip:
+                existing.append({"page": p, "index": idx, "tooltip": tip})
+                self.edited_pages.add(p)
+                added += 1
+        if added:
+            self.edits_count += added
+            self.dirty_since_verify = True
+        return {"ok": True, "updated": added}
+
+    def handle_set_page_labels(self, ranges: list[dict[str, Any]]) -> dict[str, Any]:
+        pc = int(self.structure.get("page_count", 0))
+        cleaned = []
+        for item in ranges:
+            sp = item.get("start_page")
+            style = str(item.get("style") or "").lower()
+            if not isinstance(sp, int) or sp < 0 or (pc > 0 and sp >= pc):
+                continue
+            entry: dict[str, Any] = {"start_page": sp, "style": style}
+            if item.get("prefix"):
+                entry["prefix"] = str(item["prefix"])
+            if isinstance(item.get("start_num"), int) and item["start_num"] >= 1:
+                entry["start_num"] = int(item["start_num"])
+            cleaned.append(entry)
+        self.structure["page_label_ranges"] = cleaned
+        self.edits_count += 1
+        self.dirty_since_verify = True
+        return {"ok": True, "ranges_count": len(cleaned)}
 
     def handle_set_bookmark_plan(self, entries: list[dict[str, Any]]) -> dict[str, Any]:
         cleaned = []
@@ -1445,7 +1710,16 @@ async def _run_coordinator_turns(
                     args.get("header_rows"),
                     args.get("header_cols"),
                     args.get("caption"),
+                    args.get("is_layout_table"),
                 )
+            elif fn == "inspect_annotations":
+                out = await to_thread(session.handle_inspect_annotations, int(args["page"]))
+            elif fn == "set_link_labels":
+                out = session.handle_set_link_labels(list(args.get("updates", [])))
+            elif fn == "set_form_field_labels":
+                out = session.handle_set_form_field_labels(list(args.get("updates", [])))
+            elif fn == "set_page_labels":
+                out = session.handle_set_page_labels(list(args.get("ranges", [])))
             elif fn == "set_bookmark_plan":
                 out = session.handle_set_bookmark_plan(list(args.get("entries", [])))
             elif fn == "save_checkpoint":
