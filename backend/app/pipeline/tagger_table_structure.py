@@ -401,6 +401,9 @@ def _finish_table_structure(builder: "StructTreeBuilder", pages: dict[int, list[
                 continue
             table["_joined_row_offset"] = len(a.K)
             for row in b.K:
+                # The language of this part, which the Table it joins may not share.
+                if "/Lang" in b and "/Lang" not in row and str(b.Lang) != str(a.get("/Lang") or ""):
+                    row["/Lang"] = b.Lang
                 row.P = a
                 a.K.append(row)
             b.K = pikepdf.Array([])

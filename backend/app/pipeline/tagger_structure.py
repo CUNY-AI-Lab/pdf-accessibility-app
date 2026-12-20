@@ -43,6 +43,10 @@ class StructTreeBuilder:
         self._struct_parents_counter = 0
         self._object_parent_entries: list[tuple[pikepdf.Object, pikepdf.Object]] = []
         self._replacement_spans = {}
+        # The element each of those spans speaks for.
+        self._replaced_by_span: dict[tuple[int, int], pikepdf.Object] = {}
+        # Links that cover the whole element they are in.
+        self.whole_links: set[tuple[int, int]] = set()
         self._source_element_structs: dict[Any, pikepdf.Object] = {}
         self._author_heading_levels: dict[tuple[int, int], int] = {}
         self._headings: list[dict] = []
@@ -609,6 +613,8 @@ class StructTreeBuilder:
                 # model's reading of a known OCR confusion, see table_model).
                 if actual_text := str(cell.get("actual_text") or "").strip():
                     cell_elem_dict["/ActualText"] = pikepdf.String(actual_text)
+                if cell.get("lang"):
+                    cell_elem_dict["/Lang"] = pikepdf.String(cell["lang"])
 
                 cell_elem = self.pdf.make_indirect(pikepdf.Dictionary(cell_elem_dict))
                 row_elem["/K"].append(cell_elem)
@@ -694,6 +700,8 @@ class StructTreeBuilder:
                     owner = node("Span", paragraph) if len(body_group) > 1 else paragraph
                     if actual_text := str(cell.get("actual_text") or "").strip():
                         owner["/ActualText"] = pikepdf.String(actual_text)
+                    if cell.get("lang"):
+                        owner["/Lang"] = pikepdf.String(cell["lang"])
                     owners[tuple(key)] = owner
         return owners
 
@@ -825,6 +833,7 @@ class StructTreeBuilder:
             return True
         if parent is None:
             parent = self.doc_elem
+        whole: pikepdf.Object | None = None
         # ActualText replaces an element's whole subtree for a screen reader,
         # so give the replacement text and the interactive annotation separate children.
         if "/ActualText" in parent:
@@ -842,7 +851,9 @@ class StructTreeBuilder:
             del parent["/ActualText"]
             parent["/K"] = pikepdf.Array([span])
             self._replacement_spans[parent.objgen] = span
+            self._replaced_by_span[span.objgen] = parent
             self._struct_elems_created += 1
+            whole = span if annotation.objgen in self.whole_links else None
         annotation["/P"] = page_ref
         if not pdf_text(annotation.get("/Contents")).strip():
             annotation["/Contents"] = pikepdf.String(_infer_link_contents(annotation))
@@ -858,7 +869,14 @@ class StructTreeBuilder:
                 "/Pg": page_ref,
             }),
         }))
-        self._append_child(parent, link_elem)
+        if whole is not None:
+            # The replacement text is the link's own words, so it is spoken as
+            # the link instead of once as text and again as a link.
+            link_elem["/K"] = pikepdf.Array([whole, link_elem.K])
+            whole["/P"] = link_elem
+            parent["/K"] = pikepdf.Array([link_elem])
+        else:
+            self._append_child(parent, link_elem)
         self._link_structs[annotation.objgen] = link_elem
         self._object_parent_entries.append((annotation, link_elem))
         self._struct_elems_created += 1
@@ -874,8 +892,7 @@ class StructTreeBuilder:
         if parent is None:
             return
         if "/ActualText" in parent:
-            if parent.get("/P") is not None and parent.get("/P").objgen in self._replacement_spans:
-                parent = parent.P
+            parent = self._replaced_by_span.get(parent.objgen, parent)
             self.add_link_annotation(page_ref, annotation, parent=parent)
             return
         kids = parent.get("/K")

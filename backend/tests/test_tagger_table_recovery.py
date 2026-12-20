@@ -12,7 +12,7 @@ from app.pipeline.page_glyphs import PdfGlyphReader, union_bbox
 from app.pipeline.tagger_table_intelligence import _model_table_layout
 from app.pipeline.tagger_table_structure import _continued_table, _mark_table_continuation
 from app.pipeline.tagger_tables import _infer_table_headers
-from app.services.structure_text import screen_reader_text
+from app.services.structure_text import screen_reader_page_markdown, screen_reader_text
 from app.services.table_decisions import queue_table_decisions
 from tests.pdf_fixtures import rendered
 from tests.test_tagger_tables import _assert_table, _fixture, _tables, _tag
@@ -627,6 +627,18 @@ async def test_continued_rows_join_the_table_and_take_its_model_headers(tmp_path
 
 
 LAYOUT = dict(suggested_action="reclassify_region", resolved_kind="text_block", confidence="low")
+
+
+async def test_a_continued_part_keeps_its_own_language(tmp_path):
+    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
+    source, structure = await two_pages(tmp_path, STEPS, MORE, decisions)
+    structure["elements"][1]["lang"] = "es"
+    output = tmp_path / "output.pdf"
+    await tagger.tag_pdf(source, output, structure, [], language="en")
+    first, second = screen_reader_page_markdown(output)
+    assert 'lang="es"' not in first
+    assert second.startswith("<table continued>")
+    assert second.count('<tr lang="es">') == len(MORE)
 
 
 @pytest.mark.parametrize("change", ["layout", "headers", "lower", "shift", "own_layout"])

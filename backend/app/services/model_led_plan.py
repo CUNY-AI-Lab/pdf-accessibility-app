@@ -14,6 +14,7 @@ import base64
 import copy
 import io
 import logging
+import math
 import re
 import tempfile
 from collections.abc import Iterable
@@ -35,6 +36,7 @@ from app.pipeline.page_frame import PageFrame
 from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import annotation_rect, tag_pdf
+from app.pipeline.tagger_geometry import place_by_position
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
@@ -286,6 +288,7 @@ def _read_annotations_sync(pdf_path: Path) -> list[dict[str, list[dict[str, Any]
                             "label": str(annot.get("/Contents") or "").strip(),
                             "target": target[:300],
                             "rect": box,
+                            "hidden": bool(int(annot.get("/F", 0)) & 2),
                         }
                     )
                 elif subtype == "/Widget":
@@ -378,6 +381,46 @@ def _set_boxes(elem: dict[str, Any], boxes: list[dict[str, float]]) -> None:
         elem["bbox"] = boxes[0]
     if len(boxes) > 1:
         elem["extra_bboxes"] = boxes[1:]
+
+
+def _cell_is_at(cell: dict[str, Any], row: int | None, col: int | None) -> bool:
+    top, left = int(cell.get("row", 0)), int(cell.get("col", 0))
+    return (row is None or top <= row < top + int(cell.get("row_span") or 1)) and (
+        col is None or left <= col < left + int(cell.get("col_span") or 1)
+    )
+
+
+def _span_cell(table: dict[str, Any], row: int, col: int, rows: int, cols: int) -> str | None:
+    """Make one cell of every cell in a block, or say why that can't be done."""
+    if row + rows > int(table.get("num_rows") or 0) or col + cols > int(table.get("num_cols") or 0):
+        return f"A cell at row {row}, column {col} can't span that far: the table ends first."
+    inside, outside = [], []
+    for cell in table["cells"]:
+        top, left = int(cell.get("row", 0)), int(cell.get("col", 0))
+        bottom = top + int(cell.get("row_span") or 1)
+        right = left + int(cell.get("col_span") or 1)
+        if top >= row and left >= col and bottom <= row + rows and right <= col + cols:
+            inside.append(cell)
+        elif top < row + rows and bottom > row and left < col + cols and right > col:
+            return f"The cell at row {top}, column {left} is only partly inside that block."
+        else:
+            outside.append(cell)
+    inside.sort(key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0))))
+    with_text = [c for c in inside if str(c.get("text") or "").strip()]
+    whole = dict((with_text or inside or [{}])[0])
+    whole.update(
+        row=row,
+        col=col,
+        row_span=rows,
+        col_span=cols,
+        text=" ".join(str(c["text"]).strip() for c in with_text),
+    )
+    if boxes := [box for c in with_text or inside for box in _boxes_of(c)]:
+        whole["bbox"] = _around([(b["l"], b["b"], b["r"], b["t"]) for b in boxes])
+    table["cells"] = sorted(
+        [*outside, whole], key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0)))
+    )
+    return None
 
 
 def _around(boxes: list[tuple[float, float, float, float]]) -> dict[str, float]:
@@ -675,7 +718,7 @@ class RemediationPlan:
             [
                 *(
                     f'- link {item["index"]}: spoken "{item["label"]}", goes to {item["target"]}'
-                    for item in found.get("links", [])[:80]
+                    for item in [i for i in found.get("links", []) if not i["hidden"]][:80]
                 ),
                 *(
                     f'- form field {item["index"]} ({item["field_type"]}): spoken "{item["label"]}"'
@@ -1063,6 +1106,64 @@ class RemediationPlan:
         self.revision += 1
         return {"ok": True, "id": elem_id, "cells_updated": updated, "is_layout_table": bool(is_layout_table)}
 
+    def handle_update_cells(self, elem_id: int, edits: list[dict[str, Any]]) -> dict[str, Any]:
+        elem = self._by_id().get(elem_id)
+        if not elem or elem.get("type") != "table" or not elem.get("cells"):
+            return {"ok": False, "error": f"Element {elem_id} is not a table with cells"}
+        changed: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for ed in edits:
+            row, col = ed.get("row"), ed.get("col")
+            if row is None and col is None:
+                errors.append("Give a row, a column or both.")
+                continue
+            where = f"row {'any' if row is None else row}, column {'any' if col is None else col}"
+            if ed.get("row_span") or ed.get("col_span"):
+                if row is None or col is None:
+                    errors.append("A cell that spans others needs its row and its column.")
+                    continue
+                if error := _span_cell(elem, row, col, ed.get("row_span") or 1, ed.get("col_span") or 1):
+                    errors.append(error)
+                    continue
+            hit = [c for c in elem["cells"] if _cell_is_at(c, row, col)]
+            if not hit:
+                errors.append(
+                    f"No cell at {where}. Rows and columns count from 0, and this part of the table "
+                    f"has {elem.get('num_rows')} rows and {elem.get('num_cols')} columns."
+                )
+            for cell in hit:
+                if header := ed.get("header"):
+                    for key in ("author_header", "author_scope"):
+                        cell.pop(key, None)
+                    cell["column_header"] = header in {"column", "both"}
+                    cell["row_header"] = header in {"row", "both"}
+                    cell["is_header"] = header != "none"
+                    if header == "both":
+                        cell["author_scope"] = "Both"
+                for key in ("lang", "actual_text"):
+                    if key in ed:
+                        value = str(ed[key] or "").strip()
+                        if value:
+                            cell[key] = value
+                        else:
+                            cell.pop(key, None)
+                if cell not in changed:
+                    changed.append(cell)
+        if changed:
+            self.edits_count += 1
+            self.edited_pages.add(int(elem.get("page", 0)))
+            self.revision += 1
+        result: dict[str, Any] = {
+            "ok": not errors,
+            "changed": [
+                {"row": c.get("row"), "col": c.get("col"), "text": str(c.get("text") or "")[:60]}
+                for c in changed[:60]
+            ],
+        }
+        if errors:
+            result["error"] = " ".join(errors)
+        return result
+
     def _set_labels(
         self, store: str, kind: str, field: str, updates: list[dict[str, Any]]
     ) -> dict[str, Any]:
@@ -1155,15 +1256,16 @@ class RemediationPlan:
         elif after_id is not None and after_id < 0 and on_page:
             at = on_page[0]
         else:
-            # After the last element that starts above it.
-            top = elem["bbox"]["t"]
-            above = [
-                i
+            spoken = [
+                (i, box)
                 for i in on_page
-                if isinstance(self.elements[i].get("bbox"), dict)
-                and float(self.elements[i]["bbox"]["t"]) >= top
+                if not self._is_hidden(self.elements[i])
+                for box in _boxes_of(self.elements[i])
             ]
-            at = above[-1] + 1 if above else on_page[0] if on_page else len(self.elements)
+            place = place_by_position(elem["bbox"], spoken)
+            if place is None:
+                place = on_page[-1] + 0.5 if on_page else len(self.elements)
+            at = math.ceil(place)
         self.elements.insert(at, elem)
 
     def handle_speak_text(

@@ -240,6 +240,7 @@ def _screen_reader_text(
         # page the table was last on.
         row_page: list[int | None] = [None]
         table_page: list[int | None] = [None]
+        table_language = [""]
 
         def emit(text: str, page: int | None, out: list[str]) -> None:
             out.append(text)
@@ -359,28 +360,32 @@ def _screen_reader_text(
                 return
             if markdown and role in TABLE_HTML:
                 tag = TABLE_HTML[role]
+                language = other_language(node) if figure_descriptions else None
+                marked.append(language or marked[-1])
+                spoken_in = f' lang="{language}"' if language else ""
                 if tag in ("th", "td"):
                     text = html.escape(inline(node, page))
                     where = page if page is not None else first_page(node)
                     emit(
-                        f"<{tag}{_cell_spans(node)}>{text}</{tag}>",
+                        f"<{tag}{_cell_spans(node)}{spoken_in}>{text}</{tag}>",
                         where if where is not None else row_page[0], out,
                     )
                 else:
                     where = page if page is not None else first_page(node)
                     if tag == "table":
                         table_page[0] = where
+                        table_language[0] = spoken_in
                     elif tag == "tr":
                         row_page[0] = where
                         if figure_descriptions and where is not None and where != table_page[0]:
                             emit("</table>\n", table_page[0], out)
-                            emit("\n<table continued>", where, out)
+                            emit(f"\n<table continued{table_language[0]}>", where, out)
                             table_page[0] = where
-                    language = other_language(node) if figure_descriptions else None
-                    emit(f'\n<{tag} lang="{language}">' if language else f"\n<{tag}>", where, out)
+                    emit(f"\n<{tag}{spoken_in}>", where, out)
                     if node.get("/K") is not None:
                         walk(node.K, page, out)
                     emit(f"</{tag}>\n", table_page[0] if tag == "table" else where, out)
+                marked.pop()
                 return
             if "/ActualText" in node:
                 emit(str(node.ActualText), page if page is not None else first_page(node), out)

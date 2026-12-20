@@ -26,6 +26,7 @@ from app.services.model_led_review import (
     is_false_alarm,
     merge_problems,
     parse_problems,
+    without_marks,
 )
 from app.services.model_led_tools import ToolError, run_tool
 from app.services.unspoken_text import UnspokenLine
@@ -263,6 +264,30 @@ async def test_words_drawn_as_shapes_get_a_heading_that_says_them(tmp_path: Path
     assert verify["visual_fidelity"]["zero_diff"]
 
 
+async def test_added_sidebar_text_stays_with_the_sidebar(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "sidebar.pdf", [[]], shapes="72 560 100 12 re f")
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Contents = pdf.make_stream(
+            b"BT /F1 12 Tf 72 600 Td (Web links) Tj ET 72 560 100 12 re f\n"
+            b"BT /F1 12 Tf 300 600 Td (About the survey) Tj ET\n"
+            b"BT /F1 12 Tf 300 580 Td (Boats are counted.) Tj ET\n"
+        )
+        pdf.save(path)
+
+    def at(text: str, left: float, y: int) -> dict[str, Any]:
+        element = _element("paragraph", text, y)
+        element["bbox"] = {"l": left - 2, "b": y - 4.0, "r": left + 120, "t": y + 12.0}
+        return element
+
+    elements = [at("Web links", 72, 600), at("About the survey", 300, 600), at("Boats are counted.", 300, 580)]
+    plan = await _compiled(path, _structure(elements))
+    [box] = [plan._box_shown(0, {"l": 70.0, "b": 558.0, "r": 174.0, "t": 574.0})]
+    assert plan.handle_speak_drawn_words(0, box, "example.edu", "paragraph")["ok"]
+    await plan.read_back()
+    spoken = [line.strip() for line in plan.reading(0).splitlines() if line.strip()]
+    assert spoken == ["Web links", "example.edu", "About the survey", "Boats are counted."]
+
+
 async def test_text_in_a_picture_is_spoken_unless_the_description_covers_it(tmp_path: Path) -> None:
     label = "Axis 1 2 3"
     path = _pdf(
@@ -487,6 +512,115 @@ async def test_header_cells_and_layout_tables(tmp_path: Path) -> None:
     assert plan.handle_update_table(table_id, is_layout_table=True)["ok"]
     await plan.handle_compile_and_verify()
     assert "<th" not in plan.reading(0) and "Alice" in plan.reading(0)
+
+
+async def test_single_cells_can_be_changed(tmp_path: Path) -> None:
+    rows = [("Day", 72, 700), ("Topic", 272, 700), ("martes", 72, 680), ("NO CLASS", 372, 660)]
+    path = _pdf(tmp_path / "calendar.pdf", [[]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        drawn = "".join(f"BT /F1 12 Tf {x} {y} Td ({text}) Tj ET\n" for text, x, y in rows)
+        pdf.pages[0].Contents = pdf.make_stream(drawn.encode())
+        pdf.save(path)
+    places = [(0, 0), (0, 1), (1, 0), (2, 2)]
+    table = {
+        "type": "table",
+        "page": 0,
+        "bbox": {"l": 70.0, "b": 656.0, "r": 440.0, "t": 712.0},
+        "num_rows": 3,
+        "num_cols": 3,
+        "cells": [
+            {
+                "row": row,
+                "col": col,
+                "text": text,
+                "bbox": {"l": x - 2.0, "b": y - 4.0, "r": x + 60.0, "t": y + 12.0},
+            }
+            for (row, col), (text, x, y) in zip(places, rows)
+        ],
+    }
+    plan = await _compiled(path, _structure([table]))
+    [(table_id, _)] = plan.page_elements(0)
+
+    changed = plan.handle_update_cells(
+        table_id,
+        [
+            {"row": 0, "header": "column"},
+            {"row": 1, "col": 0, "lang": "es"},
+            {"row": 2, "col": 1, "col_span": 2},
+        ],
+    )
+    assert [c["text"] for c in changed["changed"]] == ["Day", "Topic", "martes", "NO CLASS"]
+    await plan.read_back()
+    spoken = plan.reading(0)
+    assert "<th>Day</th>" in spoken and "<th>Topic</th>" in spoken
+    assert '<td lang="es">martes</td>' in spoken
+    assert '<td></td><td colspan="2">NO CLASS</td>' in spoken
+
+    refused = plan.handle_update_cells(table_id, [{"row": 2, "col": 2, "col_span": 4}, {"row": 9}])
+    assert not refused["ok"] and refused["changed"] == []
+
+
+def _add_links(path: Path, *links: tuple[list[float], str]) -> None:
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Annots = pikepdf.Array(
+            pdf.make_indirect(
+                pikepdf.Dictionary(
+                    Type=pikepdf.Name.Annot,
+                    Subtype=pikepdf.Name.Link,
+                    Rect=rect,
+                    A=pikepdf.Dictionary(S=pikepdf.Name.URI, URI=pikepdf.String(uri)),
+                )
+            )
+            for rect, uri in links
+        )
+        pdf.save(path)
+
+
+async def test_a_wrapped_address_is_one_link_with_its_hyphen(tmp_path: Path) -> None:
+    """Some software gives the second line of a wrapped link a box of no size."""
+    path = _pdf(tmp_path / "wrapped.pdf", [[]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Contents = pdf.make_stream(
+            b"BT /F1 12 Tf 72 600 Td (See https://example-) Tj ET\n"
+            b"BT /F1 12 Tf 72 585 Td (college.edu/rules for the rules.) Tj ET\n"
+        )
+        pdf.save(path)
+    _add_links(path, ([94, 596, 190, 612], "https://example/"), ([0, 792, 0, 792], "https://example/"))
+    text = "See https://examplecollege.edu/rules for the rules."
+    element = _element("paragraph", text, 600)
+    element["bbox"] = {"l": 70.0, "b": 581.0, "r": 400.0, "t": 612.0}
+    plan = await _compiled(path, _structure([element]))
+
+    spoken = " ".join(plan.reading(0).split())
+    assert without_marks(spoken) == "See https://example-college.edu/rules for the rules."
+    assert spoken.count("<link>") == 1
+    assert plan.annotation_note(0).count("- link") == 1
+
+
+async def test_a_link_is_read_where_it_is_on_the_page(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "links.pdf", [[(TITLE, 24, 700), (BODY, 12, 600), (NOTICE, 12, 400)]])
+    _add_links(path, ([72, 560, 200, 576], "https://example.edu/map"))
+    elements = [
+        _element("heading", TITLE, 700, size=24, level=1),
+        _element("paragraph", BODY, 600),
+        _element("paragraph", NOTICE, 400),
+    ]
+    plan = await _compiled(path, _structure(elements))
+    spoken = plan.reading(0)
+    assert spoken.index(BODY) < spoken.index("<link>") < spoken.index(NOTICE)
+
+
+async def test_words_given_to_a_whole_link_are_spoken_once_as_the_link(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "links.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
+    element = _element("paragraph", BODY, 600)
+    box = element["bbox"]
+    _add_links(path, ([box["l"], box["b"], box["r"], box["t"]], "https://example.edu/boats"))
+    plan = await _compiled(path, _structure([element, _element("paragraph", NOTICE, 400)]))
+    plan.handle_update_elements([{"id": 0, "actual_text": "The count of boats"}])
+    await plan.handle_compile_and_verify()
+    assert "<link>The count of boats</link>" in plan.reading(0)
+    assert without_marks(plan.reading(0)).count("The count of boats") == 1
+    assert "example.edu" not in plan.reading(0)
 
 
 async def test_labels_reach_the_link_and_field_they_were_written_for(tmp_path: Path) -> None:

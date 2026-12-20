@@ -925,10 +925,9 @@ async def tag_pdf(
                             ]))
                             figures_tagged += 1
 
-                # Widgets participate in page order; links and other OBJRs
-                # are attached after ordering. Finalize before adding bookmarks.
+                # Widgets and links participate in page order; other OBJRs are
+                # attached after ordering. Finalize before adding bookmarks.
                 _tag_widget_annotations(page, page.obj, builder, page_widgets, page_tagged_elements)
-                builder.order_page_kids(first_page_kid)
                 links_tagged += _tag_link_annotations(
                     page,
                     page.obj,
@@ -937,6 +936,7 @@ async def tag_pdf(
                     page_words,
                     page_hyperlinks,
                 )
+                builder.order_page_kids(first_page_kid)
                 annotations_tagged += _tag_generic_annotations(page, page.obj, builder)
 
             # 5. Finalize structure tree

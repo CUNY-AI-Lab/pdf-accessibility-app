@@ -112,6 +112,32 @@ PAGE_TOOLS = [
         "id",
     ),
     _tool(
+        "update_cells",
+        "Change single cells of a table. Rows and columns count from 0 in the part of the table on "
+        "this page; leave out `row` for a whole column, or `col` for a whole row. `lang` marks a "
+        "cell in another language than the rest of the table, whose own `lang` is set with "
+        "update_elements. `row_span` and `col_span` join the cells from there into one. "
+        "`actual_text` is spoken instead of garbled characters. The result says which cells changed.",
+        {
+            "id": INTEGER,
+            "cells": _list(
+                _object(
+                    {
+                        "row": PAGE,
+                        "col": PAGE,
+                        "header": {"type": "string", "enum": ["none", "column", "row", "both"]},
+                        "lang": TEXT,
+                        "actual_text": TEXT,
+                        "row_span": {"type": "integer", "minimum": 1},
+                        "col_span": {"type": "integer", "minimum": 1},
+                    }
+                )
+            ),
+        },
+        "id",
+        "cells",
+    ),
+    _tool(
         "speak_text",
         "Give text that is never spoken an element, so it is. Lines that belong together go in one "
         "call. It is placed by its position on the page unless you give `after_id` (-1 for first).",
@@ -338,6 +364,8 @@ def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[s
                 args.get("caption"),
                 args.get("is_layout_table"),
             )
+        case "update_cells":
+            return plan.handle_update_cells(int(args["id"]), list(args["cells"]))
         case "speak_text":
             return plan.handle_speak_text(
                 list(args["line_ids"]), str(args["type"]), args.get("level"), args.get("after_id")

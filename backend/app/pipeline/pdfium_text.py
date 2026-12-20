@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import re
 import tempfile
 from collections import defaultdict
 from contextlib import closing
@@ -33,6 +34,7 @@ from app.services.pdf_objects import pdf_named_resource
 
 # pdfium's code for a hyphen that breaks a word at a line end.
 LINE_END_HYPHEN = "\x02"
+_ADDRESS = re.compile(r"://|www\.|@", re.IGNORECASE)
 
 
 @dataclass
@@ -70,9 +72,29 @@ class PageText:
                     parts.append(" ")
             elif self.chars[index] != LINE_END_HYPHEN:
                 parts.append(self.chars[index])
+            elif self._in_address(index):
+                # A web or email address is only ever broken at its own hyphen.
+                parts.append("-")
         # pdfium gives UTF-16 code units; join surrogate pairs into characters.
         text = "".join(parts).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
         return " ".join(text.split())
+
+    def _in_address(self, index: int) -> bool:
+        """Whether the unbroken run of characters before this one, over line-end
+        hyphens, starts a web or email address."""
+        before: list[str] = []
+        at = index - 1
+        while at >= 0:
+            if self.generated[at]:
+                while at >= 0 and self.generated[at]:
+                    at -= 1
+                if at < 0 or self.chars[at] != LINE_END_HYPHEN:
+                    break
+            if self.chars[at].isspace():
+                break
+            before.append(self.chars[at])
+            at -= 1
+        return bool(_ADDRESS.search("".join(reversed(before))))
 
     def breaks_between(self, before: int, after: int) -> bool:
         """Whether a word break falls between two characters: other text

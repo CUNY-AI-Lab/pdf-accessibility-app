@@ -63,14 +63,27 @@ Rules for what a screen reader should speak:
   option.
 - Footnotes and endnotes are notes. Displayed equations are formulas, read as a person would
   say them.
-- A passage in another language is marked with that language.
+- A passage in another language is marked with that language. Names, and words borrowed into a
+  sentence, need no mark.
 - The words on the page are never changed, corrected, translated or summarized."""
 
 SPOKEN_FORM = """\
 In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " marks a list item and
 its bullet; <table> marks a table, and <table continued> one that began on the page before;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
-<table lang="es"> a table, as being in that language."""
+lang="es" a table, row or cell, as being in that language."""
+
+NOT_PROBLEMS = """\
+- page numbers, and headers or footers listed as repeating, being silent
+- a sidebar spoken before or after the text beside it, if it is whole
+- spacing, hyphens and line breaks left over from text extraction
+- a picture's words being spoken as its description, when it is listed as holding no text
+- where a link can be clicked and where it goes: those are the author's. A link may cover only
+  part of an address, and underlined words may not be a link in the file
+- \u25af in the spoken text: a symbol a later step repairs
+- which level a heading has: the whole document's levels are checked separately
+- letters, signs and subscripts inside a sentence of math, when each of them is spoken
+- wording or level choices that are a matter of taste"""
 
 PROBLEM_KINDS = (
     "missing_text",
@@ -104,14 +117,7 @@ something: words they never hear, words in an order that confuses, a section the
 to, a picture or table they can't follow, or something that misleads them.
 
 Not problems:
-- page numbers, and headers or footers listed as repeating, being silent
-- a sidebar spoken before or after the text beside it, if it is whole
-- spacing, hyphens and line breaks left over from text extraction
-- a picture's words being spoken as its description, when it is listed as holding no text
-- \u25af in the spoken text: a symbol a later step repairs
-- which level a heading has: the whole document's levels are checked separately
-- letters, signs and subscripts inside a sentence of math, when each of them is spoken
-- wording or level choices that are a matter of taste
+{NOT_PROBLEMS}
 
 Reply with only JSON:
 {{"problems": [{{"page": 3, "kind": "{'" | "'.join(PROBLEM_KINDS)}", "quote": "the exact words on
@@ -143,6 +149,9 @@ whether it is real, from the page's picture and the exact words a screen reader 
 {ACCESSIBILITY_RULES}
 
 {SPOKEN_FORM}
+
+These are not real problems on a page:
+{NOT_PROBLEMS}
 
 Reply with only JSON: {{"real": true or false, "why": "one sentence"}}
 "real" is true if leaving it as it is would cost a listener something."""

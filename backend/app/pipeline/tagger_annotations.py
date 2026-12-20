@@ -11,12 +11,14 @@ from app.pipeline.tagger_geometry import (
     LINK_TEXT_ELEMENT_TYPES,
     _as_positive_int,
     _bbox_area,
+    _bbox_intersection,
     _element_boxes,
     _normalize_annotation_rect,
     _normalize_text,
     _rect_array_to_bbox,
     _rect_to_bbox,
     _table_cell_bbox,
+    place_by_position,
 )
 from app.pipeline.tagger_link_labels import (
     _best_annotation_source_element,
@@ -170,6 +172,35 @@ def _build_docling_parse_page_widgets(
     return widgets
 
 
+# The share of an element a link covers when the element is the link.
+WHOLE_LINK_SHARE = 0.6
+
+
+def _hide_if_unseen(annotation: pikepdf.Object) -> bool:
+    """Hide a link with no size. Some software writes one for the second line
+    of a wrapped address: nobody can see or click it, so nobody should hear it."""
+    rect = annotation.get("/Rect")
+    if not isinstance(rect, pikepdf.Array) or len(rect) < 4 or _rect_array_to_bbox(rect):
+        return False
+    annotation["/F"] = int(annotation.get("/F", 0)) | 2
+    return True
+
+
+def _link_order(annotation: pikepdf.Object, elements: list[dict]) -> float:
+    """Where a link with no text of its own is read on the page."""
+    rect = _rect_array_to_bbox(annotation.get("/Rect"))
+    order = rect and place_by_position(
+        rect,
+        (
+            (element["reading_order"], box)
+            for element in elements
+            if element.get("reading_order") is not None and element.get("type") != "artifact"
+            for box in _element_boxes(element)
+        ),
+    )
+    return math.inf if order is None else order
+
+
 def _tag_link_annotations(
     page: pikepdf.Page,
     page_ref: pikepdf.Object,
@@ -192,6 +223,8 @@ def _tag_link_annotations(
         except Exception:
             continue
         has_link_annotation = True
+        if _hide_if_unseen(annotation):
+            continue
         _normalize_annotation_rect(annotation)
         current_contents = pdf_text(annotation.get("/Contents")).strip()
         inferred_contents = _infer_link_contents(
@@ -211,8 +244,9 @@ def _tag_link_annotations(
                 continue
 
         parent_struct = _annotation_parent(annotation, page_elements, builder)
-        if builder.add_link_annotation(page_ref, annotation, parent=parent_struct):
-            tagged += 1
+        with builder.at_reading_order(_link_order(annotation, page_elements or [])):
+            if builder.add_link_annotation(page_ref, annotation, parent=parent_struct):
+                tagged += 1
 
     if has_link_annotation:
         page["/Tabs"] = pikepdf.Name("/S")
@@ -227,6 +261,7 @@ def _prepare_link_targets(page: pikepdf.Page, builder: StructTreeBuilder, elemen
     annots = page.get("/Annots")
     if not isinstance(annots, pikepdf.Array):
         return
+    parents: dict[int, dict] = {}
     for index, annotation in enumerate(annots):
         try:
             if annotation.get("/Subtype") != pikepdf.Name("/Link"):
@@ -271,6 +306,18 @@ def _prepare_link_targets(page: pikepdf.Page, builder: StructTreeBuilder, elemen
             if box:
                 boxes.append(box)
         parent.setdefault("_link_targets", []).extend((annotation, box) for box in boxes)
+        parents[id(parent)] = parent
+    for parent in parents.values():
+        if len({link.objgen for link, _ in parent["_link_targets"]}) != 1:
+            continue
+        area = sum(_bbox_area(box) for box in _element_boxes(parent))
+        covered = sum(
+            _bbox_intersection(box, link_box)
+            for box in _element_boxes(parent)
+            for _, link_box in parent["_link_targets"]
+        )
+        if area > 0 and covered / area >= WHOLE_LINK_SHARE:
+            builder.whole_links.add(parent["_link_targets"][0][0].objgen)
 
 
 def _annotation_parent(annotation, elements, builder):

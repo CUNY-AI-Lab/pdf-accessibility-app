@@ -2,6 +2,7 @@
 
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -380,6 +381,29 @@ def _expand_bbox(bbox: dict[str, float], margin: float) -> dict[str, float]:
         "r": bbox["r"] + margin,
         "t": bbox["t"] + margin,
     }
+
+
+def place_by_position(
+    box: dict[str, float], placed: Iterable[tuple[float, dict[str, float]]]
+) -> float | None:
+    """Where something new is read among boxes that already have a position:
+    just after the nearest one that starts above it or beside it, or just
+    before the nearest one below. Nearest counts both ways across the page, so
+    a sidebar's text stays with the sidebar."""
+    above: list[tuple[float, float]] = []
+    below: list[tuple[float, float]] = []
+    middle = (box["b"] + box["t"]) / 2
+    for order, other in placed:
+        distance = max(other["b"] - box["t"], box["b"] - other["t"], 0) + max(
+            other["l"] - box["r"], box["l"] - other["r"], 0
+        )
+        if other["t"] >= middle:
+            above.append((distance, -order))
+        else:
+            below.append((distance, order))
+    if above:
+        return -min(above)[1] + 0.5
+    return min(below)[1] - 0.5 if below else None
 
 
 def _element_boxes(item: dict[str, Any]) -> list[dict[str, float]]:
