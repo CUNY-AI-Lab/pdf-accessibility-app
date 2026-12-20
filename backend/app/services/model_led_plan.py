@@ -45,6 +45,13 @@ from app.services.figure_state import FigureStatus
 from app.services.model_led_review import Problem, page_digest, spoken_for_review, without_marks
 from app.services.pdf_inspection import inspection_pdf
 from app.services.structure_text import screen_reader_page_markdown
+from app.services.table_writing import (
+    Glyph,
+    cell_boxes,
+    parse_table,
+    place_words,
+)
+from app.services.table_writing import squeezed as _squeezed
 from app.services.thread_work import to_thread
 from app.services.unspoken_text import (
     UnspokenLine,
@@ -58,6 +65,8 @@ logger = logging.getLogger(__name__)
 MAX_MAP_ITEMS = 400
 # Who found a problem the file itself shows, beside the reviewing models.
 CHECKS = "check"
+
+CELL_HEADERS = ("column_header", "row_header", "is_header", "author_header", "author_scope")
 
 VALID_TYPES = frozenset(
     {
@@ -392,6 +401,11 @@ def _set_boxes(elem: dict[str, Any], boxes: list[dict[str, float]]) -> None:
         elem["extra_bboxes"] = boxes[1:]
 
 
+def _some(words: list[str]) -> str:
+    listed = " ".join(words[:60])
+    return f"{listed} (and {len(words) - 60} more)" if len(words) > 60 else listed
+
+
 def _cell_is_at(cell: dict[str, Any], row: int | None, col: int | None) -> bool:
     top, left = int(cell.get("row", 0)), int(cell.get("col", 0))
     return (row is None or top <= row < top + int(cell.get("row_span") or 1)) and (
@@ -480,14 +494,6 @@ def _around(boxes: list[tuple[float, float, float, float]]) -> dict[str, float]:
 
 # (box number, character, its own box)
 Shown = tuple[int, str, tuple[float, float, float, float]]
-_PLAIN = str.maketrans("\u2018\u2019\u201c\u201d\u2010\u2011\u2013\u2014\x02", "''\"\"-----")
-
-
-def _squeezed(text: str) -> str:
-    """Text to look for among the characters of a page."""
-    return "".join(text.lower().translate(_PLAIN).split())
-
-
 def _left_out(own: str, spoken: str) -> list[str]:
     """Words of the file's own text that its replacement no longer says."""
     said = _squeezed(unicodedata.normalize("NFKC", spoken))
@@ -518,6 +524,38 @@ def _characters_in_sync(
         and box["l"] - 3 <= 0.5 * (left + right) <= box["r"] + 3
         and box["b"] - 3 <= 0.5 * (bottom + top) <= box["t"] + 3
     ]
+
+
+def _glyphs_sync(input_pdf: Path, page_index: int, frame: PageFrame) -> list[Glyph]:
+    """Every character drawn on a page, in the order the text runs, with its
+    box in the plan's frame."""
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(str(input_pdf))
+        try:
+            page = doc[page_index].get_textpage()
+            drawn = [
+                (page.get_text_range(i, 1), page.get_charbox(i, loose=True))
+                for i in range(page.count_chars())
+            ]
+        finally:
+            doc.close()
+    glyphs: list[Glyph] = []
+    spaced = True
+    for text, (left, bottom, right, top) in drawn:
+        if not _squeezed(text):
+            spaced = True
+            continue
+        box = frame.to_docling({"l": left, "b": bottom, "r": right, "t": top})
+        glyphs.append(Glyph("-" if text in "\x02\ufffe" else text, box, spaced))
+        spaced = False
+    return glyphs
+
+
+def _holds(box: dict[str, float], glyph: Glyph, room: float = 0.0) -> bool:
+    return (
+        box["l"] - room <= glyph.x <= box["r"] + room
+        and box["b"] - room <= glyph.y <= box["t"] + room
+    )
 
 
 def _word_boxes_sync(
@@ -714,7 +752,7 @@ class RemediationPlan:
                 "alt_text."
             )
         if new_type == "table" and not elem.get("cells"):
-            return f"Element {eid} has no cells, so as a table nothing in it would be spoken."
+            return f"Element {eid} has no cells. Use write_table to make it a table."
         return None
 
     def _touched(self, page: int) -> None:
@@ -1360,6 +1398,126 @@ class RemediationPlan:
         }
         if errors:
             result["error"] = " ".join(errors)
+        return result
+
+    async def handle_write_table(self, ids: list[int], html: str) -> dict[str, Any]:
+        """Make one table of elements, with its cells as a model wrote them
+        out and its words as the file has them."""
+        by_id = self._by_id()
+        if not ids or any(i not in by_id for i in ids):
+            return {"ok": False, "error": f"Unknown ids: {[i for i in ids if i not in by_id]}"}
+        members = [by_id[i] for i in dict.fromkeys(ids)]
+        pages = {int(e.get("page", 0)) for e in members}
+        if len(pages) != 1:
+            return {"ok": False, "error": f"Different pages: {sorted(pages)}. Write each page's part."}
+        [page] = pages
+        table = parse_table(html)
+        glyphs = await to_thread(_glyphs_sync, self.input_pdf, page, self.frames()[page])
+
+        boxes = [
+            box
+            for e in members
+            for owner in (e, *(e.get("cells") or []))
+            for box in _boxes_of(owner)
+        ]
+        # Text in another element's smaller box is that element's, not the table's.
+        around = max(map(_area, boxes), default=0.0)
+        others = [
+            (e["_id"], box)
+            for _, e in self.page_elements(page)
+            if e not in members and e.get("type") not in {"figure", "artifact"}
+            for owner in (e, *(e.get("cells") or []))
+            for box in _boxes_of(owner)
+            if _area(box) < around
+        ]
+        drawn = [
+            g
+            for g in glyphs
+            if any(_holds(box, g, 3.0) for box in boxes) and not any(_holds(box, g) for _, box in others)
+        ]
+        if not drawn:
+            return {
+                "ok": False,
+                "error": "The file has no text there: what it shows is part of an image. Describe it "
+                "in a figure's alt_text, with every row.",
+            }
+        found = place_words(table, drawn)
+        if found.share < 0.5:
+            elsewhere = sorted(
+                {i for i, box in others for g in glyphs if _holds(box, g)}
+            ) if len(members) < len(self.page_elements(page)) else []
+            return {
+                "ok": False,
+                "error": "Most of the words you wrote are not in those elements, so nothing was "
+                f"changed. Copy them exactly as printed, and give every element that holds some of "
+                f"them. Other elements near there: {elsewhere[:12]}",
+            }
+        question = (str(sorted(ids)), " ".join(found.unwritten))
+        if found.unwritten and question not in self._questioned:
+            self._questioned.add(question)
+            return {
+                "ok": False,
+                "error": "Nothing was changed, because the page has words inside this table that you "
+                f"did not write: {_some(found.unwritten)}. Write the whole table again with each of "
+                "them in its cell. If your table is right and these are only the file's garbled "
+                "characters, send the same again.",
+            }
+
+        # Another page's fixer may have edited the list while words were found.
+        if any(not any(e is m for e in self.elements) for m in members):
+            return {"ok": False, "error": "Those elements were changed meanwhile"}
+        tables = [e for e in members if e.get("type") == "table"]
+        kept = (tables or members)[0]
+        before = {
+            _squeezed(str(c.get("text") or "")): c for t in tables for c in t.get("cells") or []
+        }
+        marked = any(cell.header for cell in table.cells)
+        filled = [cell for cell in table.cells if cell.lines]
+        cells: list[dict[str, Any]] = []
+        for cell, own in zip(filled, cell_boxes(filled)):
+            same = before.get(_squeezed(cell.spoken), {})
+            made: dict[str, Any] = {
+                key: same[key] for key in ("lang", "passages", "actual_text") if same.get(key)
+            }
+            made |= {"row": cell.row, "col": cell.col, "row_span": cell.row_span, "col_span": cell.col_span}
+            made["text"] = cell.spoken
+            if marked:
+                made["column_header"] = cell.header == "column"
+                made["row_header"] = cell.header == "row"
+                made["is_header"] = cell.header is not None
+            else:
+                made |= {key: same[key] for key in CELL_HEADERS if key in same}
+            _set_boxes(made, own)
+            cells.append(made)
+        keep = ("_id", "page", "_docling_order", "lang", *(("caption",) if tables else ()))
+        new = {key: kept[key] for key in keep if key in kept}
+        new |= {
+            "type": "table",
+            "bbox": _around([(b["l"], b["b"], b["r"], b["t"]) for c in cells for b in _boxes_of(c)]),
+            "num_rows": table.num_rows,
+            "num_cols": table.num_cols,
+            "cells": cells,
+            "cells_written": True,
+        }
+        place = min(i for i, e in enumerate(self.elements) if any(e is m for m in members))
+        self.elements[place] = new
+        self.elements[:] = [e for e in self.elements if not any(e is m for m in members)]
+        self._touched(page)
+        result: dict[str, Any] = {
+            "ok": True,
+            "id": new["_id"],
+            "rows": table.num_rows,
+            "columns": table.num_cols,
+        }
+        if found.missing:
+            result["not_in_the_file"] = (
+                f"The file has no such words there, so they are not spoken: {_some(found.missing)}."
+            )
+        if found.outside:
+            result["left_out"] = (
+                f"These are outside the table you wrote, so no element has them now: "
+                f"{_some(found.outside)}. Give them one with speak_text."
+            )
         return result
 
     async def handle_mark_language(

@@ -60,6 +60,9 @@ def _content_targets(elements: list[dict]) -> list[ContentTarget]:
                         ))
                     targets += _passage_targets(idx, cell, key)
                     targets.append(ContentTarget(idx, key, box, cell))
+                    targets += [
+                        ContentTarget(idx, key, more, cell) for more in cell.get("extra_bboxes") or []
+                    ]
         elif elem_type in LINK_TEXT_ELEMENT_TYPES or elem_type in {"artifact", "table"}:
             for annotation, box in elem.get("_link_targets", []):
                 targets.append(ContentTarget(
@@ -170,17 +173,22 @@ def _word_break(before: dict[str, float], after: dict[str, float]) -> bool:
 
 def _measured_words(
     measured: dict[int, MeasuredTextOp], stream_starts: set[int] | None = None,
+    written: list[ContentTarget] | None = None,
 ) -> tuple[list[list[MeasuredGlyph]], list[tuple[MeasuredGlyph, int]]]:
     """The words content is owned by (see _word_owners): glyphs in drawing
     order, broken at white space and by _word_break, and each space glyph
-    with the index of the word before it."""
+    with the index of the word before it. ``written`` are the cells of tables
+    written out word by word: where two of them meet a word ends, though the
+    page may draw "Evidence" and, in the next cell, "Data" with no gap."""
     words: list[list[MeasuredGlyph]] = []
     spaces: list[tuple[MeasuredGlyph, int]] = []
     previous: MeasuredGlyph | None = None
+    cell: ContentTarget | None = None
     for idx in sorted(measured):
         if stream_starts and idx in stream_starts:
             previous = None
         for glyph in measured[idx].glyphs:
+            last, cell = cell, _owner_of(glyph.bbox, written, glyph.turn) if written else None
             if not glyph.text.strip():
                 spaces.append((glyph, len(words) - 1))
                 previous = None
@@ -188,6 +196,7 @@ def _measured_words(
             if (
                 previous is None
                 or previous.turn != glyph.turn
+                or (cell is not None and last is not None and cell is not last)
                 or _word_break(
                     _upright(previous.bbox, glyph.turn), _upright(glyph.bbox, glyph.turn)
                 )
@@ -217,7 +226,13 @@ def _word_owners(
     it, or the first word if none precedes it, so the words around it stay
     apart when read. Words and boxes are judged in the direction the text
     runs, as a page drawn sideways for /Rotate runs up."""
-    words, spaces = _measured_words(measured, stream_starts)
+    written = [
+        target
+        for target in targets
+        if target.cell is not None and target.link_key is None and target.passage is None
+        and elements is not None and elements[target.elem_idx].get("cells_written")
+    ]
+    words, spaces = _measured_words(measured, stream_starts, written)
     owners: dict[tuple, ContentTarget | None] = {}
     word_owner: list[ContentTarget | None] = []
     for word in words:

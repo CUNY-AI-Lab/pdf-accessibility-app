@@ -50,10 +50,10 @@ def _elements_in_user_space(elements: list[dict], frames: list[PageFrame]) -> li
                     owner["bbox"] = frame.to_user_space(owner["bbox"])
                 for passage in owner.get("passages") or []:
                     passage["boxes"] = [frame.to_user_space(box) for box in passage["boxes"]]
-            if element.get("extra_bboxes"):
-                element["extra_bboxes"] = [
-                    frame.to_user_space(box) for box in element["extra_bboxes"]
-                ]
+                if owner.get("extra_bboxes"):
+                    owner["extra_bboxes"] = [
+                        frame.to_user_space(box) for box in owner["extra_bboxes"]
+                    ]
         converted.append(element)
     return converted
 

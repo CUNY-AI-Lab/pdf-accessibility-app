@@ -101,7 +101,8 @@ PAGE_TOOLS = [
     ),
     _tool(
         "update_table",
-        "Set how many rows and columns of a table are headers, or say it is only a layout grid.",
+        "Set how many rows and columns of a table are headers, its caption, or that it is only a "
+        "layout grid. Its rows and columns stay as they are.",
         {
             "id": INTEGER,
             "header_rows": {"type": "integer", "minimum": 0, "maximum": 5},
@@ -137,6 +138,18 @@ PAGE_TOOLS = [
         },
         "id",
         "cells",
+    ),
+    _tool(
+        "write_table",
+        "Write a table out when its rows or columns are wrong: cells joined, split or in the wrong "
+        "place, or rows missing. It can also make one table of elements that aren't one yet. `ids` "
+        "are all the elements that hold its words. `html` is the whole table as this page prints "
+        "it, with <table>, <tr>, <th>, <td>, colspan and rowspan; on a <th> that heads its row, put "
+        'scope="row". Copy every word into its cell and leave empty cells empty. What is spoken is '
+        "still the file's own text: your words only show which cell each belongs in.",
+        {"ids": {**_list(INTEGER), "minItems": 1}, "html": TEXT},
+        "ids",
+        "html",
     ),
     _tool(
         "mark_language",
@@ -355,6 +368,8 @@ async def run_tool(
             args.get("first_level"),
             args.get("second_level"),
         ), []
+    if name == "write_table":
+        return await plan.handle_write_table([int(i) for i in args["ids"]], str(args["html"])), []
     if name == "mark_language":
         return await plan.handle_mark_language(
             int(args["id"]), str(args["words"]), str(args["lang"]), args.get("row"), args.get("col")

@@ -24,7 +24,9 @@ def _layout_table_plan(
     rubrics/definitions are never unzipped.
     """
     cells = [c for c in table.get("cells", []) if isinstance(c, dict)]
-    if any(c.get(f) for c in cells for f in ("is_header", "column_header", "row_header")):
+    if table.get("cells_written") or any(
+        c.get(f) for c in cells for f in ("is_header", "column_header", "row_header")
+    ):
         return None
     populated = [c for c in cells if str(c.get("text") or "").strip()]
     if len(populated) < 2 or any(not c.get("bbox") for c in populated):
