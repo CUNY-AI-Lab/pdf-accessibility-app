@@ -79,18 +79,20 @@ PAGE_TOOLS = [
     ),
     _tool(
         "split_element",
-        "Split one element that holds two things, such as a heading run together with its "
-        "paragraph. The second part starts at `split_before_text`.",
+        "Split one element that holds several things, such as a heading run together with its "
+        "paragraph, or list items run together as one paragraph. Each new part starts at the next "
+        "words in `split_before`, in reading order: one for two parts, more for more. The first "
+        "part takes `first_type`, and every later part `second_type`.",
         {
             "id": INTEGER,
-            "split_before_text": TEXT,
+            "split_before": {**_list(TEXT), "minItems": 1},
             "first_type": TYPE,
             "first_level": LEVEL,
             "second_type": TYPE,
             "second_level": LEVEL,
         },
         "id",
-        "split_before_text",
+        "split_before",
         "first_type",
         "second_type",
     ),
@@ -368,7 +370,7 @@ async def run_tool(
     if name == "split_element":
         return await plan.handle_split_element(
             int(args["id"]),
-            str(args["split_before_text"]),
+            [str(words) for words in args["split_before"]],
             str(args["first_type"]),
             str(args["second_type"]),
             args.get("first_level"),

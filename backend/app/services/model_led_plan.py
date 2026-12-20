@@ -637,6 +637,17 @@ def _word_boxes_sync(
     return found
 
 
+def _found_after(text: str, needle: str, at: int) -> int | None:
+    """Where words start in a text, after position ``at``, matching case if
+    they can."""
+    if not needle:
+        return None
+    found = text.find(needle, at + 1)
+    if found == -1:
+        found = text.lower().find(needle.lower(), at + 1)
+    return found if found > at else None
+
+
 def _split_boxes_sync(
     input_pdf: Path,
     page_index: int,
@@ -2088,24 +2099,53 @@ class RemediationPlan:
     async def handle_split_element(
         self,
         elem_id: int,
-        split_before_text: str,
+        split_before: str | list[str],
         first_type: str,
         second_type: str,
         first_level: int | None = None,
         second_level: int | None = None,
+    ) -> dict[str, Any]:
+        """Split an element into parts, each after the first starting at the
+        next of ``split_before``, in reading order."""
+        needles = [split_before] if isinstance(split_before, str) else list(split_before)
+        elem = next((e for e in self.elements if e["_id"] == elem_id), None)
+        if elem is None:
+            return {"ok": False, "error": f"Unknown element id {elem_id}"}
+        text, at = str(elem.get("text") or ""), 0
+        for needle in needles:
+            found = _found_after(text, needle.strip(), at)
+            if found is None:
+                where = "after the start of the element's text" if at == 0 else f"after {text[at:at + 40]!r}"
+                return {"ok": False, "error": f"Could not find {needle.strip()!r} {where}"}
+            at = found
+        parts = [{"id": elem_id, "type": first_type}]
+        for needle in needles:
+            result = await self._split_once(
+                parts[-1]["id"], needle.strip(), parts[-1]["type"], second_type,
+                first_level if len(parts) == 1 else second_level, second_level,
+            )
+            if not result["ok"]:
+                return {**result, "parts": parts}
+            parts[-1] = result["first"]
+            parts.append(result["second"])
+        return {"ok": True, "parts": parts}
+
+    async def _split_once(
+        self,
+        elem_id: int,
+        needle: str,
+        first_type: str,
+        second_type: str,
+        first_level: int | None,
+        second_level: int | None,
     ) -> dict[str, Any]:
         pos = next((i for i, e in enumerate(self.elements) if e["_id"] == elem_id), None)
         if pos is None:
             return {"ok": False, "error": f"Unknown element id {elem_id}"}
         elem = self.elements[pos]
         full_text = str(elem.get("text") or "")
-        needle = split_before_text.strip()
-        if not needle:
-            return {"ok": False, "error": "split_before_text must be non-empty"}
-        idx = full_text.find(needle)
-        if idx == -1:
-            idx = full_text.lower().find(needle.lower())
-        if idx <= 0:
+        idx = _found_after(full_text, needle, 0)
+        if idx is None:
             return {"ok": False, "error": f"Could not find {needle!r} after start of element text"}
         first_text, second_text = full_text[:idx].strip(), full_text[idx:].strip()
         if not first_text or not second_text:

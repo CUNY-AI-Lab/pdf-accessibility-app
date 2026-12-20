@@ -372,6 +372,24 @@ async def test_a_line_the_layout_step_missed_is_an_element_of_its_own(tmp_path: 
     assert "# LISTS" in plan.reading(0).splitlines()
 
 
+async def test_one_split_makes_as_many_parts_as_it_is_given(tmp_path: Path) -> None:
+    """A list run together as one paragraph is a list after one call."""
+    terms = [("ASMFC Atlantic States Commission", 600), ("GARFO Greater Atlantic Office", 585), ("NEFSC Science Center", 570)]
+    path = _pdf(tmp_path / "terms.pdf", [[(text, 12, y) for text, y in terms]])
+    glossary = _element("paragraph", " ".join(text for text, _ in terms), 570)
+    glossary["bbox"]["t"] = 614.0
+    plan = await _compiled(path, _structure([glossary]))
+
+    split = await plan.handle_split_element(0, ["GARFO", "NEFSC"], "list_item", "list_item")
+    assert split["ok"] and len(split["parts"]) == 3
+    await plan.read_back()
+    assert plan.reading(0).split() == " ".join(f"- {text}" for text, _ in terms).split()
+    assert plan.reading(0).count("- ") == 3
+
+    wrong_order = await plan.handle_split_element(split["parts"][0]["id"], ["Commission", "ASMFC"], "list_item", "list_item")
+    assert not wrong_order["ok"] and len(plan.elements) == 3
+
+
 async def test_a_table_the_file_has_no_text_for_is_a_picture(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "grades.pdf", [[(BODY, 12, 700)]], shapes="72 300 250 180 re f\n")
     table = {"type": "table", "text": "", "page": 0, "num_rows": 0, "num_cols": 0, "cells": [],
@@ -469,7 +487,7 @@ async def test_split_then_merge(tmp_path: Path) -> None:
     await plan.handle_compile_and_verify()
     assert [h["text"] for h in plan.outline()] == ["Findings"]
 
-    merged = plan.handle_merge_elements([split["first"]["id"], split["second"]["id"]], "paragraph")
+    merged = plan.handle_merge_elements([*(part["id"] for part in split["parts"])], "paragraph")
     assert merged["ok"]
     await plan.handle_compile_and_verify()
     assert plan.outline() == []
@@ -496,7 +514,7 @@ async def test_splitting_text_laid_out_in_two_places_gives_each_half_its_own(tmp
     assert " ".join(plan.reading(0).split()) == f"# {label} {body}"
 
     # Cut in the middle of a line.
-    await plan.handle_split_element(split["second"]["id"], "Ask if unsure", "paragraph", "note")
+    await plan.handle_split_element(split["parts"][1]["id"], "Ask if unsure", "paragraph", "note")
     await plan.read_back()
     assert " ".join(plan.reading(0).split()) == f"# {label} {body}"
     assert [e["type"] for _, e in plan.page_elements(0)] == ["heading", "paragraph", "note"]
