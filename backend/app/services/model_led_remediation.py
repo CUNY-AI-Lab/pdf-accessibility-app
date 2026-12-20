@@ -6,8 +6,10 @@
    own checks and a fast reviewing model look at it, and every problem goes back
    to a fixer. The model does not know how the page was made.
 3. The whole document's title, language and outline go the same way.
-4. A second, slower model reads every finished page and the outline. What it
-   finds is checked by the first model, and then fixed and read again by both.
+4. A second, slower model reads each page in full once the first has passed it,
+   while other pages and the outline are still being worked on, and then the
+   outline. What it finds is checked by the first model and then fixed. The
+   first model reads the result, and says whether each problem is gone.
 
 There is no limit on turns or rounds. Work stops only when it stops helping: a
 fixer that keeps repeating the same call from the same state is ended, and a
@@ -44,6 +46,7 @@ from app.services.model_led_review import (
     DOCUMENT_REVIEW_PROMPT,
     PAGE_REVIEW_PROMPT,
     SPOKEN_FORM,
+    Opinion,
     Problem,
     arbitrate,
     chat,
@@ -182,12 +185,13 @@ def _json(value: Any) -> str:
 class Reviewers:
     """The models that check the file, and what each has said so far.
 
-    The first reader works alongside the fixers. The others read what it has
-    passed, once the pages and the outline are finished, so nobody waits for a
-    slow model while there is still something to fix.
+    The first reader works alongside the fixers, and reads a page again
+    whenever what a listener hears on it has changed. The others are slow, so
+    each reads a page in full once, when the first reader has passed it. If it
+    is changed after that, the first reader reads it again and says whether
+    what they reported is still wrong.
 
-    A verdict belongs to the exact words and silences it was given for, so a
-    page is read again only when what a listener hears on it has changed.
+    A verdict belongs to the exact words and silences it was given for.
     """
 
     def __init__(self, plan: RemediationPlan, clients: list[LlmClient], effort: str):
@@ -196,6 +200,8 @@ class Reviewers:
         self.readers = clients[:1]
         self.effort = effort
         self._verdicts: dict[tuple[Place, str, str], list[Problem]] = {}
+        # What each model found wrong with each place when it last looked.
+        self._found: dict[tuple[Place, str], list[Problem]] = {}
         # Problems a fresh reader decided were real, or were not.
         self.confirmed: list[Problem] = []
         self.settled: list[Problem] = []
@@ -229,23 +235,17 @@ class Reviewers:
 
     async def review(self, places: Iterable[Place]) -> None:
         """Have these places read, each reader starting once nothing the ones
-        before it found is left. What only a later reader reports gets a second
-        opinion first: in December 2026 trials four in five were mistaken, and
-        each would have cost a round of fixing and reading."""
+        before it found is left."""
         places = list(places)
         for client in self.readers:
             await asyncio.gather(
                 *(
-                    self._review_document(client) if place is None else self._review_page(client, place)
+                    self._read(client, place)
                     for place in places
                     if client.model not in self.verdicts(place)
                 )
             )
-            found = _listed(self.problems(places))
-            if client is not self.clients[0]:
-                await self.confirm(p for p in found if p.models == {client.model})
-                found = _listed(self.problems(places))
-            if found:
+            if self.problems(places):
                 return
 
     def score(self, places: Iterable[Place]) -> tuple[int, int]:
@@ -310,29 +310,59 @@ class Reviewers:
             *map(_text, self.decided(None)),
         ]
 
-    async def _review_page(self, client: LlmClient, page: int) -> None:
-        digest = self._digest(page)
-        found = await review_with(
-            client, PAGE_REVIEW_PROMPT, await self.page_content(page), pages=[page], effort=self.effort
+    async def read_ahead(self, places: Iterable[Place]) -> None:
+        """Have the later readers read these places while others are fixed."""
+        await asyncio.gather(
+            *(self._read(client, place) for place in places for client in self.clients[1:])
         )
-        if found is not None:
-            spoken = self.plan.reading(page)
-            silent = self.plan.silent[page] if page < len(self.plan.silent) else []
-            self._verdicts[(page, digest, client.model)] = [
-                p for p in found if not is_false_alarm(p, spoken, silent)
-            ]
 
-    async def _review_document(self, client: LlmClient) -> None:
-        digest = self._digest(None)
-        found = await review_with(
-            client,
-            DOCUMENT_REVIEW_PROMPT,
-            await self.document_content(),
-            pages=None,
-            effort=self.effort,
-        )
+    async def _read(self, client: LlmClient, place: Place) -> None:
+        digest = self._digest(place)
+        before = self._found.get((place, client.model))
+        if before is not None and client is not self.clients[0]:
+            found = await self._still_wrong(before)
+        elif place is None:
+            found = await review_with(
+                client,
+                DOCUMENT_REVIEW_PROMPT,
+                await self.document_content(),
+                pages=None,
+                effort=self.effort,
+            )
+        else:
+            spoken = self.plan.reading(place)
+            silent = self.plan.silent[place] if place < len(self.plan.silent) else []
+            found = await review_with(
+                client,
+                PAGE_REVIEW_PROMPT,
+                await self.page_content(place),
+                pages=[place],
+                effort=self.effort,
+            )
+            found = found and [p for p in found if not is_false_alarm(p, spoken, silent)]
+        if found and before is None and client is not self.clients[0]:
+            # The first reader saw nothing wrong here. In December 2026 trials
+            # four in five such reports were mistaken, and each would have cost
+            # a round of fixing and reading.
+            await self.confirm(found)
         if found is not None:
-            self._verdicts[(None, digest, client.model)] = found
+            self._verdicts[(place, digest, client.model)] = found
+            self._found[(place, client.model)] = found
+
+    async def _still_wrong(self, before: list[Problem]) -> list[Problem]:
+        """Which of these problems are left now that the file has changed."""
+        left = [p for p in before if not any(same_problem(p, s) for s in self.settled)]
+        opinions = await asyncio.gather(
+            *(
+                self._judge(
+                    self.clients[0],
+                    problem,
+                    "The file has been changed since. Say whether this is still wrong as it is now.",
+                )
+                for problem in left
+            )
+        )
+        return [p for p, opinion in zip(left, opinions, strict=True) if opinion.real]
 
     def problems(self, places: Iterable[Place]) -> dict[Place, list[Problem]]:
         """What is still wrong here, by place: the file's own checks, then reviewers."""
@@ -380,21 +410,19 @@ class Reviewers:
         if any(same_problem(problem, s) for s in self.settled):
             return False, "already decided"
         fresh = next((c for c in self.clients if c.model not in problem.models), self.clients[0])
-        content = await self.document_content() if problem.page is None else []
-        if problem.where is not None and problem.where < self.plan.page_count:
-            content += await self.page_content(problem.where)
         about = f'"{problem.quote}": {problem.problem}'
-        claim = f"The reported problem ({problem.kind.replace('_', ' ')}), about {about}"
-        if problem.fix:
-            claim += f"\nIt asks for: {problem.fix}"
         earlier = self.earlier(problem)
+        notes = []
         if earlier:
-            claim += "\n\nEarlier changes were made to the same words because of these reports:\n" + "\n".join(
-                f"- {was.problem} It asked for: {was.fix or 'a correction'}" for was in earlier
+            notes.append(
+                "Earlier changes were made to the same words because of these reports:\n"
+                + "\n".join(
+                    f"- {was.problem} It asked for: {was.fix or 'a correction'}" for was in earlier
+                )
             )
         if objection:
-            claim += f"\n\nThe person fixing it says: {objection}"
-        opinion = await arbitrate(fresh, [*content, _text(claim)], effort=self.effort)
+            notes.append(f"The person fixing it says: {objection}")
+        opinion = await self._judge(fresh, problem, *notes)
         if opinion.real:
             self.confirmed.append(problem)
             if earlier and opinion.undoes:
@@ -406,6 +434,20 @@ class Reviewers:
             self.settled.append(problem)
             self.decisions.append((problem.where, f"- {about} This is not a problem: {opinion.why}"))
         return opinion.real, opinion.why
+
+    async def _judge(self, client: LlmClient, problem: Problem, *notes: str) -> Opinion:
+        content = await self.document_content() if problem.page is None else []
+        if problem.where is not None and 0 <= problem.where < self.plan.page_count:
+            content += await self.page_content(problem.where)
+        claim = (
+            f"The reported problem ({problem.kind.replace('_', ' ')}), about "
+            f'"{problem.quote}": {problem.problem}'
+        )
+        if problem.fix:
+            claim += f"\nIt asks for: {problem.fix}"
+        return await arbitrate(
+            client, [*content, _text("\n\n".join([claim, *notes]))], effort=self.effort
+        )
 
     async def confirm(self, problems: Iterable[Problem]) -> None:
         """Get a second opinion on problems only one model has vouched for, and
@@ -470,7 +512,7 @@ class Fixers:
 
     async def _after_changes(self, places: Section, digests: dict[int, str]) -> str:
         """How things read now that a fixer has changed them."""
-        await self.plan.read_back(whole=None in places)
+        await self.plan.read_back()
         changed = [p for p, was in digests.items() if self.plan.plan_digest([p]) != was]
         notes = [self._page_now(p, self.plan.serialize_page_elements(p)) for p in changed]
         if None in places:
@@ -494,8 +536,6 @@ class Fixers:
         plan = self.plan
         pages = [p for p in places if p is not None]
         whole = None in places
-        if whole:
-            await plan.read_back(whole=True)
         jobs = []
         if pages:
             jobs.append(f"page {pages[0]}" if len(pages) == 1 else f"pages {pages}")
@@ -748,6 +788,7 @@ async def remediate_with_harness(
         existing_alt_texts=existing_alt_texts,
     )
     opened: list[LlmClient] = []
+    ahead: list[asyncio.Task[None]] = []
 
     def connect(model: str) -> LlmClient:
         client = make_llm_client_with_overrides(
@@ -787,6 +828,8 @@ async def remediate_with_harness(
         async def work_through(section: Section) -> None:
             nonlocal done
             await work.settle(section, fix_first=True)
+            if section not in work.stuck:
+                ahead.append(asyncio.create_task(reviewers.read_ahead(section)))
             done += len(section)
             tell("fixing", f"{done} of {plan.page_count} pages fixed and checked")
 
@@ -798,7 +841,8 @@ async def remediate_with_harness(
             tell("reviewing", "Checking the title and headings of the whole document")
         await work.settle(whole, fix_first=True)
         if len(reviewers.clients) > 1:
-            tell("reviewing", "Reading every finished page again")
+            tell("reviewing", "Reading every finished page a second time")
+            await asyncio.gather(*ahead)
             reviewers.readers = reviewers.clients
             await asyncio.gather(*(reviewers.review([place]) for place in reviewers.places()))
         # What suits the outline can be wrong on a page, and the other way
@@ -808,9 +852,7 @@ async def remediate_with_harness(
             if changed:
                 tell("reviewing", "Checking the pages that changed")
                 await asyncio.gather(*(work.settle(section) for section in changed))
-            if plan.unchecked:
-                await plan.handle_compile_and_verify()
-            if reviewers.score(whole) == (0, 0) or whole in work.stuck:
+            if whole in work.stuck or (not plan.unchecked and reviewers.score(whole) == (0, 0)):
                 break
             await work.settle(whole)
         if plan.unchecked:
@@ -819,6 +861,9 @@ async def remediate_with_harness(
         await asyncio.gather(*(reviewers.review(section) for section in [*sections, whole]))
         tell("complete", "Every page has been checked")
     finally:
+        for task in ahead:
+            task.cancel()
+        await asyncio.gather(*ahead, return_exceptions=True)
         for client in opened:
             await client.close()
 
@@ -840,12 +885,16 @@ class _Work:
         self.rounds = 0
 
     async def _read(self, section: Section) -> None:
-        # The document's own checks include the PDF/UA rules.
-        if None not in section:
-            await self.plan.read_back()
-        elif self.plan.unchecked:
-            await self.plan.handle_compile_and_verify()
-        await self.reviewers.review(section)
+        plan, reviewers = self.plan, self.reviewers
+        await plan.read_back()
+        await reviewers.review(section)
+        # The document's own checks include the PDF/UA rules. They take the
+        # whole file, so they wait until nothing else is known to be wrong.
+        if None in section and plan.unchecked and all(
+            p.kind == "standard" for p in _listed(reviewers.problems(section))
+        ):
+            await plan.handle_compile_and_verify()
+            await reviewers.review(section)
 
     async def settle(self, section: Section, *, fix_first: bool = False) -> None:
         plan, reviewers = self.plan, self.reviewers

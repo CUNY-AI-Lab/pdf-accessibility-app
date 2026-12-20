@@ -909,8 +909,9 @@ async def test_bookmarks_are_the_headings_unless_the_fixer_lists_them(tmp_path: 
     assert [(b["title"], b["level"], b["page"]) for b in plan.bookmarks] == [(TITLE, 1, 0), (BODY, 2, 0)]
 
     plan.handle_set_bookmark_plan([{"title": "Boats 1 to 4", "page": 0, "level": 1}])
-    await plan.handle_compile_and_verify()
-    assert [(b["title"], b["page"]) for b in plan.bookmarks] == [("Boats 1 to 4", 0)]
+    for read in (plan.read_back, plan.handle_compile_and_verify):
+        await read()
+        assert [(b["title"], b["page"]) for b in plan.bookmarks] == [("Boats 1 to 4", 0)]
 
 
 async def test_only_changed_pages_are_made_again_and_they_read_the_same(
@@ -941,7 +942,8 @@ async def test_only_changed_pages_are_made_again_and_they_read_the_same(
     plan = await _compiled(_pdf(tmp_path / "parts.pdf", pages), _structure(elements, count))
 
     def heard() -> list[Any]:
-        return [[plan.reading(n), plan.silent_note(n), plan.annotation_note(n)] for n in range(count)]
+        pages = [[plan.reading(n), plan.silent_note(n), plan.annotation_note(n)] for n in range(count)]
+        return [*pages, plan.bookmarks]
 
     def at(page: int, place: int) -> int:
         return plan.page_elements(page)[place][0]
@@ -952,6 +954,8 @@ async def test_only_changed_pages_are_made_again_and_they_read_the_same(
         ({"id": at(8, 1), "actual_text": "Boats in part eight, part 8."}, {6, 7, 8}),
         # The headings under it move up with it.
         ({"id": at(4, 0), "level": 1}, set(range(3, 9))),
+        # A new heading takes its place among the bookmarks.
+        ({"id": at(5, 1), "type": "heading", "level": 3}, {4, 5, 6, 7}),
         # A line that repeats on fewer pages is still known to repeat.
         ({"id": at(0, 2), "type": "paragraph"}, {0, 1}),
     ]
@@ -961,8 +965,7 @@ async def test_only_changed_pages_are_made_again_and_they_read_the_same(
         await plan.read_back()
         assert made == [expected]
         in_part = heard()
-        plan.revision += 1
-        await plan.read_back(whole=True)
+        await plan.handle_compile_and_verify()
         assert in_part == heard()
 
     # What changes nothing that is spoken makes nothing.
@@ -1212,7 +1215,7 @@ async def test_reviewers_see_what_the_file_says_where_other_words_are_spoken(tmp
 
 
 async def test_a_later_reader_reads_what_the_first_one_passed(tmp_path: Path) -> None:
-    """It comes last, once for each page, and a fixer hears only what was checked."""
+    """It reads each page once. The first one checks what it found, before and after a fix."""
     path = _pdf(tmp_path / "two.pdf", [[(BODY, 12, 600)], [(NOTICE, 12, 600), (TITLE, 12, 400)]])
     structure = _structure(
         [
@@ -1228,7 +1231,8 @@ async def test_a_later_reader_reads_what_the_first_one_passed(tmp_path: Path) ->
 
     def first(text: str) -> dict[str, Any]:
         if _is_arbiter(text):
-            return _say(json.dumps({"real": NOTICE in text.rsplit("The reported problem", 1)[1], "why": "seen"}))
+            claimed = NOTICE in text.rsplit("The reported problem", 1)[1]
+            return _say(json.dumps({"real": claimed and f"# {NOTICE}" not in text, "why": "seen"}))
         return _found(wants(1, BODY)) if "Page 1, as a" in text and f"# {BODY}" not in text else _found()
 
     def later(text: str) -> dict[str, Any]:
@@ -1248,9 +1252,9 @@ async def test_a_later_reader_reads_what_the_first_one_passed(tmp_path: Path) ->
     assert [e["type"] for e in result.structure_json["elements"]] == ["heading", "heading", "paragraph"]
     asked = "".join(text.partition("Problems to fix or dispute")[2] for text in fixer.sent)
     assert [f"Not a heading: {words}" in asked for words in (BODY, NOTICE, TITLE)] == [True, True, False]
-    # It never saw the first page as it was before the first reader passed it.
+    # Neither page was read by it before the first reader passed it, or twice.
     pages = [text for text in slow.sent if "as a screen reader speaks it" in text]
-    assert sum("Page 1, as a" in text for text in pages) == 1 and all(f"# {BODY}" in t for t in pages if "Page 1, as a" in t)
+    assert len(pages) == 2 and f"# {BODY}" in next(t for t in pages if "Page 1, as a" in t)
 
 
 async def test_two_readers_who_want_different_things_are_settled(tmp_path: Path) -> None:
@@ -1268,6 +1272,8 @@ async def test_two_readers_who_want_different_things_are_settled(tmp_path: Path)
     def first(text: str) -> dict[str, Any]:
         if _is_arbiter(text):
             claim = text.rsplit("The reported problem", 1)[1]
+            if "changed since" in claim:
+                return _say(json.dumps({"real": f"# {NOTICE}" in text, "why": "as it is now"}))
             assert "Page 1, as a screen reader" in text and "Make it a heading" in claim
             return _say('{"real": true, "undoes": true, "why": "it names no section"}')
         if "Already decided" in text or "Page 1, as a" not in text or f"# {NOTICE}" in text:

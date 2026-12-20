@@ -37,6 +37,7 @@ from app.pipeline.page_frame import PageFrame
 from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import TaggingResult, annotation_rect, tag_pdf
+from app.pipeline.tagger_bookmarks import _bookmark_plan_entries
 from app.pipeline.tagger_geometry import place_by_position
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
@@ -615,6 +616,26 @@ def _split_boxes_sync(
     return half(shown[:cut]), half(shown[cut:])
 
 
+def _as_bookmarks(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """These headings as the file's bookmarks read: each one level below the
+    nearest one before it that ranks higher."""
+    over: list[int] = []
+    bookmarks = []
+    for entry in entries:
+        while over and over[-1] >= entry["level"]:
+            over.pop()
+        over.append(entry["level"])
+        bookmarks.append(
+            {
+                "title": str(entry["text"]).strip(),
+                "page": entry["page_index"],
+                "level": min(6, len(over)),
+                "broken_destination": False,
+            }
+        )
+    return bookmarks
+
+
 def _page_keys(
     structure: dict[str, Any], alts: list[dict[str, Any]], page_count: int
 ) -> list[str]:
@@ -675,7 +696,9 @@ class RemediationPlan:
         self.last_verify: dict[str, Any] | None = None
         # Counts changes, to know which of them the file was last made with.
         self.revision = 0
-        self._read_revision = self._whole_revision = self._checked_revision = -1
+        self._read_revision = self._checked_revision = -1
+        # The headings each page was last made with.
+        self._headings: dict[int, list[dict[str, Any]]] = {}
         # What decided each page the last time it was made.
         self._page_keys: list[str] = []
         self._making = asyncio.Lock()
@@ -2033,17 +2056,16 @@ class RemediationPlan:
         )
         return clean_structure, alt_dicts, alt_results
 
-    async def read_back(self, *, whole: bool = False) -> None:
-        """Make the pages whose plan has changed, and read what they say. The
-        bookmarks are read again only when the ``whole`` file is made.
+    async def read_back(self) -> None:
+        """Make the pages whose plan has changed, and read what they say.
 
         Fixers working at the same time share one file: whoever asks while it
         is being made waits, and is served by it if it holds their changes.
         """
         wanted = self.revision
         async with self._making:
-            if (self._whole_revision if whole else self._read_revision) < wanted:
-                await self._make(check=False, whole=whole)
+            if self._read_revision < wanted:
+                await self._make(check=False)
 
     async def handle_compile_and_verify(self, *, adopt: bool = False) -> dict[str, Any]:
         """Make the real file, read it back, and check it: the PDF/UA rules,
@@ -2051,11 +2073,11 @@ class RemediationPlan:
         async with self._making:
             if adopt:
                 await to_thread(self._adopt_author_tags)
-            await self._make(check=True, whole=True, adopt=adopt)
+            await self._make(check=True, adopt=adopt)
         assert self.last_verify is not None
         return self.last_verify
 
-    async def _make(self, *, check: bool, whole: bool, adopt: bool = False) -> None:
+    async def _make(self, *, check: bool, adopt: bool = False) -> None:
         with tempfile.TemporaryDirectory(prefix="model-led-verify-") as tmpdir:
             out_pdf = Path(tmpdir) / "compiled.pdf"
 
@@ -2078,7 +2100,7 @@ class RemediationPlan:
             structure, alts, _ = self.export_clean_plan(with_ids=True)
             keys = _page_keys(structure, alts, self.page_count)
             only = None
-            if self._page_keys and not whole:
+            if self._page_keys and not check:
                 # A page is also read differently when a table on the page
                 # beside it no longer runs on to it.
                 only = {
@@ -2090,6 +2112,7 @@ class RemediationPlan:
                 }
             if only == set():
                 self._read_revision = revision
+                self.bookmarks = self._bookmarks_now()
                 return
             tagged = await tag(only)
             read_back, checked = await asyncio.gather(
@@ -2109,12 +2132,20 @@ class RemediationPlan:
         }
         self.wordless = (self.wordless & elsewhere) | wordless
         self._read_revision = revision
-        if len(made) == self.page_count:
-            self._whole_revision = revision
-            self.bookmarks = read_back.bookmarks
+        for page in made:
+            self._headings[page] = [h for h in tagged.headings if h["page_index"] == page]
+        # A file with only some pages made has only their headings for bookmarks.
+        whole = len(made) == self.page_count
+        self.bookmarks = read_back.bookmarks if whole else self._bookmarks_now()
         if checked is not None:
             self._checked_revision = revision
             self.last_verify = self._verdict(*checked, read_back)
+
+    def _bookmarks_now(self) -> list[dict[str, Any]]:
+        return _as_bookmarks(
+            _bookmark_plan_entries(self.structure.get("bookmark_plan"), self.page_count)
+            or [h for page in sorted(self._headings) for h in self._headings[page]]
+        )
 
     async def _check(self, out_pdf: Path) -> tuple[ValidationResult, dict[str, Any]]:
         sample_pages = sorted({0, *sorted(self.edited_pages)[:5]})

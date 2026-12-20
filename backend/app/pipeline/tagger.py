@@ -312,6 +312,10 @@ from app.services.thread_work import to_thread
 logger = logging.getLogger(__name__)
 
 
+def _named(headings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [h for h in headings if str(h.get("text") or "").strip()]
+
+
 @dataclass
 class TaggingResult:
     output_path: Path
@@ -342,6 +346,8 @@ class TaggingResult:
     # order used, as that id, or as the box (in user space) of a paragraph
     # added for text no element held.
     page_plans: dict[int, list[int | dict[str, float]]] = field(default_factory=dict)
+    # The headings tagged, in order, as bookmarks use them.
+    headings: list[dict[str, Any]] = field(default_factory=list)
     # The pages that were tagged, zero-based.
     pages_tagged: set[int] = field(default_factory=set)
 
@@ -994,7 +1000,7 @@ async def tag_pdf(
                 bookmarks_added = replace_bookmarks(
                     pdf,
                     _bookmark_plan_entries(structure_json.get("bookmark_plan"), len(pdf.pages))
-                    or [h for h in builder.headings if str(h.get("text") or "").strip()],
+                    or _named(builder.headings),
                 )
             else:
                 bookmarks_added = _add_bookmarks(
@@ -1068,6 +1074,7 @@ async def tag_pdf(
             title_set=title_set,
             reading_order_diagnostics=reading_order_diagnostics,
             page_plans=page_plans,
+            headings=_named(builder.headings),
             pages_tagged=chosen,
             unowned_words_by_page=unowned_words_by_page,
             table_intelligence_audit=table_intelligence_audit,
