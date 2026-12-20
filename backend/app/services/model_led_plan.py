@@ -432,6 +432,59 @@ def _around(boxes: list[tuple[float, float, float, float]]) -> dict[str, float]:
     }
 
 
+# (box number, character, its own box)
+Shown = tuple[int, str, tuple[float, float, float, float]]
+_PLAIN = str.maketrans("\u2018\u2019\u201c\u201d\u2010\u2011\u2013\u2014\x02", "''\"\"-----")
+
+
+def _squeezed(text: str) -> str:
+    """Text to look for among the characters of a page."""
+    return "".join(text.lower().translate(_PLAIN).split())
+
+
+def _characters_in_sync(
+    input_pdf: Path, page_index: int, boxes: list[dict[str, float]]
+) -> list[Shown]:
+    """The characters drawn inside boxes in user space, in the order the text
+    runs, without spaces."""
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(str(input_pdf))
+        try:
+            page = doc[page_index].get_textpage()
+            characters = [
+                (_squeezed(page.get_text_range(i, 1)), page.get_charbox(i, loose=True))
+                for i in range(page.count_chars())
+            ]
+        finally:
+            doc.close()
+    return [
+        (number, char[0], (left, bottom, right, top))
+        for number, box in enumerate(boxes)
+        for char, (left, bottom, right, top) in characters
+        if char
+        and box["l"] - 3 <= 0.5 * (left + right) <= box["r"] + 3
+        and box["b"] - 3 <= 0.5 * (bottom + top) <= box["t"] + 3
+    ]
+
+
+def _word_boxes_sync(
+    input_pdf: Path, page_index: int, boxes: list[dict[str, float]], words: str
+) -> list[dict[str, float]]:
+    """A box for each line of each place these words stand inside the boxes."""
+    shown = _characters_in_sync(input_pdf, page_index, boxes)
+    text, wanted = "".join(char for _, char, _ in shown), _squeezed(words)
+    found: list[dict[str, float]] = []
+    for match in re.finditer(re.escape(wanted), text) if wanted else ():
+        lines: list[list[tuple[float, float, float, float]]] = []
+        for _, _, box in shown[match.start() : match.end()]:
+            if lines and lines[-1][-1][1] <= 0.5 * (box[1] + box[3]) <= lines[-1][-1][3]:
+                lines[-1].append(box)
+            else:
+                lines.append([box])
+        found += [_around(line) for line in lines]
+    return found
+
+
 def _split_boxes_sync(
     input_pdf: Path,
     page_index: int,
@@ -442,30 +495,9 @@ def _split_boxes_sync(
     """Share out an element's boxes, in user space, between the two halves of
     its text. A line that holds the end of one and the start of the other is
     divided where they meet."""
-    # (box number, character, its own box), in the order the text runs.
-    shown: list[tuple[int, str, tuple[float, float, float, float]]] = []
-    with PDFIUM_LOCK:
-        doc = pdfium.PdfDocument(str(input_pdf))
-        try:
-            page = doc[page_index].get_textpage()
-            characters = [
-                (page.get_text_range(i, 1), page.get_charbox(i, loose=True))
-                for i in range(page.count_chars())
-            ]
-        finally:
-            doc.close()
-    for number, box in enumerate(boxes):
-        for char, (left, bottom, right, top) in characters:
-            x, y = 0.5 * (left + right), 0.5 * (bottom + top)
-            if (
-                not char.isspace()
-                and box["l"] - 3 <= x <= box["r"] + 3
-                and box["b"] - 3 <= y <= box["t"] + 3
-            ):
-                shown.append((number, char.lower(), (left, bottom, right, top)))
-
-    first, second = ("".join(t.lower().split()) for t in (first_text, second_text))
-    text = "".join(char[0] if char else " " for _, char, _ in shown)
+    shown = _characters_in_sync(input_pdf, page_index, boxes)
+    first, second = _squeezed(first_text), _squeezed(second_text)
+    text = "".join(char for _, char, _ in shown)
     expected = round(len(text) * len(first) / max(1, len(first) + len(second)))
     starts = [m.start() for m in re.finditer(f"(?={re.escape(second[:24])})", text)]
     cut = min(starts, key=lambda at: abs(at - expected), default=expected)
@@ -479,7 +511,7 @@ def _split_boxes_sync(
 
     at, _, (_, low, _, high) = shown[cut]
 
-    def half(part: list[tuple[int, str, tuple[float, float, float, float]]]) -> list[dict[str, float]]:
+    def half(part: list[Shown]) -> list[dict[str, float]]:
         whole = []
         for number in sorted({n for n, _, _ in part}):
             mine = [box for n, _, box in part if n == number]
@@ -551,6 +583,8 @@ class RemediationPlan:
         # Pictures that are real text in a plain box: the text is spoken, and
         # the description is not used.
         self.read_as_text: set[int] = set()
+        # Pages with a picture nobody has described.
+        self.undescribed_on: set[int] = set()
         # Pictures with no text of the file's own inside.
         self.wordless: set[int] = set()
         # Line -> id, so a line keeps its id however often the file is remade.
@@ -1164,6 +1198,46 @@ class RemediationPlan:
             result["error"] = " ".join(errors)
         return result
 
+    async def handle_mark_language(
+        self, elem_id: int, words: str, lang: str, row: int | None = None, col: int | None = None
+    ) -> dict[str, Any]:
+        """Mark some words of an element, or of one table cell, as another language."""
+        elem = self._by_id().get(elem_id)
+        if not elem or elem.get("type") in {"figure", "artifact"}:
+            return {"ok": False, "error": f"Element {elem_id} holds no text that is spoken"}
+        owner = elem
+        if elem.get("type") == "table" and elem.get("cells"):
+            hit = [c for c in elem["cells"] if row is not None and col is not None and _cell_is_at(c, row, col)]
+            if not hit:
+                return {"ok": False, "error": "Give the row and column of a cell in this table."}
+            [owner, *_] = hit
+        if str(owner.get("actual_text") or "").strip():
+            return {
+                "ok": False,
+                "error": "Its words are replaced by actual_text, which is spoken as one piece.",
+            }
+        page = int(elem.get("page", 0))
+        frame = self.frames()[page]
+        boxes = await to_thread(
+            _word_boxes_sync,
+            self.input_pdf,
+            page,
+            [frame.to_user_space(box) for box in _boxes_of(owner) or _boxes_of(elem)],
+            words,
+        )
+        if not boxes:
+            return {"ok": False, "error": f'"{words[:80]}" is not in its text as the file has it.'}
+        passages = [p for p in owner.get("passages") or [] if _squeezed(p["words"]) != _squeezed(words)]
+        if lang.strip():
+            passages.append(
+                {"lang": lang.strip(), "words": words, "boxes": [frame.to_docling(b) for b in boxes]}
+            )
+        owner["passages"] = passages
+        self.edits_count += 1
+        self.edited_pages.add(page)
+        self.revision += 1
+        return {"ok": True, "id": elem_id, "marked": [f'{p["lang"]}: {p["words"]}' for p in passages]}
+
     def _set_labels(
         self, store: str, kind: str, field: str, updates: list[dict[str, Any]]
     ) -> dict[str, Any]:
@@ -1228,6 +1302,16 @@ class RemediationPlan:
             "silent": self.silent_note(page),
         }
 
+    def _undescribed(self, page: int) -> list[int]:
+        return [
+            eid
+            for eid, elem in self.page_elements(page)
+            if elem.get("type") == "figure"
+            and eid not in self.read_as_text
+            and not self._is_hidden(elem)
+            and not str(self.figure_overrides.get(eid, {}).get("text") or "").strip()
+        ]
+
     def unfinished(self, pages: Iterable[int]) -> list[str]:
         """What a fixer still has to decide on these pages, as the plan stands."""
         left = []
@@ -1238,11 +1322,7 @@ class RemediationPlan:
             ]
             left += [
                 f"Picture {eid} has no description. Describe it, or mark it decorative."
-                for eid, elem in self.page_elements(page)
-                if elem.get("type") == "figure"
-                and eid not in self.read_as_text
-                and not self._is_hidden(elem)
-                and not str(self.figure_overrides.get(eid, {}).get("text") or "").strip()
+                for eid in self._undescribed(page)
             ]
         return left
 
@@ -1702,6 +1782,9 @@ class RemediationPlan:
         self.silent = read_back.silent
         self.annotations = read_back.annotations
         self.bookmarks = read_back.bookmarks
+        self.undescribed_on = {
+            f["page"] for f in read_back.figures if not f["alt"] and f["page"] is not None
+        }
         self.lines_by_id = {}
         for line in (line for lines in self.silent for line in lines if line.kind == "unexplained"):
             where = (line.page, line.text, round(line.bbox["l"]), round(line.bbox["b"]))
@@ -1739,9 +1822,7 @@ class RemediationPlan:
                 ],
                 "figures_count": len(read_back.figures),
                 "undescribed_figures": sum(1 for f in read_back.figures if not f["alt"]),
-                "undescribed_on_pages": sorted(
-                    {f["page"] for f in read_back.figures if not f["alt"] and f["page"] is not None}
-                ),
+                "undescribed_on_pages": sorted(self.undescribed_on),
                 "figures": read_back.figures,
             },
         }
@@ -1771,11 +1852,11 @@ class RemediationPlan:
         return notes
 
     def found_by_checks(self) -> list[Problem]:
-        """What the last compiled file itself shows to be wrong."""
+        """What the file itself shows to be wrong: what it says, as last read
+        back, and what its last full check found."""
         verify = self.last_verify or {}
         standard = verify.get("verapdf") or {}
         pictures = verify.get("visual_fidelity") or {}
-        reader = verify.get("screen_reader") or {}
         problems = [
             Problem(
                 page=line.page,
@@ -1796,7 +1877,9 @@ class RemediationPlan:
                 fix="Describe it, or mark it decorative.",
                 models={CHECKS},
             )
-            for page in reader.get("undescribed_on_pages") or []
+            # A picture drawn as shapes is in the file only once it is described.
+            for page in range(self.page_count)
+            if page in self.undescribed_on or self._undescribed(page)
         ]
         problems += [
             Problem(

@@ -58,14 +58,27 @@ def _content_targets(elements: list[dict]) -> list[ContentTarget]:
                         targets.append(ContentTarget(
                             idx, key, link_box, cell, link_key=annotation.objgen, annotation=annotation,
                         ))
+                    targets += _passage_targets(idx, cell, key)
                     targets.append(ContentTarget(idx, key, box, cell))
         elif elem_type in LINK_TEXT_ELEMENT_TYPES or elem_type in {"artifact", "table"}:
             for annotation, box in elem.get("_link_targets", []):
                 targets.append(ContentTarget(
                     idx, box=box, link_key=annotation.objgen, annotation=annotation,
                 ))
+            targets += _passage_targets(idx, elem)
             targets.extend(ContentTarget(idx, None, box) for box in _element_boxes(elem))
     return targets
+
+
+def _passage_targets(
+    idx: int, owner: dict, cell_key: tuple[int, int] | None = None
+) -> list[ContentTarget]:
+    cell = owner if cell_key is not None else None
+    return [
+        ContentTarget(idx, cell_key, box, cell, passage=(number, passage["lang"]))
+        for number, passage in enumerate(owner.get("passages") or [])
+        for box in passage["boxes"]
+    ]
 
 
 def _upright(box: dict[str, float], turn: int) -> dict[str, float]:
@@ -111,7 +124,7 @@ def _owner_of(
         area = _bbox_area(target_box)
         if share < 0.5:
             continue
-        if target.link_key is not None:
+        if target.link_key is not None or target.passage is not None:
             links.append((area, target))
             continue
         if (

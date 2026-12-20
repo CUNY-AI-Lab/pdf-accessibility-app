@@ -560,6 +560,47 @@ async def test_single_cells_can_be_changed(tmp_path: Path) -> None:
     assert not refused["ok"] and refused["changed"] == []
 
 
+async def test_a_phrase_in_another_language_is_marked_where_it_stands(tmp_path: Path) -> None:
+    text = "The final exam and a Conversemos talk close the course."
+    path = _pdf(tmp_path / "phrase.pdf", [[(text, 12, 600), ("Exam + Repaso final", 12, 400)]])
+    table = {
+        "type": "table",
+        "page": 0,
+        "bbox": {"l": 70.0, "b": 396.0, "r": 340.0, "t": 412.0},
+        "num_rows": 1,
+        "num_cols": 1,
+        "cells": [{"row": 0, "col": 0, "text": "Exam + Repaso final", "bbox": {"l": 70.0, "b": 396.0, "r": 340.0, "t": 412.0}}],
+    }
+    plan = await _compiled(path, _structure([_element("paragraph", text, 600), table]))
+    assert (await plan.handle_mark_language(0, "Conversemos", "es"))["ok"]
+    assert (await plan.handle_mark_language(1, "Repaso final", "es", 0, 0))["ok"]
+    assert not (await plan.handle_mark_language(0, "Hasta luego", "es"))["ok"]
+    assert not (await plan.handle_mark_language(1, "Repaso final", "es"))["ok"]
+    checked = await plan.handle_compile_and_verify()
+
+    spoken = plan.reading(0)
+    assert "and a <lang es>Conversemos</lang> talk" in spoken
+    assert "Exam + <lang es>Repaso final</lang>" in spoken
+    assert text in without_marks(spoken)
+    assert checked["visual_fidelity"]["zero_diff"]
+
+    assert (await plan.handle_mark_language(0, "Conversemos", ""))["ok"]
+    await plan.read_back()
+    assert text in plan.reading(0)
+
+
+async def test_a_described_picture_is_not_reported_until_the_next_full_check(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "picture.pdf", [[(BODY, 12, 700)]], shapes="80 500 90 90 re f\n")
+    box = {"l": 78.0, "b": 498.0, "r": 172.0, "t": 592.0}
+    figure = {"type": "figure", "text": "", "page": 0, "bbox": box, "figure_index": 0}
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 700), figure]))
+    assert [p.kind for p in plan.found_by_checks()] == ["picture"]
+
+    plan.handle_update_elements([{"id": 1, "alt_text": "A black square"}])
+    await plan.read_back()
+    assert plan.found_by_checks() == []
+
+
 def _add_links(path: Path, *links: tuple[list[float], str]) -> None:
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:
         pdf.pages[0].Annots = pikepdf.Array(
@@ -868,6 +909,32 @@ async def test_fixing_one_problem_and_finding_another_is_progress(tmp_path: Path
 
     assert result.audit["review"] == "passed"
     assert result.structure_json["elements"][0]["actual_text"].endswith(wanted[-1])
+
+
+async def test_a_fixer_with_two_problems_is_asked_about_both(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "two.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
+
+    def review(text: str) -> dict[str, Any]:
+        if _is_document_review(text) or ("Amber." in text and "Birch." in text):
+            return _found()
+        return _found(
+            {"page": 1, "kind": "wrong_words", "quote": BODY, "problem": "Amber is not said"},
+            {"page": 1, "kind": "wrong_words", "quote": NOTICE, "problem": "Birch is not said"},
+        )
+
+    def say(number: int, words: str) -> dict[str, Any]:
+        return _call(("update_elements", {"edits": [{"id": number, "actual_text": words}]}))
+
+    fixer = Model(
+        "fixer",
+        _script(_say("Looks right."), say(0, f"{BODY} Amber."), say(1, f"{NOTICE} Birch."), _call(("finish", {"summary": "Both."}))),
+    )
+    structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])
+    result = await _run(path, structure, fixer, [Model("a", review)])
+
+    assert "Amber is not said" in fixer.sent[2] and "Birch is not said" in fixer.sent[2]
+    assert result.audit["review"] == "passed"
+    assert result.audit["rounds"] == 1
 
 
 async def test_a_fixer_can_dispute_a_problem(tmp_path: Path) -> None:

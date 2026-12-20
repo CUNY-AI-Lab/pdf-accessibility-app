@@ -138,6 +138,17 @@ PAGE_TOOLS = [
         "cells",
     ),
     _tool(
+        "mark_language",
+        "Mark words inside an element that are in another language than the rest of it. `words` is "
+        "exactly as the page has them. For a table, give the cell's row and column. When a whole "
+        "element or cell is in that language, set its `lang` instead. An empty `lang` removes the "
+        "mark.",
+        {"id": INTEGER, "words": TEXT, "lang": TEXT, "row": PAGE, "col": PAGE},
+        "id",
+        "words",
+        "lang",
+    ),
+    _tool(
         "speak_text",
         "Give text that is never spoken an element, so it is. Lines that belong together go in one "
         "call. It is placed by its position on the page unless you give `after_id` (-1 for first).",
@@ -342,6 +353,10 @@ async def run_tool(
             str(args["second_type"]),
             args.get("first_level"),
             args.get("second_level"),
+        ), []
+    if name == "mark_language":
+        return await plan.handle_mark_language(
+            int(args["id"]), str(args["words"]), str(args["lang"]), args.get("row"), args.get("col")
         ), []
     if name == "read_page":
         await plan.read_back()

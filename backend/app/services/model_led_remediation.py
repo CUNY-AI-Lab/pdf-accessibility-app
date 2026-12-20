@@ -76,6 +76,7 @@ COMPLETE_IN_ONE_TURN = {
     "reorder_page_elements",
     "update_elements",
     "update_table",
+    "mark_language",
     "keep_silent",
     "set_link_labels",
     "set_form_field_labels",
@@ -114,8 +115,9 @@ How to work:
 - Zoom in when you can't read something. Never guess at words, numbers or names.
 - The first heading in the file is always spoken as level 1, and a skipped level is closed up,
   so set the levels you mean and check the result.
-- If you are given problems, fix the cause of each one. If the page already does what it
-  should, dispute the problem. Don't make a change you think is wrong to satisfy a reviewer.
+- If you are given problems, fix the cause of every one before you finish. If the page already
+  does what it should, dispute the problem. Don't make a change you think is wrong to satisfy a
+  reviewer.
 - If nothing needs changing, just call `finish`."""
 
 
@@ -595,14 +597,24 @@ class Fixers:
             if worked and not left and (
                 finished is not None
                 # Whoever changes things without asking to see more is done:
-                # the reviewers look next, and what they find comes back.
-                or (names <= COMPLETE_IN_ONE_TURN and not upheld)
+                # the reviewers look next, and what they find comes back. With
+                # several problems to fix, one change may not have met them all.
+                or (names <= COMPLETE_IN_ONE_TURN and not upheld and len(problems) < 2)
             ):
                 run.summary = _summary(finished) if finished is not None else _what_changed(calls)
                 return
             news = images
             if self.plan.revision != before:
                 news = [*news, _text(await self._after_changes(run.places, digests))]
+            if len(problems) > 1 and finished is None and names <= COMPLETE_IN_ONE_TURN:
+                listed = "\n".join(f"- {p.id}: {p.problem}" for p in problems)
+                news = [
+                    *news,
+                    _text(
+                        "Compare what is spoken now with each problem you were given:\n"
+                        f"{listed}\nFix or dispute any that is left. If none is, call `finish`."
+                    ),
+                ]
             if finished is not None:
                 reason = "\n".join(left) if left else "Some of your calls failed."
                 news = [*news, _text(f"This is not finished yet. {reason}")]

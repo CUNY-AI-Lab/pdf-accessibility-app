@@ -188,6 +188,7 @@ def screen_reader_text_with_pages(pdf_path: Path) -> tuple[str, list[str]]:
     return text, pages
 
 
+_MARK = re.compile(r"&lt;(/?link|lang [\w-]+|/lang)&gt;")
 _BULLET = re.compile(r"^- [\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25a1\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?", re.MULTILINE)
 
 
@@ -364,7 +365,8 @@ def _screen_reader_text(
                 marked.append(language or marked[-1])
                 spoken_in = f' lang="{language}"' if language else ""
                 if tag in ("th", "td"):
-                    text = html.escape(inline(node, page))
+                    # The page's own characters are escaped, not the marks.
+                    text = _MARK.sub(r"<\1>", html.escape(inline(node, page)))
                     where = page if page is not None else first_page(node)
                     emit(
                         f"<{tag}{_cell_spans(node)}{spoken_in}>{text}</{tag}>",

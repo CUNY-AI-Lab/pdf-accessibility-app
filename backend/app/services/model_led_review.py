@@ -65,7 +65,8 @@ Rules for what a screen reader should speak:
   say them.
 - A passage in another language is marked with that language. Names, and words borrowed into a
   sentence, need no mark.
-- The words on the page are never changed, corrected, translated or summarized."""
+- The words on the page are never changed, corrected, translated or summarized, and nothing is
+  added to them. A blank line to write on is not called a field when the file has no field there."""
 
 SPOKEN_FORM = """\
 In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " marks a list item and
