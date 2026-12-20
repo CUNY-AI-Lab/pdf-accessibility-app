@@ -38,7 +38,7 @@ from app.pipeline.tagger import annotation_rect, tag_pdf
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
-from app.services.model_led_review import Problem, page_digest, spoken_for_review
+from app.services.model_led_review import Problem, page_digest, spoken_for_review, without_marks
 from app.services.pdf_inspection import inspection_pdf
 from app.services.structure_text import screen_reader_page_markdown
 from app.services.thread_work import to_thread
@@ -80,6 +80,11 @@ ROLE_COLORS: dict[str, tuple[int, int, int]] = {
 }
 
 
+def _boxes_of(elem: dict[str, Any]) -> list[dict[str, float]]:
+    """Every box an element's content is in, in the order its text runs."""
+    return [b for b in (elem.get("bbox"), *(elem.get("extra_bboxes") or [])) if isinstance(b, dict)]
+
+
 def _render_page_image_sync(
     pdf_path: Path,
     page_index: int,
@@ -102,26 +107,20 @@ def _render_page_image_sync(
         sy = ih / ph if ph else 1.0
         font = ImageFont.load_default()
         for elem_id, elem in page_elements:
-            bbox = elem.get("bbox")
-            if not isinstance(bbox, dict):
-                continue
-            x0 = max(0, min(iw - 1, int(float(bbox.get("l", 0.0)) * sx)))
-            x1 = max(0, min(iw - 1, int(float(bbox.get("r", 0.0)) * sx)))
-            y0 = max(0, min(ih - 1, int((ph - float(bbox.get("t", 0.0))) * sy)))
-            y1 = max(0, min(ih - 1, int((ph - float(bbox.get("b", 0.0))) * sy)))
-            if x1 <= x0:
-                x1 = min(iw - 1, x0 + 2)
-            if y1 <= y0:
-                y1 = min(ih - 1, y0 + 2)
-            etype = str(elem.get("type", "paragraph"))
-            color = ROLE_COLORS.get(etype, (60, 60, 60))
-            draw.rectangle([x0, y0, x1, y1], outline=color, width=2)
-            # Beside the box: a label above it would cover the line above.
-            label = str(elem_id)
-            tw, th = len(label) * 6 + 4, 12
-            lx = x0 - tw if x0 >= tw else min(iw - tw, x1 + 1)
-            draw.rectangle([lx, y0, lx + tw, y0 + th], fill=color)
-            draw.text((lx + 2, y0), label, fill=(255, 255, 255), font=font)
+            color = ROLE_COLORS.get(str(elem.get("type", "paragraph")), (60, 60, 60))
+            for bbox in _boxes_of(elem):
+                x0 = max(0, min(iw - 1, int(float(bbox["l"]) * sx)))
+                x1 = max(0, min(iw - 1, int(float(bbox["r"]) * sx)))
+                y0 = max(0, min(ih - 1, int((ph - float(bbox["t"])) * sy)))
+                y1 = max(0, min(ih - 1, int((ph - float(bbox["b"])) * sy)))
+                x1, y1 = max(x1, min(iw - 1, x0 + 2)), max(y1, min(ih - 1, y0 + 2))
+                draw.rectangle([x0, y0, x1, y1], outline=color, width=2)
+                # Beside the box: a label above it would cover the line above.
+                label = str(elem_id)
+                tw, th = len(label) * 6 + 4, 12
+                lx = x0 - tw if x0 >= tw else min(iw - tw, x1 + 1)
+                draw.rectangle([lx, y0, lx + tw, y0 + th], fill=color)
+                draw.text((lx + 2, y0), label, fill=(255, 255, 255), font=font)
 
     if max(img.size) > 1280:
         img.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
@@ -373,58 +372,81 @@ def _drawn_boxes_sync(
     return boxes
 
 
-def _compute_split_bboxes_sync(
+def _set_boxes(elem: dict[str, Any], boxes: list[dict[str, float]]) -> None:
+    elem.pop("extra_bboxes", None)
+    if boxes:
+        elem["bbox"] = boxes[0]
+    if len(boxes) > 1:
+        elem["extra_bboxes"] = boxes[1:]
+
+
+def _around(boxes: list[tuple[float, float, float, float]]) -> dict[str, float]:
+    return {
+        "l": round(min(box[0] for box in boxes), 2),
+        "b": round(min(box[1] for box in boxes), 2),
+        "r": round(max(box[2] for box in boxes), 2),
+        "t": round(max(box[3] for box in boxes), 2),
+    }
+
+
+def _split_boxes_sync(
     input_pdf: Path,
     page_index: int,
-    bbox: dict[str, Any],
+    boxes: list[dict[str, float]],
     first_text: str,
     second_text: str,
-) -> tuple[dict[str, float], dict[str, float]]:
-    l0, b0, r0, t0 = float(bbox["l"]), float(bbox["b"]), float(bbox["r"]), float(bbox["t"])
+) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
+    """Share out an element's boxes, in user space, between the two halves of
+    its text. A line that holds the end of one and the start of the other is
+    divided where they meet."""
+    # (box number, character, its own box), in the order the text runs.
+    shown: list[tuple[int, str, tuple[float, float, float, float]]] = []
     with PDFIUM_LOCK:
         doc = pdfium.PdfDocument(str(input_pdf))
         try:
-            tp = doc[page_index].get_textpage()
-            in_box: list[tuple[str, tuple[float, float, float, float]]] = []
-            for i in range(tp.count_chars()):
-                ch = tp.get_text_range(i, 1)
-                cl, cb, cr, ct = tp.get_charbox(i, loose=True)
-                cx, cy = 0.5 * (cl + cr), 0.5 * (cb + ct)
-                if (l0 - 3) <= cx <= (r0 + 3) and (b0 - 3) <= cy <= (t0 + 3):
-                    in_box.append((ch, (cl, cb, cr, ct)))
+            page = doc[page_index].get_textpage()
+            characters = [
+                (page.get_text_range(i, 1), page.get_charbox(i, loose=True))
+                for i in range(page.count_chars())
+            ]
         finally:
             doc.close()
+    for number, box in enumerate(boxes):
+        for char, (left, bottom, right, top) in characters:
+            x, y = 0.5 * (left + right), 0.5 * (bottom + top)
+            if (
+                not char.isspace()
+                and box["l"] - 3 <= x <= box["r"] + 3
+                and box["b"] - 3 <= y <= box["t"] + 3
+            ):
+                shown.append((number, char.lower(), (left, bottom, right, top)))
 
-    out_chars, idx_map = [], []
-    for idx, (ch, _) in enumerate(in_box):
-        if not ch.isspace():
-            out_chars.append(ch.lower())
-            idx_map.append(idx)
-    norm_all = "".join(out_chars)
-    norm_second = "".join(c.lower() for c in second_text if not c.isspace())[:24]
-    split_at = norm_all.find(norm_second) if norm_second else -1
-    if 0 < split_at < len(idx_map):
-        cut = idx_map[split_at]
-        fb_list = [bx for ch, bx in in_box[:cut] if not ch.isspace()]
-        sb_list = [bx for ch, bx in in_box[cut:] if not ch.isspace()]
-        if fb_list and sb_list:
-            return (
-                {
-                    "l": round(min(x[0] for x in fb_list), 2),
-                    "b": round(min(x[1] for x in fb_list), 2),
-                    "r": round(max(x[2] for x in fb_list), 2),
-                    "t": round(max(x[3] for x in fb_list), 2),
-                },
-                {
-                    "l": round(min(x[0] for x in sb_list), 2),
-                    "b": round(min(x[1] for x in sb_list), 2),
-                    "r": round(max(x[2] for x in sb_list), 2),
-                    "t": round(max(x[3] for x in sb_list), 2),
-                },
-            )
-    frac = max(0.15, min(0.85, len(first_text) / max(1, len(first_text) + len(second_text))))
-    mid_y = round(t0 - (t0 - b0) * frac, 2)
-    return ({"l": l0, "b": mid_y, "r": r0, "t": t0}, {"l": l0, "b": b0, "r": r0, "t": mid_y})
+    first, second = ("".join(t.lower().split()) for t in (first_text, second_text))
+    text = "".join(char[0] if char else " " for _, char, _ in shown)
+    expected = round(len(text) * len(first) / max(1, len(first) + len(second)))
+    starts = [m.start() for m in re.finditer(f"(?={re.escape(second[:24])})", text)]
+    cut = min(starts, key=lambda at: abs(at - expected), default=expected)
+    if not 0 < cut < len(shown):
+        if len(boxes) > 1:
+            return boxes[:1], boxes[1:]
+        [box] = boxes
+        share = max(0.15, min(0.85, len(first) / max(1, len(first) + len(second))))
+        middle = round(box["t"] - (box["t"] - box["b"]) * share, 2)
+        return [{**box, "b": middle}], [{**box, "t": middle}]
+
+    at, _, (_, low, _, high) = shown[cut]
+
+    def half(part: list[tuple[int, str, tuple[float, float, float, float]]]) -> list[dict[str, float]]:
+        whole = []
+        for number in sorted({n for n, _, _ in part}):
+            mine = [box for n, _, box in part if n == number]
+            on_cut_line = [b for b in mine if number == at and low <= 0.5 * (b[1] + b[3]) <= high]
+            others = [b for b in mine if b not in on_cut_line]
+            groups = [others, on_cut_line] if part[0] is shown[0] else [on_cut_line, others]
+            whole += [_around(group) for group in groups if group]
+        return whole
+
+    return half(shown[:cut]), half(shown[cut:])
 
 
 class RemediationPlan:
@@ -486,6 +508,8 @@ class RemediationPlan:
         # Pictures that are real text in a plain box: the text is spoken, and
         # the description is not used.
         self.read_as_text: set[int] = set()
+        # Pictures with no text of the file's own inside.
+        self.wordless: set[int] = set()
         # Line -> id, so a line keeps its id however often the file is remade.
         self._line_ids: dict[tuple[object, ...], str] = {}
         self._images: dict[tuple[int, int], str] = {}
@@ -624,6 +648,27 @@ class RemediationPlan:
             notes.append(f'- "{line.text}" ({why})')
         return "\n".join(notes)
 
+    def picture_note(self, page: int) -> str:
+        """The pictures whose words, if any, only a description can speak."""
+        return "\n".join(
+            f'- "{str(self.figure_overrides.get(eid, {}).get("text") or "")[:80]}"'
+            for eid, elem in self.page_elements(page)
+            if eid in self.wordless and not self._is_hidden(elem)
+        )
+
+    def _find_wordless(self) -> set[int]:
+        with PdfiumText(self.input_pdf) as words:
+            return {
+                eid
+                for eid, elem in self._by_id().items()
+                if elem.get("type") == "figure"
+                and (boxes := _boxes_of(elem))
+                and not words.in_boxes(
+                    page := int(elem.get("page", 0)),
+                    [self.frames()[page].to_user_space(box) for box in boxes],
+                ).strip()
+            }
+
     def annotation_note(self, page: int) -> str:
         found = self.annotations[page] if page < len(self.annotations) else {}
         return "\n".join(
@@ -642,7 +687,7 @@ class RemediationPlan:
     def outline(self) -> list[dict[str, Any]]:
         """The compiled file's headings, in the order spoken (zero-based pages)."""
         return [
-            {"page": page, "level": len(match[1]), "text": match[2].strip()}
+            {"page": page, "level": len(match[1]), "text": without_marks(match[2]).strip()}
             for page, reading in enumerate(self.readings)
             for match in re.finditer(r"^(#{1,6}) (.+)$", spoken_for_review(reading), re.MULTILINE)
         ]
@@ -783,6 +828,8 @@ class RemediationPlan:
             entry["text"] = str(elem.get("text") or "")[:400]
             if isinstance(elem.get("bbox"), dict):
                 entry["box"] = self._box_shown(page, elem["bbox"])
+            if elem.get("extra_bboxes"):
+                entry["more_boxes"] = [self._box_shown(page, b) for b in elem["extra_bboxes"]]
             for key in ("actual_text", "lang", "caption"):
                 if elem.get(key):
                     entry[key] = elem[key]
@@ -1355,13 +1402,19 @@ class RemediationPlan:
             return {"ok": False, "error": "Split would produce an empty half"}
 
         page = int(elem.get("page", 0))
-        bbox = elem.get("bbox")
-        if isinstance(bbox, dict):
-            fb, sb = await to_thread(
-                _compute_split_bboxes_sync, self.input_pdf, page, bbox, first_text, second_text
+        boxes = _boxes_of(elem)
+        halves: tuple[list[dict[str, float]], list[dict[str, float]]] = ([], [])
+        if boxes:
+            frame = self.frames()[page]
+            halves = await to_thread(
+                _split_boxes_sync,
+                self.input_pdf,
+                page,
+                [frame.to_user_space(box) for box in boxes],
+                first_text,
+                second_text,
             )
-        else:
-            fb, sb = bbox, bbox
+            halves = tuple([frame.to_docling(box) for box in half] for half in halves)  # type: ignore[assignment]
 
         # Another page's fixer may have edited the list while boxes were measured.
         pos = next((i for i, e in enumerate(self.elements) if e is elem), None)
@@ -1369,20 +1422,22 @@ class RemediationPlan:
             return {"ok": False, "error": f"Element {elem_id} was changed meanwhile"}
         next_id = self._new_id()
         first_elem = copy.deepcopy(elem)
-        first_elem.update({"text": first_text, "type": first_type, "bbox": fb})
+        first_elem.update({"text": first_text, "type": first_type})
         if first_type == "heading" and first_level:
             first_elem["level"] = first_level
         elif first_type != "heading":
             first_elem.pop("level", None)
 
         second_elem = copy.deepcopy(elem)
-        second_elem.update({"_id": next_id, "text": second_text, "type": second_type, "bbox": sb})
+        second_elem.update({"_id": next_id, "text": second_text, "type": second_type})
         if second_type == "heading" and second_level:
             second_elem["level"] = second_level
         elif second_type != "heading":
             second_elem.pop("level", None)
 
         second_elem.pop("figure_index", None)
+        for half, own in zip((first_elem, second_elem), halves):
+            _set_boxes(half, own)
         for half, half_type in ((first_elem, first_type), (second_elem, second_type)):
             self._set_type(half, half_type)
         self.elements[pos : pos + 1] = [first_elem, second_elem]
@@ -1413,14 +1468,8 @@ class RemediationPlan:
         merged["text"] = " ".join(
             str(e.get("text") or "").strip() for e in targets if str(e.get("text") or "").strip()
         )
-        bboxes = [e["bbox"] for e in targets if isinstance(e.get("bbox"), dict)]
-        if bboxes:
-            merged["bbox"] = {
-                "l": round(min(float(b["l"]) for b in bboxes), 2),
-                "b": round(min(float(b["b"]) for b in bboxes), 2),
-                "r": round(max(float(b["r"]) for b in bboxes), 2),
-                "t": round(max(float(b["t"]) for b in bboxes), 2),
-            }
+        # Each keeps its own boxes: one around them all could take in a neighbor.
+        _set_boxes(merged, [box for e in targets for box in _boxes_of(e)])
         if new_type and new_type in VALID_TYPES:
             self._set_type(merged, new_type)
         if level and 1 <= level <= 6:
@@ -1528,6 +1577,7 @@ class RemediationPlan:
             e["_id"] for e in self.elements
             if e.get("type") == "figure" and e.get("figure_index") in as_text
         }
+        self.wordless = await to_thread(self._find_wordless)
         self._read_revision = revision
         if checked is not None:
             self._checked_revision = revision

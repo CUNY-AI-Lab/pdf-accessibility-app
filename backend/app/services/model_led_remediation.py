@@ -11,8 +11,8 @@
 
 There is no limit on turns or rounds. Work stops only when it stops helping: a
 fixer that keeps repeating the same call from the same state is ended, and a
-page that has not improved in three rounds goes to a person in its best form,
-with what is still wrong named. A problem that outlives a fix is first confirmed
+page that keeps a problem through three rounds without improving goes to a person
+in its best form, with what is still wrong named. A problem that outlives a fix is first confirmed
 by a reader who has not seen it before, so a reviewer's mistake cannot hold a
 document.
 """
@@ -41,6 +41,7 @@ from app.services.model_led_review import (
     ANSWER_SECONDS,
     DOCUMENT_REVIEW_PROMPT,
     PAGE_REVIEW_PROMPT,
+    SPOKEN_FORM,
     Problem,
     arbitrate,
     chat,
@@ -61,7 +62,8 @@ from app.services.model_led_tools import (
 
 logger = logging.getLogger(__name__)
 
-# Rounds in a row that leave a page no better before it goes to a person.
+# Rounds that leave a page no better, with a problem it has had before, until it
+# goes to a person.
 STUCK_ROUNDS = 3
 # The same call from the same state: told at the second, refused at the third.
 REPEATS = 3
@@ -95,7 +97,9 @@ You make PDFs read well in a screen reader. You change how a page is tagged, nev
 You get two pictures of each page, as it looks and with every element boxed and numbered, then
 the elements in the order they are read, what a screen reader says for the page now, and any
 text it never says. Pages are numbered from 0 here. Boxes are [left, top, right, bottom] from 0
-to 1000.
+to 1000. An element laid out in several places has `more_boxes`, with the same number.
+
+{SPOKEN_FORM}
 
 How to work:
 - Look at the picture first and decide how the page should be read aloud. Then compare that
@@ -243,6 +247,11 @@ class Reviewers:
             notes.append(f"On page {page + 1} but not spoken:\n{silent}")
         if annotations := plan.annotation_note(page):
             notes.append(f"Links and form fields on page {page + 1}:\n{annotations}")
+        if pictures := plan.picture_note(page):
+            notes.append(
+                f"Pictures on page {page + 1} that hold no text in the file, so any words in them "
+                f"can only be spoken as a description:\n{pictures}"
+            )
         return [
             _text(f"Page {page + 1}, as it looks:"),
             _image(await plan.clean_image(page)),
@@ -640,6 +649,10 @@ def _summary(arguments: str) -> str:
 
 
 def _sections(page_count: int) -> list[Section]:
+    """The pages to work on before the document as a whole. A single page is
+    the whole document, and is done with it."""
+    if page_count == 1:
+        return []
     size = pages_per_request(page_count)
     return [tuple(range(i, min(i + size, page_count))) for i in range(0, page_count, size)]
 
@@ -703,6 +716,7 @@ async def remediate_with_harness(
     )
     work = _Work(plan, reviewers, fixers)
     sections = _sections(plan.page_count)
+    whole: Section = (None,) if sections else (0, None)
     try:
         tell("draft", "Making a first draft")
         await plan.handle_compile_and_verify(adopt=True)
@@ -719,8 +733,9 @@ async def remediate_with_harness(
         tell("fixing", f"Fixing and checking {count} {'page' if count == 1 else 'pages'}")
         await asyncio.gather(*(work_through(section) for section in sections))
 
-        tell("reviewing", "Checking the title and headings of the whole document")
-        await work.settle((None,), fix_first=True)
+        if sections:
+            tell("reviewing", "Checking the title and headings of the whole document")
+        await work.settle(whole, fix_first=True)
         # What suits the outline can be wrong on a page, and the other way
         # round. If they still disagree after this, a person decides.
         for _ in range(STUCK_ROUNDS):
@@ -730,15 +745,15 @@ async def remediate_with_harness(
                 await asyncio.gather(*(work.settle(section) for section in changed))
             if plan.unchecked:
                 await plan.handle_compile_and_verify()
-            if reviewers.score((None,)) == (0, 0) or (None,) in work.stuck:
+            if reviewers.score(whole) == (0, 0) or whole in work.stuck:
                 break
-            await work.settle((None,))
+            await work.settle(whole)
         if plan.unchecked:
             await plan.handle_compile_and_verify()
         # Whoever finishes a page by hand should know everything wrong with it.
         # This also asks again about any page the service was too busy for.
         await asyncio.gather(
-            *(reviewers.review(section, regardless=True) for section in [*sections, (None,)])
+            *(reviewers.review(section, regardless=True) for section in [*sections, whole])
         )
         tell("complete", "Every page has been checked")
     finally:
@@ -773,23 +788,34 @@ class _Work:
     async def settle(self, section: Section, *, fix_first: bool = False) -> None:
         plan, reviewers = self.plan, self.reviewers
         best: Best | None = None
-        before: list[Problem] = []
+        # Everything found here so far. A problem that is new was not there, or
+        # not seen, before: fixing one and then finding another is progress.
+        seen: list[Problem] = []
         attempts: list[str] = []
         run = await self.fixers.fix(section) if fix_first else None
         rounds = 0
         while True:
             await self._read(section)
             problems = _listed(reviewers.problems(section))
-            if outlived := [p for p in problems if any(same_problem(p, was) for was in before)]:
-                await reviewers.confirm(outlived)
+            if known := [p for p in problems if any(same_problem(p, was) for was in seen)]:
+                await reviewers.confirm(known)
                 # A page that is now cleared goes on to the next reviewer.
                 await reviewers.review(section)
                 problems = _listed(reviewers.problems(section))
             if not problems:
                 return
             score = reviewers.score(section)
-            if best is None or score < best.score:
-                best = Best(score, {p: plan.page_snapshot(p) for p in section if p is not None})
+            back = any(same_problem(p, was) for p in problems for was in seen)
+            improved = best is None or score < best.score
+            if best is None or score <= best.score:
+                # Of two that are as good, the later one had its problems fixed.
+                best = Best(
+                    score,
+                    {p: plan.page_snapshot(p) for p in section if p is not None},
+                    0 if best is None else best.rounds_since,
+                )
+            if improved or not back:
+                best.rounds_since = 0 if improved else best.rounds_since
                 attempts = []
             else:
                 best.rounds_since += 1
@@ -804,7 +830,7 @@ class _Work:
                 return
             rounds += 1
             self.rounds = max(self.rounds, rounds)
-            before = problems
+            seen += [p for p in problems if not any(same_problem(p, was) for was in seen)]
             run = await self.fixers.fix(section, problems, attempts)
 
 

@@ -66,6 +66,12 @@ Rules for what a screen reader should speak:
 - A passage in another language is marked with that language.
 - The words on the page are never changed, corrected, translated or summarized."""
 
+SPOKEN_FORM = """\
+In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " marks a list item and
+its bullet; <table> marks a table, and <table continued> one that began on the page before;
+[Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
+<table lang="es"> a table, as being in that language."""
+
 PROBLEM_KINDS = (
     "missing_text",
     "order",
@@ -86,9 +92,9 @@ PROBLEM_KINDS = (
 
 PAGE_REVIEW_PROMPT = f"""\
 You check pages of a PDF for a blind reader. For each page you get a picture of it and the
-exact words a screen reader speaks for it, in order. In the spoken text, # marks a level 1
-heading, ## level 2 and so on; "- " marks a list item and its bullet; <table> marks a table, and
-<table continued> one that began on the page before; [Picture: ...] is a picture's description.
+exact words a screen reader speaks for it, in order.
+
+{SPOKEN_FORM}
 
 {ACCESSIBILITY_RULES}
 
@@ -101,6 +107,7 @@ Not problems:
 - page numbers, and headers or footers listed as repeating, being silent
 - a sidebar spoken before or after the text beside it, if it is whole
 - spacing, hyphens and line breaks left over from text extraction
+- a picture's words being spoken as its description, when it is listed as holding no text
 - \u25af in the spoken text: a symbol a later step repairs
 - which level a heading has: the whole document's levels are checked separately
 - letters, signs and subscripts inside a sentence of math, when each of them is spoken
@@ -134,6 +141,8 @@ A reviewer reported a problem with a PDF for a blind reader. You have not seen i
 whether it is real, from the page's picture and the exact words a screen reader speaks for it.
 
 {ACCESSIBILITY_RULES}
+
+{SPOKEN_FORM}
 
 Reply with only JSON: {{"real": true or false, "why": "one sentence"}}
 "real" is true if leaving it as it is would cost a listener something."""
@@ -176,6 +185,11 @@ def _words(text: str) -> str:
 def spoken_for_review(text: str) -> str:
     """The spoken text with symbols the font step repairs later shown as one mark."""
     return _UNREADABLE_SYMBOL.sub("\u25af", text)
+
+
+def without_marks(text: str) -> str:
+    """Spoken text without the marks that show its links and languages."""
+    return re.sub(r"</?link>|<lang [^>]*>|</lang>", "", text)
 
 
 def page_digest(*parts: object) -> str:
@@ -240,7 +254,7 @@ def is_false_alarm(problem: Problem, spoken: str, silent: Iterable[UnspokenLine]
     quote = _words(problem.quote)
     if not quote:
         return False
-    if len(quote.split()) >= 3 and f" {quote} " in f" {_words(spoken)} ":
+    if len(quote.split()) >= 3 and f" {quote} " in f" {_words(without_marks(spoken))} ":
         return True
     expected = [_words(line.text) for line in silent if line.kind != "unexplained"]
     return any(quote == text or f" {quote} " in f" {text} " for text in expected if text)

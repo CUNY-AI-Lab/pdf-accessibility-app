@@ -389,6 +389,32 @@ async def test_split_then_merge(tmp_path: Path) -> None:
     assert joined in plan.reading(0)
 
 
+async def test_splitting_text_laid_out_in_two_places_gives_each_half_its_own(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "side.pdf", [[(TITLE, 24, 700), ("x", 12, 100)]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Contents = pdf.make_stream(
+            b"BT /F1 12 Tf 72 600 Td (Attendance and lateness) Tj ET\n"
+            b"BT /F1 12 Tf 300 600 Td (Attendance is required in) Tj ET\n"
+            b"BT /F1 12 Tf 300 585 Td (every class. Ask if unsure.) Tj ET\n"
+        )
+        pdf.save(path)
+    label, body = "Attendance and lateness", "Attendance is required in every class. Ask if unsure."
+    joined = _element("paragraph", f"{label} {body}", 600)
+    joined["bbox"] = {"l": 70.0, "b": 596.0, "r": 220.0, "t": 612.0}
+    joined["extra_bboxes"] = [{"l": 298.0, "b": 581.0, "r": 500.0, "t": 612.0}]
+    plan = await _compiled(path, _structure([joined]))
+
+    split = await plan.handle_split_element(0, "Attendance is required", "heading", "paragraph", 1)
+    await plan.read_back()
+    assert " ".join(plan.reading(0).split()) == f"# {label} {body}"
+
+    # Cut in the middle of a line.
+    await plan.handle_split_element(split["second"]["id"], "Ask if unsure", "paragraph", "note")
+    await plan.read_back()
+    assert " ".join(plan.reading(0).split()) == f"# {label} {body}"
+    assert [e["type"] for _, e in plan.page_elements(0)] == ["heading", "paragraph", "note"]
+
+
 async def test_restoring_a_page_leaves_the_others_alone(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "two.pdf", [[(TITLE, 24, 700), (BODY, 12, 600)], [(NOTICE, 12, 600)]])
     plan = await _compiled(
@@ -581,7 +607,8 @@ async def test_changes_and_finish_take_one_turn(tmp_path: Path) -> None:
 
     assert result.audit["review"] == "passed"
     page = result.audit["fixers"][0]
-    assert (page["places"], page["turns"], page["summary"]) == ([1], 1, "Spoke the notice.")
+    # A single page and its title are one job.
+    assert (page["places"], page["turns"], page["summary"]) == ([1, None], 1, "Spoke the notice.")
 
 
 async def test_a_fixer_cannot_finish_with_text_unaccounted_for(tmp_path: Path) -> None:
@@ -686,6 +713,27 @@ async def test_a_reviewers_mistake_does_not_hold_a_document(tmp_path: Path) -> N
 
     assert result.audit["review"] == "passed"
     assert [p["problem"] for p in result.audit["settled"]] == ["Read too late"]
+
+
+async def test_fixing_one_problem_and_finding_another_is_progress(tmp_path: Path) -> None:
+    """Six different problems in a row, each fixed once it is named."""
+    path = _pdf(tmp_path / "body.pdf", [[(BODY, 12, 600)]])
+    wanted = ["Amber.", "Birch.", "Cedar.", "Daisy.", "Elder.", "Fern."]
+
+    def review(text: str) -> dict[str, Any]:
+        if _is_document_review(text) or wanted[-1] in text:
+            return _found()
+        done = next((n for n, words in reversed(list(enumerate(wanted))) if words in text), -1)
+        return _found({"page": 1, "kind": "wrong_words", "quote": wanted[done + 1], "problem": "It is not said"})
+
+    edits = [
+        _call(("update_elements", {"edits": [{"id": 0, "actual_text": f"{BODY} {words}"}]})) for words in wanted
+    ]
+    fixer = Model("fixer", _script(_say("Looks right."), *edits))
+    result = await _run(path, _structure([_element("paragraph", BODY, 600)]), fixer, [Model("a", review)])
+
+    assert result.audit["review"] == "passed"
+    assert result.structure_json["elements"][0]["actual_text"].endswith(wanted[-1])
 
 
 async def test_a_fixer_can_dispute_a_problem(tmp_path: Path) -> None:
@@ -802,13 +850,23 @@ async def test_the_second_reviewer_reads_a_page_the_first_has_passed(tmp_path: P
 
 
 async def test_a_new_heading_level_is_not_a_reason_to_read_the_page_again(tmp_path: Path) -> None:
-    path = _pdf(tmp_path / "levels.pdf", [[(TITLE, 24, 700), (BODY, 12, 600), (NOTICE, 12, 400)]])
+    other = "Boats are counted each spring."
+    path = _pdf(
+        tmp_path / "levels.pdf",
+        [[(TITLE, 24, 700), (BODY, 12, 600), (NOTICE, 12, 400)], [(other, 12, 600)]],
+    )
     headings = [(TITLE, 700, 1), (BODY, 600, 2), (NOTICE, 400, 2)]
-    structure = _structure([_element("heading", text, y, level=level) for text, y, level in headings])
+    structure = _structure(
+        [
+            *(_element("heading", text, y, level=level) for text, y, level in headings),
+            _element("paragraph", other, 600, page=1),
+        ],
+        pages=2,
+    )
     fixer = Model(
         "fixer",
         _script(
-            _call(("finish", {"summary": "Looks right."})),
+            *[_call(("finish", {"summary": "Looks right."}))] * 2,
             _call(
                 ("update_elements", {"edits": [{"id": 2, "level": 3}]}),
                 ("finish", {"summary": "The notice belongs to the section above it."}),
@@ -818,18 +876,21 @@ async def test_a_new_heading_level_is_not_a_reason_to_read_the_page_again(tmp_pa
     reviewer = _happy("a")
     result = await _run(path, structure, fixer, [reviewer])
 
-    assert [e["level"] for e in result.structure_json["elements"]] == [1, 2, 3]
-    assert sum(not _is_document_review(text) for text in reviewer.sent) == 1
+    assert [e.get("level") for e in result.structure_json["elements"]] == [1, 2, 3, None]
+    assert sum(not _is_document_review(text) for text in reviewer.sent) == 2
 
 
 async def test_a_page_fixer_cannot_use_the_documents_tools(tmp_path: Path) -> None:
-    path, structure = _report(tmp_path)
+    path = _pdf(tmp_path / "pages.pdf", [[(BODY, 12, 600)], [(NOTICE, 12, 600)]])
+    structure = _structure(
+        [_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 600, page=1)], pages=2
+    )
     everywhere = {"filter": {"type": "paragraph"}, "set": {"type": "artifact"}}
     fixer = Model("fixer", _script(_call(("bulk_update_elements", everywhere))))
     result = await _run(path, structure, fixer, [_happy("a")])
 
-    assert "There is no tool called bulk_update_elements" in fixer.sent[1]
-    assert result.structure_json["elements"][1]["type"] == "paragraph"
+    assert any("There is no tool called bulk_update_elements" in sent for sent in fixer.sent)
+    assert [e["type"] for e in result.structure_json["elements"]] == ["paragraph", "paragraph"]
 
 
 async def test_a_review_nobody_gave_holds_the_document(tmp_path: Path) -> None:

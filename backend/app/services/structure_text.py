@@ -195,7 +195,9 @@ def screen_reader_page_markdown(pdf_path: Path) -> list[str]:
     """What a listener hears on each page, in order: headings as ``#`` lines,
     list items as ``-`` lines, tables as HTML and pictures as their description.
     A table that runs on from the page before opens with ``<table continued>``,
-    and a bullet is the ``-`` alone."""
+    and a bullet is the ``-`` alone. ``<link>`` holds a link's words, or its
+    label when it has none, and ``<lang es>`` what is marked as another language
+    than the document's."""
     pages = _screen_reader_text(pdf_path, markdown=True, figure_descriptions=True)[1]
     return [
         _BULLET.sub("- ", re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", page)).strip())
@@ -262,6 +264,23 @@ def _screen_reader_text(
             if text is not None:
                 emit(text, page, out)
 
+        # The languages being read, so that what is inside is marked once.
+        marked: list[str] = [str(pdf.Root.get("/Lang") or "")]
+
+        def other_language(node) -> str | None:
+            language = str(node.get("/Lang") or "").strip()
+            if not language or language.lower() == marked[-1].lower():
+                return None
+            return language
+
+        def link_label(node) -> str:
+            for kid in node if isinstance(node, pikepdf.Array) else [node]:
+                if isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/OBJR":
+                    annotation = kid.get("/Obj")
+                    if isinstance(annotation, pikepdf.Dictionary):
+                        return str(annotation.get("/Contents") or "").strip()
+            return ""
+
         def inline(node, page) -> str:
             parts: list[str] = []
             if "/ActualText" in node:
@@ -297,6 +316,35 @@ def _screen_reader_text(
             if (page_key := pdf_page_key(node.get("/Pg"))) is not None:
                 page = page_index.get(page_key, page)
             role = _standard_role(node, role_map)
+            if figure_descriptions and (language := other_language(node)) and role not in TABLE_HTML:
+                parts: list[str] = []
+                marked.append(language)
+                walk(node, page, parts)
+                marked.pop()
+                inside = "".join(parts)
+                lead = inside[: len(inside) - len(inside.lstrip())]
+                tail = inside[len(inside.rstrip()) :]
+                if prefix := re.match(r"(#{1,6}|-) ", inside.strip()):
+                    lead += prefix[0]
+                words = inside.strip().removeprefix(prefix[0] if prefix else "")
+                if words:
+                    emit(
+                        f"{lead}<lang {language}>{words}</lang>{tail}",
+                        page if page is not None else first_page(node), out,
+                    )
+                return
+            if figure_descriptions and role == "Link":
+                parts = []
+                walk(node.get("/K"), page, parts)
+                inside = "".join(parts)
+                words = inside.strip() or link_label(node.get("/K"))
+                if words:
+                    emit(
+                        f"{' ' if inside[:1].isspace() or not inside.strip() else ''}"
+                        f"<link>{words}</link>{' ' if inside[-1:].isspace() else ''}",
+                        page if page is not None else first_page(node), out,
+                    )
+                return
             if exclude_figure_interiors and role in {"Figure", "Formula"}:
                 collect_replaced(node.get("/K"), page)
             if markdown and role in HEADING_LEVELS:
@@ -328,7 +376,8 @@ def _screen_reader_text(
                             emit("</table>\n", table_page[0], out)
                             emit("\n<table continued>", where, out)
                             table_page[0] = where
-                    emit(f"\n<{tag}>", where, out)
+                    language = other_language(node) if figure_descriptions else None
+                    emit(f'\n<{tag} lang="{language}">' if language else f"\n<{tag}>", where, out)
                     if node.get("/K") is not None:
                         walk(node.K, page, out)
                     emit(f"</{tag}>\n", table_page[0] if tag == "table" else where, out)
