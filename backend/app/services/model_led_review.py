@@ -215,11 +215,18 @@ def spoken_for_review(text: str) -> str:
     return _UNREADABLE_SYMBOL.sub("\u25af", text)
 
 
+# The marks the screen reader text (structure_text.py) adds of its own: the
+# tags of tables, of lists in cells, of links and of languages, and the marks
+# that begin heading and list lines.
+_BLOCK_MARK = re.compile(r"\s*</?(?:ul|li|table|thead|tbody|tfoot|tr|th|td)\b[^>]*>\s*")
+_INLINE_MARK = re.compile(r"</?link>|<lang [^>]*>|</lang>")
+_LINE_MARK = re.compile(r"^[ \t]*(?:#{1,6}|-) ", re.MULTILINE)
+
+
 def without_marks(text: str) -> str:
-    """Spoken text without the marks that show its links and languages, and
-    the lists in its cells."""
-    text = re.sub(r"\s*</?(?:ul|li)>\s*", " ", text)
-    return re.sub(r"</?link>|<lang [^>]*>|</lang>", "", text)
+    """Spoken text, or a quote of it, without the marks the reader adds."""
+    text = _BLOCK_MARK.sub(" ", _LINE_MARK.sub("", text))
+    return _INLINE_MARK.sub("", text)
 
 
 def page_digest(*parts: object) -> str:

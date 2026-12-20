@@ -1293,7 +1293,7 @@ class RemediationPlan:
 
     async def close_up(self, page: int, quote: str) -> list[dict[str, Any]]:
         """The quoted words enlarged, and the letters the file has there."""
-        found = await to_thread(letters_at, self.input_pdf, page, quote)
+        found = await to_thread(letters_at, self.input_pdf, page, without_marks(quote))
         if found is None:
             return []
         uri = await to_thread(

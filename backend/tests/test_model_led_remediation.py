@@ -872,6 +872,18 @@ async def test_a_link_is_listed_by_the_words_it_speaks_and_a_replacement_says_it
     assert replaced["ok"] and "links 0" in replaced["note"]
 
 
+async def test_words_quoted_with_the_readers_marks_are_found_close_up(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "links.pdf", [[(BODY, 12, 600)]])
+    _add_links(path, ([72, 596, 100, 612], "https://example.edu/boats"))
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    quote = plan.reading(0)
+    assert "<link>" in quote
+
+    shown = await plan.close_up(0, quote)
+    assert any(block.get("type") == "image_url" for block in shown)
+    assert BODY in " ".join(str(block.get("text", "")).replace("\n", " ") for block in shown)
+
+
 async def test_labels_reach_the_link_and_field_they_were_written_for(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "form.pdf", [[(BODY, 12, 600)]])
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:
