@@ -1933,20 +1933,24 @@ async def remediate_with_harness(
         existing_alt_texts=existing_alt_texts,
     )
     owns_client = llm_client is None
+    harness_timeout = max(240, int(getattr(settings, "llm_timeout", 120)))
     client = llm_client or make_llm_client_with_overrides(
         settings,
+        timeout=harness_timeout,
         max_concurrency=max(1, int(getattr(settings, "llm_harness_workers", 4))),
     )
     critic_model_name = str(getattr(settings, "llm_harness_critic_model", "") or "").strip()
     owns_critic_client = owns_client and bool(critic_model_name) and critic_model_name != settings.llm_model
     critic_client = (
-        make_llm_client_with_overrides(settings, model=critic_model_name, max_concurrency=2)
+        make_llm_client_with_overrides(
+            settings, model=critic_model_name, timeout=harness_timeout, max_concurrency=2
+        )
         if owns_critic_client
         else client
     )
     max_turns = max(2, int(getattr(settings, "llm_harness_max_turns", 10)))
     critic_enabled = bool(getattr(settings, "llm_harness_critic_enabled", True))
-    batch_pages = max(1, int(getattr(settings, "llm_harness_batch_pages", 6)))
+    batch_pages = max(1, int(getattr(settings, "llm_harness_batch_pages", 4)))
     instruction_note = (
         f"\n\nUser instruction (follow carefully): {user_instructions.strip()}"
         if user_instructions.strip()
@@ -1955,6 +1959,7 @@ async def remediate_with_harness(
 
     worker_batches = select_worker_batches(session, batch_size=batch_pages)
     worker_edits = 0
+    worker_batch_errors: list[dict[str, Any]] = []
     coordinator_turns = 0
     critic_history: list[dict[str, Any]] = []
     finish_summary = ""
@@ -1969,7 +1974,7 @@ async def remediate_with_harness(
             )
             page_elem_map = {p: session.page_elements(p) for b in worker_batches for p in b}
             page_serialized = {p: session.serialize_page_elements(p) for b in worker_batches for p in b}
-            batch_outputs = await asyncio.gather(
+            raw_outputs = await asyncio.gather(
                 *[
                     _run_page_batch_worker(
                         client,
@@ -1980,9 +1985,19 @@ async def remediate_with_harness(
                         doc_ctx,
                     )
                     for batch in worker_batches
-                ]
+                ],
+                return_exceptions=True,
             )
-            patch_by_batch = {tuple(b): patch for b, patch in batch_outputs}
+            patch_by_batch: dict[tuple[int, ...], dict[str, Any]] = {}
+            for batch, item in zip(worker_batches, raw_outputs):
+                if isinstance(item, (ModelAccessRefused, asyncio.CancelledError)):
+                    raise item
+                if isinstance(item, BaseException):
+                    logger.warning("Harness worker batch %s failed: %r", batch, item)
+                    worker_batch_errors.append({"pages": batch, "error": repr(item)})
+                    continue
+                b_pages, patch = item
+                patch_by_batch[tuple(b_pages)] = patch
             for batch in worker_batches:
                 worker_edits += await apply_worker_patch(session, patch_by_batch.get(tuple(batch), {}))
 
@@ -2010,7 +2025,13 @@ async def remediate_with_harness(
 
         if critic_enabled and not session.escalated:
             _emit("critic", "Running independent QA vision review...")
-            verdict = await _run_clean_critic(critic_client, session)
+            try:
+                verdict = await _run_clean_critic(critic_client, session)
+            except (ModelAccessRefused, asyncio.CancelledError):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Independent QA critic failed: %r", exc)
+                verdict = {"verdict": "skipped", "issues": [], "error": repr(exc)}
             critic_history.append(verdict)
             if verdict.get("verdict") == "revise" and verdict.get("issues"):
                 _emit(
@@ -2030,7 +2051,13 @@ async def remediate_with_harness(
                     finish_summary = sum2
                 if session.dirty_since_verify:
                     await session.handle_compile_and_verify()
-                critic_history.append(await _run_clean_critic(critic_client, session))
+                try:
+                    critic_history.append(await _run_clean_critic(critic_client, session))
+                except (ModelAccessRefused, asyncio.CancelledError):
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Independent QA critic re-check failed: %r", exc)
+                    critic_history.append({"verdict": "skipped", "issues": [], "error": repr(exc)})
             elif verdict.get("verdict") == "escalate":
                 session.escalated = {
                     "reason": "; ".join(verdict.get("issues") or ["Critic escalated"]),
@@ -2050,6 +2077,7 @@ async def remediate_with_harness(
     audit = {
         "worker_batches": len(worker_batches),
         "worker_edits": worker_edits,
+        "worker_batch_errors": worker_batch_errors,
         "coordinator_turns": coordinator_turns,
         "total_edits": session.edits_count,
         "critic_history": critic_history,
