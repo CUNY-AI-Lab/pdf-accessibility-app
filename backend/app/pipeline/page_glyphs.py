@@ -31,6 +31,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import pikepdf
 from pdfminer.cmapdb import IdentityCMap, IdentityCMapByte
 from pdfminer.converter import PDFLayoutAnalyzer
 from pdfminer.layout import LTChar
@@ -39,6 +40,7 @@ from pdfminer.pdffont import PDFSimpleFont, PDFType3Font
 from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
 from pdfminer.pdfpage import PDFPage
 from pdfminer.pdfparser import PDFParser
+from pdfminer.pdftypes import PDFStream, stream_value
 from pdfminer.psparser import literal_name
 from pdfminer.utils import apply_matrix_pt, decode_text
 
@@ -277,8 +279,34 @@ class _Recorder(PDFLayoutAnalyzer):
         return None
 
 
+# What places and draws text, marks content, and draws forms. Nothing that
+# draws or clips a path, sets a color or places an inline image moves a glyph.
+TEXT_OPERATORS = "q Q cm Do BT ET Tc Tw Tz TL Tf Tr Ts Td TD Tm T* Tj TJ ' \" BMC BDC EMC"
+
+
+def _text_only(streams) -> list[PDFStream]:
+    """The streams without their drawing, which can be most of a page and
+    which pdfminer would step through in Python. As they are read as one, the
+    first gets what all of them hold."""
+    streams = [stream_value(stream) for stream in streams]
+    data = b"\n".join(stream.get_data() for stream in streams)
+    with pikepdf.new() as holder:
+        try:
+            kept = pikepdf.parse_content_stream(holder.make_stream(data), TEXT_OPERATORS)
+        except pikepdf.PdfError:
+            return streams
+        data = pikepdf.unparse_content_stream(kept)
+    for number, stream in enumerate(streams):
+        streams[number] = PDFStream({}, b"" if number else data)
+        streams[number].set_objid(stream.objid, stream.genno)
+    return streams
+
+
 class _Interpreter(PDFPageInterpreter):
     device: _Recorder
+
+    def execute(self, streams) -> None:
+        super().execute(_text_only(streams))
 
     def render_contents(self, resources, streams, ctm=IDENTITY) -> None:
         self.device.enter_stream()
