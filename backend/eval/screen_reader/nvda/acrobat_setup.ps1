@@ -64,5 +64,25 @@ foreach ($userRoot in @(
   }
 }
 
-Get-ChildItem "C:\Program Files\Adobe", "C:\Program Files (x86)\Adobe" -Recurse -Include Acrobat.exe, AcroRd32.exe -ErrorAction SilentlyContinue |
-  ForEach-Object { "{0} {1}" -f $_.FullName, $_.VersionInfo.ProductVersion }
+$exe = Get-ChildItem "C:\Program Files\Adobe", "C:\Program Files (x86)\Adobe" -Recurse -Include Acrobat.exe, AcroRd32.exe -ErrorAction SilentlyContinue |
+  Where-Object { $_.FullName -notmatch '\\x86\\' } |
+  Select-Object -First 1
+if ($exe) {
+  "{0} {1}" -f $exe.FullName, $exe.VersionInfo.ProductVersion
+  # First launch initializes Reader's user profile and caches; running it once
+  # here avoids first-launch stalls on the first test document.
+  Start-Process -FilePath $exe.FullName | Out-Null
+  $deadline = (Get-Date).AddSeconds(30)
+  while ((Get-Date) -lt $deadline) {
+    $win = Get-Process -Name Acrobat, AcroRd32 -ErrorAction SilentlyContinue |
+      Where-Object { $_.MainWindowHandle -ne 0 }
+    if ($win) { break }
+    Start-Sleep -Seconds 1
+  }
+  Start-Sleep -Seconds 8
+  Get-Process -Name Acrobat, AcroRd32 -ErrorAction SilentlyContinue | ForEach-Object {
+    [void]$_.CloseMainWindow()
+  }
+  Start-Sleep -Seconds 3
+  Get-Process -Name Acrobat, AcroRd32 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
