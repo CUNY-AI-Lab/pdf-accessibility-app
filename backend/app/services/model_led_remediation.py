@@ -386,12 +386,14 @@ class Reviewers:
         return found
 
     def earlier(self, problem: Problem) -> list[Problem]:
-        """Other problems with the same words, which a fixer has been given."""
+        """Other reports on the same words, which a fixer has been given. One
+        of the same kind may ask for the opposite of this one."""
         return [
             was
             for was in self.worked_on
             if same_words(was, problem)
-            and not same_problem(was, problem)
+            and (was.kind, was.quote, was.problem, was.fix)
+            != (problem.kind, problem.quote, problem.problem, problem.fix)
             and not any(same_problem(was, s) for s in self.settled)
         ]
 
@@ -418,12 +420,25 @@ class Reviewers:
         if objection:
             notes.append(f"The person fixing it says: {objection}")
         opinion = await self._judge(fresh, problem, *notes)
+        # What readers said about this place as it was at other times, before
+        # this was decided, no longer stands: it may come back to such a state.
+        now = self._digest(problem.where)
+        for key in [k for k in self._verdicts if k[0] == problem.where and k[1] != now]:
+            del self._verdicts[key]
         if opinion.real:
             self.confirmed.append(problem)
             if earlier and opinion.undoes:
-                self.settled += earlier
+                # A settled report also silences reports of its kind on its
+                # words, this one among them, so those are kept from coming
+                # back by the decision, which every later reader is shown.
+                self.settled += [was for was in earlier if not same_problem(was, problem)]
+                overruled = "; ".join(dict.fromkeys(was.fix or was.problem for was in earlier))
                 self.decisions.append(
-                    (problem.where, f"- {about} This is right, and stays: {problem.fix or opinion.why}")
+                    (
+                        problem.where,
+                        f"- {about} This is right, and stays: {problem.fix or opinion.why} "
+                        f"It was decided over: {overruled}",
+                    )
                 )
         else:
             self.settled.append(problem)

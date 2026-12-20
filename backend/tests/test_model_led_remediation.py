@@ -1598,6 +1598,52 @@ async def test_two_readers_who_want_different_things_are_settled(tmp_path: Path)
     assert result.structure_json["elements"][1]["type"] == "paragraph"
 
 
+async def test_two_readers_who_want_opposite_things_of_one_kind_are_settled(tmp_path: Path) -> None:
+    """The one who comes second is judged knowing what the first asked for and got."""
+    path = _pdf(tmp_path / "goals.pdf", [[(TITLE, 24, 700), (NOTICE, 12, 600)], [(BODY, 12, 600)]])
+    structure = _structure(
+        [
+            _element("heading", TITLE, 700, size=24, level=1),
+            _element("paragraph", NOTICE, 600),
+            _element("paragraph", BODY, 600, page=1),
+        ],
+        pages=2,
+    )
+
+    def first(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            claim = text.rsplit("The reported problem", 1)[1]
+            if "changed since" in claim:
+                return _say(json.dumps({"real": f"# {NOTICE}" in text, "why": "as it is now"}))
+            assert "Make it a paragraph" in claim and "Make it a heading" in claim
+            return _say('{"real": true, "undoes": true, "why": "it names no section"}')
+        if "Already decided" in text or "Page 1, as a" not in text or f"# {NOTICE}" in text:
+            return _found()
+        return _found(
+            {"page": 1, "kind": "heading", "quote": NOTICE, "problem": "Cannot be jumped to", "fix": "Make it a heading"}
+        )
+
+    def later(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            return _say(json.dumps({"real": f"# {NOTICE}" in text, "why": "as it is now"}))
+        if _is_document_review(text) or "Page 1, as a" not in text or f"# {NOTICE}" not in text:
+            return _found()
+        return _found(
+            {"page": 1, "kind": "heading", "quote": NOTICE, "problem": "Not a section", "fix": "Make it a paragraph"}
+        )
+
+    def fix(text: str) -> dict[str, Any]:
+        if "Problems to fix or dispute" not in text:
+            return _call(("finish", {"summary": "Looks right."}))
+        kind = {"type": "heading", "level": 2} if "Cannot be jumped to" in text else {"type": "paragraph"}
+        return _call(("update_elements", {"edits": [{"id": 1, **kind}]}))
+
+    result = await _run(path, structure, Model("fixer", fix), [Model("a", first), Model("b", later)])
+
+    assert result.audit["review"] == "passed"
+    assert result.structure_json["elements"][1]["type"] == "paragraph"
+
+
 async def test_a_new_heading_level_is_not_a_reason_to_read_the_page_again(tmp_path: Path) -> None:
     other = "Boats are counted each spring."
     path = _pdf(
