@@ -17,6 +17,7 @@ function Set-Dword($path, $name, $value) {
 
 foreach ($root in @(
     "HKLM:\SOFTWARE\Policies\Adobe\Adobe Acrobat\DC",
+    "HKLM:\SOFTWARE\WOW6432Node\Policies\Adobe\Adobe Acrobat\DC",
     "HKLM:\SOFTWARE\Policies\Adobe\Acrobat Reader\DC",
     "HKLM:\SOFTWARE\WOW6432Node\Policies\Adobe\Acrobat Reader\DC"
   )) {
@@ -29,11 +30,14 @@ foreach ($root in @(
   Set-Dword $lock "bEnableAV2Enterprise" 0
   # Keep the 64-bit unified app in free Reader mode without sign-in prompts.
   Set-Dword $lock "bIsSCReducedModeEnforcedEx" 1
-  # No first-run tour, What's New screen, AI Assistant or upgrade messages.
+  # No first-run tour, What's New screen, AI Assistant, "Try new Acrobat"
+  # prompts, in-product messages or upgrade messages.
   Set-Dword $lock "bToggleFTE" 1
   Set-Dword $lock "bWhatsNewExp" 1
+  Set-Dword $lock "bTryNewExp" 1
   Set-Dword $lock "bAcroSuppressUpsell" 1
   Set-Dword $lock "bEnableGentech" 0
+  Set-Dword "$lock\cIPM" "bShowMsgAtLaunch" 0
   # Lock the default PDF handler.
   Set-Dword $lock "bDisablePDFHandlerSwitching" 1
   # No online services, Document Cloud, updates or notifications.
@@ -46,9 +50,10 @@ foreach ($userRoot in @(
     "HKCU:\SOFTWARE\Adobe\Adobe Acrobat\DC",
     "HKCU:\SOFTWARE\Adobe\Acrobat Reader\DC"
   )) {
-  # User-level fallback for Protected Mode and Classic UI (AV1).
+  # User-level fallback for Protected Mode, Classic UI (AV1) and IPM prompts.
   Set-Dword "$userRoot\Privileged" "bProtectedMode" 0
   Set-Dword "$userRoot\AVGeneral" "bEnableAV2" 0
+  Set-Dword "$userRoot\IPM" "bShowMsgAtLaunch" 0
   # Reader opens its Accessibility Setup Assistant the first time it runs with
   # a screen reader. Marking it as already run keeps Reader's defaults.
   Set-Dword "$userRoot\Accessibility" "iWizardRun" 1

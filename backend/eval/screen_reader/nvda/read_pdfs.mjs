@@ -276,14 +276,22 @@ async function readPdf(viewer, pdf, shot) {
       home = await spoken(() => nvda.press("Control+Home"));
     }
   }
-  const lines = await readUntilEnd(() => nvda.next(), MAX_LINES, () => false);
+  // In Acrobat Reader, Control+Home lands on the first line of the document
+  // itself (unlike Chrome/Firefox, where it lands on the viewer toolbar).
+  const lines = [
+    ...(home.some((phrase) => phrase.trim()) ? [home] : []),
+    ...(await readUntilEnd(() => nvda.next(), MAX_LINES, () => false)),
+  ];
 
-  await spoken(() => nvda.press("Control+Home"));
-  const headings = await readUntilEnd(
-    () => nvda.nextHeading(),
-    MAX_HEADINGS,
-    (phrases) => phrases.some((phrase) => /no next heading/i.test(phrase)),
-  );
+  const headingHome = await spoken(() => nvda.press("Control+Home"));
+  const headings = [
+    ...(headingHome.some((phrase) => /\bheading\b/i.test(phrase)) ? [headingHome] : []),
+    ...(await readUntilEnd(
+      () => nvda.nextHeading(),
+      MAX_HEADINGS,
+      (phrases) => phrases.some((phrase) => /no next heading/i.test(phrase)),
+    )),
+  ];
 
   await quit(viewer);
   return { opening, inFront, windows, home, lines, headings };
