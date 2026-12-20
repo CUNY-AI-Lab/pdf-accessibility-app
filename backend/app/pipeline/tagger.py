@@ -22,7 +22,7 @@ from app.pipeline.form_xobjects import unique_form_instances
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import MeasuredGlyph as MeasuredGlyph
 from app.pipeline.page_glyphs import MeasuredTextOp as MeasuredTextOp
-from app.pipeline.page_glyphs import PdfGlyphReader
+from app.pipeline.page_glyphs import PageGlyphs, PdfGlyphReader
 from app.pipeline.page_glyphs import union_bbox as union_bbox
 from app.pipeline.pdf_repair import add_missing_icc_components as add_missing_icc_components
 from app.pipeline.pdfium_text import PdfiumText
@@ -311,6 +311,7 @@ from app.pipeline.tagger_tables import _set_list_numbering_attr as _set_list_num
 from app.pipeline.tagger_tables import _table_summary_text as _table_summary_text
 from app.services.pdf_objects import author_text, pdf_dictionary
 from app.services.pdf_objects import pdf_text as pdf_text
+from app.services.structure_text import PLAN_ID
 from app.services.thread_work import to_thread
 
 logger = logging.getLogger(__name__)
@@ -537,6 +538,23 @@ def _apply_harness_pdf_overrides(pdf: pikepdf.Pdf, structure_json: dict) -> None
                     parent["/TU"] = pikepdf.String(item[spoken])
 
 
+@dataclass
+class SourceReading:
+    """What the source file says: its letters, page by page, and its own tags."""
+
+    glyphs: dict[int, PageGlyphs] = field(default_factory=dict)
+    author: dict[str, Any] | None = None
+
+    def author_structure(self, path: Path) -> dict[str, Any]:
+        if self.author is None:
+            try:
+                self.author = read_author_structure(path, self.glyphs)
+            except Exception:  # noqa: BLE001 - a file can be tagged without them
+                logger.warning("Could not read the source's own tags", exc_info=True)
+                self.author = {}
+        return self.author
+
+
 async def tag_pdf(
     input_path: Path,
     output_path: Path,
@@ -545,12 +563,17 @@ async def tag_pdf(
     language: str | None = "en",
     original_filename: str = "",
     only_pages: Collection[int] | None = None,
+    source: SourceReading | None = None,
 ) -> TaggingResult:
     """Write PDF/UA structure tags into the PDF.
 
     With ``only_pages``, the file is made only to read back what those pages
     say: they, and any page their tables and paragraphs run on from or to, are
-    tagged as in the whole file. The others are left out of the tags."""
+    tagged as in the whole file. The others are left out of the tags.
+
+    Whoever makes the file again and again keeps one ``source`` for it, so that
+    what the source file says is read only once."""
+    source = source or SourceReading()
 
     def _tag(input_path: Path, resources):
         tags_added = 0
@@ -572,17 +595,14 @@ async def tag_pdf(
 
         with (
             PdfiumText(input_path) as pdfium_text,
-            PdfGlyphReader(input_path) as glyph_reader,
+            PdfGlyphReader(input_path, source.glyphs) as glyph_reader,
             pikepdf.open(str(input_path)) as pdf,
         ):
             frames = [PageFrame.of(page) for page in pdfium_text.document]
             author_evidence = {}
             # A decided plan already weighed the source's own tags.
             if not structure_json.get("plan_decided"):
-                try:
-                    author_evidence = read_author_structure(input_path)
-                except Exception:
-                    logger.warning("Could not read source semantics before tagging", exc_info=True)
+                author_evidence = source.author_structure(input_path)
             enriched = apply_author_structure(structure_json, author_evidence) if author_evidence else structure_json
             elements = _elements_in_user_space(enriched.get("elements", []), frames)
             # A structure stored before author text was cleaned on reading.
@@ -1014,6 +1034,13 @@ async def tag_pdf(
                 and elem.get("type") == "heading"
                 and not elem.get("continuation")
             ])
+
+            for elem in elements:
+                node = builder.source_element_struct(elem) if "plan_id" in elem else None
+                if node is not None:
+                    # A list item is its number or bullet as well as its words.
+                    item = node["/P"] if node.get("/S") == "/LBody" else node
+                    item[PLAN_ID] = int(elem["plan_id"])
 
             # 6. Add bookmarks from headings
             if structure_json.get("plan_decided"):

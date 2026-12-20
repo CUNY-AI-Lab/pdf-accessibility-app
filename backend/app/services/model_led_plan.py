@@ -13,6 +13,7 @@ import asyncio
 import base64
 import copy
 import io
+import json
 import logging
 import math
 import re
@@ -31,14 +32,14 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont
 from app.config import Settings
 from app.pdfium_guard import PDFIUM_LOCK
 from app.pipeline.alt_text import AltTextResult
-from app.pipeline.author_structure import apply_author_structure, read_author_structure
+from app.pipeline.author_structure import apply_author_structure
 from app.pipeline.fidelity import _output_figures
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.qr_codes import qr_destinations
-from app.pipeline.tagger import TaggingResult, annotation_rect, tag_pdf
+from app.pipeline.tagger import SourceReading, TaggingResult, annotation_rect, tag_pdf
 from app.pipeline.tagger_bookmarks import _bookmark_plan_entries
-from app.pipeline.tagger_geometry import place_by_position
+from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, place_by_position
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.validator import ValidationResult, validate_pdf
@@ -247,11 +248,15 @@ class ReadBack:
     annotations: list[dict[str, list[dict[str, Any]]]]
     bookmarks: list[dict[str, Any]]
     figures: list[dict[str, Any]]
+    # What each of the plan's text elements on those pages says.
+    held: dict[int, str]
 
 
 def _read_back_sync(pdf_path: Path, only_pages: Collection[int] | None = None) -> ReadBack:
-    readings, in_figures, marked = screen_reader_page_markdown(pdf_path, only_pages)
+    held: dict[int, str] = {}
+    readings, in_figures, marked = screen_reader_page_markdown(pdf_path, only_pages, held)
     return ReadBack(
+        held=held,
         readings=readings,
         silent=unspoken_lines(pdf_path, in_figures, marked, only_pages),
         annotations=_read_annotations_sync(pdf_path),
@@ -425,6 +430,11 @@ def _set_boxes(elem: dict[str, Any], boxes: list[dict[str, float]]) -> None:
         elem["bbox"] = boxes[0]
     if len(boxes) > 1:
         elem["extra_bboxes"] = boxes[1:]
+
+
+def _held_by(elem: dict[str, Any]) -> str:
+    """The same as long as an element is of the same words."""
+    return json.dumps([elem.get("text"), _boxes_of(elem)], sort_keys=True)
 
 
 def _some(words: list[str]) -> str:
@@ -693,6 +703,7 @@ class RemediationPlan:
         existing_alt_texts: list[dict[str, Any]] | None = None,
     ):
         self.input_pdf = input_pdf
+        self.source = SourceReading()
         self.original_filename = original_filename
         self.settings = settings
         self.structure: dict[str, Any] = copy.deepcopy(structure_json)
@@ -1019,11 +1030,7 @@ class RemediationPlan:
     def _adopt_author_tags(self) -> None:
         """Start from what the author already tagged: header cells, heading
         levels and descriptions. A fixer can change any of it."""
-        try:
-            evidence = read_author_structure(self.input_pdf)
-        except Exception:  # noqa: BLE001
-            logger.warning("Could not read the source's own tags", exc_info=True)
-            return
+        evidence = self.source.author_structure(self.input_pdf)
         if not evidence:
             return
         self.structure = apply_author_structure(self.structure, evidence)
@@ -2204,6 +2211,7 @@ class RemediationPlan:
                     alt_texts=alts,
                     original_filename=self.original_filename,
                     only_pages=only_pages,
+                    source=self.source,
                 )
 
             if adopt:
@@ -2213,6 +2221,7 @@ class RemediationPlan:
             # Others may go on editing while this is made.
             revision, claimed = self.revision, set(self._claimed)
             structure, alts, _ = self.export_clean_plan(with_ids=True)
+            made_from = {eid: _held_by(elem) for eid, elem in self._by_id().items()}
             keys = _page_keys(structure, alts, self.page_count)
             only = None
             if self._page_keys and not check:
@@ -2247,6 +2256,10 @@ class RemediationPlan:
         }
         self._claimed -= claimed
         self._page_keys = keys
+        self._take_in_words(read_back.held, made, made_from)
+        if self.revision == revision:
+            structure, alts, _ = self.export_clean_plan(with_ids=True)
+            self._page_keys = _page_keys(structure, alts, self.page_count)
         as_text = set(tagged.figures_read_as_text)
         elsewhere = {eid for eid, e in self._by_id().items() if int(e.get("page", 0)) not in made}
         self.read_as_text = (self.read_as_text & elsewhere) | {
@@ -2296,6 +2309,26 @@ class RemediationPlan:
         self.lines_by_id = {}
         for line in (line for lines in self.silent for line in lines if line.kind == "unexplained"):
             self.lines_by_id[self._line_id(line)] = line
+
+    def _take_in_words(
+        self, held: dict[int, str], made: set[int], made_from: dict[int, str]
+    ) -> None:
+        """Have each element's text be what it speaks. The layout step's text
+        can be of other words than those in its box: without an item's number,
+        a whole paragraph where this page has its end, or the line above."""
+        for eid, elem in self._by_id().items():
+            if (
+                elem.get("type") not in LINK_TEXT_ELEMENT_TYPES - {"formula"}
+                or int(elem.get("page", 0)) not in made
+                or elem.get("continued_ref")
+                or str(elem.get("actual_text") or "").strip()
+                or made_from.get(eid) != _held_by(elem)
+            ):
+                continue
+            words = " ".join(without_marks(held.get(eid, "")).split())
+            if elem["type"] in {"heading", "list_item"}:
+                words = re.sub(r"^(?:#+|-) ", "", words)
+            elem["text"] = words
 
     def _line_id(self, line: UnspokenLine) -> str:
         where = (line.page, line.text, round(line.bbox["l"]), round(line.bbox["b"]))

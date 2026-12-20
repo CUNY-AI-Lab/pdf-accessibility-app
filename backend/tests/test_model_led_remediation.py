@@ -342,6 +342,36 @@ async def test_the_end_of_a_headline_a_photo_covers_can_join_the_rest(tmp_path: 
     assert all("text_inside" not in e for e in plan.serialize_page_elements(0))
 
 
+async def test_an_element_shows_the_words_it_speaks(tmp_path: Path) -> None:
+    """The layout step named an entry of the contents after the one below it,
+    and left the number out of another."""
+    path = _pdf(
+        tmp_path / "contents.pdf",
+        [[("Sound 8", 12, 600), ("Metadata 9", 12, 570), ("2. Walk home", 12, 500)]],
+    )
+    both = _element("paragraph", "Metadata 9", 570)
+    both["bbox"]["t"] = 614.0
+    plan = await _compiled(path, _structure([both, _element("list_item", "Walk home", 500)]))
+    assert [e["text"] for e in plan.serialize_page_elements(0)] == ["Sound 8 Metadata 9", "2. Walk home"]
+
+    split = await plan.handle_split_element(0, "Metadata", "paragraph", "paragraph")
+    assert split["ok"]
+    await plan.read_back()
+    assert plan.reading(0).split("\n\n") == ["Sound 8", "Metadata 9", "- 2. Walk home"]
+
+
+async def test_a_line_the_layout_step_missed_is_an_element_of_its_own(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "lists.pdf", [[("LISTS", 12, 600), ("List of Tables", 12, 586), (BODY, 12, 400)]])
+    plan = await _compiled(
+        path, _structure([_element("paragraph", "List of Tables", 586), _element("paragraph", BODY, 400)])
+    )
+    shown = plan.serialize_page_elements(0)
+    assert [e["text"] for e in shown] == ["LISTS", "List of Tables", BODY]
+    assert plan.handle_update_elements([{"id": shown[0]["id"], "type": "heading", "level": 1}])["ok"]
+    await plan.read_back()
+    assert "# LISTS" in plan.reading(0).splitlines()
+
+
 async def test_a_table_the_file_has_no_text_for_is_a_picture(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "grades.pdf", [[(BODY, 12, 700)]], shapes="72 300 250 180 re f\n")
     table = {"type": "table", "text": "", "page": 0, "num_rows": 0, "num_cols": 0, "cells": [],
@@ -729,6 +759,27 @@ def _add_links(path: Path, *links: tuple[list[float], str]) -> None:
             for rect, uri in links
         )
         pdf.save(path)
+
+
+async def test_a_link_on_a_page_left_alone_can_keep_the_number_it_came_with(tmp_path: Path) -> None:
+    """Its number in the source's own tags means nothing in a file made of the other pages."""
+    path = _pdf(tmp_path / "links.pdf", [[(TITLE, 12, 600)], [(BODY, 12, 600)], [(BODY, 12, 600)], [(NOTICE, 12, 600)]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        link = pikepdf.Dictionary(
+            Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Link, Rect=[70, 596, 200, 612], StructParent=912,
+            A=pikepdf.Dictionary(S=pikepdf.Name.URI, URI=pikepdf.String("https://example.edu/")),
+        )
+        pdf.pages[3].Annots = pikepdf.Array([pdf.make_indirect(link)])
+        pdf.save(path)
+    texts = [TITLE, BODY, BODY, NOTICE]
+    plan = await _compiled(
+        path, _structure([_element("paragraph", text, 600, page=n) for n, text in enumerate(texts)], pages=4)
+    )
+    last = plan.reading(3)
+    assert plan.handle_update_elements([{"id": 0, "type": "heading", "level": 1}])["ok"]
+    await plan.read_back()
+    assert plan.reading(0) == f"# {TITLE}"
+    assert plan.reading(3) == last
 
 
 async def test_a_wrapped_address_is_one_link_with_its_hyphen(tmp_path: Path) -> None:
@@ -1391,7 +1442,7 @@ async def test_a_list_inside_another_is_spoken_set_in(tmp_path: Path) -> None:
     assert plan.reading(0) == "- Boats\n\n- Sail\n\n- Motor"
     flat = plan.page_review_digest(0)
 
-    inner = {"Sail", "- Motor", "Steam"}
+    inner = {"Sail", "Motor", "Steam"}
     edits = [{"id": e["_id"], "level": 2} for e in plan.elements if e["text"] in inner]
     assert plan.handle_update_elements(edits)["ok"]
     await plan.read_back()

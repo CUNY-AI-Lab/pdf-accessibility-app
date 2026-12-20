@@ -189,6 +189,9 @@ def screen_reader_text_with_pages(pdf_path: Path) -> tuple[str, list[str]]:
     return text, pages
 
 
+# What a structure element made for an element of a plan is marked with, in a
+# file made only to be read back.
+PLAN_ID = "/PlanId"
 _MARK = re.compile(r"&lt;(/?link|/?ul|/?li|lang [\w-]+|/lang)&gt;")
 # A bullet, or a dash used as one.
 _BULLET = re.compile(r"^((?: {2})*- )(?:[\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25a1\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?|[\u2013\u2014-] )", re.MULTILINE)
@@ -204,7 +207,7 @@ def _tidied(text: str) -> str:
 
 
 def screen_reader_page_markdown(
-    pdf_path: Path, only_pages: Collection[int] | None = None
+    pdf_path: Path, only_pages: Collection[int] | None = None, held: dict[int, str] | None = None
 ) -> tuple[list[str], list[set[int]], list[set[int]]]:
     """What a listener hears on each page, in order: headings as ``#`` lines,
     list items as ``-`` lines, tables as HTML and pictures as their description.
@@ -215,14 +218,18 @@ def screen_reader_page_markdown(
 
     Then, for each page, its characters inside Figures and Formulas and its
     marked characters (see screen_reader_coverage_text). With ``only_pages``,
-    the other pages are left empty."""
+    the other pages are left empty. ``held`` is given what each element of the
+    plan speaks, for those that carry its number (see TaggingResult)."""
     _, pages, in_figures, marked = _screen_reader_text(
         pdf_path,
         markdown=True,
         figure_descriptions=True,
         exclude_figure_interiors=True,
         only_pages=only_pages,
+        held=held,
     )
+    for number, text in (held or {}).items():
+        held[number] = _BULLET.sub(r"\1", _tidied(text))
     return (
         [
             _BULLET.sub(r"\1", _tidied(page))
@@ -250,7 +257,7 @@ def screen_reader_coverage_text(
 def _screen_reader_text(
     pdf_path: Path, *, figure_text: bool = False, markdown: bool = False,
     exclude_figure_interiors: bool = False, figure_descriptions: bool = False,
-    only_pages: Collection[int] | None = None,
+    only_pages: Collection[int] | None = None, held: dict[int, str] | None = None,
 ) -> tuple[str, list[str], list[set[int]], list[set[int]]]:
     with PdfGlyphReader(pdf_path) as glyphs, inspection_pdf(pdf_path) as pdf:
         page_index = {page.obj.objgen: index for index, page in enumerate(pdf.pages)}
@@ -334,6 +341,12 @@ def _screen_reader_text(
             return None
 
         def walk(node, page, out: list[str]) -> None:
+            begun = len(out)
+            speak(node, page, out)
+            if held is not None and isinstance(node, pikepdf.Dictionary) and PLAN_ID in node:
+                held[int(node[PLAN_ID])] = "".join(out[begun:])
+
+        def speak(node, page, out: list[str]) -> None:
             if isinstance(node, pikepdf.Array):
                 for kid in node:
                     walk(kid, page, out)

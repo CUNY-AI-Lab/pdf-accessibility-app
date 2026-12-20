@@ -314,10 +314,12 @@ class _UnlabeledDocument(PDFDocument):
 
 
 class PdfGlyphReader:
-    """Opens a PDF once and reads its pages' glyphs one page at a time. A
-    page pdfminer cannot read comes back empty, with a warning."""
+    """Opens a PDF and reads its pages' glyphs, each page once. A page
+    pdfminer cannot read comes back empty, with a warning. Whoever opens the
+    same file again can give the pages ``read`` before."""
 
-    def __init__(self, pdf_path: Path) -> None:
+    def __init__(self, pdf_path: Path, read: dict[int, PageGlyphs] | None = None) -> None:
+        self._read: dict[int, PageGlyphs] = {} if read is None else read
         self._resources = ExitStack()
         self._manager = PDFResourceManager()
         self._pages: list[PDFPage] = []
@@ -336,6 +338,11 @@ class PdfGlyphReader:
         self._resources.close()
 
     def page(self, index: int) -> PageGlyphs:
+        if index not in self._read:
+            self._read[index] = self._measured(index)
+        return self._read[index]
+
+    def _measured(self, index: int) -> PageGlyphs:
         if not 0 <= index < len(self._pages):
             return PageGlyphs()
         device = _Recorder(self._manager)
