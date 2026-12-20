@@ -380,6 +380,13 @@ def _bookmark_plan_entries(
     return entries
 
 
+def replace_bookmarks(pdf: pikepdf.Pdf, entries: list[dict[str, Any]]) -> int:
+    """Make these entries the document's bookmarks, in place of any it came with."""
+    if "/Outlines" in pdf.Root:
+        del pdf.Root.Outlines
+    return _write_bookmarks(pdf, entries)
+
+
 def _add_bookmarks(
     pdf: pikepdf.Pdf,
     headings: list[dict],
@@ -411,9 +418,10 @@ def _add_bookmarks(
         bookmark_entries = _sort_heading_bookmark_entries(
             _maybe_synthesize_title_bookmark(heading_entries, document_title, [])
         )
-    if not bookmark_entries:
-        return 0
+    return _write_bookmarks(pdf, bookmark_entries)
 
+
+def _write_bookmarks(pdf: pikepdf.Pdf, bookmark_entries: list[dict[str, Any]]) -> int:
     items = [pikepdf.OutlineItem(entry["text"], entry["page_index"]) for entry in bookmark_entries]
     if not items:
         return 0

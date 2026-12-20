@@ -72,10 +72,11 @@ class Settings(BaseSettings):
     use_model_led_harness: bool = False
     # Requests each model may have open at once for one document.
     llm_harness_workers: int = 8
-    # The most pages one fixer looks after. A shorter document gets one fixer.
-    llm_harness_batch_pages: int = 4
     # Models that each check every page, separated by commas. Empty turns review off.
     llm_harness_review_models: str = "inkling-2-small,deepseek-v4.1-flash-1214"
+    # How long models think before answering: none, low, medium or high.
+    llm_harness_fixer_effort: str = "low"
+    llm_harness_review_effort: str = "low"
     # Process-wide per-model requests-per-minute ceiling across concurrent jobs (0 = off).
     # Leaves headroom under Cloudflare Workers AI's 20 RPM per-model cap.
     llm_model_rpm_limit: int = 18

@@ -188,12 +188,18 @@ def screen_reader_text_with_pages(pdf_path: Path) -> tuple[str, list[str]]:
     return text, pages
 
 
+_BULLET = re.compile(r"^- [\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25a1\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?", re.MULTILINE)
+
+
 def screen_reader_page_markdown(pdf_path: Path) -> list[str]:
     """What a listener hears on each page, in order: headings as ``#`` lines,
-    list items as ``-`` lines, tables as HTML and pictures as their description."""
+    list items as ``-`` lines, tables as HTML and pictures as their description.
+    A table that runs on from the page before opens with ``<table continued>``,
+    and a bullet is the ``-`` alone."""
     pages = _screen_reader_text(pdf_path, markdown=True, figure_descriptions=True)[1]
     return [
-        re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", page)).strip() for page in pages
+        _BULLET.sub("- ", re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", page)).strip())
+        for page in pages
     ]
 
 
@@ -228,6 +234,10 @@ def _screen_reader_text(
         reader = MarkedContentReader(pdf, glyphs, pages_text)
         form_paths = reader.form_paths
         last_page: list[int | None] = [None]
+        # The page of the table row being read, for its empty cells, and the
+        # page the table was last on.
+        row_page: list[int | None] = [None]
+        table_page: list[int | None] = [None]
 
         def emit(text: str, page: int | None, out: list[str]) -> None:
             out.append(text)
@@ -303,12 +313,25 @@ def _screen_reader_text(
                 tag = TABLE_HTML[role]
                 if tag in ("th", "td"):
                     text = html.escape(inline(node, page))
-                    emit(f"<{tag}{_cell_spans(node)}>{text}</{tag}>", page if page is not None else first_page(node), out)
+                    where = page if page is not None else first_page(node)
+                    emit(
+                        f"<{tag}{_cell_spans(node)}>{text}</{tag}>",
+                        where if where is not None else row_page[0], out,
+                    )
                 else:
-                    emit(f"\n<{tag}>", page if page is not None else first_page(node), out)
+                    where = page if page is not None else first_page(node)
+                    if tag == "table":
+                        table_page[0] = where
+                    elif tag == "tr":
+                        row_page[0] = where
+                        if figure_descriptions and where is not None and where != table_page[0]:
+                            emit("</table>\n", table_page[0], out)
+                            emit("\n<table continued>", where, out)
+                            table_page[0] = where
+                    emit(f"\n<{tag}>", where, out)
                     if node.get("/K") is not None:
                         walk(node.K, page, out)
-                    emit(f"</{tag}>\n", page if page is not None else first_page(node), out)
+                    emit(f"</{tag}>\n", table_page[0] if tag == "table" else where, out)
                 return
             if "/ActualText" in node:
                 emit(str(node.ActualText), page if page is not None else first_page(node), out)

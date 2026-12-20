@@ -36,7 +36,7 @@ from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import annotation_rect, tag_pdf
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
-from app.pipeline.validator import validate_pdf
+from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
 from app.services.model_led_review import Problem, page_digest, spoken_for_review
 from app.services.pdf_inspection import inspection_pdf
@@ -116,16 +116,12 @@ def _render_page_image_sync(
             etype = str(elem.get("type", "paragraph"))
             color = ROLE_COLORS.get(etype, (60, 60, 60))
             draw.rectangle([x0, y0, x1, y1], outline=color, width=2)
-            label = (
-                f"{elem_id}:H{elem['level']}"
-                if etype == "heading" and elem.get("level")
-                else f"{elem_id}:{etype[:3]}"
-            )
-            tw = len(label) * 6 + 6
-            th = 13
-            ly = max(0, y0 - th)
-            draw.rectangle([x0, ly, min(iw - 1, x0 + tw), ly + th], fill=color)
-            draw.text((x0 + 3, ly + 1), label, fill=(255, 255, 255), font=font)
+            # Beside the box: a label above it would cover the line above.
+            label = str(elem_id)
+            tw, th = len(label) * 6 + 4, 12
+            lx = x0 - tw if x0 >= tw else min(iw - tw, x1 + 1)
+            draw.rectangle([lx, y0, lx + tw, y0 + th], fill=color)
+            draw.text((lx + 2, y0), label, fill=(255, 255, 255), font=font)
 
     if max(img.size) > 1280:
         img.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
@@ -351,8 +347,11 @@ def _share_of(inner: dict[str, float], outer: dict[str, float]) -> float:
     return share
 
 
-def _drawn_boxes_sync(pdf_path: Path, page_index: int) -> list[dict[str, float]]:
-    """Where shapes and images are painted on a page, in PDF user space."""
+def _drawn_boxes_sync(
+    pdf_path: Path, page_index: int, *, images: bool = True
+) -> list[dict[str, float]]:
+    """Where shapes, and images too unless told not to, are painted on a page,
+    in PDF user space."""
     boxes: list[dict[str, float]] = []
     with PDFIUM_LOCK:
         doc = pdfium.PdfDocument(str(pdf_path))
@@ -363,7 +362,9 @@ def _drawn_boxes_sync(pdf_path: Path, page_index: int) -> list[dict[str, float]]
                 if obj.type == pdfium_c.FPDF_PAGEOBJ_FORM:
                     matrices[obj.level] = obj.get_matrix().multiply(parent)
                     continue
-                if obj.type == pdfium_c.FPDF_PAGEOBJ_TEXT:
+                if obj.type == pdfium_c.FPDF_PAGEOBJ_TEXT or (
+                    obj.type == pdfium_c.FPDF_PAGEOBJ_IMAGE and not images
+                ):
                     continue
                 left, bottom, right, top = parent.on_rect(*obj.get_bounds())
                 boxes.append({"l": left, "b": bottom, "r": right, "t": top})
@@ -466,7 +467,10 @@ class RemediationPlan:
                     "decorative": bool(alt.get("decorative")) or alt.get("status") == "rejected",
                 }
         self.last_verify: dict[str, Any] | None = None
-        self.dirty_since_verify = True
+        # Counts changes, to know which of them the file was last made with.
+        self.revision = 0
+        self._read_revision = self._checked_revision = -1
+        self._making = asyncio.Lock()
         self.edits_count = 0
         self.edited_pages: set[int] = set()
         # What the last compiled file says, page by page (zero-based).
@@ -479,6 +483,11 @@ class RemediationPlan:
         self.kept_silent: dict[tuple[int, str], str] = {}
         # Silent lines given an element since the last compile.
         self._claimed: set[str] = set()
+        # Pictures that are real text in a plain box: the text is spoken, and
+        # the description is not used.
+        self.read_as_text: set[int] = set()
+        # Line -> id, so a line keeps its id however often the file is remade.
+        self._line_ids: dict[tuple[object, ...], str] = {}
         self._images: dict[tuple[int, int], str] = {}
         self._frames: list[PageFrame] | None = None
 
@@ -504,7 +513,11 @@ class RemediationPlan:
     def _touched(self, page: int) -> None:
         self.edits_count += 1
         self.edited_pages.add(page)
-        self.dirty_since_verify = True
+        self.revision += 1
+
+    @property
+    def unchecked(self) -> bool:
+        return self._checked_revision != self.revision
 
     @property
     def page_count(self) -> int:
@@ -564,7 +577,7 @@ class RemediationPlan:
                     *(item for item in self.structure[key] if item.get("page") != page),
                     *snapshot[key],
                 ]
-        self.dirty_since_verify = True
+        self.revision += 1
 
     def plan_digest(self, pages: Iterable[int] | None = None) -> str:
         """The same for the same plan, to notice a fixer going in circles."""
@@ -576,8 +589,10 @@ class RemediationPlan:
         return page_digest([{**s, "silent": sorted(s["silent"].items())} for s in snapshots])
 
     def page_review_digest(self, page: int) -> str:
-        """Changes exactly when what a reviewer would see of the page changes."""
-        return page_digest(self.reading(page), self.silent_note(page), self.annotation_note(page))
+        """Changes when what a reviewer would judge on the page changes. Heading
+        levels are judged with the whole outline, not page by page."""
+        spoken = re.sub(r"^#{1,6} ", "# ", self.reading(page), flags=re.MULTILINE)
+        return page_digest(spoken, self.silent_note(page), self.annotation_note(page))
 
     def reading(self, page: int) -> str:
         return spoken_for_review(self.readings[page]) if page < len(self.readings) else ""
@@ -654,6 +669,17 @@ class RemediationPlan:
         for each line of text the layout step missed. From here the plan's order
         is the order spoken, so an edit is never overruled by the tagger."""
         with PdfiumText(self.input_pdf) as words:
+            for elem in self.elements:
+                # A table with no cells and no text in the file is a picture of one.
+                if (
+                    elem.get("type") == "table"
+                    and not elem.get("cells")
+                    and isinstance(elem.get("bbox"), dict)
+                ):
+                    page = int(elem.get("page", 0))
+                    box = self.frames()[page].to_user_space(elem["bbox"])
+                    if not words.in_boxes(page, [box]).strip():
+                        self._set_type(elem, "figure")
             for page, plan in plans.items():
                 current = dict(self.page_elements(page))
                 ordered: list[dict[str, Any]] = []
@@ -751,12 +777,10 @@ class RemediationPlan:
         items = []
         for eid, elem in self.page_elements(page):
             ov = self.figure_overrides.get(eid, {})
-            entry: dict[str, Any] = {
-                "id": eid,
-                "type": elem.get("type"),
-                "level": elem.get("level"),
-                "text": str(elem.get("text") or "")[:400],
-            }
+            entry: dict[str, Any] = {"id": eid, "type": elem.get("type")}
+            if elem.get("level"):
+                entry["level"] = elem["level"]
+            entry["text"] = str(elem.get("text") or "")[:400]
             if isinstance(elem.get("bbox"), dict):
                 entry["box"] = self._box_shown(page, elem["bbox"])
             for key in ("actual_text", "lang", "caption"):
@@ -765,6 +789,14 @@ class RemediationPlan:
             if elem.get("type") == "figure":
                 entry["alt_text"] = ov.get("text")
                 entry["decorative"] = ov.get("decorative")
+                if elem.get("text_in_description"):
+                    entry["text_in_description"] = True
+                if eid in self.read_as_text:
+                    entry["note"] = (
+                        "This is real text in a plain box, so its text is spoken and its "
+                        "description is not used. Keep the text in it spoken, or set "
+                        "text_in_description if the description should be heard instead."
+                    )
             if elem.get("type") == "table":
                 entry["num_rows"] = elem.get("num_rows")
                 entry["num_cols"] = elem.get("num_cols")
@@ -819,11 +851,11 @@ class RemediationPlan:
             self.structure["title"] = title.strip()
             self.structure["title_decided"] = title.strip()
             self.edits_count += 1
-            self.dirty_since_verify = True
+            self.revision += 1
         if language is not None and language.strip():
             self.structure["language"] = language.strip()
             self.edits_count += 1
-            self.dirty_since_verify = True
+            self.revision += 1
         return {
             "ok": True,
             "title": self.structure.get("title"),
@@ -884,7 +916,18 @@ class RemediationPlan:
                 elif ed.get("decorative") is False:
                     ov["decorative"] = False
                 applied += 1
-            if "actual_text" in ed:
+            if "text_in_description" in ed:
+                if elem.get("type") != "figure":
+                    errors.append(f"element {eid} is not a figure")
+                else:
+                    elem["text_in_description"] = bool(ed["text_in_description"])
+                    applied += 1
+            if "actual_text" in ed and elem.get("type") == "figure":
+                errors.append(
+                    f"element {eid} is a figure: what it says is its alt_text. To stop the text "
+                    "inside it being spoken as well, set text_in_description."
+                )
+            elif "actual_text" in ed:
                 txt = str(ed["actual_text"] or "").strip()
                 if txt:
                     elem["actual_text"] = txt
@@ -900,7 +943,7 @@ class RemediationPlan:
                 applied += 1
         if applied:
             self.edits_count += applied
-            self.dirty_since_verify = True
+            self.revision += 1
         return {"ok": applied > 0 or not errors, "applied": applied, "errors": errors}
 
     def handle_bulk_update(self, flt: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
@@ -970,7 +1013,7 @@ class RemediationPlan:
             elem["caption"] = caption.strip()
         self.edits_count += 1
         self.edited_pages.add(int(elem.get("page", 0)))
-        self.dirty_since_verify = True
+        self.revision += 1
         return {"ok": True, "id": elem_id, "cells_updated": updated, "is_layout_table": bool(is_layout_table)}
 
     def _set_labels(
@@ -1019,7 +1062,7 @@ class RemediationPlan:
             cleaned.append(entry)
         self.structure["page_label_ranges"] = cleaned
         self.edits_count += 1
-        self.dirty_since_verify = True
+        self.revision += 1
         return {"ok": True, "ranges_count": len(cleaned)}
 
     def handle_inspect_bookmarks(self) -> dict[str, Any]:
@@ -1033,10 +1076,27 @@ class RemediationPlan:
         return {
             "ok": True,
             "page": page,
-            "edited_since": self.dirty_since_verify,
             "spoken": self.reading(page),
             "silent": self.silent_note(page),
         }
+
+    def unfinished(self, pages: Iterable[int]) -> list[str]:
+        """What a fixer still has to decide on these pages, as the plan stands."""
+        left = []
+        for page in pages:
+            left += [
+                f'Line {key}, "{line.text}", is still never spoken. Speak it, or say why not.'
+                for key, line in self.undecided_lines(page).items()
+            ]
+            left += [
+                f"Picture {eid} has no description. Describe it, or mark it decorative."
+                for eid, elem in self.page_elements(page)
+                if elem.get("type") == "figure"
+                and eid not in self.read_as_text
+                and not self._is_hidden(elem)
+                and not str(self.figure_overrides.get(eid, {}).get("text") or "").strip()
+            ]
+        return left
 
     def _insert(self, page: int, elem: dict[str, Any], after_id: int | None) -> None:
         on_page = [i for i, e in enumerate(self.elements) if int(e.get("page", 0)) == page]
@@ -1069,7 +1129,7 @@ class RemediationPlan:
         """Give silent lines an element, so they are spoken."""
         lines = [self.lines_by_id[i] for i in map(str, line_ids) if i in self.lines_by_id]
         if not lines or len(lines) != len(line_ids):
-            return {"ok": False, "error": f"Unknown line ids in {line_ids}"}
+            return {"ok": False, "error": self._unknown_lines(line_ids)}
         if len({line.page for line in lines}) != 1:
             return {"ok": False, "error": "Those lines are on different pages"}
         if new_type not in VALID_TYPES - {"artifact", "figure", "table"}:
@@ -1118,6 +1178,14 @@ class RemediationPlan:
         self._touched(page)
         return {"ok": True, "id": elem["_id"], "page": page, "type": new_type}
 
+    def _unknown_lines(self, line_ids: list[str]) -> str:
+        unknown = [i for i in map(str, line_ids) if i not in self.lines_by_id]
+        return (
+            f"{unknown} are not line ids from a never-spoken list. If those words are in no such "
+            "list and in no element, the file holds no text for them: they are drawn as shapes, "
+            "or part of an image. Use speak_drawn_words or add_picture, with a box around them."
+        )
+
     def _is_hidden(self, elem: dict[str, Any]) -> bool:
         return elem.get("type") == "artifact" or (
             elem.get("type") == "figure"
@@ -1128,7 +1196,7 @@ class RemediationPlan:
         """Record why visible text should not be spoken. A reviewer reads the reason."""
         lines = [self.lines_by_id[i] for i in map(str, line_ids) if i in self.lines_by_id]
         if not lines or len(lines) != len(line_ids):
-            return {"ok": False, "error": f"Unknown line ids in {line_ids}"}
+            return {"ok": False, "error": self._unknown_lines(line_ids)}
         if len(reason.split()) < 3:
             return {"ok": False, "error": "Say why a listener loses nothing"}
         for line in lines:
@@ -1137,15 +1205,15 @@ class RemediationPlan:
         self.edits_count += 1
         return {"ok": True, "silent": len(lines)}
 
-    def handle_add_picture(
-        self, page: int, box: list[float], alt_text: str, after_id: int | None = None
-    ) -> dict[str, Any]:
-        """Tag something drawn on the page that has no element yet: a picture
-        the layout step missed, or words drawn as shapes rather than as text."""
+    def _drawn_in(
+        self, page: int, box: list[float], *, images: bool
+    ) -> dict[str, float] | str:
+        """The box around what is drawn in this part of a page and has no
+        element of its own yet, or why there is none."""
         if not 0 <= page < self.page_count:
-            return {"ok": False, "error": f"Page {page} out of range"}
-        if len(box) != 4 or not alt_text.strip():
-            return {"ok": False, "error": "Give box [left, top, right, bottom] and alt_text"}
+            return f"Page {page} out of range"
+        if len(box) != 4:
+            return "Give box as [left, top, right, bottom]"
         left, top, right, bottom = (max(0.0, min(1000.0, float(v))) for v in box)
         frame = self.frames()[page]
         width, height = self._page_size(page)
@@ -1156,44 +1224,95 @@ class RemediationPlan:
             "b": height - bottom * height / 1000,
         }
         if asked["r"] <= asked["l"] or asked["t"] <= asked["b"]:
-            return {"ok": False, "error": "That box is empty"}
-        spoken = {
+            return "That box is empty"
+        taken = {
             eid: e["bbox"]
             for eid, e in self.page_elements(page)
-            if e.get("type") == "figure" and isinstance(e.get("bbox"), dict)
+            if isinstance(e.get("bbox"), dict)
+            and (e.get("type") == "figure" or e.get("drawn_words"))
         }
-        for eid, other in spoken.items():
+        for eid, other in taken.items():
             if _share_of(asked, other) >= 0.8 and _share_of(other, asked) >= 0.5:
-                return {
-                    "ok": False,
-                    "error": f"Figure {eid} already covers that. Set its alt_text with update_elements.",
-                }
+                return f"Element {eid} already covers that. Change it with update_elements."
         drawn = [
             found
-            for found in (frame.to_docling(b) for b in _drawn_boxes_sync(self.input_pdf, page))
+            for found in (
+                frame.to_docling(b)
+                for b in _drawn_boxes_sync(self.input_pdf, page, images=images)
+            )
             if _share_of(found, asked) >= 0.6
-            and not any(_share_of(found, other) >= 0.9 for other in spoken.values())
+            and not any(_share_of(found, other) >= 0.9 for other in taken.values())
         ]
         if not drawn:
-            return {"ok": False, "error": "Nothing undescribed is drawn inside that box"}
+            return (
+                "Nothing without an element is drawn inside that box"
+                if images
+                else "No shapes are drawn inside that box. If the words are part of an image, "
+                "describe it with add_picture."
+            )
+        return {
+            "l": round(min(b["l"] for b in drawn) - 0.5, 2),
+            "b": round(min(b["b"] for b in drawn) - 0.5, 2),
+            "r": round(max(b["r"] for b in drawn) + 0.5, 2),
+            "t": round(max(b["t"] for b in drawn) + 0.5, 2),
+        }
+
+    def handle_add_picture(
+        self, page: int, box: list[float], alt_text: str, after_id: int | None = None
+    ) -> dict[str, Any]:
+        """Tag a picture on the page that has no element yet."""
+        if not alt_text.strip():
+            return {"ok": False, "error": "Give alt_text"}
+        found = self._drawn_in(page, box, images=True)
+        if isinstance(found, str):
+            return {"ok": False, "error": found}
         elem: dict[str, Any] = {
             "_id": self._new_id(),
             "type": "figure",
             "text": "",
             "page": page,
-            "bbox": {
-                "l": round(min(b["l"] for b in drawn) - 0.5, 2),
-                "b": round(min(b["b"] for b in drawn) - 0.5, 2),
-                "r": round(max(b["r"] for b in drawn) + 0.5, 2),
-                "t": round(max(b["t"] for b in drawn) + 0.5, 2),
-            },
+            "bbox": found,
             "added_by_model": True,
         }
         self._number_figure(elem)
         self._insert(page, elem, after_id)
         self.figure_overrides[elem["_id"]] = {"text": alt_text.strip(), "decorative": False}
         self._touched(page)
-        return {"ok": True, "id": elem["_id"], "page": page, "shapes": len(drawn)}
+        return {"ok": True, "id": elem["_id"], "page": page}
+
+    def handle_speak_drawn_words(
+        self,
+        page: int,
+        box: list[float],
+        words: str,
+        new_type: str,
+        level: int | None = None,
+        after_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Give words drawn as shapes, which the file holds no text for, an
+        element that says them."""
+        if not words.strip():
+            return {"ok": False, "error": "Give the words exactly as drawn"}
+        if new_type not in VALID_TYPES - {"artifact", "figure", "table"}:
+            return {"ok": False, "error": f"Words can't be a {new_type}"}
+        found = self._drawn_in(page, box, images=False)
+        if isinstance(found, str):
+            return {"ok": False, "error": found}
+        elem: dict[str, Any] = {
+            "_id": self._new_id(),
+            "type": new_type,
+            "text": words.strip(),
+            "actual_text": words.strip(),
+            "page": page,
+            "bbox": found,
+            "drawn_words": True,
+            "added_by_model": True,
+        }
+        if new_type == "heading":
+            elem["level"] = level if level and 1 <= level <= 6 else 2
+        self._insert(page, elem, after_id)
+        self._touched(page)
+        return {"ok": True, "id": elem["_id"], "page": page, "type": new_type}
 
     def handle_set_bookmark_plan(self, entries: list[dict[str, Any]]) -> dict[str, Any]:
         cleaned = []
@@ -1203,10 +1322,10 @@ class RemediationPlan:
             page = int(item.get("page", 0))
             level = max(1, min(6, int(item.get("level", 1))))
             if title and (pc == 0 or 0 <= page < pc):
-                cleaned.append({"title": title, "page": page, "level": level})
-        self.structure["bookmark_plan"] = {"entries": cleaned, "source": "model_led_harness"}
+                cleaned.append({"text": title, "page_index": page, "level": level})
+        self.structure["bookmark_plan"] = cleaned
         self.edits_count += 1
-        self.dirty_since_verify = True
+        self.revision += 1
         return {"ok": True, "count": len(cleaned)}
 
     async def handle_split_element(
@@ -1269,7 +1388,7 @@ class RemediationPlan:
         self.elements[pos : pos + 1] = [first_elem, second_elem]
         self.edits_count += 1
         self.edited_pages.add(page)
-        self.dirty_since_verify = True
+        self.revision += 1
         return {
             "ok": True,
             "first": {"id": first_elem["_id"], "type": first_type, "text": first_text[:100]},
@@ -1309,7 +1428,7 @@ class RemediationPlan:
         self.elements[:] = [e for e in self.elements if e["_id"] not in drop_ids]
         self.edits_count += 1
         self.edited_pages.add(page)
-        self.dirty_since_verify = True
+        self.revision += 1
         return {"ok": True, "merged_id": keep_id, "dropped_ids": sorted(drop_ids)}
 
     def export_clean_plan(
@@ -1357,9 +1476,28 @@ class RemediationPlan:
         )
         return clean_structure, alt_dicts, alt_results
 
+    async def read_back(self) -> None:
+        """Make the file as planned now, and read what it says.
+
+        Fixers working at the same time share one file: whoever asks while it
+        is being made waits, and is served by it if it holds their changes.
+        """
+        wanted = self.revision
+        async with self._making:
+            if self._read_revision < wanted:
+                await self._make(check=False)
+
     async def handle_compile_and_verify(self, *, adopt: bool = False) -> dict[str, Any]:
-        """Build the real file and read it back: the PDF/UA check, a picture
-        comparison, what each page says, and what it shows but doesn't say."""
+        """Make the real file, read it back, and check it: the PDF/UA rules,
+        and that its pages still look the same."""
+        async with self._making:
+            if adopt:
+                await to_thread(self._adopt_author_tags)
+            await self._make(check=True, adopt=adopt)
+        assert self.last_verify is not None
+        return self.last_verify
+
+    async def _make(self, *, check: bool, adopt: bool = False) -> None:
         with tempfile.TemporaryDirectory(prefix="model-led-verify-") as tmpdir:
             out_pdf = Path(tmpdir) / "compiled.pdf"
 
@@ -1374,32 +1512,53 @@ class RemediationPlan:
                 )
 
             if adopt:
-                await to_thread(self._adopt_author_tags)
+                draft = await tag()
+                await to_thread(self.adopt_page_plans, draft.page_plans)
+            # Others may go on editing while this is made.
+            revision, claimed = self.revision, set(self._claimed)
             tagged = await tag()
-            if adopt:
-                await to_thread(self.adopt_page_plans, tagged.page_plans)
-                await tag()
-            sample_pages = sorted({0, *sorted(self.edited_pages)[:5]})
-            validation, read_back, vf = await asyncio.gather(
-                validate_pdf(
-                    pdf_path=out_pdf,
-                    verapdf_path=self.settings.verapdf_path,
-                    flavour=self.settings.verapdf_flavour,
-                    timeout_seconds=self.settings.subprocess_timeout_validation,
-                ),
+            read_back, checked = await asyncio.gather(
                 to_thread(_read_back_sync, out_pdf),
-                to_thread(_check_visual_fidelity_sync, self.input_pdf, out_pdf, sample_pages),
+                self._check(out_pdf) if check else asyncio.sleep(0),
             )
+        self._take_in(read_back)
+        self._claimed -= claimed
+        as_text = set(tagged.figures_read_as_text)
+        self.read_as_text = {
+            e["_id"] for e in self.elements
+            if e.get("type") == "figure" and e.get("figure_index") in as_text
+        }
+        self._read_revision = revision
+        if checked is not None:
+            self._checked_revision = revision
+            self.last_verify = self._verdict(*checked, read_back)
+
+    async def _check(self, out_pdf: Path) -> tuple[ValidationResult, dict[str, Any]]:
+        sample_pages = sorted({0, *sorted(self.edited_pages)[:5]})
+        return await asyncio.gather(
+            validate_pdf(
+                pdf_path=out_pdf,
+                verapdf_path=self.settings.verapdf_path,
+                flavour=self.settings.verapdf_flavour,
+                timeout_seconds=self.settings.subprocess_timeout_validation,
+            ),
+            to_thread(_check_visual_fidelity_sync, self.input_pdf, out_pdf, sample_pages),
+        )
+
+    def _take_in(self, read_back: ReadBack) -> None:
         self.readings = read_back.readings
         self.silent = read_back.silent
         self.annotations = read_back.annotations
         self.bookmarks = read_back.bookmarks
-        self._claimed.clear()
-        self.lines_by_id = {
-            f"{page}:{number}": line
-            for page, lines in enumerate(self.silent)
-            for number, line in enumerate(line for line in lines if line.kind == "unexplained")
-        }
+        self.lines_by_id = {}
+        for line in (line for lines in self.silent for line in lines if line.kind == "unexplained"):
+            where = (line.page, line.text, round(line.bbox["l"]), round(line.bbox["b"]))
+            number = sum(key[0] == line.page for key in self._line_ids)
+            self.lines_by_id[self._line_ids.setdefault(where, f"{line.page}:{number}")] = line
+
+    def _verdict(
+        self, validation: ValidationResult, pictures: dict[str, Any], read_back: ReadBack
+    ) -> dict[str, Any]:
         # Fonts are repaired after this step, so their rules are not judged here.
         failures = [
             v for v in validation.violations
@@ -1407,7 +1566,7 @@ class RemediationPlan:
         ]
         headings = self.outline()
         levels = [h["level"] for h in headings]
-        result = {
+        return {
             "ok": True,
             "verapdf": {
                 "compliant": validation.compliant,
@@ -1418,7 +1577,7 @@ class RemediationPlan:
                     for v in failures[:10]
                 ],
             },
-            "visual_fidelity": vf,
+            "visual_fidelity": pictures,
             "screen_reader": {
                 "headings_count": len(headings),
                 "headings": headings,
@@ -1433,19 +1592,6 @@ class RemediationPlan:
                 ),
                 "figures": read_back.figures,
             },
-        }
-        self.last_verify = result
-        self.dirty_since_verify = False
-        return result
-
-    def verification_note(self) -> dict[str, Any]:
-        """The last check, without the parts a model is already given."""
-        verify = self.last_verify or {}
-        reader = verify.get("screen_reader") or {}
-        return {
-            **{k: v for k, v in verify.items() if k != "screen_reader"},
-            "screen_reader": {k: v for k, v in reader.items() if k not in {"headings", "figures"}},
-            "text_nobody_hears": self.undecided_note(),
         }
 
     def undecided_note(self, page: int | None = None) -> list[dict[str, Any]]:

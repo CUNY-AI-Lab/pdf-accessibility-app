@@ -3,8 +3,8 @@
 Reviewers have no memory of how the file was made. Each one sees every page's
 picture next to the exact words a screen reader speaks for it, read back from
 the compiled file. Two models review separately because they miss different
-things: in a December 2026 test on planted mistakes, each caught about 24 of
-31 and together they caught 29.
+things: in a December 2026 test at low effort, Inkling caught all 31 planted
+mistakes and DeepSeek 29, but only DeepSeek noticed symbols missing from math.
 
 A page passes when no reviewer names a problem. An answer that can't be read is
 asked for again and is never counted as a pass.
@@ -20,6 +20,8 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
+
+import httpx
 
 from app.services.llm_client import LlmClient, ModelAccessRefused
 from app.services.unspoken_text import UnspokenLine, line_key
@@ -41,9 +43,11 @@ Rules for what a screen reader should speak:
   caption sits beside its picture or table. A footnote comes right after the paragraph that
   cites it, or at the end of the page.
 - Every visible section heading is a heading, and nothing else is. The document's title is
-  level 1 and its sections start at level 2. Headings that look alike and do the same job get
-  the same level. Levels never skip on the way down. A bold lead-in that names its section is a
-  heading when its siblings are. Authors, dates, subtitles, pull quotes and captions are not.
+  level 1 and its sections start at level 2. If the title is printed again after a cover page,
+  it is a level 1 heading there too. An organization's name on a cover is not a heading. Headings that look alike and do the same job get
+  the same level. Levels never skip on the way down. A bold line on its own that names what
+  follows is a heading. A bold label that runs into its own sentence ("Note:", "Proof.",
+  "Example 3.") is not, and neither are authors, dates, subtitles, pull quotes and captions.
 - Visual lists are lists: one list item per bullet or number, with its marker.
 - A data table has its header row and header column marked. A grid used only for layout is not
   a table. Cells stay in their own row and column.
@@ -52,6 +56,8 @@ Rules for what a screen reader should speak:
   of". Don't repeat the caption. Don't guess who a person is or anything the picture doesn't
   show. A logo is the organization's name plus "logo". Words drawn as a picture are described
   by exactly those words. A picture that adds nothing is decorative and stays silent.
+- Real text in a box, a sample or a sidebar is spoken as text, and needs no picture description
+  as well.
 - A link says where it goes and includes its visible words. A form field's name is its visible
   label, plus any format or "required"; a checkbox or radio button names the question and the
   option.
@@ -81,8 +87,8 @@ PROBLEM_KINDS = (
 PAGE_REVIEW_PROMPT = f"""\
 You check pages of a PDF for a blind reader. For each page you get a picture of it and the
 exact words a screen reader speaks for it, in order. In the spoken text, # marks a level 1
-heading, ## level 2 and so on; "- " marks a list item; <table> marks a table; [Picture: ...] is
-a picture's description.
+heading, ## level 2 and so on; "- " marks a list item and its bullet; <table> marks a table, and
+<table continued> one that began on the page before; [Picture: ...] is a picture's description.
 
 {ACCESSIBILITY_RULES}
 
@@ -96,6 +102,8 @@ Not problems:
 - a sidebar spoken before or after the text beside it, if it is whole
 - spacing, hyphens and line breaks left over from text extraction
 - \u25af in the spoken text: a symbol a later step repairs
+- which level a heading has: the whole document's levels are checked separately
+- letters, signs and subscripts inside a sentence of math, when each of them is spoken
 - wording or level choices that are a matter of taste
 
 Reply with only JSON:
@@ -107,7 +115,7 @@ An empty list means every page passes."""
 DOCUMENT_REVIEW_PROMPT = f"""\
 You check the document-wide parts of a PDF for a blind reader: its title, its language, its
 heading outline and its bookmarks. You get the first page's picture, the whole outline, and the
-bookmarks.
+bookmarks. The bookmarks follow the headings unless someone decided otherwise.
 
 {ACCESSIBILITY_RULES}
 
@@ -266,10 +274,36 @@ def pages_per_request(page_count: int) -> int:
     return 1 if page_count <= 16 else 2 if page_count <= 48 else 3
 
 
-async def ask(client: LlmClient, system: str, content: list[dict[str, Any]]) -> str:
-    response = await client.chat_completion(
+# In a December 2026 test, every answer that came at all at low effort came in
+# about a minute. The rest ran on until the Gateway stopped them at four.
+ANSWER_SECONDS = 60
+
+
+async def chat(
+    client: LlmClient, messages: list[dict[str, Any]], *, effort: str, **options: Any
+) -> dict[str, Any]:
+    """One answer. A model still thinking at the time limit is asked again
+    without thinking, because asking the same way again runs on again."""
+    try:
+        return await client.chat_completion(
+            messages, temperature=0.0, reasoning_effort=effort, **options
+        )
+    except httpx.ReadTimeout:
+        if effort == "none":
+            raise
+        logger.warning("%s was still thinking after %ss; asking without", client.model, ANSWER_SECONDS)
+    return await client.chat_completion(
+        messages, temperature=0.0, reasoning_effort="none", **options
+    )
+
+
+async def ask(
+    client: LlmClient, system: str, content: list[dict[str, Any]], *, effort: str
+) -> str:
+    response = await chat(
+        client,
         [{"role": "system", "content": system}, {"role": "user", "content": content}],
-        temperature=0.0,
+        effort=effort,
     )
     return str(response["choices"][0]["message"].get("content") or "")
 
@@ -278,7 +312,12 @@ READ_ATTEMPTS = 3
 
 
 async def review_with(
-    client: LlmClient, system: str, content: list[dict[str, Any]], *, pages: list[int] | None
+    client: LlmClient,
+    system: str,
+    content: list[dict[str, Any]],
+    *,
+    pages: list[int] | None,
+    effort: str,
 ) -> list[Problem] | None:
     """One reviewer's problems, or None when it gave no usable answer."""
     for attempt in range(READ_ATTEMPTS):
@@ -287,7 +326,8 @@ async def review_with(
             {"type": "text", "text": "Reply with only the JSON object described, and nothing else."},
         ]
         try:
-            problems = parse_problems(await ask(client, system, blocks), pages=pages, model=client.model)
+            answer = await ask(client, system, blocks, effort=effort)
+            problems = parse_problems(answer, pages=pages, model=client.model)
         except (ModelAccessRefused, asyncio.CancelledError):
             raise
         except Exception as exc:  # noqa: BLE001
@@ -300,11 +340,13 @@ async def review_with(
     return None
 
 
-async def arbitrate(client: LlmClient, content: list[dict[str, Any]]) -> tuple[bool, str]:
+async def arbitrate(
+    client: LlmClient, content: list[dict[str, Any]], *, effort: str
+) -> tuple[bool, str]:
     """Whether a disputed problem is real. No readable answer keeps it."""
     for _ in range(READ_ATTEMPTS):
         try:
-            parsed = read_json(await ask(client, ARBITER_PROMPT, content))
+            parsed = read_json(await ask(client, ARBITER_PROMPT, content, effort=effort))
         except (ModelAccessRefused, asyncio.CancelledError):
             raise
         except Exception as exc:  # noqa: BLE001

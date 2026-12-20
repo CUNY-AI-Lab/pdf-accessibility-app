@@ -275,7 +275,7 @@ def _allocate_fragment_mcid(
     builder.remember_source_element(elem, stream_owner or page_ref, mcid)
     if elem_lang and (element := builder.source_element_struct(elem)) is not None:
         element["/Lang"] = pikepdf.String(elem_lang)
-    if actual_text and elem_type != "formula":
+    if actual_text:
         # An element's text covers all of its fragments. On the first
         # fragment's marked content it would be read, and then the later
         # fragments' own glyphs would be read again.
@@ -514,15 +514,25 @@ def _is_much_larger(image: dict[str, float] | None, figure: dict[str, float]) ->
 def _figure_of_drawing(region: ContentRegion, elements: list[dict]) -> int | None:
     """The figure a drawn shape is part of: the smallest whose box holds at
     least 90% of what shows of it. A rule or border that reaches out of the
-    figure is the page's, and one in a table is the table's."""
+    figure is the page's, and one in a table is the table's. Words drawn as
+    shapes hold them the same way (see _drawn_words)."""
     holders = [
         (_bbox_area(elem["bbox"]), idx)
         for idx, elem in enumerate(elements)
-        if elem.get("type") in {"figure", "table"}
+        if (elem.get("type") in {"figure", "table"} or _drawn_words(elem))
         and _containment_ratio(region.bbox, elem.get("bbox")) >= 0.9
     ]
     idx = min(holders)[1] if holders else None
-    return idx if idx is not None and elements[idx]["type"] == "figure" else None
+    if idx is None or (elements[idx]["type"] != "figure" and not _drawn_words(elements[idx])):
+        return None
+    return idx
+
+
+def _drawn_words(elem: dict) -> bool:
+    """Whether a text element's words are shapes on the page, which the file
+    holds no text for: its shapes are its content, and its /ActualText is what
+    they say."""
+    return bool(elem.get("drawn_words")) and elem.get("type") not in {"figure", "table", "artifact"}
 
 
 @dataclass
@@ -546,8 +556,11 @@ def _figure_pictures(page, elements: list[dict], described: set[int]) -> FigureP
     least half of the figure."""
     figures = {
         idx for idx, elem in enumerate(elements)
-        if elem.get("type") == "figure" and isinstance(elem.get("bbox"), dict)
-        and elem.get("figure_index") in described
+        if isinstance(elem.get("bbox"), dict)
+        and (
+            (elem.get("type") == "figure" and elem.get("figure_index") in described)
+            or _drawn_words(elem)
+        )
     }
     spans: dict[int, dict[str, float]] = {}
     over_image: set[int] = set()

@@ -21,6 +21,9 @@ def _list(items: dict[str, Any]) -> dict[str, Any]:
     return {"type": "array", "items": items}
 
 
+BOX = {**_list({"type": "number"}), "minItems": 4, "maxItems": 4}
+
+
 def _object(properties: dict[str, Any], *required: str) -> dict[str, Any]:
     return {"type": "object", "properties": properties, "required": list(required)}
 
@@ -50,7 +53,9 @@ PAGE_TOOLS = [
         "`decorative` are for figures. `lang` is a BCP-47 code for a passage in another language. "
         "`actual_text` is spoken instead of the characters in the file: use it to say a formula "
         "aloud, or to give the words as printed when the file's own characters are garbled; "
-        "send an empty string to remove it.",
+        "send an empty string to remove it. The text inside a figure, such as a chart's labels, is "
+        "spoken after its description; set `text_in_description` when the description already says "
+        "what it says, or it is garbled.",
         {
             "edits": _list(
                 _object(
@@ -60,6 +65,7 @@ PAGE_TOOLS = [
                         "level": LEVEL,
                         "alt_text": TEXT,
                         "decorative": FLAG,
+                        "text_in_description": FLAG,
                         "actual_text": TEXT,
                         "lang": TEXT,
                     },
@@ -123,18 +129,30 @@ PAGE_TOOLS = [
     ),
     _tool(
         "add_picture",
-        "Tag something drawn on the page that has no element: a picture that was missed, or words "
-        "drawn as shapes, which the file holds no text for. `box` is [left, top, right, bottom] "
-        "from 0 to 1000, measured from the page's top left corner.",
+        "Tag a picture on the page that has no element. `box` is [left, top, right, bottom] from "
+        "0 to 1000, measured from the page's top left corner.",
+        {"page": PAGE, "box": BOX, "alt_text": TEXT, "after_id": INTEGER},
+        "page",
+        "box",
+        "alt_text",
+    ),
+    _tool(
+        "speak_drawn_words",
+        "Speak words you can see that are in no element and no never-spoken list. The file holds no "
+        "text for them, because they are drawn as shapes. `box` goes around them, as for "
+        "add_picture; `words` is exactly what they say.",
         {
             "page": PAGE,
-            "box": {**_list({"type": "number"}), "minItems": 4, "maxItems": 4},
-            "alt_text": TEXT,
+            "box": BOX,
+            "words": TEXT,
+            "type": SPOKEN_TYPE,
+            "level": LEVEL,
             "after_id": INTEGER,
         },
         "page",
         "box",
-        "alt_text",
+        "words",
+        "type",
     ),
     _tool(
         "set_link_labels",
@@ -163,6 +181,13 @@ PAGE_TOOLS = [
         "id",
     ),
     _tool("inspect_pages", "See up to 4 pages again, with their elements as they are now.", {"pages": _list(PAGE)}, "pages"),
+    _tool(
+        "finish",
+        "Your work is done. Call it in the same turn as your last changes. The file is then made "
+        "and checked for you, and you hear about anything still wrong.",
+        {"summary": {**TEXT, "description": "What you changed, and what you could not fix."}},
+        "summary",
+    ),
 ]
 
 DISPUTE_TOOL = _tool(
@@ -175,10 +200,12 @@ DISPUTE_TOOL = _tool(
 
 DOCUMENT_TOOLS = [
     _tool("get_document_map", "The document's headings, figures, tables and repeated text, as they are now."),
+    _tool("set_title", "Set the document's title, as a person would write it.", {"title": TEXT}, "title"),
     _tool(
-        "set_document_metadata",
-        "Set the document's title and its main language (a BCP-47 code).",
-        {"title": TEXT, "language": TEXT},
+        "set_language",
+        "Set the document's main language, as a BCP-47 code.",
+        {"language": TEXT},
+        "language",
     ),
     _tool(
         "bulk_update_elements",
@@ -241,8 +268,7 @@ DOCUMENT_TOOLS = [
         },
         "ranges",
     ),
-    _tool("read_page", "What a screen reader says on a page, as of the last compile.", {"page": PAGE}, "page"),
-    _tool("compile_and_verify", "Make the file now and check it, to see the effect of your changes."),
+    _tool("read_page", "What a screen reader says on a page.", {"page": PAGE}, "page"),
 ]
 
 
@@ -291,9 +317,8 @@ async def run_tool(
             args.get("first_level"),
             args.get("second_level"),
         ), []
-    if name == "compile_and_verify":
-        await plan.handle_compile_and_verify()
-        return plan.verification_note(), []
+    if name == "read_page":
+        await plan.read_back()
     return _run_plain(plan, name, args), []
 
 
@@ -323,14 +348,25 @@ def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[s
             return plan.handle_add_picture(
                 int(args["page"]), list(args["box"]), str(args["alt_text"]), args.get("after_id")
             )
+        case "speak_drawn_words":
+            return plan.handle_speak_drawn_words(
+                int(args["page"]),
+                list(args["box"]),
+                str(args["words"]),
+                str(args["type"]),
+                args.get("level"),
+                args.get("after_id"),
+            )
         case "set_link_labels":
             return plan.handle_set_link_labels(list(args["updates"]))
         case "set_form_field_labels":
             return plan.handle_set_form_field_labels(list(args["updates"]))
         case "get_document_map":
             return plan.handle_get_document_map()
-        case "set_document_metadata":
-            return plan.handle_set_metadata(args.get("title"), args.get("language"))
+        case "set_title":
+            return plan.handle_set_metadata(str(args["title"]), None)
+        case "set_language":
+            return plan.handle_set_metadata(None, str(args["language"]))
         case "bulk_update_elements":
             return plan.handle_bulk_update(dict(args["filter"]), dict(args["set"]))
         case "inspect_bookmarks":

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 import traceback
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ sys.path.insert(0, str(SCRIPTS.parent))
 from app.config import Settings  # noqa: E402
 from app.pipeline.tagger import tag_pdf  # noqa: E402
 from app.pipeline.validator import validate_pdf  # noqa: E402
-from app.services.llm_client import track_llm_usage  # noqa: E402
+from app.services.llm_client import LlmClient, track_llm_usage  # noqa: E402
 from app.services.model_led_plan import _check_visual_fidelity_sync  # noqa: E402
 from app.services.model_led_remediation import remediate_with_harness  # noqa: E402
 from app.services.thread_work import to_thread  # noqa: E402
@@ -37,6 +38,49 @@ MODEL_PRICES: dict[str, tuple[float, float]] = {
     "kimi-k2.5": (0.60, 3.00),
     "kimi-k3": (3.30, 16.50),
 }
+
+
+TRACE: ContextVar[Path | None] = ContextVar("trace", default=None)
+
+
+def _without_pictures(content: Any) -> Any:
+    if not isinstance(content, list):
+        return content
+    return ["[picture]" if b.get("type") == "image_url" else b.get("text") for b in content]
+
+
+def record_model_calls() -> None:
+    """Write each call's newest message, answer and time beside the document's report."""
+    send = LlmClient.chat_completion
+
+    async def recorded(self: LlmClient, messages: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+        started = time.time()
+        row: dict[str, Any] = {
+            "model": self.model,
+            "at": round(started, 1),
+            "job": str(messages[0].get("content"))[:40],
+            "messages": len(messages),
+            "newest": _without_pictures(messages[-1].get("content")),
+        }
+        try:
+            response = await send(self, messages, **kwargs)
+            message = response["choices"][0]["message"]
+            row |= {
+                "answer": message.get("content"),
+                "calls": [c["function"] for c in message.get("tool_calls") or []],
+                "usage": response.get("usage"),
+            }
+            return response
+        except Exception as exc:
+            row["error"] = repr(exc)[:300]
+            raise
+        finally:
+            row["seconds"] = round(time.time() - started, 1)
+            if (path := TRACE.get()) is not None:
+                with path.open("a") as out:
+                    out.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    LlmClient.chat_completion = recorded  # type: ignore[method-assign]
 
 
 def get_api_key() -> str:
@@ -75,6 +119,9 @@ async def run_one(
     async with sem:
         t0 = time.time()
         print(f"START {doc_key}", flush=True)
+        trace = out_sub / f"{stem}.calls.jsonl"
+        trace.unlink(missing_ok=True)
+        TRACE.set(trace)
         try:
             structure = json.loads((inputs_dir / "structure.json").read_text())
             args = json.loads((inputs_dir / "arguments.json").read_text())
@@ -171,10 +218,12 @@ async def run_all(opts: argparse.Namespace) -> None:
         llm_model=opts.model,
         use_model_led_harness=True,
         llm_harness_workers=opts.workers,
-        llm_harness_batch_pages=opts.batch_pages,
         llm_harness_review_models=opts.reviewers,
+        llm_harness_fixer_effort=opts.fixer_effort,
+        llm_harness_review_effort=opts.review_effort,
         llm_model_rpm_limit=opts.rpm_limit,
     )
+    record_model_calls()
     sem = asyncio.Semaphore(max(1, opts.doc_concurrency))
     results = await asyncio.gather(
         *[run_one(doc, opts.bench_dir, opts.out_dir, settings, sem) for doc in opts.docs]
@@ -198,9 +247,10 @@ def main() -> None:
     parser.add_argument("--bench-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--model", default="deepseek-v4.1-flash-1214")
+    parser.add_argument("--fixer-effort", default="low")
+    parser.add_argument("--review-effort", default="low")
     parser.add_argument("--reviewers", default="inkling-2-small,deepseek-v4.1-flash-1214")
     parser.add_argument("--workers", type=int, default=8)
-    parser.add_argument("--batch-pages", type=int, default=4)
     parser.add_argument("--doc-concurrency", type=int, default=2)
     parser.add_argument("--rpm-limit", type=int, default=18)
     parser.add_argument("docs", nargs="+")

@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pikepdf
 import pytest
 
@@ -230,7 +231,7 @@ async def test_text_kept_silent_needs_a_reason_that_reviewers_see(tmp_path: Path
     assert "This repeats the notice on the cover." in plan.silent_note(0)
 
 
-async def test_words_drawn_as_shapes_can_be_spoken(tmp_path: Path) -> None:
+async def test_a_missed_picture_can_be_added(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "shapes.pdf", [[(BODY, 12, 600)]], shapes="300 100 80 20 re f\n")
     plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
     over_the_shape = [480, 840, 640, 880]
@@ -241,6 +242,80 @@ async def test_words_drawn_as_shapes_can_be_spoken(tmp_path: Path) -> None:
     await plan.handle_compile_and_verify()
 
     assert "Office hours: Monday" in plan.reading(0)
+
+
+async def test_words_drawn_as_shapes_get_a_heading_that_says_them(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "words.pdf", [[(TITLE, 24, 700), (BODY, 12, 600)]], shapes="72 500 80 20 re f\n")
+    plan = await _compiled(
+        path,
+        _structure([_element("heading", TITLE, 700, size=24, level=1), _element("paragraph", BODY, 600)]),
+    )
+    around = [100, 320, 270, 380]
+
+    wrong = plan.handle_speak_text(["OFFICE HOURS"], "heading", 2)
+    assert not wrong["ok"] and "speak_drawn_words" in wrong["error"]
+    assert not plan.handle_speak_drawn_words(0, [0, 0, 90, 90], "OFFICE HOURS", "heading", 2)["ok"]
+    assert plan.handle_speak_drawn_words(0, around, "OFFICE HOURS", "heading", 2)["ok"]
+    assert not plan.handle_speak_drawn_words(0, around, "OFFICE HOURS", "heading", 2)["ok"]
+    verify = await plan.handle_compile_and_verify()
+
+    assert plan.reading(0).endswith("## OFFICE HOURS")
+    assert verify["visual_fidelity"]["zero_diff"]
+
+
+async def test_text_in_a_picture_is_spoken_unless_the_description_covers_it(tmp_path: Path) -> None:
+    label = "Axis 1 2 3"
+    path = _pdf(
+        tmp_path / "chart.pdf", [[(BODY, 12, 700), (label, 8, 420)]], shapes="72 300 250 180 re S\n"
+    )
+    chart = {"type": "figure", "text": "", "page": 0, "figure_index": 0,
+             "bbox": {"l": 70.0, "b": 298.0, "r": 324.0, "t": 482.0}}
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 700), chart]))
+    described = {"id": 1, "alt_text": "Line chart of boats by month."}
+
+    plan.handle_update_elements([described])
+    await plan.read_back()
+    assert label in plan.reading(0)
+
+    plan.handle_update_elements([{"id": 1, "text_in_description": True}])
+    await plan.handle_compile_and_verify()
+    assert label not in plan.reading(0)
+    assert "Line chart of boats by month." in plan.reading(0)
+    # The description accounts for it, so nobody is asked about it.
+    assert not plan.found_by_checks()
+
+
+async def test_a_table_the_file_has_no_text_for_is_a_picture(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "grades.pdf", [[(BODY, 12, 700)]], shapes="72 300 250 180 re f\n")
+    table = {"type": "table", "text": "", "page": 0, "num_rows": 0, "num_cols": 0, "cells": [],
+             "bbox": {"l": 70.0, "b": 298.0, "r": 324.0, "t": 482.0}}
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 700), table]))
+
+    [left] = plan.unfinished([0])
+    assert "no description" in left
+
+
+async def test_a_reviewer_sees_empty_cells_in_their_columns(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "grid.pdf", [[("Monday", 12, 500), ("Closed", 12, 470)]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Contents = pdf.make_stream(
+            b"BT /F1 12 Tf 72 500 Td (Monday) Tj ET\nBT /F1 12 Tf 200 500 Td (Open) Tj ET\n"
+            b"BT /F1 12 Tf 200 470 Td (Closed) Tj ET\n"
+        )
+        pdf.save(path)
+
+    def cell(row: int, col: int, text: str, left: float, y: float) -> dict[str, Any]:
+        return {"row": row, "col": col, "text": text,
+                "bbox": {"l": left, "b": y - 4, "r": left + 60, "t": y + 12}}
+
+    table = {"type": "table", "text": "", "page": 0, "num_rows": 2, "num_cols": 2,
+             "bbox": {"l": 70.0, "b": 460.0, "r": 300.0, "t": 516.0},
+             "cells": [cell(0, 0, "Monday", 70, 500), cell(0, 1, "Open", 198, 500), cell(1, 1, "Closed", 198, 470)]}
+    plan = await _compiled(path, _structure([table]))
+
+    rows = plan.reading(0).replace("th>", "td>").split("<tr>")[1:]
+    assert [row.count("<td>") for row in rows] == [2, 2]
+    assert rows[1].startswith("<td></td><td>Closed</td>")
 
 
 async def test_each_picture_keeps_its_own_description(tmp_path: Path) -> None:
@@ -479,9 +554,7 @@ async def test_a_problem_goes_back_until_the_page_passes(tmp_path: Path) -> None
         _script(
             _say("The page looks right."),
             _call(("update_elements", {"edits": [{"id": 1, "type": "note"}]})),
-            _say("Made it a note."),
             _call(("update_elements", {"edits": [{"id": 1, "type": "heading", "level": 2}]})),
-            _say("Made it a heading."),
         ),
     )
     result = await _run(path, structure, fixer, [Model("a", review), _happy("b")])
@@ -490,19 +563,94 @@ async def test_a_problem_goes_back_until_the_page_passes(tmp_path: Path) -> None
     assert result.audit["rounds"] == 2
     assert [e["type"] for e in result.structure_json["elements"]] == ["heading", "heading"]
     # The second fixer is told what the first one tried.
-    assert "Made it a note." in fixer.sent[-1]
+    assert any("did not solve it" in sent and '"type": "note"' in sent for sent in fixer.sent)
+
+
+async def test_changes_and_finish_take_one_turn(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+    fixer = Model(
+        "fixer",
+        _script(
+            _call(
+                ("speak_text", {"line_ids": ["0:0"], "type": "paragraph"}),
+                ("finish", {"summary": "Spoke the notice."}),
+            )
+        ),
+    )
+    result = await _run(path, structure, fixer, [_happy("a")])
+
+    assert result.audit["review"] == "passed"
+    page = result.audit["fixers"][0]
+    assert (page["places"], page["turns"], page["summary"]) == ([1], 1, "Spoke the notice.")
+
+
+async def test_a_fixer_cannot_finish_with_text_unaccounted_for(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+    fixer = Model(
+        "fixer",
+        _script(
+            _call(("finish", {"summary": "All good."})),
+            _call(
+                ("speak_text", {"line_ids": ["0:0"], "type": "paragraph"}), ("finish", {"summary": "Spoken."})
+            ),
+        ),
+    )
+    result = await _run(path, structure, fixer, [_happy("a")])
+
+    assert "This is not finished yet" in fixer.sent[1] and NOTICE in fixer.sent[1]
+    assert result.audit["fixers"][0]["summary"] == "Spoken."
+
+
+async def test_a_fixer_that_goes_on_sees_what_its_changes_did(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+    fixer = Model(
+        "fixer", _script(_call(("speak_text", {"line_ids": ["0:0"], "type": "heading", "level": 2})))
+    )
+    await _run(path, structure, fixer, [_happy("a")])
+
+    assert f"## {NOTICE}" not in fixer.sent[0]
+    assert f"## {NOTICE}" in fixer.sent[1]
+
+
+async def test_bookmarks_are_the_headings_unless_the_fixer_lists_them(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+    structure["elements"][1] = _element("heading", BODY, 600, level=2)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        with pdf.open_outline() as outline:
+            outline.root.append(pikepdf.OutlineItem("Structure Bookmarks"))
+        pdf.save(path)
+    plan = await _compiled(path, structure)
+    assert [(b["title"], b["level"], b["page"]) for b in plan.bookmarks] == [(TITLE, 1, 0), (BODY, 2, 0)]
+
+    plan.handle_set_bookmark_plan([{"title": "Boats 1 to 4", "page": 0, "level": 1}])
+    await plan.handle_compile_and_verify()
+    assert [(b["title"], b["page"]) for b in plan.bookmarks] == [("Boats 1 to 4", 0)]
+
+
+async def test_a_line_keeps_its_id_when_the_file_is_made_again(tmp_path: Path) -> None:
+    other = "Office hours are on Monday."
+    path = _pdf(tmp_path / "notices.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400), (other, 12, 200)]])
+    hidden = [_element("artifact", text, y) for text, y in ((NOTICE, 400), (other, 200))]
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600), *hidden]))
+    ids = {line.text: key for key, line in plan.undecided_lines().items()}
+    assert set(ids) == {NOTICE, other}
+
+    plan.handle_speak_text([ids[NOTICE]], "paragraph")
+    await plan.read_back()
+    assert {line.text: key for key, line in plan.undecided_lines().items()} == {other: ids[other]}
 
 
 async def test_a_fixer_may_take_as_many_turns_as_it_needs(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
     plan_calls = [
-        _call(("set_document_metadata", {"title": f"{TITLE}, draft {n}"})) for n in range(40)
+        _call(("update_elements", {"edits": [{"id": 1, "actual_text": f"{BODY} Draft {n}."}]}))
+        for n in range(40)
     ]
     fixer = Model("fixer", _script(*plan_calls, _call(("keep_silent", {"line_ids": ["0:0"], "reason": "It is a repeated notice."}))))
     result = await _run(path, structure, fixer, [_happy("a"), _happy("b")])
 
-    assert result.audit["fixers"][0]["turns"] == 42
-    assert result.structure_json["title"] == f"{TITLE}, draft 39"
+    assert result.audit["fixers"][0]["turns"] == 41
+    assert result.structure_json["elements"][1]["actual_text"] == f"{BODY} Draft 39."
 
 
 async def test_a_fixer_that_only_repeats_itself_is_ended(tmp_path: Path) -> None:
@@ -616,7 +764,12 @@ async def test_only_pages_that_changed_are_read_again(tmp_path: Path) -> None:
     fixer = Model(
         "fixer",
         _script(
-            _say("Looks right."), _call(("update_elements", {"edits": [{"id": 2, "type": "heading"}]}))
+            # Each page, then the second one again. The document comes last.
+            *[_call(("finish", {"summary": "Looks right."}))] * 2,
+            _call(
+                ("update_elements", {"edits": [{"id": 2, "type": "heading"}]}),
+                ("finish", {"summary": "Made it a heading."}),
+            ),
         ),
     )
     reviewer = Model("a", review)
@@ -625,6 +778,58 @@ async def test_only_pages_that_changed_are_read_again(tmp_path: Path) -> None:
     assert result.audit["review"] == "passed"
     read = ["Page 1, as a screen reader" in t for t in reviewer.sent if not _is_document_review(t)]
     assert (read.count(True), read.count(False)) == (1, 2)
+
+
+async def test_the_second_reviewer_reads_a_page_the_first_has_passed(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "body.pdf", [[(BODY, 12, 600)]])
+    problem = {"page": 1, "kind": "heading", "quote": BODY, "problem": "Should be a heading"}
+
+    def first(text: str) -> dict[str, Any]:
+        return _found() if _is_document_review(text) or f"# {BODY}" in text else _found(problem)
+
+    fixer = Model(
+        "fixer",
+        _script(_say("Looks right."), _call(("update_elements", {"edits": [{"id": 0, "type": "heading"}]}))),
+    )
+    second = _happy("b")
+    result = await _run(
+        path, _structure([_element("paragraph", BODY, 600)]), fixer, [Model("a", first), second]
+    )
+
+    assert result.audit["review"] == "passed"
+    [page] = [text for text in second.sent if not _is_document_review(text)]
+    assert f"# {BODY}" in page
+
+
+async def test_a_new_heading_level_is_not_a_reason_to_read_the_page_again(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "levels.pdf", [[(TITLE, 24, 700), (BODY, 12, 600), (NOTICE, 12, 400)]])
+    headings = [(TITLE, 700, 1), (BODY, 600, 2), (NOTICE, 400, 2)]
+    structure = _structure([_element("heading", text, y, level=level) for text, y, level in headings])
+    fixer = Model(
+        "fixer",
+        _script(
+            _call(("finish", {"summary": "Looks right."})),
+            _call(
+                ("update_elements", {"edits": [{"id": 2, "level": 3}]}),
+                ("finish", {"summary": "The notice belongs to the section above it."}),
+            ),
+        ),
+    )
+    reviewer = _happy("a")
+    result = await _run(path, structure, fixer, [reviewer])
+
+    assert [e["level"] for e in result.structure_json["elements"]] == [1, 2, 3]
+    assert sum(not _is_document_review(text) for text in reviewer.sent) == 1
+
+
+async def test_a_page_fixer_cannot_use_the_documents_tools(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+    everywhere = {"filter": {"type": "paragraph"}, "set": {"type": "artifact"}}
+    fixer = Model("fixer", _script(_call(("bulk_update_elements", everywhere))))
+    result = await _run(path, structure, fixer, [_happy("a")])
+
+    assert "There is no tool called bulk_update_elements" in fixer.sent[1]
+    assert result.structure_json["elements"][1]["type"] == "paragraph"
 
 
 async def test_a_review_nobody_gave_holds_the_document(tmp_path: Path) -> None:
@@ -658,6 +863,26 @@ async def test_a_fixer_that_fails_leaves_its_pages_to_review(tmp_path: Path) -> 
     result = await _run(path, structure, Model("fixer", fix), [_happy("a")])
     assert result.audit["fixers"][0]["ended"] == "failed"
     assert result.audit["review"] == "passed"
+
+
+async def test_a_model_that_thinks_too_long_is_asked_to_just_answer(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+    structure["elements"][2] = _element("paragraph", NOTICE, 400)
+
+    class Slow(Model):
+        asked: list[str] = []
+
+        async def chat_completion(self, messages: list[dict[str, Any]], **options: Any) -> dict[str, Any]:
+            self.asked.append(options["reasoning_effort"])
+            if options["reasoning_effort"] != "none":
+                raise httpx.ReadTimeout("still thinking")
+            return await super().chat_completion(messages, **options)
+
+    slow = Slow("a", lambda text: _found())
+    result = await _run(path, structure, Model("fixer", _script()), [slow])
+
+    assert result.audit["review"] == "passed"
+    assert sorted(slow.asked) == ["low", "low", "none", "none"]
 
 
 async def test_refused_model_access_stops_the_job(tmp_path: Path) -> None:

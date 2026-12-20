@@ -81,6 +81,7 @@ from app.pipeline.tagger_bookmarks import (
     _sort_heading_bookmark_entries as _sort_heading_bookmark_entries,
 )
 from app.pipeline.tagger_bookmarks import _toc_bookmark_entries as _toc_bookmark_entries
+from app.pipeline.tagger_bookmarks import replace_bookmarks
 from app.pipeline.tagger_content import _ARTIFACT_MARK as _ARTIFACT_MARK
 from app.pipeline.tagger_content import _PASSTHROUGH_MARK as _PASSTHROUGH_MARK
 from app.pipeline.tagger_content import PreparedContent as PreparedContent
@@ -136,6 +137,7 @@ from app.pipeline.tagger_content_geometry import (
 )
 from app.pipeline.tagger_content_geometry import _update_text_pos as _update_text_pos
 from app.pipeline.tagger_figure_text import (
+    _covered_text_targets,
     _figure_text_elements,
     _figures_on_plain_ground,
     _recover_figure_text_owners,
@@ -805,8 +807,9 @@ async def tag_pdf(
                     recovered_indices = set(range(len(page_elems) - len(recovered), len(page_elems)))
                     _recover_figure_text_owners(page_word_owners, _word_owners(
                         measured,
-                        [target for target in _content_targets(page_elems)
-                         if target.elem_idx in recovered_indices],
+                        [*(target for target in _content_targets(page_elems)
+                           if target.elem_idx in recovered_indices),
+                         *_covered_text_targets(page_elems, set(alt_lookup), decorative_figures)],
                         stream_starts=stream_starts,
                     ))
                     deferred_figure_text = _DeferredFigureText()
@@ -956,18 +959,25 @@ async def tag_pdf(
             builder.finalize()
 
             # 6. Add bookmarks from headings
-            bookmarks_added = _add_bookmarks(
-                pdf,
-                builder.headings,
-                [
-                    elem
-                    for elem in elements
-                    if not elem.get("continuation") and not elem.get("_table_header_recovered")
-                ],
-                structure_json.get("bookmark_plan"),
-                structure_json.get("native_toc"),
-                structure_json.get("title"),
-            )
+            if structure_json.get("plan_decided"):
+                bookmarks_added = replace_bookmarks(
+                    pdf,
+                    _bookmark_plan_entries(structure_json.get("bookmark_plan"), len(pdf.pages))
+                    or [h for h in builder.headings if str(h.get("text") or "").strip()],
+                )
+            else:
+                bookmarks_added = _add_bookmarks(
+                    pdf,
+                    builder.headings,
+                    [
+                        elem
+                        for elem in elements
+                        if not elem.get("continuation") and not elem.get("_table_header_recovered")
+                    ],
+                    structure_json.get("bookmark_plan"),
+                    structure_json.get("native_toc"),
+                    structure_json.get("title"),
+                )
             _sanitize_outline_leaf_counts(pdf)
 
             # Count actual emitted nodes, separately from proposed evidence matches.

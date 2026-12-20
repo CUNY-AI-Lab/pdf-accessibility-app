@@ -61,13 +61,16 @@ def _figure_text_elements(
     Sparse labels remain readable alongside the figure's description,
     including text in OCR Form XObjects.
     The proxies are appended after ownership/order planning so existing
-    elements and their MCIDs retain their identity.
+    elements and their MCIDs retain their identity. Text a description
+    already covers stays in its figure (see _covered_text_targets).
     """
     recovered = []
     glyphs = [g for op in measured.values() for g in op.glyphs if g.text]
     with_text: list[tuple[dict, dict, bool]] = []
     for elem in elements:
         if elem.get("type") != "figure" or not isinstance(box := elem.get("bbox"), dict):
+            continue
+        if _text_in_description(elem, described or set(), decorative):
             continue
         area = _bbox_area(box)
         if area <= 0:
@@ -111,6 +114,25 @@ def _figure_text_elements(
             # any existing image MCID attached to this paragraph instead.
             elem["_figure_text_box"] = paragraph
     return recovered
+
+
+def _text_in_description(elem: dict, described: set[int], decorative: set[int]) -> bool:
+    index = elem.get("figure_index")
+    return bool(elem.get("text_in_description")) and index in described and index not in decorative
+
+
+def _covered_text_targets(
+    elements: list[dict], described: set[int], decorative: set[int]
+) -> list[ContentTarget]:
+    """The figures whose description was decided to cover the text in them, as
+    owners of it. Inside the figure, its /Alt is read in place of that text."""
+    return [
+        ContentTarget(index, box=elem["bbox"])
+        for index, elem in enumerate(elements)
+        if elem.get("type") == "figure"
+        and isinstance(elem.get("bbox"), dict)
+        and _text_in_description(elem, described, decorative)
+    ]
 
 
 def _ink(image, background: tuple[int, int, int]) -> int:
