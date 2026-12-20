@@ -245,7 +245,6 @@ from app.pipeline.tagger_normalization import (
 from app.pipeline.tagger_normalization import _set_document_title as _set_document_title
 from app.pipeline.tagger_normalization import _set_pdfua_identification as _set_pdfua_identification
 from app.pipeline.tagger_ownership import LIST_LABEL_MAX_LINE_HEIGHTS as LIST_LABEL_MAX_LINE_HEIGHTS
-from app.pipeline.tagger_ownership import NEARBY_LINE_HEIGHTS as NEARBY_LINE_HEIGHTS
 from app.pipeline.tagger_ownership import SCAN_PICTURE_MIN_PAGE_SHARE as SCAN_PICTURE_MIN_PAGE_SHARE
 from app.pipeline.tagger_ownership import UNOWNED_MARGIN_BAND as UNOWNED_MARGIN_BAND
 from app.pipeline.tagger_ownership import WORD_MARGIN as WORD_MARGIN

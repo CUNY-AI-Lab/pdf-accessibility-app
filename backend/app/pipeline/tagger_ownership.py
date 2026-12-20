@@ -404,7 +404,6 @@ def _ocr_cell_rule_words(
 # Only unclaimed text is subject to these guards. Existing ownership wins.
 UNOWNED_MARGIN_BAND = 0.08
 SCAN_PICTURE_MIN_PAGE_SHARE = 0.80
-NEARBY_LINE_HEIGHTS = 1.5
 LIST_LABEL_MAX_LINE_HEIGHTS = 2.0
 
 
@@ -590,8 +589,10 @@ def _recover_unowned_words(
 ) -> None:
     """Recover text missed by layout boxes without disturbing any exact owner.
 
-    Table rows precede hanging list labels, then nearby text in the same
-    column. Remaining body words become paragraphs, grouped by physical line.
+    Table rows precede hanging list labels, then the rest of a line an element
+    holds part of. A line no element holds any of becomes a paragraph of its
+    own: which of its neighbors it belongs with, if any, is for whoever looks
+    at the page to say.
     Figure text is excluded unless an OCR layer is under a scan-sized picture.
     All comparisons run upright, like the primary ownership rule.
     """
@@ -599,11 +600,11 @@ def _recover_unowned_words(
         return
     boxes = [union_bbox(g.bbox for g in word) for word in words]
     original = list(owners)
-    line_boxes = {}
+    line_boxes, line_of = {}, {}
     for line in _word_lines(list(range(len(words))), words, boxes):
         line_box = union_bbox(boxes[i] for i in line)
         for i in line:
-            line_boxes[i] = line_box
+            line_boxes[i], line_of[i] = line_box, line
     page_box = {"l": frame.left, "b": frame.bottom, "r": frame.right, "t": frame.top}
     page_turn = frame.rotation // 90
     displayed_page = _upright(page_box, page_turn)
@@ -613,7 +614,6 @@ def _recover_unowned_words(
             continue
         turn = word[0].turn
         box = _upright(raw_box, turn)
-        line_box = _upright(line_boxes[index], turn)
         height = max(box["t"] - box["b"], 1.0)
         displayed = _upright(raw_box, page_turn)
         middle = (displayed["b"] + displayed["t"]) / 2
@@ -693,7 +693,6 @@ def _recover_unowned_words(
                 continue
 
         labels = []
-        nearby = []
         for target in targets:
             elem = elements[target.elem_idx]
             if elem.get("type") not in LINK_TEXT_ELEMENT_TYPES:
@@ -716,13 +715,6 @@ def _recover_unowned_words(
                     for j, owner in enumerate(original)
                 ):
                     labels.append((other["l"] - box["r"], target))
-            # A correction's ActualText replaces all its descendants; new
-            # words must get their own P rather than be hidden by it.
-            if elem.get("type") == "formula" or _element_actual_text(elem):
-                continue
-            gap = _axis_gap(box, other, "b", "t")
-            if _column_overlap(line_box, other) >= 0.5 and gap <= NEARBY_LINE_HEIGHTS * height:
-                nearby.append((gap, abs(other["t"] - box["t"]), target))
         if labels:
             owners[index] = dataclasses.replace(
                 min(labels, key=lambda item: item[:1])[1], list_label=True
@@ -743,8 +735,18 @@ def _recover_unowned_words(
         )
         if pictures and not scan_picture:
             continue
-        if nearby and not scan_picture:
-            owners[index] = min(nearby, key=lambda item: item[:2])[2]
+        # A correction's ActualText replaces all its descendants; new words
+        # must get their own P rather than be hidden by it.
+        beside = [
+            (_axis_gap(box, _upright(boxes[j], turn), "l", "r"), j)
+            for j in line_of[index]
+            if (owner := original[j]) is not None
+            and (elem := elements[owner.elem_idx]).get("type") in LINK_TEXT_ELEMENT_TYPES
+            and elem.get("type") != "formula"
+            and not _element_actual_text(elem)
+        ]
+        if beside and not scan_picture:
+            owners[index] = original[min(beside)[1]]
         else:
             pending.append(index)
 

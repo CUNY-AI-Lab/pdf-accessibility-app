@@ -280,9 +280,10 @@ def _links_with_words(pdf: pikepdf.Pdf) -> set[tuple[int, int]]:
         for annot in page.get("/Annots") or []:
             if not isinstance(annot, pikepdf.Dictionary) or annot.get("/Subtype") != "/Link":
                 continue
-            # A hidden link has no tag.
+            # A hidden link has no tag. One on a page that was not made this
+            # time still has its number from the original file.
             number = annot.get("/StructParent")
-            tag = tags.get(int(number)) if number is not None else None
+            tag = tags[int(number)] if number is not None and int(number) in tags else None
             kids = tag.get("/K") if isinstance(tag, pikepdf.Dictionary) else None
             if isinstance(kids, pikepdf.Array) and len(kids) > 1:
                 found.add(annot.objgen)
