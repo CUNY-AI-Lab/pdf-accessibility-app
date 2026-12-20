@@ -911,6 +911,65 @@ async def test_bookmarks_are_the_headings_unless_the_fixer_lists_them(tmp_path: 
     assert [(b["title"], b["page"]) for b in plan.bookmarks] == [("Boats 1 to 4", 0)]
 
 
+async def test_only_changed_pages_are_made_again_and_they_read_the_same(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    made: list[set[int]] = []
+    tag_pdf = model_led_plan.tag_pdf
+
+    async def recorded(**kwargs: Any) -> Any:
+        result = await tag_pdf(**kwargs)
+        made.append(result.pages_tagged)
+        return result
+
+    monkeypatch.setattr(model_led_plan, "tag_pdf", recorded)
+    count = 9
+    pages = [[(f"Part {n}", 18, 700), (f"Boats in part {n}.", 12, 600), (NOTICE, 9, 30)] for n in range(count)]
+    pages[6][1] = ("The survey counted forty", 12, 600)
+    pages[7][1] = ("boats in the harbor.", 12, 600)
+    elements: list[dict[str, Any]] = []
+    for n in range(count):
+        elements += [
+            _element("heading", f"Part {n}", 700, page=n, size=18, level=(1, 2, 2, 2, 2, 3, 3, 3, 3)[n]),
+            _element("paragraph", pages[n][1][0], 600, page=n),
+            _element("artifact", NOTICE, 30, page=n, size=9),
+        ]
+    for n in (6, 7):
+        elements[3 * n + 1] |= {"continued_ref": "#/texts/1", "continuation": n == 7}
+    plan = await _compiled(_pdf(tmp_path / "parts.pdf", pages), _structure(elements, count))
+
+    def heard() -> list[Any]:
+        return [[plan.reading(n), plan.silent_note(n), plan.annotation_note(n)] for n in range(count)]
+
+    def at(page: int, place: int) -> int:
+        return plan.page_elements(page)[place][0]
+
+    changes: list[tuple[dict[str, Any], set[int]]] = [
+        ({"id": at(2, 1), "type": "note"}, {1, 2, 3}),
+        # The other half of a paragraph that runs over the page comes with it.
+        ({"id": at(8, 1), "actual_text": "Boats in part eight, part 8."}, {6, 7, 8}),
+        # The headings under it move up with it.
+        ({"id": at(4, 0), "level": 1}, set(range(3, 9))),
+        # A line that repeats on fewer pages is still known to repeat.
+        ({"id": at(0, 2), "type": "paragraph"}, {0, 1}),
+    ]
+    for change, expected in changes:
+        made.clear()
+        assert plan.handle_update_elements([change])["ok"], change
+        await plan.read_back()
+        assert made == [expected]
+        in_part = heard()
+        plan.revision += 1
+        await plan.read_back(whole=True)
+        assert in_part == heard()
+
+    # What changes nothing that is spoken makes nothing.
+    made.clear()
+    plan.handle_set_metadata("Harbor Parts", None)
+    await plan.read_back()
+    assert made == []
+
+
 async def test_a_line_keeps_its_id_when_the_file_is_made_again(tmp_path: Path) -> None:
     other = "Office hours are on Monday."
     path = _pdf(tmp_path / "notices.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400), (other, 12, 200)]])

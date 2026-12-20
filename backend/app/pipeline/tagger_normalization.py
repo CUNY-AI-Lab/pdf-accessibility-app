@@ -317,6 +317,11 @@ def _normalize_type1_font_charsets(pdf: pikepdf.Pdf) -> int:
     return changes
 
 
+# qpdf drops anything nested deeper than this when it opens a file, so only an
+# object that holds itself, built in memory, goes on past it.
+MAX_DIRECT_NESTING = 500
+
+
 def _normalize_media_clip_data_dicts(pdf: pikepdf.Pdf) -> int:
     """Backfill syntax-critical CT/Alt entries on media clip data dictionaries."""
     changes = 0
@@ -388,30 +393,11 @@ def _normalize_media_clip_data_dicts(pdf: pikepdf.Pdf) -> int:
 
         return "application/octet-stream"
 
-    active_direct_refs: list[tuple[int, object]] = []
-    stack: list[tuple[object | None, tuple[int, object] | None]] = [(pdf.Root, None)]
-
-    def _is_active_direct_ref(candidate: object, candidate_id: int) -> bool:
-        for active_id, active_obj in active_direct_refs:
-            if candidate_id == active_id:
-                return True
-            try:
-                if candidate == active_obj:
-                    return True
-            except Exception:
-                continue
-        return False
+    # An object and how deep it is nested in the numbered object that holds it.
+    stack: list[tuple[object | None, int]] = [(pdf.Root, 0)]
 
     while stack:
-        obj, exit_mode = stack.pop()
-        if exit_mode is not None:
-            direct_id, _direct_ref = exit_mode
-            active_direct_refs = [
-                (active_id, active_obj)
-                for active_id, active_obj in active_direct_refs
-                if active_id != direct_id
-            ]
-            continue
+        obj, depth = stack.pop()
         if obj is None:
             continue
 
@@ -420,16 +406,13 @@ def _normalize_media_clip_data_dicts(pdf: pikepdf.Pdf) -> int:
             if indirect_key in seen_indirect:
                 continue
             seen_indirect.add(indirect_key)
-        elif isinstance(obj, (pikepdf.Array, pikepdf.Dictionary, pikepdf.Stream)):
-            direct_id = id(obj)
-            if _is_active_direct_ref(obj, direct_id):
-                continue
-            active_direct_refs.append((direct_id, obj))
-            stack.append((None, (direct_id, obj)))
+            depth = 0
+        elif depth > MAX_DIRECT_NESTING:
+            continue
 
         if isinstance(obj, pikepdf.Array):
             for item in reversed(list(obj)):
-                stack.append((item, None))
+                stack.append((item, depth + 1))
             continue
         if not _is_mapping(obj):
             continue
@@ -453,7 +436,7 @@ def _normalize_media_clip_data_dicts(pdf: pikepdf.Pdf) -> int:
                 changes += 1
 
         for _, value in reversed(list(obj.items())):
-            stack.append((value, None))
+            stack.append((value, depth + 1))
 
     return changes
 

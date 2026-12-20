@@ -420,7 +420,7 @@ class Fixers:
 
     async def _after_changes(self, places: Section, digests: dict[int, str]) -> str:
         """How things read now that a fixer has changed them."""
-        await self.plan.read_back()
+        await self.plan.read_back(whole=None in places)
         changed = [p for p, was in digests.items() if self.plan.plan_digest([p]) != was]
         notes = [self._page_now(p, self.plan.serialize_page_elements(p)) for p in changed]
         if None in places:
@@ -444,6 +444,8 @@ class Fixers:
         plan = self.plan
         pages = [p for p in places if p is not None]
         whole = None in places
+        if whole:
+            await plan.read_back(whole=True)
         jobs = []
         if pages:
             jobs.append(f"page {pages[0]}" if len(pages) == 1 else f"pages {pages}")

@@ -1,7 +1,7 @@
 """Build structure elements, MCIDs, annotations and the ParentTree."""
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -1023,8 +1023,11 @@ class StructTreeBuilder:
         self._struct_elems_created += 1
         return True
 
-    def finalize(self):
-        """Build the ParentTree NumberTree and set StructParents on content owners."""
+    def finalize(self, headings_elsewhere: Sequence[dict] = ()):
+        """Build the ParentTree NumberTree and set StructParents on content owners.
+
+        ``headings_elsewhere`` are the headings, in page order, of pages this
+        file leaves untagged: the levels here follow from them too."""
         # Layout headings with no owned content never reach the tree. Normalize
         # the headings that actually survived, in final structure order, so a
         # discarded heading cannot leave a gap. Keep bookmarks in that order too.
@@ -1048,7 +1051,13 @@ class StructTreeBuilder:
         visit(self.doc_elem)
         if len(id_tree):
             self.struct_tree_root["/IDTree"] = id_tree.obj
-        _normalize_heading_hierarchy(emitted)
+        outline, elsewhere = [], list(headings_elsewhere)
+        for heading in emitted:
+            entry = self._heading_entries.get(heading["node"].objgen)
+            while elsewhere and entry is not None and elsewhere[0]["page"] < entry["page_index"]:
+                outline.append(elsewhere.pop(0))
+            outline.append(heading)
+        _normalize_heading_hierarchy(outline)
         self._headings = []
         for heading in emitted:
             node, level = heading["node"], heading["level"]

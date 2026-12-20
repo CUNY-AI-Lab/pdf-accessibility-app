@@ -1,6 +1,7 @@
 """Step 5: orchestrate PDF/UA tagging; retain the historical tagger imports."""
 
 import logging
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
@@ -293,6 +294,7 @@ from app.pipeline.tagger_table_structure import (
     _mark_table_continuation,
     _plan_external_table_headers,
     _table_review_id,
+    pages_made_together,
 )
 from app.pipeline.tagger_tables import _clean_table_summary_text as _clean_table_summary_text
 from app.pipeline.tagger_tables import _complete_table_grid_cells as _complete_table_grid_cells
@@ -339,6 +341,8 @@ class TaggingResult:
     # order used, as that id, or as the box (in user space) of a paragraph
     # added for text no element held.
     page_plans: dict[int, list[int | dict[str, float]]] = field(default_factory=dict)
+    # The pages that were tagged, zero-based.
+    pages_tagged: set[int] = field(default_factory=set)
 
 
 def _render_page_ink_ratio(pdf_path: Path, page_number: int) -> float | None:
@@ -526,8 +530,13 @@ async def tag_pdf(
     alt_texts: list[dict] | None = None,
     language: str | None = "en",
     original_filename: str = "",
+    only_pages: Collection[int] | None = None,
 ) -> TaggingResult:
-    """Write PDF/UA structure tags into the PDF."""
+    """Write PDF/UA structure tags into the PDF.
+
+    With ``only_pages``, the file is made only to read back what those pages
+    say: they, and any page their tables and paragraphs run on from or to, are
+    tagged as in the whole file. The others are left out of the tags."""
 
     def _tag(input_path: Path, resources):
         tags_added = 0
@@ -636,7 +645,15 @@ async def tag_pdf(
                 if pg not in pages_elements:
                     pages_elements[pg] = []
                 pages_elements[pg].append(elem)
-            _attach_glyph_text(pages_elements, pdfium_text)
+            chosen = (
+                set(range(len(frames)))
+                if only_pages is None
+                else pages_made_together(only_pages, pages_elements, frames)
+            )
+            _attach_glyph_text(
+                {number: elems for number, elems in pages_elements.items() if number in chosen},
+                pdfium_text,
+            )
             table_readability = []
             reading_order_diagnostics = []
             unowned_words_by_page = []
@@ -645,6 +662,8 @@ async def tag_pdf(
             nonsemantic_pages = set()
             for page_index, page in enumerate(pdf.pages):
                 page_elems = pages_elements.setdefault(page_index, [])
+                if page_index not in chosen:
+                    continue
                 nonsemantic = not page_elems and _should_artifact_nonsemantic_page_content(
                     input_path, page, page_index
                 )
@@ -754,6 +773,8 @@ async def tag_pdf(
             decorative_figures_artifacted = 0
 
             for page_index, page in enumerate(pdf.pages):
+                if page_index not in chosen:
+                    continue
                 page_elems = pages_elements.get(page_index, [])
                 page_glyphs = glyph_reader.page(page_index)
                 page_words = _items_in_user_space(
@@ -956,7 +977,12 @@ async def tag_pdf(
                 for elem in elements
                 if elem.get("_joined_table")
             ]
-            builder.finalize()
+            builder.finalize([
+                elem for elem in elements
+                if elem.get("page", 0) not in chosen
+                and elem.get("type") == "heading"
+                and not elem.get("continuation")
+            ])
 
             # 6. Add bookmarks from headings
             if structure_json.get("plan_decided"):
@@ -1037,6 +1063,7 @@ async def tag_pdf(
             title_set=title_set,
             reading_order_diagnostics=reading_order_diagnostics,
             page_plans=page_plans,
+            pages_tagged=chosen,
             unowned_words_by_page=unowned_words_by_page,
             table_intelligence_audit=table_intelligence_audit,
             table_readability=table_readability,

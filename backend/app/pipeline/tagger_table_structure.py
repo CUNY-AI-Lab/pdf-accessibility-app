@@ -23,6 +23,8 @@ header rows stripped.
 """
 
 import re
+from collections import defaultdict
+from collections.abc import Iterable
 from statistics import median
 from typing import TYPE_CHECKING
 
@@ -153,13 +155,11 @@ def _page_height(frame: PageFrame) -> float:
     return frame.top - frame.bottom
 
 
-def _continued_table(
+def _tables_in_line(
     previous: list[dict], current: list[dict], frames: tuple[PageFrame, PageFrame]
 ) -> tuple[dict, dict] | None:
-    """The table the first body block of this page continues, and that
-    block, judged before its own headers are inferred: the first table of
-    the run (it carries the header rows or the model's layout), and this
-    page's part."""
+    """A page's last body block and the next page's first, if both are tables
+    placed as one that runs over the page break is."""
     before, after = _body_blocks(previous), _body_blocks(current)
     if not before or not after:
         return None
@@ -168,24 +168,7 @@ def _continued_table(
     first = max(after, key=lambda e: frame.to_docling(e["bbox"])["t"])
     if last.get("type") != "table" or first.get("type") != "table":
         return None
-    root = last.get("_continues_table") or last
-    header = _header_rows(root)
-    # A layout the model made of the table (_model_table_layout) has no header.
-    layout = (root.get("_layout_table") or {}).get("model_kind")
-    if (
-        (header is None and layout is None)
-        or first.get("_table_readability")
-        or not 2 <= first.get("num_cols", 0) == last.get("num_cols", 0) == root.get("num_cols", 0)
-        or (
-            _text(first.get("caption"))
-            and not CONTINUED_CAPTION.search(_text(first.get("caption")))
-        )
-        or (
-            has_headers(first)
-            if header is None
-            else not set(_column_header_rows(first)) <= set(range(_repeated_rows(header, first)))
-        )
-    ):
+    if not 2 <= first.get("num_cols", 0) == last.get("num_cols", 0):
         return None
     a, b = previous_frame.to_docling(last["bbox"]), frame.to_docling(first["bbox"])
     if a["b"] > CONTINUATION_EDGE or _page_height(frame) - b["t"] > CONTINUATION_EDGE:
@@ -197,6 +180,62 @@ def _continued_table(
         len(xs) < 2
         or len(xs) != len(ys)
         or any(abs(x - y) > CONTINUATION_COLUMN_SLACK for x, y in zip(xs, ys, strict=True))
+    ):
+        return None
+    return last, first
+
+
+def pages_made_together(
+    wanted: Iterable[int], pages: dict[int, list[dict]], frames: list[PageFrame]
+) -> set[int]:
+    """``wanted``, with every page that a table or a paragraph on them may run
+    on from or to: their tags are one structure, so they are made together."""
+    tied: dict[int, set[int]] = defaultdict(set)
+    parts: dict[object, list[int]] = defaultdict(list)
+    for number, elements in pages.items():
+        if _tables_in_line(pages.get(number - 1, []), elements, (frames[number - 1], frames[number])):
+            parts[number].extend((number - 1, number))
+        for ref in {elem["continued_ref"] for elem in elements if elem.get("continued_ref")}:
+            parts[("text", ref)].append(number)
+    for group in parts.values():
+        for number in group:
+            tied[number].update(group)
+    together = set(wanted)
+    waiting = list(together)
+    while waiting:
+        new = tied[waiting.pop()] - together
+        together |= new
+        waiting.extend(new)
+    return together
+
+
+def _continued_table(
+    previous: list[dict], current: list[dict], frames: tuple[PageFrame, PageFrame]
+) -> tuple[dict, dict] | None:
+    """The table the first body block of this page continues, and that
+    block, judged before its own headers are inferred: the first table of
+    the run (it carries the header rows or the model's layout), and this
+    page's part."""
+    if (in_line := _tables_in_line(previous, current, frames)) is None:
+        return None
+    last, first = in_line
+    root = last.get("_continues_table") or last
+    header = _header_rows(root)
+    # A layout the model made of the table (_model_table_layout) has no header.
+    layout = (root.get("_layout_table") or {}).get("model_kind")
+    if (
+        (header is None and layout is None)
+        or first.get("_table_readability")
+        or first.get("num_cols", 0) != root.get("num_cols", 0)
+        or (
+            _text(first.get("caption"))
+            and not CONTINUED_CAPTION.search(_text(first.get("caption")))
+        )
+        or (
+            has_headers(first)
+            if header is None
+            else not set(_column_header_rows(first)) <= set(range(_repeated_rows(header, first)))
+        )
     ):
         return None
     return root, first

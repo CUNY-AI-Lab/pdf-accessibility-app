@@ -14,13 +14,13 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import defaultdict
+from collections.abc import Collection
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from app.pipeline.pdfium_text import Box, PdfiumText
 from app.services.coverage_geometry import figure_boxes_for_coverage
-from app.services.structure_text import screen_reader_coverage_text
 
 RUNNING_PAGES = 3
 _PAGE_NUMBER = re.compile(
@@ -72,13 +72,22 @@ def _lines(words: list[tuple[str, Box]]) -> list[tuple[str, Box]]:
     return [(" ".join(parts), box) for parts, box in lines]
 
 
-def find_unspoken_text(pdf_path: Path) -> list[list[UnspokenLine]]:
-    """Each page's unspoken lines, in the order the page draws them."""
-    _, _, in_figures, marked = screen_reader_coverage_text(pdf_path)
-    found: list[list[tuple[str, Box, bool]]] = []
+def unspoken_lines(
+    pdf_path: Path,
+    in_figures: list[set[int]],
+    marked: list[set[int]],
+    only_pages: Collection[int] | None = None,
+) -> list[list[UnspokenLine]]:
+    """Each page's unspoken lines, in the order the page draws them, given the
+    characters screen_reader_page_markdown found in figures and in tags. Those
+    that repeat are for ``with_running_lines`` to mark, once every page is read."""
+    found: list[list[UnspokenLine]] = []
     with PdfiumText(pdf_path) as raw:
         figure_boxes = figure_boxes_for_coverage(pdf_path, raw)
         for number in range(len(raw.document)):
+            if only_pages is not None and number not in only_pages:
+                found.append([])
+                continue
             with closing(raw.document[number]) as page:
                 height = page.get_size()[1]
             excluded = raw.duplicate_indices(number, preferred_indices=marked[number])
@@ -88,30 +97,33 @@ def find_unspoken_text(pdf_path: Path) -> list[list[UnspokenLine]]:
             for text, box in _lines(raw.words(number, excluded_indices=excluded)):
                 middle = (box[1] + box[3]) / 2
                 margin = middle <= 0.12 * height or middle >= 0.88 * height
-                lines.append((text, box, margin and _PAGE_NUMBER.fullmatch(text.strip()) is not None))
+                is_number = margin and _PAGE_NUMBER.fullmatch(text.strip()) is not None
+                lines.append(
+                    UnspokenLine(
+                        page=number,
+                        text=text,
+                        bbox={"l": box[0], "b": box[1], "r": box[2], "t": box[3]},
+                        kind="page_number" if is_number else "unexplained",
+                    )
+                )
             found.append(lines)
             # Do not keep every page's characters for a long document.
             raw.pages.pop(number, None)
+    return found
 
+
+def with_running_lines(found: list[list[UnspokenLine]]) -> list[list[UnspokenLine]]:
+    """The same lines, those unspoken on several pages marked as running."""
     pages_with: dict[str, set[int]] = defaultdict(set)
-    for number, lines in enumerate(found):
-        for text, _, _ in lines:
-            pages_with[line_key(text)].add(number)
+    for lines in found:
+        for line in lines:
+            pages_with[line_key(line.text)].add(line.page)
     return [
         [
-            UnspokenLine(
-                page=number,
-                text=text,
-                bbox={"l": box[0], "b": box[1], "r": box[2], "t": box[3]},
-                kind=(
-                    "page_number"
-                    if page_number
-                    else "running"
-                    if len(pages_with[line_key(text)]) >= RUNNING_PAGES
-                    else "unexplained"
-                ),
-            )
-            for text, box, page_number in lines
+            replace(line, kind="running")
+            if line.kind == "unexplained" and len(pages_with[line_key(line.text)]) >= RUNNING_PAGES
+            else line
+            for line in lines
         ]
-        for number, lines in enumerate(found)
+        for lines in found
     ]

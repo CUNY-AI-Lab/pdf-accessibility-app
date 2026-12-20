@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import html
 import re
+from collections.abc import Collection
 from pathlib import Path
 
 import pikepdf
@@ -192,18 +193,34 @@ _MARK = re.compile(r"&lt;(/?link|lang [\w-]+|/lang)&gt;")
 _BULLET = re.compile(r"^- [\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25a1\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?", re.MULTILINE)
 
 
-def screen_reader_page_markdown(pdf_path: Path) -> list[str]:
+def screen_reader_page_markdown(
+    pdf_path: Path, only_pages: Collection[int] | None = None
+) -> tuple[list[str], list[set[int]], list[set[int]]]:
     """What a listener hears on each page, in order: headings as ``#`` lines,
     list items as ``-`` lines, tables as HTML and pictures as their description.
     A table that runs on from the page before opens with ``<table continued>``,
     and a bullet is the ``-`` alone. ``<link>`` holds a link's words, or its
     label when it has none, and ``<lang es>`` what is marked as another language
-    than the document's."""
-    pages = _screen_reader_text(pdf_path, markdown=True, figure_descriptions=True)[1]
-    return [
-        _BULLET.sub("- ", re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", page)).strip())
-        for page in pages
-    ]
+    than the document's.
+
+    Then, for each page, its characters inside Figures and Formulas and its
+    marked characters (see screen_reader_coverage_text). With ``only_pages``,
+    the other pages are left empty."""
+    _, pages, in_figures, marked = _screen_reader_text(
+        pdf_path,
+        markdown=True,
+        figure_descriptions=True,
+        exclude_figure_interiors=True,
+        only_pages=only_pages,
+    )
+    return (
+        [
+            _BULLET.sub("- ", re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", page)).strip())
+            for page in pages
+        ],
+        in_figures,
+        marked,
+    )
 
 
 def screen_reader_coverage_text(
@@ -223,6 +240,7 @@ def screen_reader_coverage_text(
 def _screen_reader_text(
     pdf_path: Path, *, figure_text: bool = False, markdown: bool = False,
     exclude_figure_interiors: bool = False, figure_descriptions: bool = False,
+    only_pages: Collection[int] | None = None,
 ) -> tuple[str, list[str], list[set[int]], list[set[int]]]:
     with PdfGlyphReader(pdf_path) as glyphs, inspection_pdf(pdf_path) as pdf:
         page_index = {page.obj.objgen: index for index, page in enumerate(pdf.pages)}
@@ -231,7 +249,7 @@ def _screen_reader_text(
         root = pdf.Root.get("/StructTreeRoot")
         if root is None:
             return "", ["" for _ in pdf.pages], replaced, [set() for _ in pdf.pages]
-        pages_text = read_page_text(pdf_path)
+        pages_text = read_page_text(pdf_path, only_pages)
         role_map = root.get("/RoleMap")
         blocks: list[str] = []
         reader = MarkedContentReader(pdf, glyphs, pages_text)

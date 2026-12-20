@@ -629,13 +629,24 @@ async def test_continued_rows_join_the_table_and_take_its_model_headers(tmp_path
 LAYOUT = dict(suggested_action="reclassify_region", resolved_kind="text_block", confidence="low")
 
 
+@pytest.mark.parametrize("page", [0, 1])
+async def test_both_pages_of_a_table_are_made_to_read_either(tmp_path, page):
+    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
+    source, structure = await two_pages(tmp_path, STEPS, MORE, decisions)
+    whole, part = tmp_path / "whole.pdf", tmp_path / "part.pdf"
+    await tagger.tag_pdf(source, whole, structure, [], language="en")
+    result = await tagger.tag_pdf(source, part, structure, [], language="en", only_pages={page})
+    assert result.pages_tagged == {0, 1}
+    assert screen_reader_page_markdown(part) == screen_reader_page_markdown(whole)
+
+
 async def test_a_continued_part_keeps_its_own_language(tmp_path):
     decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
     source, structure = await two_pages(tmp_path, STEPS, MORE, decisions)
     structure["elements"][1]["lang"] = "es"
     output = tmp_path / "output.pdf"
     await tagger.tag_pdf(source, output, structure, [], language="en")
-    first, second = screen_reader_page_markdown(output)
+    first, second = screen_reader_page_markdown(output)[0]
     assert 'lang="es"' not in first
     assert second.startswith("<table continued>")
     assert second.count('<tr lang="es">') == len(MORE)

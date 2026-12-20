@@ -19,6 +19,7 @@ import math
 import re
 import tempfile
 from collections import defaultdict
+from collections.abc import Collection
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -335,12 +336,16 @@ def _textpage_words(textpage: pdfium.PdfTextPage) -> tuple[PageText, list[Word]]
     return result, words
 
 
-def read_page_text(pdf_path: Path) -> list[PageText]:
-    """Each page's characters, with the marked content that drew them."""
+def read_page_text(pdf_path: Path, only_pages: Collection[int] | None = None) -> list[PageText]:
+    """Each page's characters, with the marked content that drew them. With
+    ``only_pages``, the other pages are left empty."""
     pages: list[PageText] = []
     with inspection_pdfium(pdf_path) as document, inspection_pdf(pdf_path) as pdf:
-        for page_index, page in enumerate(document):
-            with closing(page):
+        for page_index in range(len(document)):
+            if only_pages is not None and page_index not in only_pages:
+                pages.append(PageText())
+                continue
+            with closing(document[page_index]) as page:
                 pages.append(_page_text(page, _form_paths_in_order(pdf.pages[page_index].obj)))
     return pages
 

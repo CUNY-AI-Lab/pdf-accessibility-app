@@ -18,7 +18,7 @@ import math
 import re
 import tempfile
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -36,8 +36,9 @@ from app.pipeline.fidelity import _output_figures
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.qr_codes import qr_destinations
-from app.pipeline.tagger import annotation_rect, tag_pdf
+from app.pipeline.tagger import TaggingResult, annotation_rect, tag_pdf
 from app.pipeline.tagger_geometry import place_by_position
+from app.pipeline.tagger_normalization import _normalize_heading_hierarchy
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
@@ -45,7 +46,12 @@ from app.services.model_led_review import Problem, page_digest, spoken_for_revie
 from app.services.pdf_inspection import inspection_pdf
 from app.services.structure_text import screen_reader_page_markdown
 from app.services.thread_work import to_thread
-from app.services.unspoken_text import UnspokenLine, find_unspoken_text, line_key
+from app.services.unspoken_text import (
+    UnspokenLine,
+    line_key,
+    unspoken_lines,
+    with_running_lines,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -221,7 +227,8 @@ def _check_visual_fidelity_sync(
 
 @dataclass
 class ReadBack:
-    """What the compiled file says, read from the file itself."""
+    """What the compiled file says, read from the file itself, page by page.
+    Pages that were not made this time are empty."""
 
     readings: list[str]
     silent: list[list[UnspokenLine]]
@@ -230,10 +237,11 @@ class ReadBack:
     figures: list[dict[str, Any]]
 
 
-def _read_back_sync(pdf_path: Path) -> ReadBack:
+def _read_back_sync(pdf_path: Path, only_pages: Collection[int] | None = None) -> ReadBack:
+    readings, in_figures, marked = screen_reader_page_markdown(pdf_path, only_pages)
     return ReadBack(
-        readings=screen_reader_page_markdown(pdf_path),
-        silent=find_unspoken_text(pdf_path),
+        readings=readings,
+        silent=unspoken_lines(pdf_path, in_figures, marked, only_pages),
         annotations=_read_annotations_sync(pdf_path),
         bookmarks=_read_bookmarks_sync(pdf_path),
         figures=[
@@ -569,6 +577,24 @@ def _split_boxes_sync(
     return half(shown[:cut]), half(shown[cut:])
 
 
+def _page_keys(
+    structure: dict[str, Any], alts: list[dict[str, Any]], page_count: int
+) -> list[str]:
+    """For each page, the same as long as the plan has it read the same."""
+    elements = [dict(elem) for elem in structure.get("elements", [])]
+    # The level a heading is given depends on the headings before it.
+    _normalize_heading_hierarchy([e for e in elements if not e.get("continuation")])
+    described = {alt["figure_index"]: alt for alt in alts}
+    pages: list[list[Any]] = [[] for _ in range(page_count)]
+    for elem in elements:
+        if 0 <= (page := int(elem.get("page", 0))) < page_count:
+            pages[page].append([elem, described.get(elem.get("figure_index"))])
+    for store in ("link_label_overrides", "form_field_overrides"):
+        for item in structure.get(store) or []:
+            pages[item["page"]].append([store, item])
+    return [page_digest(structure.get("language"), page) for page in pages]
+
+
 class RemediationPlan:
     """Mutable semantic plan + deterministic tool handlers for one PDF job."""
 
@@ -611,13 +637,17 @@ class RemediationPlan:
         self.last_verify: dict[str, Any] | None = None
         # Counts changes, to know which of them the file was last made with.
         self.revision = 0
-        self._read_revision = self._checked_revision = -1
+        self._read_revision = self._whole_revision = self._checked_revision = -1
+        # What decided each page the last time it was made.
+        self._page_keys: list[str] = []
         self._making = asyncio.Lock()
         self.edits_count = 0
         self.edited_pages: set[int] = set()
         # What the last compiled file says, page by page (zero-based).
         self.readings: list[str] = []
         self.silent: list[list[UnspokenLine]] = []
+        # The same before repeating lines are marked, which takes every page.
+        self._unspoken: list[list[UnspokenLine]] = []
         self.annotations: list[dict[str, list[dict[str, Any]]]] = []
         self.bookmarks: list[dict[str, Any]] = []
         self.lines_by_id: dict[str, UnspokenLine] = {}
@@ -825,12 +855,13 @@ class RemediationPlan:
             and _squeezed(own) != _squeezed(spoken)
         )
 
-    def _find_wordless(self) -> set[int]:
+    def _find_wordless(self, pages: Collection[int]) -> set[int]:
         with PdfiumText(self.input_pdf) as words:
             return {
                 eid
                 for eid, elem in self._by_id().items()
                 if elem.get("type") == "figure"
+                and int(elem.get("page", 0)) in pages
                 and (boxes := _boxes_of(elem))
                 and not words.in_boxes(
                     page := int(elem.get("page", 0)),
@@ -1844,16 +1875,17 @@ class RemediationPlan:
         )
         return clean_structure, alt_dicts, alt_results
 
-    async def read_back(self) -> None:
-        """Make the file as planned now, and read what it says.
+    async def read_back(self, *, whole: bool = False) -> None:
+        """Make the pages whose plan has changed, and read what they say. The
+        bookmarks are read again only when the ``whole`` file is made.
 
         Fixers working at the same time share one file: whoever asks while it
         is being made waits, and is served by it if it holds their changes.
         """
         wanted = self.revision
         async with self._making:
-            if self._read_revision < wanted:
-                await self._make(check=False)
+            if (self._whole_revision if whole else self._read_revision) < wanted:
+                await self._make(check=False, whole=whole)
 
     async def handle_compile_and_verify(self, *, adopt: bool = False) -> dict[str, Any]:
         """Make the real file, read it back, and check it: the PDF/UA rules,
@@ -1861,43 +1893,67 @@ class RemediationPlan:
         async with self._making:
             if adopt:
                 await to_thread(self._adopt_author_tags)
-            await self._make(check=True, adopt=adopt)
+            await self._make(check=True, whole=True, adopt=adopt)
         assert self.last_verify is not None
         return self.last_verify
 
-    async def _make(self, *, check: bool, adopt: bool = False) -> None:
+    async def _make(self, *, check: bool, whole: bool, adopt: bool = False) -> None:
         with tempfile.TemporaryDirectory(prefix="model-led-verify-") as tmpdir:
             out_pdf = Path(tmpdir) / "compiled.pdf"
 
-            async def tag() -> Any:
-                structure, alts, _ = self.export_clean_plan(with_ids=True)
+            async def tag(only_pages: set[int] | None = None) -> TaggingResult:
                 return await tag_pdf(
                     input_path=self.input_pdf,
                     output_path=out_pdf,
                     structure_json=structure,
                     alt_texts=alts,
                     original_filename=self.original_filename,
+                    only_pages=only_pages,
                 )
 
             if adopt:
+                structure, alts, _ = self.export_clean_plan(with_ids=True)
                 draft = await tag()
                 await to_thread(self.adopt_page_plans, draft.page_plans)
             # Others may go on editing while this is made.
             revision, claimed = self.revision, set(self._claimed)
-            tagged = await tag()
+            structure, alts, _ = self.export_clean_plan(with_ids=True)
+            keys = _page_keys(structure, alts, self.page_count)
+            only = None
+            if self._page_keys and not whole:
+                # A page is also read differently when a table on the page
+                # beside it no longer runs on to it.
+                only = {
+                    near
+                    for page, (key, was) in enumerate(zip(keys, self._page_keys, strict=True))
+                    if key != was
+                    for near in (page - 1, page, page + 1)
+                    if 0 <= near < self.page_count
+                }
+            if only == set():
+                self._read_revision = revision
+                return
+            tagged = await tag(only)
             read_back, checked = await asyncio.gather(
-                to_thread(_read_back_sync, out_pdf),
+                to_thread(_read_back_sync, out_pdf, None if only is None else tagged.pages_tagged),
                 self._check(out_pdf) if check else asyncio.sleep(0),
             )
-        self._take_in(read_back)
+        made = tagged.pages_tagged
+        wordless = await to_thread(self._find_wordless, made)
+        self._take_in(read_back, made)
         self._claimed -= claimed
+        self._page_keys = keys
         as_text = set(tagged.figures_read_as_text)
-        self.read_as_text = {
+        elsewhere = {eid for eid, e in self._by_id().items() if int(e.get("page", 0)) not in made}
+        self.read_as_text = (self.read_as_text & elsewhere) | {
             e["_id"] for e in self.elements
             if e.get("type") == "figure" and e.get("figure_index") in as_text
         }
-        self.wordless = await to_thread(self._find_wordless)
+        self.wordless = (self.wordless & elsewhere) | wordless
         self._read_revision = revision
+        if len(made) == self.page_count:
+            self._whole_revision = revision
+            self.bookmarks = read_back.bookmarks
         if checked is not None:
             self._checked_revision = revision
             self.last_verify = self._verdict(*checked, read_back)
@@ -1914,12 +1970,15 @@ class RemediationPlan:
             to_thread(_check_visual_fidelity_sync, self.input_pdf, out_pdf, sample_pages),
         )
 
-    def _take_in(self, read_back: ReadBack) -> None:
-        self.readings = read_back.readings
-        self.silent = read_back.silent
-        self.annotations = read_back.annotations
-        self.bookmarks = read_back.bookmarks
-        self.undescribed_on = {
+    def _take_in(self, read_back: ReadBack, made: set[int]) -> None:
+        def updated[T](now: list[T], new: list[T]) -> list[T]:
+            return [new[page] if page in made else now[page] for page in range(len(new))]
+
+        self.readings = updated(self.readings, read_back.readings)
+        self._unspoken = updated(self._unspoken, read_back.silent)
+        self.silent = with_running_lines(self._unspoken)
+        self.annotations = updated(self.annotations, read_back.annotations)
+        self.undescribed_on = (self.undescribed_on - made) | {
             f["page"] for f in read_back.figures if not f["alt"] and f["page"] is not None
         }
         self.lines_by_id = {}
