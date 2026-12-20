@@ -192,9 +192,9 @@ def screen_reader_text_with_pages(pdf_path: Path) -> tuple[str, list[str]]:
 # What a structure element made for an element of a plan is marked with, in a
 # file made only to be read back.
 PLAN_ID = "/PlanId"
-_MARK = re.compile(r"&lt;(/?link|/?ul|/?li|lang [\w-]+|/lang)&gt;")
 # A bullet, or a dash used as one.
-_BULLET = re.compile(r"^((?: {2})*- )(?:[\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25a1\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?|[\u2013\u2014-] )", re.MULTILINE)
+_BULLET_MARK = r"(?:[\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25a1\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?|[\u2013\u2014-] )"
+_BULLET = re.compile(rf"^((?: {{2}})*- ){_BULLET_MARK}", re.MULTILINE)
 
 
 def _tidied(text: str) -> str:
@@ -299,12 +299,17 @@ def _screen_reader_text(
         def read_mcid(page: int, stream: pikepdf.Object | None, mcid: int, out: list[str]) -> None:
             text = reader.read(page, stream, mcid)
             if text is not None:
-                emit(text, page, out)
+                emit(said(text), page, out)
 
         # How many lists the text being read is inside.
         lists_around = [0]
         # Whether it is inside a table cell, where a list is written as HTML.
         in_cell = [False]
+
+        def said(text: str) -> str:
+            """Text the file speaks, which inside a cell is escaped: only the
+            reader's own marks are HTML there, never characters or ActualText."""
+            return html.escape(text) if in_cell[0] else text
         # The languages being read, so that what is inside is marked once.
         marked: list[str] = [str(pdf.Root.get("/Lang") or "")]
 
@@ -319,13 +324,13 @@ def _screen_reader_text(
                 if isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/OBJR":
                     annotation = kid.get("/Obj")
                     if isinstance(annotation, pikepdf.Dictionary):
-                        return str(annotation.get("/Contents") or "").strip()
+                        return said(str(annotation.get("/Contents") or "").strip())
             return ""
 
         def inline(node, page) -> str:
             parts: list[str] = []
             if "/ActualText" in node:
-                parts.append(str(node.ActualText))
+                parts.append(said(str(node.ActualText)))
             elif node.get("/K") is not None:
                 walk(node.K, page, parts)
             return " ".join("".join(parts).split())
@@ -403,7 +408,9 @@ def _screen_reader_text(
                 tag = "ul" if role == "L" else "li"
                 where = page if page is not None else first_page(node)
                 emit(f" <{tag}>", where, out)
-                emit(f"{inline(node, page)}</{tag}>", where, out)
+                # As in a list outside a table, the item's bullet is the mark.
+                text = re.sub(rf"^{_BULLET_MARK}", "", inline(node, page)) if tag == "li" else inline(node, page)
+                emit(f"{text}</{tag}>", where, out)
                 return
             if markdown and role == "LI":
                 text = inline(node, page)
@@ -417,10 +424,9 @@ def _screen_reader_text(
                 marked.append(language or marked[-1])
                 spoken_in = f' lang="{language}"' if language else ""
                 if tag in ("th", "td"):
-                    # The page's own characters are escaped, not the marks.
-                    in_cell[0] = True
-                    text = _MARK.sub(r"<\1>", html.escape(inline(node, page)))
-                    in_cell[0] = False
+                    was, in_cell[0] = in_cell[0], True
+                    text = inline(node, page)
+                    in_cell[0] = was
                     where = page if page is not None else first_page(node)
                     emit(
                         f"<{tag}{_cell_spans(node)}{spoken_in}>{text}</{tag}>",
@@ -444,14 +450,14 @@ def _screen_reader_text(
                 marked.pop()
                 return
             if "/ActualText" in node:
-                emit(str(node.ActualText), page if page is not None else first_page(node), out)
+                emit(said(str(node.ActualText)), page if page is not None else first_page(node), out)
                 reader.last_read = None
                 if role in BLOCK_ROLES:
                     emit("\n", page if page is not None else first_page(node), out)
                 return
             if figure_descriptions and role == "Figure" and str(node.get("/Alt") or "").strip():
                 emit(
-                    f"\n\n[Picture: {str(node.Alt).strip()}]\n\n",
+                    f"\n\n[Picture: {said(str(node.Alt).strip())}]\n\n",
                     page if page is not None else first_page(node), out,
                 )
                 reader.last_read = None

@@ -54,7 +54,8 @@ PAGE_TOOLS = [
         "`decorative` are for figures. `lang` is a BCP-47 code for a passage in another language. "
         "`actual_text` is spoken instead of the characters in the file: use it to say a formula "
         "aloud, or to give the words as printed when the file's own characters are garbled; "
-        "send an empty string to remove it. The text inside a figure, such as a chart's labels, is "
+        "send an empty string to remove it. It is spoken exactly as written, so markup in it is "
+        "read out as characters. The text inside a figure, such as a chart's labels, is "
         "spoken after its description, and listed as its `text_inside`. Set `text_in_description` "
         "when the description already says what it says, or it is garbled.",
         {
@@ -120,7 +121,9 @@ PAGE_TOOLS = [
         "cell in another language than the rest of the table, whose own `lang` is set with "
         "update_elements. `row_span` and `col_span` join the cells from there into one; 1 takes them "
         "apart again. "
-        "`actual_text` is spoken instead of garbled characters. The result says which cells changed.",
+        "`actual_text` is spoken instead of garbled characters, exactly as written: markup in it "
+        "is read out as characters, so a list in a cell is made with write_table. The result says "
+        "which cells changed.",
         {
             "id": INTEGER,
             "cells": _list(

@@ -227,7 +227,7 @@ async def test_a_list_inside_a_cell_is_spoken_as_a_list(tmp_path: Path) -> None:
     spoken = " ".join(plan.reading(0).split())
     cell = spoken[spoken.index("Before print:") : spoken.index("</td>", spoken.index("Before print:"))]
     assert cell.count("<ul>") == 1 and cell.count("<li>") == 2
-    assert cell.index("<li>- Check the proofs") < cell.index("<li>- Sign off") < cell.index("Then archive it.")
+    assert cell.index("<li>Check the proofs") < cell.index("<li>Sign off") < cell.index("Then archive it.")
     assert cell.endswith("</ul> Then archive it.") or cell.endswith("</ul>Then archive it.")
     assert "<td>Prints it</td>" in spoken
     assert not checked["verapdf"]["failed_rules"]
@@ -252,6 +252,17 @@ async def test_a_list_inside_a_cell_is_spoken_as_a_list(tmp_path: Path) -> None:
         walk(pdf.Root.StructTreeRoot.K, "")
     assert kinds.count(("/TD", "/L")) == 1 and kinds.count(("/L", "/LI")) == 2
     assert kinds.count(("/LI", "/LBody")) == 2
+
+
+async def test_markup_in_a_cells_replacement_is_read_out_as_characters(tmp_path: Path) -> None:
+    path = _draw(tmp_path / "t.pdf", DUTIES)
+    plan = await _compiled(path, _structure([_duties()]))
+    assert (await plan.handle_write_table([0], DUTIES_WRITTEN))["ok"]
+    faked = "Before print:<ul><li>Check the proofs</li><li>Sign off</li></ul>Then archive it."
+    assert plan.handle_update_cells(0, [{"row": 1, "col": 1, "actual_text": faked}])["ok"]
+    await plan.handle_compile_and_verify()
+    spoken = " ".join(plan.reading(0).split())
+    assert "&lt;ul&gt;&lt;li&gt;Check the proofs" in spoken and "<ul>" not in spoken
 
 
 def test_the_words_of_each_list_item_are_told_apart() -> None:
