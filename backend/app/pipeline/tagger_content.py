@@ -155,6 +155,14 @@ def _allocate_fragment_mcid(
     if tag is None:
         return None
 
+    elem_type = elem.get("type", "")
+    # Text continued on a later page is one element in parts: replacement
+    # text given to one part speaks for that part alone.
+    part_text = (
+        _element_actual_text(elem)
+        if elem.get("continued_ref") and elem_type != "formula"
+        else None
+    )
     existing_elem = builder.source_element_struct(elem)
     if existing_elem is not None:
         mcid = builder.add_mcr_to_struct_elem(
@@ -163,9 +171,11 @@ def _allocate_fragment_mcid(
             page_ref,
             stream_owner=stream_owner,
         )
+        if part_text:
+            builder.put_mcid_in_replaced_part(stream_owner or page_ref, mcid, elem, part_text)
+            return "Span", mcid, None
         return tag, mcid, None
 
-    elem_type = elem.get("type", "")
     elem_lang = elem.get("lang")
     # A formula's glyphs are often a math font's, which a screen reader
     # cannot read, so its text is always its /ActualText.
@@ -275,6 +285,9 @@ def _allocate_fragment_mcid(
     builder.remember_source_element(elem, stream_owner or page_ref, mcid)
     if elem_lang and (element := builder.source_element_struct(elem)) is not None:
         element["/Lang"] = pikepdf.String(elem_lang)
+    if part_text:
+        builder.put_mcid_in_replaced_part(stream_owner or page_ref, mcid, elem, part_text)
+        return "Span", mcid, None
     if actual_text:
         # An element's text covers all of its fragments. On the first
         # fragment's marked content it would be read, and then the later

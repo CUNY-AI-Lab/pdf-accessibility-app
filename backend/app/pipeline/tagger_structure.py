@@ -45,7 +45,8 @@ class StructTreeBuilder:
         self._replacement_spans = {}
         # The element each of those spans speaks for.
         self._replaced_by_span: dict[tuple[int, int], pikepdf.Object] = {}
-        self._passage_spans: dict[tuple[tuple[int, int], tuple[int, str]], pikepdf.Object] = {}
+        # Spans inside an element, by the element and what each is for.
+        self._inline_spans: dict[tuple[tuple[int, int], Any], pikepdf.Object] = {}
         # Links that cover the whole element they are in.
         self.whole_links: set[tuple[int, int]] = set()
         self._source_element_structs: dict[Any, pikepdf.Object] = {}
@@ -917,7 +918,26 @@ class StructTreeBuilder:
         self, owner: pikepdf.Object, mcid: int, passage: tuple[int, str]
     ) -> None:
         """Move a just-allocated text fragment into a Span that names its
-        language, at that fragment's position among its parent's children."""
+        language."""
+        self._put_mcid_in_span(owner, mcid, passage, {"/Lang": passage[1]})
+
+    def put_mcid_in_replaced_part(
+        self, owner: pikepdf.Object, mcid: int, part: dict[str, Any], text: str
+    ) -> None:
+        """Move a just-allocated text fragment into a Span that speaks `text`
+        for this part of an element, and leaves its other parts as they are."""
+        whole = self._struct_elem_for_mcid(owner, mcid)
+        self._put_mcid_in_span(owner, mcid, id(part), {"/ActualText": text})
+        span = self._struct_elem_for_mcid(owner, mcid)
+        if whole is not None and span is not None and span.objgen != whole.objgen:
+            # A link in this part goes beside the Span, where it can be heard.
+            self._replaced_by_span[span.objgen] = whole
+
+    def _put_mcid_in_span(
+        self, owner: pikepdf.Object, mcid: int, key: Any, attributes: dict[str, str]
+    ) -> None:
+        """Move a just-allocated text fragment into its parent's Span for `key`,
+        at that fragment's position among the parent's children."""
         parent = self._struct_elem_for_mcid(owner, mcid)
         if parent is None or "/ActualText" in parent:
             return
@@ -926,16 +946,18 @@ class StructTreeBuilder:
         # The allocator just appended this MCR; earlier fragments stay put.
         mcr = kids.pop()
         parent["/K"] = pikepdf.Array(kids)
-        key = (parent.objgen, passage)
-        if key not in self._passage_spans:
+        if (parent.objgen, key) not in self._inline_spans:
             span = self.pdf.make_indirect(pikepdf.Dictionary({
                 "/Type": pikepdf.Name.StructElem, "/S": pikepdf.Name.Span,
-                "/P": parent, "/K": pikepdf.Array([]), "/Lang": pikepdf.String(passage[1]),
+                "/P": parent, "/K": pikepdf.Array([]),
+                **{name: pikepdf.String(value) for name, value in attributes.items()},
             }))
+            if isinstance(mcr, pikepdf.Dictionary) and "/Pg" in mcr:
+                span["/Pg"] = mcr.Pg
             self._append_child(parent, span)
-            self._passage_spans[key] = span
+            self._inline_spans[(parent.objgen, key)] = span
             self._struct_elems_created += 1
-        span = self._passage_spans[key]
+        span = self._inline_spans[(parent.objgen, key)]
         span.K.append(mcr)
         entries = self._content_owner_entries[self._content_owner_key(owner)]["mcids"]
         for index, (registered_mcid, _elem) in enumerate(entries):

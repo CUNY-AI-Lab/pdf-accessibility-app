@@ -116,7 +116,8 @@ PAGE_TOOLS = [
         "Change single cells of a table. Rows and columns count from 0 in the part of the table on "
         "this page; leave out `row` for a whole column, or `col` for a whole row. `lang` marks a "
         "cell in another language than the rest of the table, whose own `lang` is set with "
-        "update_elements. `row_span` and `col_span` join the cells from there into one. "
+        "update_elements. `row_span` and `col_span` join the cells from there into one; 1 takes them "
+        "apart again. "
         "`actual_text` is spoken instead of garbled characters. The result says which cells changed.",
         {
             "id": INTEGER,

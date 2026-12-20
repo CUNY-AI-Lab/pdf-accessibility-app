@@ -601,6 +601,88 @@ async def test_a_described_picture_is_not_reported_until_the_next_full_check(tmp
     assert plan.found_by_checks() == []
 
 
+def _over_two_pages(tmp_path: Path) -> tuple[Path, dict[str, Any], str, str]:
+    first, rest = "The drought of the sixties was the worst", "of any on record for the basin."
+    path = _pdf(tmp_path / "over.pdf", [[(BODY, 12, 600), (first, 12, 80)], [(rest, 12, 700), (NOTICE, 12, 500)]])
+    whole = {**_element("paragraph", f"{first} {rest}", 80), "continued_ref": "#/texts/1"}
+    later = {**_element("paragraph", f"{first} {rest}", 700, page=1), "continued_ref": "#/texts/1", "continuation": True}
+    return (
+        path,
+        _structure([_element("paragraph", BODY, 600), whole, later, _element("paragraph", NOTICE, 500, page=1)]),
+        first,
+        rest,
+    )
+
+
+async def test_replacing_words_on_one_page_leaves_the_rest_of_the_paragraph(tmp_path: Path) -> None:
+    path, structure, first, rest = _over_two_pages(tmp_path)
+    plan = await _compiled(path, structure)
+    assert [plan._by_id()[i]["text"] for i in (1, 2)] == [first, rest]
+
+    plan.handle_update_elements([{"id": 1, "actual_text": "The 1960s drought was the worst"}])
+    await plan.read_back()
+    assert "The 1960s drought was the worst" in plan.reading(0) and first not in plan.reading(0)
+    assert rest in plan.reading(1)
+
+    plan.handle_update_elements([{"id": 2, "actual_text": "on record for this basin."}])
+    checked = await plan.handle_compile_and_verify()
+    assert "The 1960s drought was the worst" in plan.reading(0)
+    assert "on record for this basin." in plan.reading(1) and rest not in plan.reading(1)
+    assert checked["visual_fidelity"]["zero_diff"]
+
+
+async def test_part_of_a_paragraph_can_be_split_off_or_made_something_else(tmp_path: Path) -> None:
+    path, structure, first, rest = _over_two_pages(tmp_path)
+    plan = await _compiled(path, structure)
+    await plan.handle_split_element(2, "for the basin.", "paragraph", "paragraph")
+    await plan.read_back()
+    assert "of any on record\n\nfor the basin." in plan.reading(1)
+    assert first in plan.reading(0)
+
+    plan = await _compiled(path, structure)
+    plan.handle_update_elements([{"id": 2, "type": "heading", "level": 2}])
+    await plan.read_back()
+    assert f"# {rest}" in plan.reading(1) and first in plan.reading(0)
+    assert "#" not in plan.reading(0)
+
+
+async def test_a_picture_with_no_text_cannot_become_a_silent_table(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "picture.pdf", [[(BODY, 12, 700)]], shapes="80 500 90 90 re f\n")
+    box = {"l": 78.0, "b": 498.0, "r": 172.0, "t": 592.0}
+    figure = {"type": "figure", "text": "", "page": 0, "bbox": box, "figure_index": 0}
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 700), figure]))
+    plan.handle_update_elements([{"id": 1, "alt_text": "Grades: A is 4.0"}])
+    await plan.read_back()
+    for new_type in ("table", "paragraph"):
+        assert plan.handle_update_elements([{"id": 1, "type": new_type}])["errors"]
+    await plan.read_back()
+    assert "Grades: A is 4.0" in plan.reading(0)
+
+
+async def test_joined_cells_can_be_taken_apart(tmp_path: Path) -> None:
+    words = [["Day", "Topic"], ["Monday", "Review"], ["Tuesday", "Exam"]]
+    path = _pdf(tmp_path / "cells.pdf", [[(BODY, 12, 700)]])
+    cells = [
+        {"row": r, "col": c, "text": text, "bbox": {"l": 70.0 + 90 * c, "b": 600.0 - 20 * r, "r": 150.0 + 90 * c, "t": 615.0 - 20 * r}}
+        for r, line in enumerate(words)
+        for c, text in enumerate(line)
+    ]
+    table = {
+        "type": "table", "page": 0, "bbox": {"l": 70.0, "b": 560.0, "r": 240.0, "t": 615.0},
+        "num_rows": 3, "num_cols": 2, "cells": cells,
+    }
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 700), table]))
+
+    def shown() -> list[tuple[Any, ...]]:
+        return [(c["row"], c["col"], c.get("row_span") or 1, c["text"]) for c in plan._by_id()[1]["cells"]]
+
+    before = shown()
+    assert plan.handle_update_cells(1, [{"row": 1, "col": 1, "row_span": 2}])["ok"]
+    assert (1, 1, 2, "Review Exam") in shown()
+    assert plan.handle_update_cells(1, [{"row": 1, "col": 1, "row_span": 1}])["ok"]
+    assert shown() == before
+
+
 def _add_links(path: Path, *links: tuple[list[float], str]) -> None:
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:
         pdf.pages[0].Annots = pikepdf.Array(

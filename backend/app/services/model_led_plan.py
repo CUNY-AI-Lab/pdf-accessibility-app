@@ -390,12 +390,22 @@ def _cell_is_at(cell: dict[str, Any], row: int | None, col: int | None) -> bool:
     )
 
 
-def _span_cell(table: dict[str, Any], row: int, col: int, rows: int, cols: int) -> str | None:
-    """Make one cell of every cell in a block, or say why that can't be done."""
+def _span_cell(
+    table: dict[str, Any], row: int, col: int, rows: int | None, cols: int | None
+) -> str | None:
+    """Make one cell of every cell in a block, or say why that can't be done.
+    A smaller block than before takes a joined cell apart again."""
+    cells = list(table["cells"])
+    if now := next((c for c in cells if (c.get("row", 0), c.get("col", 0)) == (row, col)), None):
+        rows = rows or int(now.get("row_span") or 1)
+        cols = cols or int(now.get("col_span") or 1)
+        cells.remove(now)
+        cells += now.get("joined") or [{**now, "row_span": 1, "col_span": 1}]
+    rows, cols = rows or 1, cols or 1
     if row + rows > int(table.get("num_rows") or 0) or col + cols > int(table.get("num_cols") or 0):
         return f"A cell at row {row}, column {col} can't span that far: the table ends first."
     inside, outside = [], []
-    for cell in table["cells"]:
+    for cell in cells:
         top, left = int(cell.get("row", 0)), int(cell.get("col", 0))
         bottom = top + int(cell.get("row_span") or 1)
         right = left + int(cell.get("col_span") or 1)
@@ -408,6 +418,8 @@ def _span_cell(table: dict[str, Any], row: int, col: int, rows: int, cols: int) 
     inside.sort(key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0))))
     with_text = [c for c in inside if str(c.get("text") or "").strip()]
     whole = dict((with_text or inside or [{}])[0])
+    if len(inside) > 1:
+        whole["joined"] = inside
     whole.update(
         row=row,
         col=col,
@@ -421,6 +433,31 @@ def _span_cell(table: dict[str, Any], row: int, col: int, rows: int, cols: int) 
         [*outside, whole], key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0)))
     )
     return None
+
+
+def _join_continued(elements: list[dict[str, Any]]) -> None:
+    """Say which parts of text that runs over pages are still one element: a
+    part that was split off, or made another type, begins a new one."""
+    groups: dict[Any, list[list[dict[str, Any]]]] = {}
+    for elem in sorted(elements, key=lambda e: int(e.get("page", 0))):
+        ref = elem.get("continued_ref")
+        starts = elem.pop("starts_here", False)
+        for cell in elem.get("cells") or []:
+            cell.pop("joined", None)
+        if not ref or elem.get("type") == "artifact":
+            continue
+        runs = groups.setdefault(ref, [])
+        kind = (elem.get("type"), elem.get("level"))
+        if starts or not runs or (runs[-1][0].get("type"), runs[-1][0].get("level")) != kind:
+            runs.append([])
+        runs[-1].append(elem)
+    for ref, runs in groups.items():
+        for number, run in enumerate(runs):
+            for place, elem in enumerate(run):
+                elem["continued_ref"] = f"{ref}/{number}"
+                elem["continuation"] = place > 0
+                if len(run) == 1:
+                    del elem["continued_ref"]
 
 
 def _around(boxes: list[tuple[float, float, float, float]]) -> dict[str, float]:
@@ -610,6 +647,21 @@ class RemediationPlan:
             elem.pop("artifact_type", None)
         if new_type == "figure" and not isinstance(elem.get("figure_index"), int):
             self._number_figure(elem)
+
+    def _cannot_be(self, elem: dict[str, Any], new_type: str) -> str | None:
+        """Why a change of type would leave an element with nothing to speak."""
+        eid, now = elem["_id"], elem.get("type")
+        if new_type in {now, "artifact", "figure"}:
+            return None
+        if now == "figure" and eid in self.wordless:
+            return (
+                f"Element {eid} is a picture that holds no text in the file, so only its alt_text "
+                f"can be spoken: it can't be a {new_type}. If it shows a table, put every row in "
+                "alt_text."
+            )
+        if new_type == "table" and not elem.get("cells"):
+            return f"Element {eid} has no cells, so as a table nothing in it would be spoken."
+        return None
 
     def _touched(self, page: int) -> None:
         self.edits_count += 1
@@ -802,6 +854,14 @@ class RemediationPlan:
                     box = self.frames()[page].to_user_space(elem["bbox"])
                     if not words.in_boxes(page, [box]).strip():
                         self._set_type(elem, "figure")
+                # Docling gives each part of a paragraph that runs over pages
+                # the whole paragraph's text.
+                elif elem.get("continued_ref"):
+                    page = int(elem.get("page", 0))
+                    own = words.in_boxes(
+                        page, [self.frames()[page].to_user_space(box) for box in _boxes_of(elem)]
+                    )
+                    elem["text"] = own.strip() or elem.get("text")
             for page, plan in plans.items():
                 current = dict(self.page_elements(page))
                 ordered: list[dict[str, Any]] = []
@@ -895,6 +955,27 @@ class RemediationPlan:
             round(1000 * (height - box["b"]) / height),
         ]
 
+    def _parts(self, ref: Any) -> list[dict[str, Any]]:
+        """The parts of text that runs over pages, in order."""
+        parts = [e for e in self.elements if e.get("continued_ref") == ref]
+        return sorted(parts, key=lambda e: int(e.get("page", 0)))
+
+    def _continues(self, elem: dict[str, Any]) -> str | None:
+        """Which neighboring pages hold the rest of this element."""
+        if not elem.get("continued_ref"):
+            return None
+        parts = self._parts(elem["continued_ref"])
+        at = next(i for i, part in enumerate(parts) if part is elem)
+        sides = [
+            side
+            for side, other in (
+                ("from the page before", at > 0 and not elem.get("starts_here")),
+                ("on the next page", at + 1 < len(parts) and not parts[at + 1].get("starts_here")),
+            )
+            if other
+        ]
+        return f"{' and '.join(sides)}; only this page's part is here" if sides else None
+
     def serialize_page_elements(self, page: int) -> list[dict[str, Any]]:
         items = []
         for eid, elem in self.page_elements(page):
@@ -910,6 +991,8 @@ class RemediationPlan:
             for key in ("actual_text", "lang", "caption"):
                 if elem.get(key):
                     entry[key] = elem[key]
+            if note := self._continues(elem):
+                entry["continues"] = note
             if elem.get("type") == "figure":
                 entry["alt_text"] = ov.get("text")
                 entry["decorative"] = ov.get("decorative")
@@ -1016,6 +1099,9 @@ class RemediationPlan:
             elem = id_map[eid]
             self.edited_pages.add(int(elem.get("page", 0)))
             if "type" in ed and ed["type"] in VALID_TYPES:
+                if error := self._cannot_be(elem, ed["type"]):
+                    errors.append(error)
+                    continue
                 self._set_type(elem, ed["type"])
                 applied += 1
             if "level" in ed and isinstance(ed["level"], int) and 1 <= ed["level"] <= 6:
@@ -1156,7 +1242,7 @@ class RemediationPlan:
                 if row is None or col is None:
                     errors.append("A cell that spans others needs its row and its column.")
                     continue
-                if error := _span_cell(elem, row, col, ed.get("row_span") or 1, ed.get("col_span") or 1):
+                if error := _span_cell(elem, row, col, ed.get("row_span"), ed.get("col_span")):
                     errors.append(error)
                     continue
             hit = [c for c in elem["cells"] if _cell_is_at(c, row, col)]
@@ -1618,6 +1704,9 @@ class RemediationPlan:
             second_elem.pop("level", None)
 
         second_elem.pop("figure_index", None)
+        if second_elem.get("continued_ref"):
+            # The first half belongs to the page before, the second to the next.
+            second_elem["starts_here"] = True
         for half, own in zip((first_elem, second_elem), halves):
             _set_boxes(half, own)
         for half, half_type in ((first_elem, first_type), (second_elem, second_type)):
@@ -1667,6 +1756,7 @@ class RemediationPlan:
     ) -> tuple[dict[str, Any], list[dict[str, Any]], list[AltTextResult]]:
         """The structure for the tagger, its alt texts, and one result per figure."""
         clean_structure = copy.deepcopy(self.structure)
+        _join_continued(clean_structure.get("elements", []))
         alt_dicts: list[dict[str, Any]] = []
         alt_results: list[AltTextResult] = []
         for e in clean_structure.get("elements", []):
