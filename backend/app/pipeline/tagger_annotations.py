@@ -1,6 +1,7 @@
 """Prepare and tag page links, widgets and other annotations."""
 
 import math
+from collections import Counter
 from typing import Any
 
 import pikepdf
@@ -9,9 +10,9 @@ from docling_parse.pdf_parsers import DecodePageConfig
 
 from app.pipeline.tagger_geometry import (
     LINK_TEXT_ELEMENT_TYPES,
+    ContentTarget,
     _as_positive_int,
     _bbox_area,
-    _bbox_intersection,
     _element_boxes,
     _normalize_annotation_rect,
     _normalize_text,
@@ -208,6 +209,7 @@ def _tag_link_annotations(
     page_elements: list[dict[str, Any]] | None = None,
     docling_page_words: list[dict[str, Any]] | None = None,
     docling_page_hyperlinks: list[dict[str, Any]] | None = None,
+    link_words: dict[tuple[int, int], str] | None = None,
 ) -> int:
     """Tag link annotations as /Link struct elements using OBJR."""
     annots = page.get("/Annots")
@@ -232,6 +234,7 @@ def _tag_link_annotations(
             page_elements,
             page_words=docling_page_words,
             page_hyperlinks=docling_page_hyperlinks,
+            own_words=(link_words or {}).get(annotation.objgen, ""),
         )
         if inferred_contents and inferred_contents != current_contents:
             annotation["/Contents"] = pikepdf.String(inferred_contents)
@@ -254,70 +257,59 @@ def _tag_link_annotations(
     return tagged
 
 
-def _prepare_link_targets(page: pikepdf.Page, builder: StructTreeBuilder, elements: list[dict]) -> None:
-    """Make link text a nested ownership target before splitting text runs.
-    QuadPoints describe each line of a wrapped link; its Rect alone would
-    also capture unrelated words between those lines."""
+def _link_boxes(annotation: pikepdf.Object) -> list[dict[str, float]]:
+    """Where a link is on the page. QuadPoints describe each line of a wrapped
+    link; its Rect alone would also capture unrelated words between them."""
+    boxes = []
+    quads = annotation.get("/QuadPoints")
+    if isinstance(quads, pikepdf.Array) and len(quads) % 8 == 0:
+        try:
+            for offset in range(0, len(quads), 8):
+                points = [float(quads[offset + i]) for i in range(8)]
+                box = {"l": min(points[::2]), "r": max(points[::2]),
+                       "b": min(points[1::2]), "t": max(points[1::2])}
+                if all(math.isfinite(value) for value in points) and _bbox_area(box) > 0:
+                    boxes.append(box)
+        except (TypeError, ValueError):
+            boxes = []
+    if not boxes and (box := _rect_array_to_bbox(annotation.get("/Rect"))):
+        boxes.append(box)
+    return boxes
+
+
+def _page_link_targets(page: pikepdf.Page, builder: StructTreeBuilder) -> list[ContentTarget]:
+    """Each box of a page's links, for text to belong to."""
     annots = page.get("/Annots")
     if not isinstance(annots, pikepdf.Array):
-        return
-    parents: dict[int, dict] = {}
+        return []
+    targets = []
     for index, annotation in enumerate(annots):
-        try:
-            if annotation.get("/Subtype") != pikepdf.Name("/Link"):
-                continue
-        except Exception:
+        if not isinstance(annotation, pikepdf.Dictionary) or annotation.get("/Subtype") != "/Link":
             continue
         _normalize_annotation_rect(annotation)
         if not annotation.is_indirect:
-            try:
-                annotation = builder.pdf.make_indirect(pikepdf.Dictionary(annotation))
-                annots[index] = annotation
-            except Exception:
-                continue
-        parent = _best_annotation_source_element(
-            annotation, elements, allowed_types=LINK_TEXT_ELEMENT_TYPES | {"table"},
-        )
-        if parent is None:
-            continue
-        if parent.get("type") == "table" and parent.get("cells"):
-            parent = _best_bbox_match(
-                _rect_array_to_bbox(annotation.get("/Rect")),
-                [dict(cell, bbox=_table_cell_bbox(parent, cell), source=cell)
-                 for cell in parent["cells"] if isinstance(cell, dict)],
-            )
-            if parent is None:
-                continue
-            parent = parent["source"]
-        boxes = []
-        quads = annotation.get("/QuadPoints")
-        if isinstance(quads, pikepdf.Array) and len(quads) % 8 == 0:
-            try:
-                for offset in range(0, len(quads), 8):
-                    points = [float(quads[offset + i]) for i in range(8)]
-                    box = {"l": min(points[::2]), "r": max(points[::2]),
-                           "b": min(points[1::2]), "t": max(points[1::2])}
-                    if all(math.isfinite(value) for value in points) and _bbox_area(box) > 0:
-                        boxes.append(box)
-            except (TypeError, ValueError):
-                boxes = []
-        if not boxes:
-            box = _rect_array_to_bbox(annotation.get("/Rect"))
-            if box:
-                boxes.append(box)
-        parent.setdefault("_link_targets", []).extend((annotation, box) for box in boxes)
-        parents[id(parent)] = parent
-    for parent in parents.values():
-        if len({link.objgen for link, _ in parent["_link_targets"]}) != 1:
-            continue
-        area = sum(_bbox_area(box) for box in _element_boxes(parent))
-        covered = sum(
-            _bbox_intersection(box, link_box)
-            for box in _element_boxes(parent)
-            for _, link_box in parent["_link_targets"]
-        )
-        if area > 0 and covered / area >= WHOLE_LINK_SHARE:
-            builder.whole_links.add(parent["_link_targets"][0][0].objgen)
+            annotation = builder.pdf.make_indirect(pikepdf.Dictionary(annotation))
+            annots[index] = annotation
+        targets += [
+            ContentTarget(-1, box=box, link_key=annotation.objgen, annotation=annotation)
+            for box in _link_boxes(annotation)
+        ]
+    return targets
+
+
+def _note_whole_links(
+    owners: dict[tuple, ContentTarget | None], builder: StructTreeBuilder
+) -> None:
+    """Note the links that are the element or cell they are in, by how much of
+    its text they hold."""
+    letters: dict[tuple, Counter] = {}
+    for key, owner in owners.items():
+        if owner is not None and key[0].strip():
+            letters.setdefault((owner.elem_idx, owner.cell_key), Counter())[owner.link_key] += 1
+    for held in letters.values():
+        links = [link for link in held if link is not None]
+        if len(links) == 1 and held[links[0]] >= WHOLE_LINK_SHARE * held.total():
+            builder.whole_links.add(links[0])
 
 
 def _annotation_parent(annotation, elements, builder):

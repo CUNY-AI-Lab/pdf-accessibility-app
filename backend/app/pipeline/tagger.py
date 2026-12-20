@@ -44,7 +44,8 @@ from app.pipeline.tagger_annotations import (
 )
 from app.pipeline.tagger_annotations import _get_docling_parse_page as _get_docling_parse_page
 from app.pipeline.tagger_annotations import _infer_annotation_contents as _infer_annotation_contents
-from app.pipeline.tagger_annotations import _prepare_link_targets as _prepare_link_targets
+from app.pipeline.tagger_annotations import _note_whole_links as _note_whole_links
+from app.pipeline.tagger_annotations import _page_link_targets as _page_link_targets
 from app.pipeline.tagger_annotations import (
     _prune_incidental_annotations as _prune_incidental_annotations,
 )
@@ -253,6 +254,9 @@ from app.pipeline.tagger_ownership import _best_bbox_match as _best_bbox_match
 from app.pipeline.tagger_ownership import _column_overlap as _column_overlap
 from app.pipeline.tagger_ownership import _content_targets as _content_targets
 from app.pipeline.tagger_ownership import _fallback_reading_order as _fallback_reading_order
+from app.pipeline.tagger_ownership import (
+    _give_links_their_words as _give_links_their_words,
+)
 from app.pipeline.tagger_ownership import _ocr_cell_rule_words as _ocr_cell_rule_words
 from app.pipeline.tagger_ownership import _owner_of as _owner_of
 from app.pipeline.tagger_ownership import _owner_of_glyphs as _owner_of_glyphs
@@ -677,7 +681,6 @@ async def tag_pdf(
                 )
                 if nonsemantic:
                     nonsemantic_pages.add(page_index)
-                _prepare_link_targets(page, builder, page_elems)
                 eligible_ops, stream_starts = [], set()
                 page_glyphs = glyphs_by_page[page_index] = glyph_reader.page(page_index)
                 for ops in page_glyphs.ops.values():
@@ -810,6 +813,7 @@ async def tag_pdf(
                 page["/Tabs"] = pikepdf.Name("/S")
                 page_tagged_elements: list[dict] = []
                 first_page_kid = len(builder.doc_elem.get("/K") or [])
+                link_words: dict[tuple[int, int], str] = {}
                 nonsemantic_page = page_index in nonsemantic_pages
                 has_words = any(op.glyphs for ops in page_glyphs.ops.values() for op in ops)
                 has_semantics = any(
@@ -834,7 +838,6 @@ async def tag_pdf(
                             _figures_on_plain_ground, input_path, page_index, frames[page_index]
                         ),
                     )
-                    _prepare_link_targets(page, builder, recovered)
                     page_elems.extend(recovered)
                     recovered_indices = set(range(len(page_elems) - len(recovered), len(page_elems)))
                     _recover_figure_text_owners(page_word_owners, _word_owners(
@@ -844,6 +847,11 @@ async def tag_pdf(
                          *_covered_text_targets(page_elems, set(alt_lookup), decorative_figures)],
                         stream_starts=stream_starts,
                     ))
+                    link_words = _give_links_their_words(
+                        measured, page_word_owners, page_elems,
+                        _page_link_targets(page, builder), stream_starts,
+                    )
+                    _note_whole_links(page_word_owners, builder)
                     deferred_figure_text = _DeferredFigureText()
                     pictures = _figure_pictures(
                         page, page_elems, set(alt_lookup) - decorative_figures
@@ -967,6 +975,7 @@ async def tag_pdf(
                     page_elems,
                     page_words,
                     page_hyperlinks,
+                    link_words,
                 )
                 builder.order_page_kids(first_page_kid)
                 annotations_tagged += _tag_generic_annotations(page, page.obj, builder)

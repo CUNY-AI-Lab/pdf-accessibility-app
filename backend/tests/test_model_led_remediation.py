@@ -748,13 +748,36 @@ async def test_words_given_to_a_whole_link_are_spoken_once_as_the_link(tmp_path:
     assert "example.edu" not in plan.reading(0)
 
 
+async def test_a_link_that_speaks_the_pages_words_takes_no_label(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "links.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
+    _add_links(
+        path,
+        ([72, 596, 100, 612], "https://example.edu/boats"),
+        ([72, 500, 200, 516], "https://example.edu/map"),
+    )
+    plan = await _compiled(
+        path, _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])
+    )
+    before = plan.reading(0)
+
+    covered = plan.handle_set_link_labels([{"page": 0, "index": 0, "label": "Boat counts"}])
+    silent = plan.handle_set_link_labels([{"page": 0, "index": 1, "label": "\u200b"}])
+    await plan.handle_compile_and_verify()
+    assert not covered["ok"] and not silent["ok"]
+    assert plan.reading(0) == before
+
+    assert plan.handle_set_link_labels([{"page": 0, "index": 1, "label": "Map of the boats"}])["ok"]
+    await plan.handle_compile_and_verify()
+    assert "<link>Map of the boats</link>" in plan.reading(0)
+
+
 async def test_labels_reach_the_link_and_field_they_were_written_for(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "form.pdf", [[(BODY, 12, 600)]])
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:
         link = pikepdf.Dictionary(
             Type=pikepdf.Name.Annot,
             Subtype=pikepdf.Name.Link,
-            Rect=[72, 596, 200, 612],
+            Rect=[72, 540, 200, 556],
             A=pikepdf.Dictionary(S=pikepdf.Name.URI, URI=pikepdf.String("https://example.edu/boats")),
         )
         fields = [

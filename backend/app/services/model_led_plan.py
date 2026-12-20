@@ -268,6 +268,26 @@ def _read_back_sync(pdf_path: Path, only_pages: Collection[int] | None = None) -
 _FIELD_TYPES = {"/Tx": "text", "/Btn": "button", "/Ch": "choice", "/Sig": "signature"}
 
 
+def _links_with_words(pdf: pikepdf.Pdf) -> set[tuple[int, int]]:
+    """Link annotations whose tag holds some of the page's words as well."""
+    root = pdf.Root.get("/StructTreeRoot")
+    if not isinstance(root, pikepdf.Dictionary) or "/ParentTree" not in root:
+        return set()
+    tags = pikepdf.NumberTree(root.ParentTree)
+    found = set()
+    for page in pdf.pages:
+        for annot in page.get("/Annots") or []:
+            if not isinstance(annot, pikepdf.Dictionary) or annot.get("/Subtype") != "/Link":
+                continue
+            # A hidden link has no tag.
+            number = annot.get("/StructParent")
+            tag = tags.get(int(number)) if number is not None else None
+            kids = tag.get("/K") if isinstance(tag, pikepdf.Dictionary) else None
+            if isinstance(kids, pikepdf.Array) and len(kids) > 1:
+                found.add(annot.objgen)
+    return found
+
+
 def _read_annotations_sync(pdf_path: Path) -> list[dict[str, list[dict[str, Any]]]]:
     """Each page's links and form fields as announced, numbered as the label
     tools number them."""
@@ -284,6 +304,7 @@ def _read_annotations_sync(pdf_path: Path) -> list[dict[str, list[dict[str, Any]
     pages = []
     with inspection_pdf(pdf_path) as pdf:
         page_index = {page.obj.objgen: idx for idx, page in enumerate(pdf.pages)}
+        speaking = _links_with_words(pdf)
         for page in pdf.pages:
             links: list[dict[str, Any]] = []
             fields: list[dict[str, Any]] = []
@@ -307,6 +328,7 @@ def _read_annotations_sync(pdf_path: Path) -> list[dict[str, list[dict[str, Any]
                             "index": len(links),
                             "label": str(annot.get("/Contents") or "").strip(),
                             "target": target[:300],
+                            "own_words": annot.objgen in speaking,
                             "rect": box,
                             "hidden": bool(int(annot.get("/F", 0)) & 2),
                         }
@@ -965,7 +987,9 @@ class RemediationPlan:
         return "\n".join(
             [
                 *(
-                    f'- link {item["index"]}: spoken "{item["label"]}", goes to {item["target"]}'
+                    f'- link {item["index"]}: '
+                    + ("speaks the page's own words" if item["own_words"] else "has no words of its own, spoken as")
+                    + f' "{item["label"]}", goes to {item["target"]}'
                     for item in [i for i in found.get("links", []) if not i["hidden"]][:80]
                 ),
                 *(
@@ -1652,8 +1676,18 @@ class RemediationPlan:
                 if isinstance(page, int) and 0 <= page < len(self.annotations)
                 else []
             )
-            if not isinstance(index, int) or not 0 <= index < len(known) or not label:
-                errors.append(f"no {kind[:-1]} {index} on page {page}, or no label given")
+            if not isinstance(index, int) or not 0 <= index < len(known):
+                errors.append(f"no {kind[:-1]} {index} on page {page}")
+                continue
+            if not any(character.isalnum() for character in label):
+                errors.append(f"{kind[:-1]} {index} on page {page} needs words: say where it goes or what it is for")
+                continue
+            if known[index].get("own_words"):
+                errors.append(
+                    f"link {index} on page {page} already speaks the page's own words, "
+                    f'"{known[index]["label"]}", so a label would not be heard. To change what '
+                    "is spoken, change the element the words are in."
+                )
                 continue
             kept[:] = [k for k in kept if (k["page"], k["index"]) != (page, index)]
             kept.append({"page": page, "index": index, "rect": known[index]["rect"], field: label})

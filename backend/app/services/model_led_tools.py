@@ -208,7 +208,8 @@ PAGE_TOOLS = [
     ),
     _tool(
         "set_link_labels",
-        "Set what is spoken for links, by page and link index.",
+        "Say what a link with no words of its own is for, by page and link index. Other links "
+        "speak the page's words that they cover.",
         {
             "updates": _list(
                 _object({"page": PAGE, "index": PAGE, "label": TEXT}, "page", "index", "label")

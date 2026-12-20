@@ -7,6 +7,7 @@ from collections import Counter
 from typing import Any
 
 import pikepdf
+import regex
 
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import MeasuredGlyph, MeasuredTextOp, union_bbox
@@ -40,7 +41,7 @@ from app.pipeline.tagger_semantics import _element_actual_text
 def _content_targets(elements: list[dict]) -> list[ContentTarget]:
     """Every box text can belong to: each cell of a table with cells, and
     each box of a text or artifact element (a table without cells is read
-    as text), with link boxes nested inside their source owners."""
+    as text)."""
     targets: list[ContentTarget] = []
     # Preserve ownership tie breaks when the page vote reorders elements.
     for idx, elem in sorted(enumerate(elements), key=lambda pair: pair[1].get("_docling_order", pair[0])):
@@ -54,20 +55,12 @@ def _content_targets(elements: list[dict]) -> list[ContentTarget]:
                         _as_positive_int(cell.get("row", 0), default=0),
                         _as_positive_int(cell.get("col", 0), default=0),
                     )
-                    for annotation, link_box in cell.get("_link_targets", []):
-                        targets.append(ContentTarget(
-                            idx, key, link_box, cell, link_key=annotation.objgen, annotation=annotation,
-                        ))
                     targets += _passage_targets(idx, cell, key)
                     targets.append(ContentTarget(idx, key, box, cell))
                     targets += [
                         ContentTarget(idx, key, more, cell) for more in cell.get("extra_bboxes") or []
                     ]
         elif elem_type in LINK_TEXT_ELEMENT_TYPES or elem_type in {"artifact", "table"}:
-            for annotation, box in elem.get("_link_targets", []):
-                targets.append(ContentTarget(
-                    idx, box=box, link_key=annotation.objgen, annotation=annotation,
-                ))
             targets += _passage_targets(idx, elem)
             targets.extend(ContentTarget(idx, None, box) for box in _element_boxes(elem))
     return targets
@@ -106,15 +99,13 @@ def _owner_of(
     run from the font's descent to its ascent, taller than the ink Docling
     draws its boxes around, so height is judged by the middle. Of several
     (nested boxes, such as line numbers inside a paragraph's box), the
-    smallest. A link refines that owner's content even when its annotation
-    rectangle has more padding than the owner's box. Height and width are
-    the text's own, for text that runs `turn` quarter turns from left to right."""
+    smallest. Height and width are the text's own, for text that runs `turn` quarter turns from left to right."""
     box = _upright(box, turn)
     middle = (box["b"] + box["t"]) / 2
     width = box["r"] - box["l"]
     best: ContentTarget | None = None
     best_area = math.inf
-    links: list[tuple[float, ContentTarget]] = []
+    passages: list[tuple[float, ContentTarget]] = []
     for target in targets:
         target_box = _upright(target.box, turn)
         if not target_box["b"] <= middle <= target_box["t"]:
@@ -127,8 +118,8 @@ def _owner_of(
         area = _bbox_area(target_box)
         if share < 0.5:
             continue
-        if target.link_key is not None or target.passage is not None:
-            links.append((area, target))
+        if target.passage is not None:
+            passages.append((area, target))
             continue
         if (
             best is not None and target.cell is not None and best.cell is not None
@@ -146,12 +137,12 @@ def _owner_of(
         if better:
             best, best_area = target, area
     if best is not None:
-        best_link, best_link_area = None, math.inf
-        for area, target in links:
-            if (target.elem_idx, target.cell_key) == (best.elem_idx, best.cell_key) and area < best_link_area:
-                best_link, best_link_area = target, area
-        if best_link is not None:
-            return best_link
+        best_passage, best_passage_area = None, math.inf
+        for area, target in passages:
+            if (target.elem_idx, target.cell_key) == (best.elem_idx, best.cell_key) and area < best_passage_area:
+                best_passage, best_passage_area = target, area
+        if best_passage is not None:
+            return best_passage
     return best
 
 
@@ -229,7 +220,7 @@ def _word_owners(
     written = [
         target
         for target in targets
-        if target.cell is not None and target.link_key is None and target.passage is None
+        if target.cell is not None and target.passage is None
         and elements is not None and elements[target.elem_idx].get("cells_written")
     ]
     words, spaces = _measured_words(measured, stream_starts, written)
@@ -259,6 +250,104 @@ def _word_owners(
         if word_owner:
             owners[_glyph_key(glyph)] = word_owner[max(word_index, 0)]
     return owners
+
+
+def _written_words(word: list[MeasuredGlyph]) -> list[list[MeasuredGlyph]]:
+    """Glyphs drawn together, as the words they spell: "17\u201321" is two with a
+    dash between. Words end where Unicode says they do (UAX #29), and where
+    the type size changes, as it does at a note's mark."""
+    ends = {m.start() for m in regex.finditer(r"(?wV1)\b", "".join(g.text for g in word))}
+    written: list[list[MeasuredGlyph]] = []
+    at, size = 0, None
+    for glyph in word:
+        if at in ends or size is None or not math.isclose(glyph.font_size, size, rel_tol=0.01):
+            written.append([])
+        written[-1].append(glyph)
+        at, size = at + len(glyph.text), glyph.font_size
+    return written
+
+
+def _link_over(box: dict[str, float], links: list[ContentTarget]) -> ContentTarget | None:
+    """The smallest link that holds the middle of a box."""
+    x, y = (box["l"] + box["r"]) / 2, (box["b"] + box["t"]) / 2
+    held = [
+        link for link in links
+        if link.box["l"] <= x <= link.box["r"] and link.box["b"] <= y <= link.box["t"]
+    ]
+    return min(held, key=lambda link: _bbox_area(link.box), default=None)
+
+
+def _give_links_their_words(
+    measured: dict[int, MeasuredTextOp],
+    owners: dict[tuple, ContentTarget | None],
+    elements: list[dict],
+    links: list[ContentTarget],
+    stream_starts: set[int] | None = None,
+) -> dict[tuple[int, int], str]:
+    """Put the words under a link in that link, inside the element they are
+    already in, and return each link's words.
+
+    A link's box is the file's own record of what it covers. A word is in the
+    link that holds its middle, so a box that stops short of a letter, or runs
+    over one of the next word, does not cut the word. Only where that leaves a
+    link in the word with none, as in "9,42" with a link on each number, is
+    the word shared by letter. A link has one place in the tags, so it is
+    in the element or cell with most of its letters, and any words of another
+    stay there as text. Silent text stays silent."""
+    if not links:
+        return {}
+    words, spaces = _measured_words(measured, stream_starts)
+    whole: list[tuple[int, list[MeasuredGlyph], list[ContentTarget | None], ContentTarget | None]] = []
+    for number, drawn in enumerate(words):
+        if not any(_link_over(glyph.bbox, links) for glyph in drawn):
+            continue
+        for word in _written_words(drawn):
+            box = union_bbox(glyph.bbox for glyph in word)
+            over = [_link_over(glyph.bbox, links) for glyph in word]
+            whole.append((number, word, over, _link_over(box, links) if box else None))
+    speaking = {link.link_key for *_, link in whole if link}
+    parts: list[tuple[int, list[MeasuredGlyph], ContentTarget]] = []
+    for number, word, over, link in whole:
+        within = {held.link_key for held in over if held}
+        if len(within) > 1 and not within <= speaking:
+            parts += [(number, [g], held) for g, held in zip(word, over, strict=True) if held]
+        elif link:
+            parts.append((number, word, link))
+
+    def place(glyph: MeasuredGlyph) -> tuple | None:
+        owner = owners.get(_glyph_key(glyph))
+        if owner is None or (
+            elements[owner.elem_idx].get("type") not in LINK_TEXT_ELEMENT_TYPES | {"table"}
+        ):
+            return None
+        return owner.elem_idx, owner.cell_key
+
+    def give(glyph: MeasuredGlyph, link: ContentTarget) -> None:
+        if (owner := owners.get(_glyph_key(glyph))) is not None:
+            owners[_glyph_key(glyph)] = dataclasses.replace(
+                owner, link_key=link.link_key, annotation=link.annotation
+            )
+
+    places: dict[tuple[int, int] | None, Counter] = {}
+    texts: dict[tuple[int, int] | None, dict[int, str]] = {}
+    for number, glyphs, link in parts:
+        text = texts.setdefault(link.link_key, {})
+        text[number] = text.get(number, "") + "".join(glyph.text for glyph in glyphs)
+        places.setdefault(link.link_key, Counter()).update(
+            at for glyph in glyphs if (at := place(glyph)) is not None
+        )
+    homes = {key: held.most_common(1)[0][0] for key, held in places.items() if held}
+    for _, glyphs, link in parts:
+        for glyph in glyphs:
+            if (at := place(glyph)) is not None and at == homes[link.link_key]:
+                give(glyph, link)
+    # A space goes with the word before it, in its link too if it is under it.
+    for space, before in spaces:
+        link = _link_over(space.bbox, links) if before >= 0 else None
+        last = owners.get(_glyph_key(words[before][-1])) if link else None
+        if link and last and last.link_key == link.link_key:
+            give(space, link)
+    return {key: " ".join(text.values()) for key, text in texts.items() if key is not None}
 
 
 def _ocr_cell_rule_words(
