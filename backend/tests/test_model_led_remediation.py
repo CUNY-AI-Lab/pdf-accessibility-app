@@ -931,6 +931,18 @@ async def test_a_link_to_a_named_place_says_which_page_it_goes_to(tmp_path: Path
     assert plan.annotation_note(0).count("goes to page 2 of this document") == 2
 
 
+async def test_a_link_with_no_words_says_what_it_lies_on(tmp_path: Path) -> None:
+    """So a label can say what a link on a picture is, not borrow the words beside it."""
+    path = _pdf(tmp_path / "logo.pdf", [[(TITLE, 24, 700), (BODY, 12, 600)]])
+    logo = _element("figure", "", 400)
+    logo["bbox"] = {"l": 300.0, "b": 380.0, "r": 400.0, "t": 480.0}
+    _add_links(path, ([305, 385, 395, 475], "https://example.edu/"))
+    plan = await _compiled(
+        path, _structure([_element("heading", TITLE, 700, size=24, level=1), _element("paragraph", BODY, 600), logo])
+    )
+    assert "on element 2 (figure)" in plan.annotation_note(0)
+
+
 async def test_labels_reach_the_link_and_field_they_were_written_for(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "form.pdf", [[(BODY, 12, 600)]])
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:

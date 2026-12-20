@@ -1068,6 +1068,31 @@ class RemediationPlan:
                 ).strip()
             }
 
+    def _lies_on(self, page: int, rect: list[float]) -> str:
+        """The element a box on the page covers most of its area with."""
+        box = dict(zip("lbrt", rect, strict=True))
+        frame = self.frames()[page]
+
+        def overlap(elem: dict[str, Any]) -> float:
+            return sum(
+                _area(
+                    {
+                        "l": max(box["l"], b["l"]), "b": max(box["b"], b["b"]),
+                        "r": min(box["r"], b["r"]), "t": min(box["t"], b["t"]),
+                    }
+                )
+                for b in (frame.to_user_space(own) for own in _boxes_of(elem))
+            )
+
+        best = max(
+            (e for e in self.elements if int(e.get("page", -1)) == page),
+            key=overlap,
+            default=None,
+        )
+        if best is None or overlap(best) <= 0:
+            return ", on nothing the page has as an element"
+        return f", on element {best['_id']} ({best.get('type')})"
+
     def annotation_note(self, page: int) -> str:
         found = self.annotations[page] if page < len(self.annotations) else {}
         return "\n".join(
@@ -1078,6 +1103,7 @@ class RemediationPlan:
                         f'speaks the page\'s own words "{item.get("words") or item["label"]}"'
                         if item["own_words"]
                         else f'has no words of its own, spoken as "{item["label"]}"'
+                        + self._lies_on(page, item["rect"])
                     )
                     + f", goes to {item['target']}"
                     for item in [i for i in found.get("links", []) if not i["hidden"]][:80]
