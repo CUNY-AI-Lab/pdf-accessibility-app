@@ -254,12 +254,13 @@ class ReadBack:
 
 def _read_back_sync(pdf_path: Path, only_pages: Collection[int] | None = None) -> ReadBack:
     held: dict[int, str] = {}
-    readings, in_figures, marked = screen_reader_page_markdown(pdf_path, only_pages, held)
+    links: dict[tuple[int, int], str] = {}
+    readings, in_figures, marked = screen_reader_page_markdown(pdf_path, only_pages, held, links)
     return ReadBack(
         held=held,
         readings=readings,
         silent=unspoken_lines(pdf_path, in_figures, marked, only_pages),
-        annotations=_read_annotations_sync(pdf_path),
+        annotations=_read_annotations_sync(pdf_path, links),
         bookmarks=_read_bookmarks_sync(pdf_path),
         figures=[
             {
@@ -295,9 +296,12 @@ def _links_with_words(pdf: pikepdf.Pdf) -> set[tuple[int, int]]:
     return found
 
 
-def _read_annotations_sync(pdf_path: Path) -> list[dict[str, list[dict[str, Any]]]]:
+def _read_annotations_sync(
+    pdf_path: Path, said: dict[tuple[int, int], str] | None = None
+) -> list[dict[str, list[dict[str, Any]]]]:
     """Each page's links and form fields as announced, numbered as the label
-    tools number them."""
+    tools number them. ``said`` is the words of the page's own each link
+    speaks (see screen_reader_page_markdown), which its label may not be."""
 
     def inherited(node: Any, key: str) -> Any:
         for _ in range(8):
@@ -336,6 +340,7 @@ def _read_annotations_sync(pdf_path: Path) -> list[dict[str, list[dict[str, Any]
                             "label": str(annot.get("/Contents") or "").strip(),
                             "target": target[:300],
                             "own_words": annot.objgen in speaking,
+                            "words": (said or {}).get(annot.objgen, ""),
                             "rect": box,
                             "hidden": bool(int(annot.get("/F", 0)) & 2),
                         }
@@ -1028,8 +1033,12 @@ class RemediationPlan:
             [
                 *(
                     f'- link {item["index"]}: '
-                    + ("speaks the page's own words" if item["own_words"] else "has no words of its own, spoken as")
-                    + f' "{item["label"]}", goes to {item["target"]}'
+                    + (
+                        f'speaks the page\'s own words "{item.get("words") or item["label"]}"'
+                        if item["own_words"]
+                        else f'has no words of its own, spoken as "{item["label"]}"'
+                    )
+                    + f", goes to {item['target']}"
                     for item in [i for i in found.get("links", []) if not i["hidden"]][:80]
                 ),
                 *(
@@ -1346,6 +1355,7 @@ class RemediationPlan:
         id_map = self._by_id()
         applied = 0
         errors = []
+        notes: list[str] = []
         for ed in edits:
             eid = ed.get("id")
             if eid not in id_map:
@@ -1397,6 +1407,12 @@ class RemediationPlan:
                     continue
                 if txt:
                     elem["actual_text"] = txt
+                    if held := self._links_speaking_in(elem):
+                        notes.append(
+                            f"Element {eid} holds links {', '.join(map(str, held))}, which speak its "
+                            "words. Its actual_text replaces their words too: they will have none of "
+                            "their own, and are spoken after it by their labels."
+                        )
                 else:
                     elem.pop("actual_text", None)
                 applied += 1
@@ -1410,7 +1426,24 @@ class RemediationPlan:
         if applied:
             self.edits_count += applied
             self.revision += 1
-        return {"ok": not errors, "applied": applied, "errors": errors}
+        return {"ok": not errors, "applied": applied, "errors": errors} | (
+            {"note": " ".join(notes)} if notes else {}
+        )
+
+    def _links_speaking_in(self, elem: dict[str, Any]) -> list[int]:
+        """The links on an element's page, by index, that speak words in its boxes."""
+        page = int(elem.get("page", 0))
+        if page >= len(self.annotations):
+            return []
+        boxes = [self.frames()[page].to_user_space(box) for box in _boxes_of(elem)]
+        return [
+            link["index"]
+            for link in self.annotations[page].get("links", [])
+            if link.get("own_words") and not link.get("hidden")
+            and any(
+                _share_of(dict(zip("lbrt", link["rect"], strict=True)), box) >= 0.5 for box in boxes
+            )
+        ]
 
     def handle_bulk_update(self, flt: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
         matched_ids = []
@@ -1732,7 +1765,8 @@ class RemediationPlan:
             if known[index].get("own_words"):
                 errors.append(
                     f"link {index} on page {page} already speaks the page's own words, "
-                    f'"{known[index]["label"]}", so a label would not be heard. To change what '
+                    f'"{known[index].get("words") or known[index]["label"]}", so a label would not be '
+                    "heard. To change what "
                     "is spoken, change the element the words are in."
                 )
                 continue

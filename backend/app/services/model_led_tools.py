@@ -55,7 +55,7 @@ PAGE_TOOLS = [
         "`actual_text` is spoken instead of the characters in the file: use it to say a formula "
         "aloud, or to give the words as printed when the file's own characters are garbled; "
         "send an empty string to remove it. It is spoken exactly as written, so markup in it is "
-        "read out as characters. The text inside a figure, such as a chart's labels, is "
+        "read out as characters, and it replaces every word of the element, a link's words too. The text inside a figure, such as a chart's labels, is "
         "spoken after its description, and listed as its `text_inside`. Set `text_in_description` "
         "when the description already says what it says, or it is garbled.",
         {

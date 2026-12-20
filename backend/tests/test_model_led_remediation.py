@@ -852,6 +852,26 @@ async def test_a_link_that_speaks_the_pages_words_takes_no_label(tmp_path: Path)
     assert "<link>Map of the boats</link>" in plan.reading(0)
 
 
+async def test_a_link_is_listed_by_the_words_it_speaks_and_a_replacement_says_it_takes_them(
+    tmp_path: Path,
+) -> None:
+    """A file's own label for a link, such as one its software made, is not
+    what the link speaks when it holds the page's words."""
+    path = _pdf(tmp_path / "links.pdf", [[(BODY, 12, 600)]])
+    _add_links(path, ([72, 596, 100, 612], "https://example.edu/boats"))
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Annots[0].Contents = pikepdf.String("jump to destination glo:boats")
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    spoken = plan.reading(0)
+    words = spoken[spoken.index("<link>") + len("<link>") : spoken.index("</link>")]
+    assert f'speaks the page\'s own words "{words}"' in plan.annotation_note(0)
+    assert "jump to destination" not in plan.annotation_note(0)
+
+    replaced = plan.handle_update_elements([{"id": 0, "actual_text": BODY}])
+    assert replaced["ok"] and "links 0" in replaced["note"]
+
+
 async def test_labels_reach_the_link_and_field_they_were_written_for(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "form.pdf", [[(BODY, 12, 600)]])
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:

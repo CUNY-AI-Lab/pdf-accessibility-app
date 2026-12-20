@@ -207,7 +207,8 @@ def _tidied(text: str) -> str:
 
 
 def screen_reader_page_markdown(
-    pdf_path: Path, only_pages: Collection[int] | None = None, held: dict[int, str] | None = None
+    pdf_path: Path, only_pages: Collection[int] | None = None, held: dict[int, str] | None = None,
+    links: dict[tuple[int, int], str] | None = None,
 ) -> tuple[list[str], list[set[int]], list[set[int]]]:
     """What a listener hears on each page, in order: headings as ``#`` lines,
     list items as ``-`` lines, tables as HTML and pictures as their description.
@@ -219,7 +220,8 @@ def screen_reader_page_markdown(
     Then, for each page, its characters inside Figures and Formulas and its
     marked characters (see screen_reader_coverage_text). With ``only_pages``,
     the other pages are left empty. ``held`` is given what each element of the
-    plan speaks, for those that carry its number (see TaggingResult)."""
+    plan speaks, for those that carry its number (see TaggingResult), and ``links``
+    the words of the page's own each link annotation speaks, by its object number."""
     _, pages, in_figures, marked = _screen_reader_text(
         pdf_path,
         markdown=True,
@@ -227,6 +229,7 @@ def screen_reader_page_markdown(
         exclude_figure_interiors=True,
         only_pages=only_pages,
         held=held,
+        links=links,
     )
     for number, text in (held or {}).items():
         held[number] = _BULLET.sub(r"\1", _tidied(text))
@@ -258,6 +261,7 @@ def _screen_reader_text(
     pdf_path: Path, *, figure_text: bool = False, markdown: bool = False,
     exclude_figure_interiors: bool = False, figure_descriptions: bool = False,
     only_pages: Collection[int] | None = None, held: dict[int, str] | None = None,
+    links: dict[tuple[int, int], str] | None = None,
 ) -> tuple[str, list[str], list[set[int]], list[set[int]]]:
     with PdfGlyphReader(pdf_path) as glyphs, inspection_pdf(pdf_path) as pdf:
         page_index = {page.obj.objgen: index for index, page in enumerate(pdf.pages)}
@@ -319,13 +323,17 @@ def _screen_reader_text(
                 return None
             return language
 
-        def link_label(node) -> str:
+        def link_annotation(node) -> pikepdf.Dictionary | None:
             for kid in node if isinstance(node, pikepdf.Array) else [node]:
                 if isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/OBJR":
                     annotation = kid.get("/Obj")
                     if isinstance(annotation, pikepdf.Dictionary):
-                        return said(str(annotation.get("/Contents") or "").strip())
-            return ""
+                        return annotation
+            return None
+
+        def link_label(node) -> str:
+            annotation = link_annotation(node)
+            return said(str(annotation.get("/Contents") or "").strip()) if annotation is not None else ""
 
         def inline(node, page) -> str:
             parts: list[str] = []
@@ -390,6 +398,10 @@ def _screen_reader_text(
                 walk(node.get("/K"), page, parts)
                 inside = "".join(parts)
                 words = inside.strip() or link_label(node.get("/K"))
+                annotation = link_annotation(node.get("/K"))
+                if links is not None and inside.strip() and annotation is not None:
+                    own = html.unescape(inside) if in_cell[0] else inside
+                    links[annotation.objgen] = " ".join(own.split())
                 if words:
                     emit(
                         f"{' ' if inside[:1].isspace() or not inside.strip() else ''}"
