@@ -61,6 +61,23 @@ Key semantic wins for `deepseek-v4.1-flash-1214`:
 
 Total across 53 pages: **\$0.37** (~0.7¢/page), 0 non-font `veraPDF` failures, 0 skipped heading levels, 0 undescribed figures. The independent critic specifically surfaced fused Docling blocks on both `handout_06` docs, directly motivating `split_element` and `merge_elements`.
 
+### 3. v2 Parallel Harness + Clean Critic + Full Hard Gates (including 84-page NOAA report)
+
+Upgrades in v2:
+- **Parallel 4-page workers (`--workers 4`)** for docs >4 pages with immutable single-turn histories (preserving KV prefix caching), merged deterministically into a global coordinator.
+- **Phase-boundary context compaction** (resets coordinator context to a compact state ledger at 16 images or before critic-revision turns, avoiding DeepSeek's 32-image provider cap without mid-phase cache busting).
+- **Clean critic + re-verification**: critic sees clean rendered pages (no colliding box overlays) + full untruncated compiled headings/alt text, and re-verifies after a `revise` pass.
+- **Full hard gates on `finish()`**: `non_font_verapdf == 0`, `zero_diff == True` (pixel diff check), `skipped_heading_levels == []`, `undescribed_figures == 0`, and no PDFKit regression on `figures_not_spoken` or `lists_labels_lost`.
+- **Additional tools**: `split_element` (PDFium char bboxes), `merge_elements`, `update_table` (header rows/cols + caption), `preview_plan` (<50ms), `save_checkpoint` / `revert_to_checkpoint`.
+
+| Document | Pages | Time | Batches / Edits | Critics | Cost | Zero Pixel Diff | Non-font `veraPDF` | PDFKit mean (base → v2) |
+|---|---:|---:|---:|---|---:|---:|---:|---:|
+| `heldout/handout_06` | 3 | **49.7s** | 0 / 11 | `['approve']` | **\$0.041** | True | 0 | 1.000 → **1.000** |
+| `heldout2/handout_06` | 24 | 450s | 5 / 114 | `['revise', 'approve']` | \$0.241 | True | 0 | 0.983 → 0.982 |
+| `gold_rt/noaa_spring_mt_2023` | **84** | 598s | 8 / 291 | `['revise', 'revise']` | **\$0.183** | True | 0 | 0.985 → **0.985** |
+
+On 84-page `noaa_spring_mt_2023` (782 elements, 44 figures, 18 tables), v2 completed end-to-end for **\$0.18 (~0.22¢/page)** with 0 pixel diffs, 0 non-font `veraPDF` failures, `pdfkit_mean=0.985`, and `order=0.998`. Its independent critic even caught a subtle structural bug on page 6 (four `H3` Abbreviations subsections nested under `H2` `"LIST OF FIGURES"`).
+
 ## Path to Production Integration
 
 1. **Expand tool coverage**: add bookmark-pruning, page-label, and table-header/span tools so one agent owns the entire semantic layer.
