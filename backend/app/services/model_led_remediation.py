@@ -124,20 +124,19 @@ You own document-level coherence, verification, and final sign-off.
 fixes; for short documents <=4 pages, inspect all pages yourself with `inspect_pages`.)
 
 Workflow:
-1. Call `get_document_map` to review title, language, full heading outline, figures,
-   tables, and repeated texts across 3+ pages.
-2. Fix global issues:
+1. The document map (title, language, headings, figures, tables, repeated texts across
+   3+ pages, and anomaly pages) is already provided in the opening message.
+2. Batch your global edits into as few turns as possible:
    - `set_document_metadata`: clean human-readable title + BCP-47 language.
    - `bulk_update_elements`: mark repeated running headers/footers/logos as `artifact`
      across all pages in one call.
    - Fix global heading hierarchy gaps (ensure H1 exists, no skipped levels like
      H1 -> H3) using `update_elements`, `split_element`, or `merge_elements`.
    - Use `inspect_pages` or `zoom_element` only on pages/elements you still need to see.
-3. Call `preview_plan` (<50ms) to check heading outline & figure coverage before compiling.
-4. Call `save_checkpoint` before risky edits; `revert_to_checkpoint` if a compile regresses.
-5. Call `compile_and_verify` (runs real `tag_pdf`, `veraPDF`, and zero-pixel-diff check),
-   fix any sensor blockers, then call `finish` (or `escalate_to_human` ONLY if pages
-   are genuinely unfixable).
+3. Call `finish` as soon as your edits are complete: `finish` automatically compiles
+   with `tag_pdf()`, runs `veraPDF` + visual pixel-diff + structure audit, and only
+   rejects if hard deterministic gates fail (returning the full verification report so
+   you can fix any blocker). Use `escalate_to_human` ONLY if pages are genuinely unfixable.
 """
 
 CRITIC_SYSTEM_PROMPT = """\
@@ -1881,17 +1880,20 @@ async def _run_coordinator_turns(
                 out = {"ok": True, "escalated": True}
                 done = True
             elif fn == "finish":
+                if session.last_verify is None or session.dirty_since_verify:
+                    await session.handle_compile_and_verify()
                 blockers = session.check_finish_gates()
                 if blockers:
                     out = {
                         "ok": False,
                         "gate_rejected": True,
                         "blockers": blockers,
-                        "hint": "Fix these blockers and re-run compile_and_verify, or call escalate_to_human.",
+                        "verification": session.last_verify,
+                        "hint": "Fix these blockers and call finish again, or call escalate_to_human.",
                     }
                 else:
                     finish_summary = str(args.get("summary", ""))
-                    out = {"ok": True}
+                    out = {"ok": True, "verification": session.last_verify}
                     done = True
             else:
                 out = {"ok": False, "error": f"Unknown tool: {fn}"}
@@ -2011,7 +2013,8 @@ async def remediate_with_harness(
                 "content": (
                     f"Remediate and verify this PDF ({session.structure.get('page_count')} pages).\n"
                     f"Parallel page workers ran on {len(worker_batches)} batches ({worker_edits} edits applied).\n"
-                    "Start by calling `get_document_map` (and `inspect_pages` if <=4 pages)."
+                    f"Document map:\n{json.dumps(session.handle_get_document_map(), ensure_ascii=False)}\n\n"
+                    "Apply any remaining global fixes (inspect pages first if <=4 pages), then call `finish`."
                     f"{instruction_note}"
                 ),
             },
