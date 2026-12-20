@@ -279,6 +279,7 @@ def _mark_table_continuation(root: dict, table: dict, elements: list[dict]) -> b
                 "bbox": union_bbox(c["bbox"] for c in repeat),
                 "reading_order": table.get("reading_order"),
                 "_docling_order": table.get("_docling_order"),
+                "_repeats_header": True,
             }
         )
     table["_continues_table"] = root

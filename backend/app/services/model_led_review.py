@@ -82,6 +82,8 @@ seems to show in the picture. Files garble symbols, and now and then lose letter
 
 NOT_PROBLEMS = """\
 - page numbers, and headers or footers listed as repeating, being silent
+- a table's header row printed again where the table goes on to a new page, being silent when
+  listed as such: the table is one table, and its headers were given where it began
 - a sidebar spoken before or after the text beside it, if it is whole
 - a paragraph that began on the page before being finished before a picture or box printed above
   the rest of it, which keeps the paragraph whole

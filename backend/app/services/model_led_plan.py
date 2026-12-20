@@ -20,7 +20,7 @@ import re
 import tempfile
 import unicodedata
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -974,6 +974,9 @@ class RemediationPlan:
                 if line.kind == "page_number"
                 else "repeats on other pages"
                 if line.kind == "running"
+                else "the header row of the table it continues, printed again: its headers "
+                "were given where the table began"
+                if line.kind == "repeated_header"
                 else f"left silent on purpose: {reason}"
                 if reason
                 else "nobody has decided this should be silent"
@@ -2260,7 +2263,7 @@ class RemediationPlan:
         made = tagged.pages_tagged
         wordless = await to_thread(self._find_wordless, made)
         inside = await to_thread(self._read_in_pictures, tagged.text_in_figures)
-        self._take_in(read_back, made)
+        self._take_in(read_back, made, tagged.headers_repeated)
         self.lines_in_pictures = {
             eid: lines
             for eid, lines in self.lines_in_pictures.items()
@@ -2309,12 +2312,25 @@ class RemediationPlan:
             to_thread(_check_visual_fidelity_sync, self.input_pdf, out_pdf, sample_pages),
         )
 
-    def _take_in(self, read_back: ReadBack, made: set[int]) -> None:
+    def _take_in(
+        self, read_back: ReadBack, made: set[int],
+        headers_repeated: dict[int, list[dict[str, float]]] | None = None,
+    ) -> None:
         def updated[T](now: list[T], new: list[T]) -> list[T]:
             return [new[page] if page in made else now[page] for page in range(len(new))]
 
+        def repeat(line: UnspokenLine) -> UnspokenLine:
+            # A table's header row printed again where it goes on is silent on
+            # purpose (see tagger_table_structure): its headers were given once.
+            boxes = (headers_repeated or {}).get(line.page, [])
+            if line.kind == "unexplained" and any(_share_of(line.bbox, box) >= 0.5 for box in boxes):
+                return replace(line, kind="repeated_header")
+            return line
+
         self.readings = updated(self.readings, read_back.readings)
-        self._unspoken = updated(self._unspoken, read_back.silent)
+        self._unspoken = updated(
+            self._unspoken, [[repeat(line) for line in lines] for lines in read_back.silent]
+        )
         self.silent = with_running_lines(self._unspoken)
         self.annotations = updated(self.annotations, read_back.annotations)
         self.undescribed_on = (self.undescribed_on - made) | {

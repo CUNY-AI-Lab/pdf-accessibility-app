@@ -829,3 +829,19 @@ async def test_name_code_legend_keeps_its_row_headers_against_a_weak_reclassific
         return
     _assert_table(output, rows, {(r, c): "Row" for r in range(3) for c in (0, 2)})
     assert statuses == (["kept_table"] if decision else [])
+
+
+async def test_a_header_row_printed_again_where_a_table_goes_on_is_not_missing(tmp_path):
+    """The next page repeats the table's header row, which is left silent as
+    a repeat: the check that finds words never spoken says why, not that they
+    are missing."""
+    from app.config import get_settings
+    from app.services.model_led_plan import RemediationPlan
+
+    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
+    source, structure = await two_pages(tmp_path, STEPS, [STEPS[0], *MORE], decisions)
+    plan = RemediationPlan(source, structure, source.name, get_settings())
+    await plan.handle_compile_and_verify(adopt=True)
+    assert plan.reading(1).startswith("<table continued>")
+    assert not plan.undecided_lines(1)
+    assert "No." in plan.silent_note(1) and "header row" in plan.silent_note(1)

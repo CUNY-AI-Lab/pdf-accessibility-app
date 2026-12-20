@@ -351,6 +351,9 @@ class TaggingResult:
     text_in_figures: dict[int, list[dict[str, float]]] = field(default_factory=dict)
     # Tables tagged as rows of the table they continue on the page before.
     tables_joined: list[dict[str, Any]] = field(default_factory=list)
+    # Each page's header rows (their box, in user space) left silent as a
+    # repeat of the header of the table they continue.
+    headers_repeated: dict[int, list[dict[str, float]]] = field(default_factory=dict)
     author_structure_audit: list[dict[str, Any]] = field(default_factory=list)
     # With a ``plan_id`` on the elements given: each page's elements in the
     # order used, as that id, or as the box (in user space) of a paragraph
@@ -1060,6 +1063,10 @@ async def tag_pdf(
                 for elem in elements
                 if elem.get("_joined_table")
             ]
+            headers_repeated: dict[int, list[dict[str, float]]] = {}
+            for elem in elements:
+                if elem.get("_repeats_header") and isinstance(elem.get("bbox"), dict):
+                    headers_repeated.setdefault(int(elem["page"]), []).append(dict(elem["bbox"]))
             builder.finalize([
                 elem for elem in elements
                 if elem.get("page", 0) not in chosen
@@ -1165,6 +1172,7 @@ async def tag_pdf(
                 if elem.get("_figure_text_box") and isinstance(elem.get("figure_index"), int)
             ],
             tables_joined=tables_joined,
+            headers_repeated=headers_repeated,
             author_structure_audit=author_structure_audit,
         )
 

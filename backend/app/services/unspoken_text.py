@@ -35,7 +35,8 @@ class UnspokenLine:
     page: int
     text: str
     bbox: dict[str, float]
-    # "page_number" and "running" lines are expected; "unexplained" ones are not.
+    # "page_number", "running" and "repeated_header" lines are expected;
+    # "unexplained" ones are not.
     kind: str
 
 
