@@ -560,6 +560,25 @@ def _word_lines(
     return lines
 
 
+def _line_boxes(
+    measured: dict[int, MeasuredTextOp],
+    owners: dict[tuple, ContentTarget | None],
+    elem_idx: int,
+    stream_starts: set[int] | None = None,
+) -> list[dict]:
+    """The box of each line of text an element holds."""
+    words = [
+        word
+        for word in _measured_words(measured, stream_starts)[0]
+        if (owner := owners.get(_glyph_key(word[0]))) is not None and owner.elem_idx == elem_idx
+    ]
+    boxes = [union_bbox(glyph.bbox for glyph in word) for word in words]
+    return [
+        union_bbox(boxes[i] for i in line)
+        for line in _word_lines(list(range(len(words))), words, boxes)
+    ]
+
+
 def _recover_unowned_words(
     words: list[list[MeasuredGlyph]],
     owners: list[ContentTarget | None],

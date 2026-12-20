@@ -748,6 +748,8 @@ class RemediationPlan:
         self.annotations: list[dict[str, list[dict[str, Any]]]] = []
         self.bookmarks: list[dict[str, Any]] = []
         self.lines_by_id: dict[str, UnspokenLine] = {}
+        # Lines spoken with a picture because its box is around them.
+        self.lines_in_pictures: dict[int, dict[str, UnspokenLine]] = {}
         # Text the fixer decided stays silent, and why: (page, line) -> reason.
         self.kept_silent: dict[tuple[int, str], str] = {}
         # Silent lines given an element since the last compile.
@@ -927,6 +929,11 @@ class RemediationPlan:
             and key not in self._claimed
             and (line.page, line_key(line.text)) not in self.kept_silent
         }
+
+    def line(self, line_id: str) -> UnspokenLine | None:
+        """A line of the page that has no element of its own."""
+        inside = (lines[line_id] for lines in self.lines_in_pictures.values() if line_id in lines)
+        return self.lines_by_id.get(line_id) or next(inside, None)
 
     def silent_note(self, page: int) -> str:
         """What the page shows that is not spoken, and why, for a reviewer."""
@@ -1185,11 +1192,18 @@ class RemediationPlan:
                 entry["decorative"] = ov.get("decorative")
                 if elem.get("text_in_description"):
                     entry["text_in_description"] = True
+                if inside := [
+                    {"line_id": key, "text": line.text}
+                    for key, line in self.lines_in_pictures.get(eid, {}).items()
+                    if key not in self._claimed
+                ]:
+                    entry["text_inside"] = inside
                 if eid in self.read_as_text:
                     entry["note"] = (
                         "This is real text in a plain box, so its text is spoken and its "
-                        "description is not used. Keep the text in it spoken, or set "
-                        "text_in_description if the description should be heard instead."
+                        "description is not used. Keep the text in it spoken, give its lines their "
+                        "own elements with speak_text, or set text_in_description if the "
+                        "description should be heard instead."
                     )
             if elem.get("type") == "table":
                 entry["num_rows"] = elem.get("num_rows")
@@ -1793,8 +1807,8 @@ class RemediationPlan:
         level: int | None = None,
         after_id: int | None = None,
     ) -> dict[str, Any]:
-        """Give silent lines an element, so they are spoken."""
-        lines = [self.lines_by_id[i] for i in map(str, line_ids) if i in self.lines_by_id]
+        """Give lines that have no element one of their own."""
+        lines = [line for i in map(str, line_ids) if (line := self.line(i))]
         if not lines or len(lines) != len(line_ids):
             return {"ok": False, "error": self._unknown_lines(line_ids)}
         if len({line.page for line in lines}) != 1:
@@ -1867,6 +1881,15 @@ class RemediationPlan:
 
     def handle_keep_silent(self, line_ids: list[str], reason: str) -> dict[str, Any]:
         """Record why visible text should not be spoken. A reviewer reads the reason."""
+        if spoken := [
+            eid for eid, inside in self.lines_in_pictures.items() if set(map(str, line_ids)) & set(inside)
+        ]:
+            return {
+                "ok": False,
+                "error": f"Figure {spoken[0]} speaks those lines, after its description. To stop all "
+                "its text being spoken, set its text_in_description. To stop some of it, give those "
+                "lines an element with speak_text and make that an artifact.",
+            }
         lines = [self.lines_by_id[i] for i in map(str, line_ids) if i in self.lines_by_id]
         if not lines or len(lines) != len(line_ids):
             return {"ok": False, "error": self._unknown_lines(line_ids)}
@@ -2212,7 +2235,15 @@ class RemediationPlan:
             )
         made = tagged.pages_tagged
         wordless = await to_thread(self._find_wordless, made)
+        inside = await to_thread(self._read_in_pictures, tagged.text_in_figures)
         self._take_in(read_back, made)
+        self.lines_in_pictures = {
+            eid: lines
+            for eid, lines in self.lines_in_pictures.items()
+            if any(line.page not in made for line in lines.values())
+        } | {
+            eid: {self._line_id(line): line for line in lines} for eid, lines in inside.items()
+        }
         self._claimed -= claimed
         self._page_keys = keys
         as_text = set(tagged.figures_read_as_text)
@@ -2263,9 +2294,27 @@ class RemediationPlan:
         }
         self.lines_by_id = {}
         for line in (line for lines in self.silent for line in lines if line.kind == "unexplained"):
-            where = (line.page, line.text, round(line.bbox["l"]), round(line.bbox["b"]))
-            number = sum(key[0] == line.page for key in self._line_ids)
-            self.lines_by_id[self._line_ids.setdefault(where, f"{line.page}:{number}")] = line
+            self.lines_by_id[self._line_id(line)] = line
+
+    def _line_id(self, line: UnspokenLine) -> str:
+        where = (line.page, line.text, round(line.bbox["l"]), round(line.bbox["b"]))
+        number = sum(key[0] == line.page for key in self._line_ids)
+        return self._line_ids.setdefault(where, f"{line.page}:{number}")
+
+    def _read_in_pictures(
+        self, boxes: dict[int, list[dict[str, float]]]
+    ) -> dict[int, list[UnspokenLine]]:
+        pages = {eid: int(elem.get("page", 0)) for eid, elem in self._by_id().items()}
+        with PdfiumText(self.input_pdf) as words:
+            return {
+                eid: [
+                    UnspokenLine(pages[eid], text, box, "in_picture")
+                    for box in lines
+                    if (text := words.in_boxes(pages[eid], [box]).strip())
+                ]
+                for eid, lines in boxes.items()
+                if eid in pages
+            }
 
     def _verdict(
         self, validation: ValidationResult, pictures: dict[str, Any], read_back: ReadBack

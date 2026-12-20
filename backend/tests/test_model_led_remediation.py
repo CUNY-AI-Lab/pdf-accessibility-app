@@ -312,6 +312,36 @@ async def test_text_in_a_picture_is_spoken_unless_the_description_covers_it(tmp_
     assert not plan.found_by_checks()
 
 
+async def test_the_end_of_a_headline_a_photo_covers_can_join_the_rest(tmp_path: Path) -> None:
+    path = _pdf(
+        tmp_path / "cover.pdf",
+        [[("New line gets more blind people", 18, 500), ("into work", 18, 470), (BODY, 12, 200)]],
+        shapes="72 250 250 235 re S 80 260 m 300 440 l S\n",
+    )
+    photo = {"type": "figure", "text": "", "page": 0, "figure_index": 0,
+             "bbox": {"l": 70.0, "b": 248.0, "r": 324.0, "t": 490.0}}
+    plan = await _compiled(
+        path,
+        _structure([_element("heading", "New line gets more blind people", 500, level=1, size=18), photo,
+                    _element("paragraph", BODY, 200)]),
+    )
+    plan.handle_update_elements([{"id": 1, "alt_text": "A hand holding a phone."}])
+    await plan.read_back()
+    [shown] = [e for e in plan.serialize_page_elements(0) if e["id"] == 1]
+    [inside] = shown["text_inside"]
+    assert inside["text"] == "into work"
+    assert not plan.handle_keep_silent([inside["line_id"]], "It is only part of the photo")["ok"]
+
+    made = plan.handle_speak_text([inside["line_id"]], "paragraph")
+    assert made["ok"]
+    assert plan.handle_merge_elements([0, made["id"]], "heading", 1)["ok"]
+    await plan.read_back()
+    assert "# New line gets more blind people into work" in " ".join(plan.reading(0).split())
+    assert plan.reading(0).count("into work") == 1
+    assert "[Picture: A hand holding a phone.]" in plan.reading(0)
+    assert all("text_inside" not in e for e in plan.serialize_page_elements(0))
+
+
 async def test_a_table_the_file_has_no_text_for_is_a_picture(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "grades.pdf", [[(BODY, 12, 700)]], shapes="72 300 250 180 re f\n")
     table = {"type": "table", "text": "", "page": 0, "num_rows": 0, "num_cols": 0, "cells": [],

@@ -55,8 +55,8 @@ PAGE_TOOLS = [
         "`actual_text` is spoken instead of the characters in the file: use it to say a formula "
         "aloud, or to give the words as printed when the file's own characters are garbled; "
         "send an empty string to remove it. The text inside a figure, such as a chart's labels, is "
-        "spoken after its description; set `text_in_description` when the description already says "
-        "what it says, or it is garbled.",
+        "spoken after its description, and listed as its `text_inside`. Set `text_in_description` "
+        "when the description already says what it says, or it is garbled.",
         {
             "edits": _list(
                 _object(
@@ -165,8 +165,9 @@ PAGE_TOOLS = [
     ),
     _tool(
         "speak_text",
-        "Give text that is never spoken an element, so it is. Lines that belong together go in one "
-        "call. It is placed by its position on the page unless you give `after_id` (-1 for first).",
+        "Give lines that have no element one of their own: text that is never spoken, or a figure's "
+        "`text_inside` that is not part of the picture, such as a headline printed over a photo. "
+        "Lines that belong together go in one call. It is placed by its position on the page unless you give `after_id` (-1 for first).",
         {"line_ids": _list(TEXT), "type": SPOKEN_TYPE, "level": LEVEL, "after_id": INTEGER},
         "line_ids",
         "type",
@@ -341,7 +342,7 @@ def _pages_touched(plan: RemediationPlan, args: dict[str, Any]) -> set[int]:
     pages = {int(by_id[i].get("page", 0)) for i in ids if i in by_id}
     pages |= {int(e["page"]) for e in entries if isinstance(e.get("page"), int)}
     pages |= {int(p) for p in args.get("pages") or []}
-    pages |= {plan.lines_by_id[i].page for i in args.get("line_ids") or [] if i in plan.lines_by_id}
+    pages |= {line.page for i in args.get("line_ids") or [] if (line := plan.line(str(i)))}
     return pages
 
 

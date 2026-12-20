@@ -257,6 +257,7 @@ from app.pipeline.tagger_ownership import _fallback_reading_order as _fallback_r
 from app.pipeline.tagger_ownership import (
     _give_links_their_words as _give_links_their_words,
 )
+from app.pipeline.tagger_ownership import _line_boxes as _line_boxes
 from app.pipeline.tagger_ownership import _ocr_cell_rule_words as _ocr_cell_rule_words
 from app.pipeline.tagger_ownership import _owner_of as _owner_of
 from app.pipeline.tagger_ownership import _owner_of_glyphs as _owner_of_glyphs
@@ -343,6 +344,9 @@ class TaggingResult:
     table_readability: list[dict[str, Any]] = field(default_factory=list)
     # Indexes of figures tagged as the text they show (see tagger_figure_text).
     figures_read_as_text: list[int] = field(default_factory=list)
+    # With a ``plan_id`` on the elements given: the box (in user space) of each
+    # line of text spoken because it is inside that figure's box.
+    text_in_figures: dict[int, list[dict[str, float]]] = field(default_factory=dict)
     # Tables tagged as rows of the table they continue on the page before.
     tables_joined: list[dict[str, Any]] = field(default_factory=list)
     author_structure_audit: list[dict[str, Any]] = field(default_factory=list)
@@ -669,6 +673,7 @@ async def tag_pdf(
             reading_order_diagnostics = []
             unowned_words_by_page = []
             page_plans: dict[int, list[int | dict[str, float]]] = {}
+            text_in_figures: dict[int, list[dict[str, float]]] = {}
             page_owners = {}
             glyphs_by_page = {}
             nonsemantic_pages = set()
@@ -852,6 +857,13 @@ async def tag_pdf(
                         _page_link_targets(page, builder), stream_starts,
                     )
                     _note_whole_links(page_word_owners, builder)
+                    text_in_figures |= {
+                        page_elems[index]["_inside"]: _line_boxes(
+                            measured, page_word_owners, index, stream_starts
+                        )
+                        for index in recovered_indices
+                        if page_elems[index]["_inside"] is not None
+                    }
                     deferred_figure_text = _DeferredFigureText()
                     pictures = _figure_pictures(
                         page, page_elems, set(alt_lookup) - decorative_figures
@@ -1083,6 +1095,7 @@ async def tag_pdf(
             title_set=title_set,
             reading_order_diagnostics=reading_order_diagnostics,
             page_plans=page_plans,
+            text_in_figures=text_in_figures,
             headings=_named(builder.headings),
             pages_tagged=chosen,
             unowned_words_by_page=unowned_words_by_page,

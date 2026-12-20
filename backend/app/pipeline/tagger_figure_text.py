@@ -107,6 +107,7 @@ def _figure_text_elements(
             "bbox": dict(box),
             "reading_order": elem.get("reading_order"),
             "_figure_text": True,
+            "_inside": elem.get("plan_id"),
         }
         recovered.append(paragraph)
         if text_box:
