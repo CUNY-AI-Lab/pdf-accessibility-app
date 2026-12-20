@@ -149,6 +149,9 @@ class FixerRun:
 # Pages one fixer looks after together, or (None,) for the document as a whole.
 Section = tuple[Place, ...]
 
+# Reports about what the letters on the page are.
+WORD_KINDS = frozenset({"wrong_words", "missing_text", "math"})
+
 
 @dataclass
 class Best:
@@ -185,11 +188,11 @@ def _json(value: Any) -> str:
 class Reviewers:
     """The models that check the file, and what each has said so far.
 
-    The first reader works alongside the fixers, and reads a page again
-    whenever what a listener hears on it has changed. The others are slow, so
-    each reads a page in full once, when the first reader has passed it. If it
-    is changed after that, the first reader reads it again and says whether
-    what they reported is still wrong.
+    The first reader reads a page again whenever what a listener hears on it
+    has changed. The others, which can be the same model again, each read a
+    page in full once, when the readers before have passed it. A reader finds
+    something new to object to each time it is asked, so after a change they
+    are only asked whether what they reported is still wrong.
 
     A verdict belongs to the exact words and silences it was given for.
     """
@@ -197,11 +200,10 @@ class Reviewers:
     def __init__(self, plan: RemediationPlan, clients: list[LlmClient], effort: str):
         self.plan = plan
         self.clients = clients
-        self.readers = clients[:1]
         self.effort = effort
-        self._verdicts: dict[tuple[Place, str, str], list[Problem]] = {}
-        # What each model found wrong with each place when it last looked.
-        self._found: dict[tuple[Place, str], list[Problem]] = {}
+        self._verdicts: dict[tuple[Place, str, int], list[Problem]] = {}
+        # What each reader found wrong with each place when it last looked.
+        self._found: dict[tuple[Place, int], list[Problem]] = {}
         # Problems a fresh reader decided were real, or were not.
         self.confirmed: list[Problem] = []
         self.settled: list[Problem] = []
@@ -221,12 +223,13 @@ class Reviewers:
     def places(self) -> list[Place]:
         return [*range(self.plan.page_count), None]
 
-    def verdicts(self, place: Place) -> dict[str, list[Problem]]:
+    def verdicts(self, place: Place) -> dict[int, list[Problem]]:
+        """What each reader, by its turn, says about this place as it is now."""
         digest = self._digest(place)
         return {
-            client.model: self._verdicts[key]
-            for client in self.clients
-            if (key := (place, digest, client.model)) in self._verdicts
+            reader: self._verdicts[key]
+            for reader in range(len(self.clients))
+            if (key := (place, digest, reader)) in self._verdicts
         }
 
     def unreviewed(self) -> list[Place]:
@@ -237,13 +240,9 @@ class Reviewers:
         """Have these places read, each reader starting once nothing the ones
         before it found is left."""
         places = list(places)
-        for client in self.readers:
+        for reader in range(len(self.clients)):
             await asyncio.gather(
-                *(
-                    self._read(client, place)
-                    for place in places
-                    if client.model not in self.verdicts(place)
-                )
+                *(self._read(reader, place) for place in places if reader not in self.verdicts(place))
             )
             if self.problems(places):
                 return
@@ -253,8 +252,8 @@ class Reviewers:
         to_pass = sum(
             1
             for place in places
-            for client in self.readers
-            if found.get(place) or client.model not in self.verdicts(place)
+            for reader in range(len(self.clients))
+            if found.get(place) or reader not in self.verdicts(place)
         )
         return to_pass, sum(map(len, found.values()))
 
@@ -310,16 +309,11 @@ class Reviewers:
             *map(_text, self.decided(None)),
         ]
 
-    async def read_ahead(self, places: Iterable[Place]) -> None:
-        """Have the later readers read these places while others are fixed."""
-        await asyncio.gather(
-            *(self._read(client, place) for place in places for client in self.clients[1:])
-        )
-
-    async def _read(self, client: LlmClient, place: Place) -> None:
+    async def _read(self, reader: int, place: Place) -> None:
+        client = self.clients[reader]
         digest = self._digest(place)
-        before = self._found.get((place, client.model))
-        if before is not None and client is not self.clients[0]:
+        before = self._found.get((place, reader))
+        if before is not None and reader > 0:
             found = await self._still_wrong(before)
         elif place is None:
             found = await review_with(
@@ -340,14 +334,14 @@ class Reviewers:
                 effort=self.effort,
             )
             found = found and [p for p in found if not is_false_alarm(p, spoken, silent)]
-        if found and before is None and client is not self.clients[0]:
+        if found and before is None and reader > 0:
             # The first reader saw nothing wrong here. In December 2026 trials
             # four in five such reports were mistaken, and each would have cost
             # a round of fixing and reading.
             await self.confirm(found)
         if found is not None:
-            self._verdicts[(place, digest, client.model)] = found
-            self._found[(place, client.model)] = found
+            self._verdicts[(place, digest, reader)] = found
+            self._found[(place, reader)] = found
 
     async def _still_wrong(self, before: list[Problem]) -> list[Problem]:
         """Which of these problems are left now that the file has changed."""
@@ -402,7 +396,8 @@ class Reviewers:
         ]
 
     async def second_opinion(self, problem: Problem, objection: str = "") -> tuple[bool, str]:
-        """Whether a problem is real, decided by a model that did not raise it.
+        """Whether a problem is real, decided by a model that did not raise it,
+        or by a fresh look when there is only one model.
 
         When putting it right would undo an earlier fix, this decides between
         the two, and the one that loses is not raised again.
@@ -445,9 +440,10 @@ class Reviewers:
         )
         if problem.fix:
             claim += f"\nIt asks for: {problem.fix}"
-        return await arbitrate(
-            client, [*content, _text("\n\n".join([claim, *notes]))], effort=self.effort
-        )
+        content.append(_text("\n\n".join([claim, *notes])))
+        if problem.page is not None and problem.kind in WORD_KINDS:
+            content += await self.plan.close_up(problem.page, problem.quote)
+        return await arbitrate(client, content, effort=self.effort)
 
     async def confirm(self, problems: Iterable[Problem]) -> None:
         """Get a second opinion on problems only one model has vouched for, and
@@ -758,8 +754,8 @@ def _sections(page_count: int) -> list[Section]:
 
 
 def _reviewer_models(settings: Settings) -> list[str]:
-    names = [name.strip() for name in settings.llm_harness_review_models.split(",")]
-    return list(dict.fromkeys(name for name in names if name))
+    names = (name.strip() for name in settings.llm_harness_review_models.split(","))
+    return [name for name in names if name]
 
 
 async def remediate_with_harness(
@@ -788,7 +784,6 @@ async def remediate_with_harness(
         existing_alt_texts=existing_alt_texts,
     )
     opened: list[LlmClient] = []
-    ahead: list[asyncio.Task[None]] = []
 
     def connect(model: str) -> LlmClient:
         client = make_llm_client_with_overrides(
@@ -828,8 +823,6 @@ async def remediate_with_harness(
         async def work_through(section: Section) -> None:
             nonlocal done
             await work.settle(section, fix_first=True)
-            if section not in work.stuck:
-                ahead.append(asyncio.create_task(reviewers.read_ahead(section)))
             done += len(section)
             tell("fixing", f"{done} of {plan.page_count} pages fixed and checked")
 
@@ -840,11 +833,6 @@ async def remediate_with_harness(
         if sections:
             tell("reviewing", "Checking the title and headings of the whole document")
         await work.settle(whole, fix_first=True)
-        if len(reviewers.clients) > 1:
-            tell("reviewing", "Reading every finished page a second time")
-            await asyncio.gather(*ahead)
-            reviewers.readers = reviewers.clients
-            await asyncio.gather(*(reviewers.review([place]) for place in reviewers.places()))
         # What suits the outline can be wrong on a page, and the other way
         # round. If they still disagree after this, a person decides.
         for _ in range(STUCK_ROUNDS):
@@ -861,9 +849,6 @@ async def remediate_with_harness(
         await asyncio.gather(*(reviewers.review(section) for section in [*sections, whole]))
         tell("complete", "Every page has been checked")
     finally:
-        for task in ahead:
-            task.cancel()
-        await asyncio.gather(*ahead, return_exceptions=True)
         for client in opened:
             await client.close()
 

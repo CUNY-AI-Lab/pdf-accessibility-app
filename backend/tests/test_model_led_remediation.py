@@ -1240,21 +1240,78 @@ async def test_a_later_reader_reads_what_the_first_one_passed(tmp_path: Path) ->
             return _found()
         return _found(*(wants(2, words) for words in (NOTICE, TITLE) if f"# {words}" not in text))
 
-    def heading(element: int) -> dict[str, Any]:
-        return _call(("update_elements", {"edits": [{"id": element, "type": "heading"}]}))
+    def fix(text: str) -> dict[str, Any]:
+        problems = text.partition("Problems to fix or dispute")[2]
+        for element, words in enumerate((BODY, NOTICE)):
+            if f"Not a heading: {words}" in problems:
+                return _call(("update_elements", {"edits": [{"id": element, "type": "heading"}]}))
+        return _call(("finish", {"summary": "Looks right."}))
 
-    looks_right = _call(("finish", {"summary": "Looks right."}))
-    fixer = Model("fixer", _script(looks_right, looks_right, heading(0), looks_right, heading(1)))
-    slow = Model("b", later)
-    result = await _run(path, structure, fixer, [Model("a", first), slow])
+    fixer = Model("fixer", fix)
+    second = Model("b", later)
+    result = await _run(path, structure, fixer, [Model("a", first), second])
 
     assert result.audit["review"] == "passed"
     assert [e["type"] for e in result.structure_json["elements"]] == ["heading", "heading", "paragraph"]
     asked = "".join(text.partition("Problems to fix or dispute")[2] for text in fixer.sent)
     assert [f"Not a heading: {words}" in asked for words in (BODY, NOTICE, TITLE)] == [True, True, False]
     # Neither page was read by it before the first reader passed it, or twice.
-    pages = [text for text in slow.sent if "as a screen reader speaks it" in text]
+    pages = [text for text in second.sent if "as a screen reader speaks it" in text]
     assert len(pages) == 2 and f"# {BODY}" in next(t for t in pages if "Page 1, as a" in t)
+
+
+async def test_one_model_can_read_every_page_twice(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "one.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
+    structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])
+    problem = {"page": 1, "kind": "heading", "quote": NOTICE, "problem": "Not a heading"}
+    readings: list[str] = []
+
+    def review(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            return _say(json.dumps({"real": f"# {NOTICE}" not in text, "why": "seen"}))
+        if _is_document_review(text):
+            return _found()
+        readings.append(text)
+        # It only notices the second time.
+        return _found(problem) if len(readings) == 2 else _found()
+
+    reviewer = Model("a", review)
+    fixer = Model(
+        "fixer",
+        lambda text: _call(("update_elements", {"edits": [{"id": 1, "type": "heading"}]}))
+        if "Not a heading" in text and f"# {NOTICE}" not in text
+        else _call(("finish", {"summary": "Looks right."})),
+    )
+    result = await _run(path, structure, fixer, [reviewer, reviewer])
+
+    assert result.audit["review"] == "passed"
+    assert result.structure_json["elements"][1]["type"] == "heading"
+    assert result.audit["read_by_one_reviewer"] == []
+
+
+async def test_a_spelling_report_is_judged_by_the_files_own_letters(tmp_path: Path) -> None:
+    typed = "Repaso final and Presentationes in May"
+    path = _pdf(tmp_path / "words.pdf", [[(typed, 12, 600), (BODY, 12, 400)]])
+    structure = _structure([_element("paragraph", typed, 600), _element("paragraph", BODY, 400)])
+    report = {
+        "page": 1,
+        "kind": "wrong_words",
+        "quote": "Presentaciones",
+        "problem": "Spoken as Presentationes",
+        "fix": "Speak Presentaciones",
+    }
+
+    def first(text: str) -> dict[str, Any]:
+        if not _is_arbiter(text):
+            return _found()
+        told = text.rpartition("The reported problem")[2]
+        return _say(json.dumps({"real": typed not in told, "why": "It is what the file has."}))
+
+    later = Model("b", lambda text: _found() if _is_document_review(text) else _found(report))
+    result = await _run(path, structure, Model("fixer", _script()), [Model("a", first), later])
+
+    assert result.audit["review"] == "passed"
+    assert [p["quote"] for p in result.audit["settled"]] == ["Presentaciones"]
 
 
 async def test_two_readers_who_want_different_things_are_settled(tmp_path: Path) -> None:

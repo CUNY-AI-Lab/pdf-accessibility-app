@@ -72,8 +72,9 @@ class Settings(BaseSettings):
     use_model_led_harness: bool = False
     # Requests each model may have open at once for one document.
     llm_harness_workers: int = 24
-    # Models that each check every page, separated by commas. Empty turns review off.
-    llm_harness_review_models: str = "inkling-2-small,deepseek-v4.1-flash-1214"
+    # Models that read every page in turn, separated by commas. One named twice
+    # reads twice. Empty turns review off.
+    llm_harness_review_models: str = "inkling-2-small,inkling-2-small"
     # How long models think before answering: none, low, medium or high.
     llm_harness_fixer_effort: str = "low"
     llm_harness_review_effort: str = "low"

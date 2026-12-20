@@ -2,9 +2,10 @@
 
 Reviewers have no memory of how the file was made. Each one sees every page's
 picture next to the exact words a screen reader speaks for it, read back from
-the compiled file. Two models review separately because they miss different
-things: in a December 2026 test at low effort, Inkling caught all 31 planted
-mistakes and DeepSeek 29, but only DeepSeek noticed symbols missing from math.
+the compiled file. Every page is read twice: in December 2026 tests with 31
+planted mistakes, Inkling caught 29 on average in one reading and 30 or 31 in
+two. Adding DeepSeek instead of a second reading caught no more and took up to
+a minute a page.
 
 A page passes when no reviewer names a problem. An answer that can't be read is
 asked for again and is never counted as a pass.
@@ -61,8 +62,8 @@ Rules for what a screen reader should speak:
 - A link says where it goes and includes its visible words. A form field's name is its visible
   label, plus any format or "required"; a checkbox or radio button names the question and the
   option.
-- Footnotes and endnotes are notes. Displayed equations are formulas, read as a person would
-  say them.
+- Footnotes and endnotes are notes. A note's mark stays with the words it is printed beside,
+  in a heading too. Displayed equations are formulas, read as a person would say them.
 - A passage in another language is marked with that language. Names, and words borrowed into a
   sentence, need no mark.
 - The words on the page are never changed, corrected, translated or summarized, and nothing is

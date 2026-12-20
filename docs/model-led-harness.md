@@ -1,7 +1,7 @@
 # Model-led remediation
 
 In this version a model decides how each page should be read aloud and changes the tags with
-tools. Code still writes the PDF, and two models check the result against the page's picture
+tools. Code still writes the PDF, and the result is read twice against the page's picture
 before a page passes.
 
 It is off by default. Set `USE_MODEL_LED_HARNESS=true` to turn it on. It then replaces the
@@ -12,14 +12,14 @@ Text recognition, layout, tagging, the PDF/UA check and the fidelity checks stay
 
 1. **Draft.** The tagger makes a file from the layout step's structure. The file is read back,
    so everything after this works from what a screen reader would speak and not from the plan.
-2. **Pages.** Each page goes at its own pace. Documents over 16 pages are taken two pages at a
-   time, and over 48 pages three at a time. A fixer gets the page's picture, the same picture
-   with every element numbered, the spoken text, and any text that is never spoken.
-3. **Check.** The file is made again and read back. Between full checks only the pages a change
-   touches are made, so a fix on one page of a long document doesn't wait for the rest. The
-   file's own checks and both reviewing
-   models look at the same time. Reviewers see the page's picture and its spoken text, and are
-   not told how the page was made.
+2. **Pages.** Each page goes at its own pace, all at the same time. A fixer gets the page's
+   picture, the same picture with every element numbered, the spoken text, and any text that is
+   never spoken.
+3. **Check.** The changed pages are made again and read back. The file's own checks run, and a
+   reviewer compares the page's picture with its spoken text, without being told how the page
+   was made. When it finds nothing, the page is read a second time. Anything only the second
+   reading finds is checked once more before a fixer gets it. The PDF/UA check needs the whole
+   file, so it waits until nothing else is known to be wrong.
 4. **Fix again.** Every problem goes to a fixer, with what was tried before. This repeats until
    the page passes.
 5. **Document.** The title, language, heading levels and bookmarks are settled the same way.
@@ -33,9 +33,11 @@ There is no limit on turns or rounds. Work ends only when it has stopped helping
 - A page with a problem that has had three rounds without getting better is put back to its best
   version. What is still wrong is named for a person.
 
-A reviewer can be wrong. A problem that outlives a fix goes to the other model, which has not
-seen it before and decides whether it is real. A fixer can also dispute a problem, which asks
-for the same second reading.
+A reviewer can be wrong. A problem that outlives a fix gets a fresh look, from a reviewer that is
+only asked whether it is real. A fixer can also dispute a problem, which asks for the same look.
+If fixing it would undo an earlier fix to the same words, that look decides between the two, and
+the decision stands for the rest of the job. A report about spelling or missing words is judged
+with a close-up and the file's own letters, because a model reads past an author's misspelling.
 
 ## What the models can't do
 
@@ -65,17 +67,18 @@ for the same second reading.
 |---|---|---|
 | `USE_MODEL_LED_HARNESS` | `false` | Turns this version on |
 | `LLM_MODEL` | `inkling-2-small` | The fixer |
-| `LLM_HARNESS_REVIEW_MODELS` | `inkling-2-small,deepseek-v4.1-flash-1214` | The reviewers |
+| `LLM_HARNESS_REVIEW_MODELS` | `inkling-2-small,inkling-2-small` | Who reads each page, in turn. A model named twice reads twice |
 | `LLM_HARNESS_FIXER_EFFORT`, `LLM_HARNESS_REVIEW_EFFORT` | `low` | How much each thinks first |
-| `LLM_HARNESS_WORKERS` | `8` | Sections worked on at once |
-| `LLM_MODEL_RPM_LIMIT` | `18` | Requests a minute to each model |
+| `LLM_HARNESS_WORKERS` | `24` | Requests each model may have open at once for one document |
+| `LLM_MODEL_RPM_LIMIT` | `0` | Requests a minute to each model; 0 sets no pace |
 
 The Worker's relay has to allow every model named here (`PDF_RELAY_MODELS` in
 `worker/wrangler.jsonc`).
 
-Workers AI allows about 20 requests a minute to each model, shared by the whole account, which
-sets much of the time a job takes. A DeepSeek reading that is still thinking after 60 seconds is
-asked again without thinking.
+Cloudflare publishes a limit of 20 requests a minute to each model, shared by the whole account,
+but allowed far more when tested in December 2026. When it does refuse a request, every request to
+that model waits before trying again. A model still thinking after 60 seconds is asked again
+without thinking.
 
 ## Where the code is
 
@@ -83,6 +86,7 @@ asked again without thinking.
 - `app/services/model_led_plan.py`: the document being changed, making the file and reading it back
 - `app/services/model_led_tools.py`: the tools a fixer can call
 - `app/services/table_writing.py`: finding the words of a written-out table on the page
+- `app/services/page_letters.py`: the file's own letters where some words are quoted
 - `app/services/model_led_review.py`: the accessibility rules both sides share, and the review prompts
 - `tests/test_model_led_remediation.py`: what must stay true, tested without a model
 

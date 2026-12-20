@@ -44,6 +44,7 @@ from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
 from app.services.model_led_review import Problem, page_digest, spoken_for_review, without_marks
+from app.services.page_letters import letters_at
 from app.services.pdf_inspection import inspection_pdf
 from app.services.structure_text import screen_reader_page_markdown
 from app.services.table_writing import (
@@ -1184,6 +1185,32 @@ class RemediationPlan:
                 {"type": "image_url", "image_url": {"url": uri}},
             ],
         )
+
+    async def close_up(self, page: int, quote: str) -> list[dict[str, Any]]:
+        """The quoted words enlarged, and the letters the file has there."""
+        found = await to_thread(letters_at, self.input_pdf, page, quote)
+        if found is None:
+            return []
+        uri = await to_thread(
+            _render_element_crop_sync, self.input_pdf, page, self.frames()[page].to_docling(found.box)
+        )
+        letters = spoken_for_review(found.text)
+        if found.hidden:
+            note = (
+                "The file has these letters there, hidden behind a picture. They may be a computer's "
+                f"reading of the picture, so go by the close-up, letter by letter:\n{letters}"
+            )
+        else:
+            note = (
+                "The letters the file itself has there, which are what the author typed, misspelled "
+                f"or not, even if the picture seems to say something else:\n{letters}\n"
+                "What can still be spoken wrong is a symbol the file garbles, and a hyphen or a space."
+            )
+        return [
+            {"type": "text", "text": "Those words, close up:"},
+            {"type": "image_url", "image_url": {"url": uri}},
+            {"type": "text", "text": note},
+        ]
 
     def handle_set_metadata(self, title: str | None, language: str | None) -> dict[str, Any]:
         if title is not None and title.strip():
