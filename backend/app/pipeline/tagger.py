@@ -1,7 +1,9 @@
 """Step 5: orchestrate PDF/UA tagging; retain the historical tagger imports."""
 
 import logging
+import weakref
 from collections.abc import Collection
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
@@ -540,10 +542,34 @@ def _apply_harness_pdf_overrides(pdf: pikepdf.Pdf, structure_json: dict) -> None
 
 @dataclass
 class SourceReading:
-    """What the source file says: its letters, page by page, and its own tags."""
+    """What the source file says: its letters, page by page, its own tags and
+    the frame each page is shown in. Also the copy of it that is tagged, kept
+    as long as this is."""
 
+    frames: list[PageFrame] = field(default_factory=list)
     glyphs: dict[int, PageGlyphs] = field(default_factory=dict)
     author: dict[str, Any] | None = None
+
+    # Which of a page's figures, by their boxes, show little but live text.
+    grounds: dict[tuple[int, tuple[tuple[float, ...], ...]], set[int]] = field(default_factory=dict)
+
+    def plain_ground(
+        self, path: Path, page: int, frame: PageFrame, figures: list[dict[str, Any]]
+    ) -> set[int]:
+        key = (page, tuple(tuple(figure["bbox"][side] for side in "lbrt") for figure in figures))
+        if key not in self.grounds:
+            self.grounds[key] = _figures_on_plain_ground(path, page, frame, figures)
+        return self.grounds[key]
+
+    _copy: Path | None = field(default=None, repr=False)
+
+    def forms_copy(self, path: Path) -> Path:
+        """The source with each placement of a form its own (see unique_form_instances)."""
+        if self._copy is None:
+            kept = ExitStack()
+            self._copy = kept.enter_context(unique_form_instances(path))
+            weakref.finalize(self, kept.close)
+        return self._copy
 
     def author_structure(self, path: Path) -> dict[str, Any]:
         if self.author is None:
@@ -573,7 +599,7 @@ async def tag_pdf(
 
     Whoever makes the file again and again keeps one ``source`` for it, so that
     what the source file says is read only once."""
-    source = source or SourceReading()
+    kept, source = source is not None, source or SourceReading()
 
     def _tag(input_path: Path, resources):
         tags_added = 0
@@ -598,7 +624,9 @@ async def tag_pdf(
             PdfGlyphReader(input_path, source.glyphs) as glyph_reader,
             pikepdf.open(str(input_path)) as pdf,
         ):
-            frames = [PageFrame.of(page) for page in pdfium_text.document]
+            frames = source.frames = source.frames or [
+                PageFrame.of(page) for page in pdfium_text.document
+            ]
             author_evidence = {}
             # A decided plan already weighed the source's own tags.
             if not structure_json.get("plan_decided"):
@@ -636,14 +664,18 @@ async def tag_pdf(
 
             # 3. Set document title
             _clean_author_text_in_place(pdf)
-            title = _set_document_title(pdf, structure_json, original_filename, pdf_path=input_path)
-            title_set = bool(title)
-            _set_pdfua_identification(pdf)
+            title_set = only_pages is None and bool(
+                _set_document_title(pdf, structure_json, original_filename, pdf_path=input_path)
+            )
+            # A file made only to read pages back is never checked as a whole.
+            if only_pages is None:
+                _set_pdfua_identification(pdf)
             _normalize_optional_content_configs(pdf)
             _remove_dynamic_xfa(pdf)
             _normalize_embedded_file_specs(pdf)
             _normalize_type1_font_charsets(pdf)
-            _normalize_media_clip_data_dicts(pdf)
+            if only_pages is None:
+                _normalize_media_clip_data_dicts(pdf)
 
             # 4. Build structure tree
             builder = StructTreeBuilder(pdf, doc_lang=document_language)
@@ -859,7 +891,7 @@ async def tag_pdf(
                         decorative_figures,
                         set(alt_lookup),
                         plain_ground=partial(
-                            _figures_on_plain_ground, input_path, page_index, frames[page_index]
+                            source.plain_ground, input_path, page_index, frames[page_index]
                         ),
                     )
                     page_elems.extend(recovered)
@@ -1093,7 +1125,7 @@ async def tag_pdf(
                 elif entry["kind"] == "language" and str(pdf.Root.get("/Lang")) == entry["value"]:
                     author_structure_audit.append(entry)
             _apply_harness_pdf_overrides(pdf, structure_json)
-            _save_pdf_for_viewer_compatibility(pdf, output_path)
+            _save_pdf_for_viewer_compatibility(pdf, output_path, linearize=only_pages is None)
 
         total_tags = tags_added + builder.struct_elems_created
         logger.info(
@@ -1137,9 +1169,9 @@ async def tag_pdf(
         )
 
     def _tag_with_forms():
-        from contextlib import ExitStack
-
-        with ExitStack() as resources, unique_form_instances(input_path) as tagging_input:
-            return _tag(tagging_input, resources)
+        with ExitStack() as resources:
+            if kept:
+                return _tag(source.forms_copy(input_path), resources)
+            return _tag(resources.enter_context(unique_form_instances(input_path)), resources)
 
     return await to_thread(_tag_with_forms)

@@ -441,9 +441,14 @@ def _normalize_media_clip_data_dicts(pdf: pikepdf.Pdf) -> int:
     return changes
 
 
-def _save_pdf_for_viewer_compatibility(pdf: pikepdf.Pdf, output_path: Path) -> None:
+def _save_pdf_for_viewer_compatibility(
+    pdf: pikepdf.Pdf, output_path: Path, *, linearize: bool = True
+) -> None:
     """Save linearized output when possible; fall back to a normal save."""
     add_missing_icc_components(pdf)
+    if not linearize:
+        pdf.save(str(output_path))
+        return
     tmp_path = output_path.with_name(f"{output_path.name}.tmp")
     tmp_path.unlink(missing_ok=True)
     try:

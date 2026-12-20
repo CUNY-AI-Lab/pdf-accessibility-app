@@ -1053,15 +1053,15 @@ async def test_only_changed_pages_are_made_again_and_they_read_the_same(
         return plan.page_elements(page)[place][0]
 
     changes: list[tuple[dict[str, Any], set[int]]] = [
-        ({"id": at(2, 1), "type": "note"}, {1, 2, 3}),
+        ({"id": at(2, 1), "type": "note"}, {2}),
         # The other half of a paragraph that runs over the page comes with it.
-        ({"id": at(8, 1), "actual_text": "Boats in part eight, part 8."}, {6, 7, 8}),
+        ({"id": at(7, 1), "lang": "fr"}, {6, 7}),
         # The headings under it move up with it.
-        ({"id": at(4, 0), "level": 1}, set(range(3, 9))),
+        ({"id": at(4, 0), "level": 1}, set(range(4, 9))),
         # A new heading takes its place among the bookmarks.
-        ({"id": at(5, 1), "type": "heading", "level": 3}, {4, 5, 6, 7}),
+        ({"id": at(5, 1), "type": "heading", "level": 3}, {5}),
         # A line that repeats on fewer pages is still known to repeat.
-        ({"id": at(0, 2), "type": "paragraph"}, {0, 1}),
+        ({"id": at(0, 2), "type": "paragraph"}, {0}),
     ]
     for change, expected in changes:
         made.clear()
@@ -1450,6 +1450,34 @@ async def test_a_list_inside_another_is_spoken_set_in(tmp_path: Path) -> None:
     assert plan.reading(0) == "- Boats\n\n  - Sail\n\n  - Motor"
     assert plan.reading(1) == "  - Steam\n\n- Docks"
     assert plan.page_review_digest(0) != flat
+
+
+async def test_a_page_that_begins_inside_a_list_is_made_with_the_page_before(tmp_path: Path) -> None:
+    pages = [["Boats", "Sail"], ["Motor", "Docks"]]
+    path = _pdf(
+        tmp_path / "lists.pdf",
+        [[(text, 12, 600 - 40 * place) for place, text in enumerate(texts)] for texts in pages],
+    )
+    structure = _structure(
+        [
+            _element("list_item", text, 600 - 40 * place, page=page)
+            for page, texts in enumerate(pages)
+            for place, text in enumerate(texts)
+        ],
+        pages=2,
+    )
+    plan = await _compiled(path, structure)
+    edits = [{"id": e["_id"], "level": 2} for e in plan.elements if e["text"] in {"Sail", "Motor"}]
+    assert plan.handle_update_elements(edits)["ok"]
+    await plan.read_back()
+    assert plan.reading(1) == "  - Motor\n\n- Docks"
+
+    [boats] = [e["_id"] for e in plan.elements if e["text"] == "Boats"]
+    assert plan.handle_update_elements([{"id": boats, "type": "paragraph"}])["ok"]
+    await plan.read_back()
+    in_part = [plan.reading(0), plan.reading(1)]
+    await plan.handle_compile_and_verify()
+    assert in_part == [plan.reading(0), plan.reading(1)]
 
 
 async def test_one_model_can_read_every_page_twice(tmp_path: Path) -> None:

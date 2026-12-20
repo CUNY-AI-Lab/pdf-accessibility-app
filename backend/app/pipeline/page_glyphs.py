@@ -29,6 +29,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 import pikepdf
@@ -347,17 +348,21 @@ class PdfGlyphReader:
     same file again can give the pages ``read`` before."""
 
     def __init__(self, pdf_path: Path, read: dict[int, PageGlyphs] | None = None) -> None:
+        self._path = pdf_path
         self._read: dict[int, PageGlyphs] = {} if read is None else read
         self._resources = ExitStack()
         self._manager = PDFResourceManager()
-        self._pages: list[PDFPage] = []
+
+    @cached_property
+    def _pages(self) -> list[PDFPage]:
+        """Opened for the first page that was not read before."""
         try:
-            readable = self._resources.enter_context(pdfminer_readable(pdf_path))
+            readable = self._resources.enter_context(pdfminer_readable(self._path))
             handle = self._resources.enter_context(readable.open("rb"))
-            document = _UnlabeledDocument(PDFParser(handle))
-            self._pages = list(PDFPage.create_pages(document))
+            return list(PDFPage.create_pages(_UnlabeledDocument(PDFParser(handle))))
         except Exception as exc:  # noqa: BLE001 - an unreadable file reads as no glyphs
-            logger.warning("Could not read glyphs from %s: %s", pdf_path.name, exc)
+            logger.warning("Could not read glyphs from %s: %s", self._path.name, exc)
+            return []
 
     def __enter__(self) -> PdfGlyphReader:
         return self

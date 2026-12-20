@@ -432,6 +432,24 @@ def _set_boxes(elem: dict[str, Any], boxes: list[dict[str, float]]) -> None:
         elem["extra_bboxes"] = boxes[1:]
 
 
+def _read_with(pages: set[int], elements: list[dict[str, Any]]) -> set[int]:
+    """The pages beside these that are read differently when these change: one
+    with a table, which may no longer run on from or to them, and one that
+    begins inside a list, which is set in as far as the list it goes on."""
+    tables, begins = set(), {}
+    for elem in elements:
+        page = int(elem.get("page", 0))
+        tables |= {page} if elem.get("type") == "table" else set()
+        if elem.get("type") != "artifact":
+            begins.setdefault(page, elem.get("type"))
+    return {
+        near
+        for page in pages
+        for near in (page - 1, page + 1)
+        if near in tables or (near == page + 1 and begins.get(near) == "list_item")
+    }
+
+
 def _held_by(elem: dict[str, Any]) -> str:
     """The same as long as an element is of the same words."""
     return json.dumps([elem.get("text"), _boxes_of(elem)], sort_keys=True)
@@ -779,7 +797,6 @@ class RemediationPlan:
         # Line -> id, so a line keeps its id however often the file is remade.
         self._line_ids: dict[tuple[object, ...], str] = {}
         self._images: dict[tuple[int, int], str] = {}
-        self._frames: list[PageFrame] | None = None
 
     def _new_id(self) -> int:
         self._next_id += 1
@@ -859,14 +876,14 @@ class RemediationPlan:
         return len(self.frames())
 
     def frames(self) -> list[PageFrame]:
-        if self._frames is None:
+        if not self.source.frames:
             with PDFIUM_LOCK:
                 doc = pdfium.PdfDocument(str(self.input_pdf))
                 try:
-                    self._frames = [PageFrame.of(page) for page in doc]
+                    self.source.frames = [PageFrame.of(page) for page in doc]
                 finally:
                     doc.close()
-        return self._frames
+        return self.source.frames
 
     async def clean_image(self, page: int, dpi: int = 110) -> str:
         """The page as anyone sees it. The input never changes, so draw it once."""
@@ -2225,15 +2242,12 @@ class RemediationPlan:
             keys = _page_keys(structure, alts, self.page_count)
             only = None
             if self._page_keys and not check:
-                # A page is also read differently when a table on the page
-                # beside it no longer runs on to it.
                 only = {
-                    near
+                    page
                     for page, (key, was) in enumerate(zip(keys, self._page_keys, strict=True))
                     if key != was
-                    for near in (page - 1, page, page + 1)
-                    if 0 <= near < self.page_count
                 }
+                only |= _read_with(only, structure["elements"])
             if only == set():
                 self._read_revision = revision
                 self.bookmarks = self._bookmarks_now()
