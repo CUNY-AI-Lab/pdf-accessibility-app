@@ -61,6 +61,7 @@ with a close-up and the file's own letters, because a model reads past an author
   cell. If the page has words the fixer left out, nothing changes and it is told which ones.
 - **Lists.** A list is whatever list items follow one another in the decided order. A heading or
   picture between two items ends one list and starts another.
+  An item's level says how deep its list is, so a list can sit inside another.
 
 ## Settings
 

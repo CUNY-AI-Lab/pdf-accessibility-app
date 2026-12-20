@@ -108,7 +108,45 @@ async def test_a_list_inside_another_hangs_from_the_entry_before_it(tmp_path: Pa
     ]
     drawn = ["One", "Two", "Three", "Two b", "Two a"]
     assert await _tagged(tmp_path, decided, drawn[::-1] if inner_first else drawn) == [
-        ("/L", "One", ("/LI", "Two", ("/L", "Two a", "Two b")), "Three")
+        ("/L", "One", "Two", ("/L", "Two a", "Two b"), "Three")
+    ]
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+@pytest.mark.parametrize(
+    ("entries", "lists"),
+    [
+        ([("A", 1), ("A", 2), ("A", 2), ("A", 1)], [("/L", "1", ("/L", "2", "3"), "4")]),
+        # The layout step can take a change of indent for a new list.
+        ([("A", 1), ("B", 2), ("C", 1)], [("/L", "1", ("/L", "2"), "3")]),
+        ([("A", 1), ("A", 2), ("A", 3), ("A", 1)], [("/L", "1", ("/L", "2", ("/L", "3")), "4")]),
+        ([("A", 1), ("B", 1)], [("/L", "1"), ("/L", "2")]),
+        ([(None, 1), ("A", 1), (None, 1)], [("/L", "1", "2", "3")]),
+        # There is nothing for these to be inside.
+        ([("A", 2), ("A", 2)], [("/L", "1", "2")]),
+    ],
+)
+async def test_levels_say_which_list_is_inside_which(
+    tmp_path: Path, entries: list[tuple[str | None, int]], lists: list[Any], backwards: bool
+) -> None:
+    decided = [
+        _line(str(number), 720 - 20 * number, list_group_ref=group, list_level=level)
+        for number, (group, level) in enumerate(entries, 1)
+    ]
+    drawn = [elem["text"] for elem in decided]
+    assert await _tagged(tmp_path, decided, drawn[::-1] if backwards else drawn) == lists
+
+
+@pytest.mark.parametrize("backwards", [False, True])
+async def test_a_list_inside_another_can_begin_on_the_next_page(tmp_path: Path, backwards: bool) -> None:
+    decided = [
+        _line("One", 100, list_level=1),
+        _line("One a", 700, page=1, list_level=2),
+        _line("Two", 680, page=1, list_level=1),
+    ]
+    drawn = ["One", "One a", "Two"]
+    assert await _tagged(tmp_path, decided, drawn[::-1] if backwards else drawn) == [
+        ("/L", "One", ("/L", "One a"), "Two")
     ]
 
 

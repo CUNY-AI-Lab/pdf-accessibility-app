@@ -481,6 +481,8 @@ def _join_continued(elements: list[dict[str, Any]]) -> None:
             for place, elem in enumerate(run):
                 elem["continued_ref"] = f"{ref}/{number}"
                 elem["continuation"] = place > 0
+                if place and "list_level" in run[0]:
+                    elem["list_level"] = run[0]["list_level"]
                 if len(run) == 1:
                     del elem["continued_ref"]
 
@@ -673,8 +675,18 @@ class RemediationPlan:
         self.elements: list[dict[str, Any]] = self.structure.setdefault("elements", [])
         # Never reused, so a page restored to an earlier version can't clash.
         self._next_id = 0
+        around = {
+            e.get("list_group_ref"): e.get("parent_list_group_ref")
+            for e in self.elements
+            if e.get("type") == "list_item"
+        }
         for elem in self.elements:
             elem["_id"] = self._new_id()
+            if elem.get("type") == "list_item":
+                depth, outer = 1, elem.get("parent_list_group_ref")
+                while outer is not None and depth < 6:
+                    depth, outer = depth + 1, around.get(outer)
+                elem["list_level"] = depth
         # The tagger finds a figure's description by this number, whatever
         # order the figures are in or whichever of them are dropped.
         used = [e["figure_index"] for e in self.elements if isinstance(e.get("figure_index"), int)]
@@ -746,10 +758,27 @@ class RemediationPlan:
             elem.pop("level", None)
         elif not elem.get("level"):
             elem["level"] = 2
+        if new_type != "list_item":
+            elem.pop("list_level", None)
+        else:
+            elem.setdefault("list_level", 1)
         if new_type != "artifact":
             elem.pop("artifact_type", None)
         if new_type == "figure" and not isinstance(elem.get("figure_index"), int):
             self._number_figure(elem)
+
+    def _set_level(self, elem: dict[str, Any], level: int | None) -> bool:
+        """Set how deep a heading or a list item is. Other elements have no level."""
+        if not isinstance(level, int) or not 1 <= level <= 6:
+            return False
+        if elem.get("type") == "heading":
+            elem["level"] = level
+            elem.pop("author_heading_level", None)
+        elif elem.get("type") == "list_item":
+            elem["list_level"] = level
+        else:
+            return False
+        return True
 
     def _question(self, where: str, owner: dict[str, Any], spoken: str) -> str | None:
         """Why a replacement may be wrong, the first time it is sent."""
@@ -1114,8 +1143,8 @@ class RemediationPlan:
         for eid, elem in self.page_elements(page):
             ov = self.figure_overrides.get(eid, {})
             entry: dict[str, Any] = {"id": eid, "type": elem.get("type")}
-            if elem.get("level"):
-                entry["level"] = elem["level"]
+            if level := elem.get("level") or elem.get("list_level"):
+                entry["level"] = level
             entry["text"] = str(elem.get("text") or "")[:400]
             if isinstance(elem.get("bbox"), dict):
                 entry["box"] = self._box_shown(page, elem["bbox"])
@@ -1264,11 +1293,9 @@ class RemediationPlan:
                 self._set_type(elem, ed["type"])
                 applied += 1
             if "level" in ed and isinstance(ed["level"], int) and 1 <= ed["level"] <= 6:
-                if elem.get("type") != "heading":
-                    errors.append(f"element {eid} is not a heading")
+                if not self._set_level(elem, ed["level"]):
+                    errors.append(f"element {eid} is not a heading or a list item")
                     continue
-                elem["level"] = ed["level"]
-                elem.pop("author_heading_level", None)
                 applied += 1
             if ("alt_text" in ed or "decorative" in ed) and elem.get("type") != "figure":
                 errors.append(f"element {eid} is not a figure")
@@ -1765,13 +1792,12 @@ class RemediationPlan:
                 }
         elem = {
             "_id": self._new_id(),
-            "type": new_type,
             "text": " ".join(line.text for line in lines),
             "page": page,
             "bbox": {side: round(value, 2) for side, value in box.items()},
         }
-        if new_type == "heading":
-            elem["level"] = level if level and 1 <= level <= 6 else 2
+        self._set_type(elem, new_type)
+        self._set_level(elem, level)
         self._insert(page, elem, after_id)
         self._claimed.update(map(str, line_ids))
         drop = {e["_id"] for e in hiding if e.get("type") == "artifact"}
@@ -1908,7 +1934,6 @@ class RemediationPlan:
             return {"ok": False, "error": found}
         elem: dict[str, Any] = {
             "_id": self._new_id(),
-            "type": new_type,
             "text": words.strip(),
             "actual_text": words.strip(),
             "page": page,
@@ -1916,8 +1941,8 @@ class RemediationPlan:
             "drawn_words": True,
             "added_by_model": True,
         }
-        if new_type == "heading":
-            elem["level"] = level if level and 1 <= level <= 6 else 2
+        self._set_type(elem, new_type)
+        self._set_level(elem, level)
         self._insert(page, elem, after_id)
         self._touched(page)
         return {"ok": True, "id": elem["_id"], "page": page, "type": new_type}
@@ -1983,27 +2008,21 @@ class RemediationPlan:
             return {"ok": False, "error": f"Element {elem_id} was changed meanwhile"}
         next_id = self._new_id()
         first_elem = copy.deepcopy(elem)
-        first_elem.update({"text": first_text, "type": first_type})
-        if first_type == "heading" and first_level:
-            first_elem["level"] = first_level
-        elif first_type != "heading":
-            first_elem.pop("level", None)
-
+        first_elem["text"] = first_text
         second_elem = copy.deepcopy(elem)
-        second_elem.update({"_id": next_id, "text": second_text, "type": second_type})
-        if second_type == "heading" and second_level:
-            second_elem["level"] = second_level
-        elif second_type != "heading":
-            second_elem.pop("level", None)
-
+        second_elem.update({"_id": next_id, "text": second_text})
         second_elem.pop("figure_index", None)
         if second_elem.get("continued_ref"):
             # The first half belongs to the page before, the second to the next.
             second_elem["starts_here"] = True
         for half, own in zip((first_elem, second_elem), halves):
             _set_boxes(half, own)
-        for half, half_type in ((first_elem, first_type), (second_elem, second_type)):
+        for half, half_type, half_level in (
+            (first_elem, first_type, first_level),
+            (second_elem, second_type, second_level),
+        ):
             self._set_type(half, half_type)
+            self._set_level(half, half_level)
         self.elements[pos : pos + 1] = [first_elem, second_elem]
         self.edits_count += 1
         self.edited_pages.add(page)
@@ -2036,8 +2055,7 @@ class RemediationPlan:
         _set_boxes(merged, [box for e in targets for box in _boxes_of(e)])
         if new_type and new_type in VALID_TYPES:
             self._set_type(merged, new_type)
-        if level and 1 <= level <= 6:
-            merged["level"] = level
+        self._set_level(merged, level)
         self.elements[:] = [e for e in self.elements if e["_id"] not in drop_ids]
         self.edits_count += 1
         self.edited_pages.add(page)

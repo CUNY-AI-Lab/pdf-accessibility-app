@@ -190,7 +190,17 @@ def screen_reader_text_with_pages(pdf_path: Path) -> tuple[str, list[str]]:
 
 
 _MARK = re.compile(r"&lt;(/?link|lang [\w-]+|/lang)&gt;")
-_BULLET = re.compile(r"^- [\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25a1\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?", re.MULTILINE)
+# A bullet, or a dash used as one.
+_BULLET = re.compile(r"^((?: {2})*- )(?:[\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25a1\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?|[\u2013\u2014-] )", re.MULTILINE)
+
+
+def _tidied(text: str) -> str:
+    """Without extra blanks, except those that set in a list inside another."""
+    text = re.sub(r"\n\s*\n+", "\n\n", text)
+    text = re.sub(r"^((?: {2})+)(?=- )|[ \t]+", lambda blanks: blanks[1] or " ", text, flags=re.MULTILINE)
+    # A page can begin inside a list.
+    begins = re.match(r"(?:\s*\n)?((?: {2})+- )", text)
+    return text[begins.start(1):].rstrip() if begins else text.strip()
 
 
 def screen_reader_page_markdown(
@@ -215,7 +225,7 @@ def screen_reader_page_markdown(
     )
     return (
         [
-            _BULLET.sub("- ", re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", page)).strip())
+            _BULLET.sub(r"\1", _tidied(page))
             for page in pages
         ],
         in_figures,
@@ -284,6 +294,8 @@ def _screen_reader_text(
             if text is not None:
                 emit(text, page, out)
 
+        # How many lists the text being read is inside.
+        lists_around = [0]
         # The languages being read, so that what is inside is marked once.
         marked: list[str] = [str(pdf.Root.get("/Lang") or "")]
 
@@ -375,7 +387,8 @@ def _screen_reader_text(
             if markdown and role == "LI":
                 text = inline(node, page)
                 if text:
-                    emit(f"\n- {text}\n", page if page is not None else first_page(node), out)
+                    set_in = "  " * max(0, lists_around[0] - 1)
+                    emit(f"\n{set_in}- {text}\n", page if page is not None else first_page(node), out)
                 return
             if markdown and role in TABLE_HTML:
                 tag = TABLE_HTML[role]
@@ -425,8 +438,11 @@ def _screen_reader_text(
             ):
                 return
             kids = node.get("/K")
+            is_list = markdown and role == "L"
+            lists_around[0] += is_list
             if kids is not None:
                 walk(kids, page, out)
+            lists_around[0] -= is_list
             if role in BLOCK_ROLES:
                 emit("\n\n" if markdown else "\n", page if page is not None else last_page[0], out)
                 reader.last_read = None
@@ -455,8 +471,8 @@ def _screen_reader_text(
         walk(root.get("/K"), None, blocks)
     text = "".join(blocks)
     return (
-        re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", text)).strip(),
-        ["".join(parts).strip() for parts in page_blocks],
+        _tidied(text) if markdown else re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", text)).strip(),
+        ["".join(parts) if markdown else "".join(parts).strip() for parts in page_blocks],
         replaced,
         [{index for indices in page.marked.values() for index in indices} for page in pages_text],
     )

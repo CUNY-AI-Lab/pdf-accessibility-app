@@ -49,7 +49,8 @@ Rules for what a screen reader should speak:
   the same level. Levels never skip on the way down. A bold line on its own that names what
   follows is a heading. A bold label that runs into its own sentence ("Note:", "Proof.",
   "Example 3.") is not, and neither are authors, dates, subtitles, pull quotes and captions.
-- Visual lists are lists: one list item per bullet or number, with its marker.
+- Visual lists are lists: one list item per bullet or number, with its marker. Items set in
+  under another item are a list inside it, one level deeper.
 - A data table has its header row and header column marked. A grid used only for layout is not
   a table. Cells stay in their own row and column.
 - A picture's description says what it means here, including any words, numbers or web address
@@ -72,7 +73,7 @@ Rules for what a screen reader should speak:
 
 SPOKEN_FORM = """\
 In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " marks a list item and
-its bullet; <table> marks a table, and <table continued> one that began on the page before;
+its bullet, set in by two spaces for each list around its own; <table> marks a table, and <table continued> one that began on the page before;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
 lang="es" a table, row or cell, as being in that language. The words come from the file itself.
 Except on a scanned page, its letters and digits are what the author typed, whatever small print

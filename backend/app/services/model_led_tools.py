@@ -49,7 +49,8 @@ PAGE_TOOLS = [
     ),
     _tool(
         "update_elements",
-        "Change what elements are. `artifact` is silent. `level` is for headings. `alt_text` and "
+        "Change what elements are. `artifact` is silent. `level` is for headings, and for list items: "
+        "1 in a main list, 2 in a list inside one of its items, and so on. `alt_text` and "
         "`decorative` are for figures. `lang` is a BCP-47 code for a passage in another language. "
         "`actual_text` is spoken instead of the characters in the file: use it to say a formula "
         "aloud, or to give the words as printed when the file's own characters are garbled; "

@@ -1319,6 +1319,35 @@ async def test_a_page_that_takes_longer_does_not_hold_up_the_headings(
     assert checks == ["draft", "finished"]
 
 
+async def test_a_list_inside_another_is_spoken_set_in(tmp_path: Path) -> None:
+    """Also at the top of a page that begins inside a list, and with a dash for a bullet."""
+    pages = [["Boats", "Sail", "- Motor"], ["Steam", "Docks"]]
+    path = _pdf(
+        tmp_path / "lists.pdf",
+        [[(text, 12, 600 - 40 * place) for place, text in enumerate(texts)] for texts in pages],
+    )
+    structure = _structure(
+        [
+            _element("list_item", text, 600 - 40 * place, page=page)
+            for page, texts in enumerate(pages)
+            for place, text in enumerate(texts)
+        ],
+        pages=2,
+    )
+    plan = await _compiled(path, structure)
+    assert plan.reading(0) == "- Boats\n\n- Sail\n\n- Motor"
+    flat = plan.page_review_digest(0)
+
+    inner = {"Sail", "- Motor", "Steam"}
+    edits = [{"id": e["_id"], "level": 2} for e in plan.elements if e["text"] in inner]
+    assert plan.handle_update_elements(edits)["ok"]
+    await plan.read_back()
+
+    assert plan.reading(0) == "- Boats\n\n  - Sail\n\n  - Motor"
+    assert plan.reading(1) == "  - Steam\n\n- Docks"
+    assert plan.page_review_digest(0) != flat
+
+
 async def test_one_model_can_read_every_page_twice(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "one.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
     structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])
