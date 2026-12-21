@@ -425,7 +425,9 @@ def _screen_reader_text(
             own: list = []
             later: list = []
             for kid in _kids(node):
-                if not (isinstance(kid, pikepdf.Dictionary) and _standard_role(kid, role_map) == "LBody"):
+                is_body = isinstance(kid, pikepdf.Dictionary) and _standard_role(kid, role_map) == "LBody"
+                # A body with /ActualText is spoken as that, whatever is in it.
+                if not is_body or "/ActualText" in kid:
                     (later if later else own).append(kid)
                     continue
                 for place, part in enumerate(_kids(kid)):
