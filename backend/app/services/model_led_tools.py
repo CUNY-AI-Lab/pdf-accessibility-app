@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
-from app.services.model_led_plan import VALID_TYPES, RemediationPlan
+from app.services.model_led_plan import MAX_PAGES_ACROSS, VALID_TYPES, RemediationPlan
 
 INTEGER = {"type": "integer"}
 PAGE = {"type": "integer", "minimum": 0}
@@ -263,6 +263,13 @@ CANNOT_FIX_TOOL = _tool(
 
 DOCUMENT_TOOLS = [
     _tool("get_document_map", "The document's headings, figures, tables and repeated text, as they are now."),
+    _tool(
+        "look_across_pages",
+        f"See up to {MAX_PAGES_ACROSS} pages at once, small, each under its number.",
+        {"first_page": PAGE, "last_page": PAGE},
+        "first_page",
+        "last_page",
+    ),
     _tool("set_title", "Set the document's title, as a person would write it.", {"title": TEXT}, "title"),
     _tool(
         "set_language",
@@ -369,6 +376,8 @@ async def run_tool(
             raise ToolError(f"Pages {sorted(outside)} are not yours to change.")
     if name == "inspect_pages":
         return await plan.handle_inspect_pages(list(args["pages"]))
+    if name == "look_across_pages":
+        return await plan.handle_look_across_pages(int(args["first_page"]), int(args["last_page"]))
     if name == "zoom_element":
         return await plan.handle_zoom_element(int(args["id"]), int(args.get("padding", 24)))
     if name == "split_element":

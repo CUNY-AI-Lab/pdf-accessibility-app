@@ -18,7 +18,7 @@ import pytest
 
 from app.config import Settings
 from app.pipeline.validator import ValidationResult
-from app.services import llm_client, model_led_plan
+from app.services import llm_client, model_led_plan, model_led_remediation
 from app.services.figure_state import FigureStatus
 from app.services.llm_client import ModelAccessRefused, make_llm_client_with_overrides
 from app.services.model_led_plan import RemediationPlan
@@ -973,6 +973,53 @@ async def test_a_problem_the_fixer_cannot_fix_goes_to_a_person_without_a_judge(t
     [unresolved] = result.audit["unresolved"]
     assert (unresolved["quote"], unresolved["cannot_fix"]) == (NOTICE, "No tool moves it.")
     assert not judge.sent and len(left) == 1
+
+
+async def test_the_document_reviewer_sees_every_page_however_many_there_are(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request can carry only so much, so the pages are read in parts, and a
+    problem is judged with the part that has its page."""
+    monkeypatch.setattr(model_led_remediation, "PICTURE_BYTES", 1)
+    names = [f"Section {n}" for n in range(1, 19)]
+    path = _pdf(tmp_path / "long.pdf", [[(name, 20, 700), (BODY, 12, 600)] for name in names])
+    structure = _structure(
+        [
+            element
+            for page, name in enumerate(names)
+            for element in (
+                _element("heading", name, 700, page=page, size=20, level=1 if page == 0 else 2),
+                _element("paragraph", BODY, 600, page=page),
+            )
+        ],
+        pages=len(names),
+    )
+    problem = {"page": 18, "kind": "heading", "quote": "Section 18", "problem": "Its level is wrong"}
+
+    def second(text: str) -> dict[str, Any]:
+        return _found(problem) if _is_document_review(text) and "Pages 17 to 18" in text else _found()
+
+    first, judge = _happy("a"), Model("j", lambda text: _say('{"real": false, "why": "It is right."}'))
+    result = await _run(path, structure, _happy("fixer"), [first, Model("b", second)], judge)
+
+    read = [text for text in first.sent if _is_document_review(text)]
+    assert [any(f"Pages {part}, small" in text for text in read) for part in ("1 to 8", "9 to 16", "17 to 18")] == [
+        True, True, True,
+    ]
+    [judged] = judge.sent
+    assert "Pages 17 to 18" in judged and "Section 18" in judged
+    assert result.audit["review"] == "passed"
+
+
+async def test_a_fixer_can_look_across_pages(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "ten.pdf", [[(BODY, 12, 600)] for _ in range(10)])
+    plan = await _compiled(
+        path, _structure([_element("paragraph", BODY, 600, page=n) for n in range(10)], pages=10)
+    )
+    shown, pictures = await run_tool(plan, "look_across_pages", {"first_page": 1, "last_page": 40})
+    assert shown == {"ok": True, "pages_shown": [1, 9]} and len(pictures) == 2
+    refused, pictures = await run_tool(plan, "look_across_pages", {"first_page": 12, "last_page": 14})
+    assert not refused["ok"] and not pictures
 
 
 async def test_words_quoted_with_the_readers_marks_are_found_close_up(tmp_path: Path) -> None:

@@ -19,7 +19,7 @@ import math
 import re
 import tempfile
 import unicodedata
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
@@ -74,6 +74,11 @@ from app.services.unspoken_text import (
 logger = logging.getLogger(__name__)
 
 MAX_MAP_ITEMS = 400
+# Pages shown together, small: the most in one picture, how they are laid out,
+# and the box each is fitted in, in pixels.
+TOGETHER_PAGES, TOGETHER_COLUMNS = 8, 4
+TOGETHER_WIDTH, TOGETHER_HEIGHT = 420, 600
+MAX_PAGES_ACROSS = 40
 # Who found a problem the file itself shows, beside the reviewing models.
 CHECKS = "check"
 
@@ -155,6 +160,33 @@ def _render_page_image_sync(
         img.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=80)
+    return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+
+
+def _render_pages_together_sync(pdf_path: Path, pages: Sequence[int], first_number: int) -> str:
+    """Several pages small in one picture, each under its number, to see what
+    looks alike from page to page."""
+    small = []
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(str(pdf_path))
+        try:
+            for number in pages:
+                page = doc[number]
+                scale = min(TOGETHER_WIDTH / page.get_width(), TOGETHER_HEIGHT / page.get_height())
+                small.append(page.render(scale=scale).to_pil().convert("RGB"))
+        finally:
+            doc.close()
+    gap, title = 8, 28
+    height = max(img.height for img in small) + title
+    rows = math.ceil(len(small) / TOGETHER_COLUMNS)
+    sheet = Image.new("RGB", (TOGETHER_COLUMNS * (TOGETHER_WIDTH + gap), rows * height), (110, 110, 110))
+    draw, font = ImageDraw.Draw(sheet), ImageFont.load_default(size=20)
+    for place, (number, img) in enumerate(zip(pages, small, strict=True)):
+        x, y = place % TOGETHER_COLUMNS * (TOGETHER_WIDTH + gap), place // TOGETHER_COLUMNS * height
+        sheet.paste(img, (x, y + title))
+        draw.text((x + 6, y + 2), f"page {number + first_number}", fill=(255, 255, 255), font=font)
+    buf = io.BytesIO()
+    sheet.save(buf, format="JPEG", quality=80)
     return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
 
 
@@ -935,6 +967,7 @@ class RemediationPlan:
         # Line -> id, so a line keeps its id however often the file is remade.
         self._line_ids: dict[tuple[object, ...], str] = {}
         self._images: dict[tuple[int, int], str] = {}
+        self._together: dict[tuple[tuple[int, ...], int], str] = {}
 
     def _new_id(self) -> int:
         self._next_id += 1
@@ -1031,6 +1064,18 @@ class RemediationPlan:
                 _render_page_image_sync, self.input_pdf, page, None, dpi
             )
         return self._images[(page, dpi)]
+
+    async def pages_together(self, pages: Sequence[int], first_number: int = 0) -> list[tuple[Sequence[int], str]]:
+        """Pictures of many pages, small, each with the pages it shows."""
+        shown = []
+        for at in range(0, len(pages), TOGETHER_PAGES):
+            some = tuple(pages[at : at + TOGETHER_PAGES])
+            if (some, first_number) not in self._together:
+                self._together[(some, first_number)] = await to_thread(
+                    _render_pages_together_sync, self.input_pdf, some, first_number
+                )
+            shown.append((some, self._together[(some, first_number)]))
+        return shown
 
     def page_snapshot(self, page: int) -> dict[str, Any]:
         """Everything that decides how one page is read."""
@@ -1439,6 +1484,18 @@ class RemediationPlan:
             shown.append({"page": page, "elements": elements})
             images += [{"type": "text", "text": f"Page {page}:"}, image]
         return {"pages": shown}, images
+
+    async def handle_look_across_pages(
+        self, first: int, last: int
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        pages = [p for p in range(first, last + 1) if 0 <= p < self.page_count][:MAX_PAGES_ACROSS]
+        if not pages:
+            return {"ok": False, "error": f"The pages are 0 to {self.page_count - 1}."}, []
+        images = [
+            {"type": "image_url", "image_url": {"url": picture}}
+            for _, picture in await self.pages_together(pages)
+        ]
+        return {"ok": True, "pages_shown": [pages[0], pages[-1]]}, images
 
     async def handle_zoom_element(
         self, elem_id: int, padding: int = 24

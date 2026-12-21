@@ -75,6 +75,8 @@ STUCK_ROUNDS = 3
 REPEATS = 3
 # Pictures in one conversation before it restarts from the current state.
 MAX_IMAGES = 16
+# The Gateway refuses a request over 16 MiB; this leaves room for the rest of one.
+PICTURE_BYTES = 12_000_000
 EMPTY_REPLIES = 3
 # Tries after a model says it is too busy. Requests wait their turn at a pace it
 # accepts, so being refused this often means the service is down.
@@ -317,7 +319,19 @@ class Reviewers:
         here = [text for page, text in self.decisions if place is None or page in (place, None)]
         return ["Already decided, so not to be reported again:\n" + "\n".join(here)] if here else []
 
-    async def document_content(self) -> list[dict[str, Any]]:
+    async def page_parts(self) -> list[list[tuple[Sequence[int], str]]]:
+        """Every page, small, in as few parts as one request can carry."""
+        parts: list[list[tuple[Sequence[int], str]]] = [[]]
+        size = 0
+        for pages, picture in await self.plan.pages_together(range(self.plan.page_count), 1):
+            if parts[-1] and size + len(picture) > PICTURE_BYTES:
+                parts.append([])
+                size = 0
+            parts[-1].append((pages, picture))
+            size += len(picture)
+        return parts
+
+    async def document_content(self, part: list[tuple[Sequence[int], str]]) -> list[dict[str, Any]]:
         plan = self.plan
         outline = "\n".join(
             f"{'#' * h['level']} {h['text']} (page {h['page'] + 1})" for h in plan.outline()
@@ -327,9 +341,17 @@ class Reviewers:
             + (f" (page {b['page'] + 1})" if b["page"] is not None else " (goes nowhere)")
             for b in plan.bookmarks
         )
+        first, last = part[0][0][0] + 1, part[-1][0][-1] + 1
+        rest = (
+            ""
+            if last - first + 1 == plan.page_count
+            else " Others have the rest, so report only what concerns these."
+        )
         return [
             _text("The first page, as it looks:"),
             _image(await plan.clean_image(0)),
+            _text(f"Pages {first} to {last}, small, each under its number.{rest}"),
+            *(_image(picture) for _, picture in part),
             _text(
                 f"Pages: {plan.page_count}\nFile name: {plan.original_filename}\n"
                 f"Title: {plan.structure.get('title') or '(none)'}\n"
@@ -347,12 +369,19 @@ class Reviewers:
         if before is not None and reader > 0:
             found = await self._still_wrong(before)
         elif place is None:
-            found = await review_with(
-                client,
-                DOCUMENT_REVIEW_PROMPT,
-                await self.document_content(),
-                pages=None,
-                effort=self.effort,
+            contents = [await self.document_content(part) for part in await self.page_parts()]
+            readings = await asyncio.gather(
+                *(
+                    review_with(
+                        client, DOCUMENT_REVIEW_PROMPT, content, pages=None, effort=self.effort
+                    )
+                    for content in contents
+                )
+            )
+            found = (
+                None
+                if any(reading is None for reading in readings)
+                else merge_problems(p for reading in readings for p in reading or [])
             )
         else:
             spoken = self.plan.reading(place)
@@ -478,7 +507,11 @@ class Reviewers:
         return opinion.real, opinion.why
 
     async def _judge(self, client: LlmClient, problem: Problem, *notes: str) -> Opinion:
-        content = await self.document_content() if problem.page is None else []
+        content = []
+        if problem.page is None:
+            parts = await self.page_parts()
+            holding = [part for part in parts if any(problem.where in pages for pages, _ in part)]
+            content = await self.document_content((holding or parts)[0])
         if problem.where is not None and 0 <= problem.where < self.plan.page_count:
             content += await self.page_content(problem.where)
         claim = (

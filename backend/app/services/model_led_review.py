@@ -141,8 +141,13 @@ An empty list means every page passes."""
 
 DOCUMENT_REVIEW_PROMPT = f"""\
 You check the document-wide parts of a PDF for a blind reader: its title, its language, its
-heading outline and its bookmarks. You get the first page's picture, the whole outline, and the
-bookmarks. The bookmarks follow the headings unless someone decided otherwise.
+heading outline and its bookmarks. You get the first page's picture, the pages small and
+numbered, the whole outline, and the bookmarks. The bookmarks follow the headings unless someone
+decided otherwise.
+
+Use the small pages to see what each heading in the outline is where it is printed: which ones
+look alike, what each one heads, and which only repeat a running header. Every heading in the
+outline is real text in the file, on a page that looks like a flyer or a poster too.
 
 {ACCESSIBILITY_RULES}
 
