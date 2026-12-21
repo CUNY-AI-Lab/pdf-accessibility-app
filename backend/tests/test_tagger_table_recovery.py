@@ -845,3 +845,31 @@ async def test_a_header_row_printed_again_where_a_table_goes_on_is_not_missing(t
     assert plan.reading(1).startswith("<table continued>")
     assert not plan.undecided_lines(1)
     assert "No." in plan.silent_note(1) and "header row" in plan.silent_note(1)
+
+
+async def test_a_fixer_says_whether_a_table_goes_on_from_the_page_before(tmp_path):
+    from app.config import get_settings
+    from app.services.model_led_plan import RemediationPlan
+
+    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
+    source, structure = await two_pages(tmp_path, STEPS, MORE, decisions)
+    plan = RemediationPlan(source, structure, source.name, get_settings())
+    await plan.handle_compile_and_verify(adopt=True)
+    assert plan.reading(1).startswith("<table continued>")
+    [first], [second] = (
+        [eid for eid, e in plan.page_elements(page) if e["type"] == "table"] for page in (0, 1)
+    )
+
+    assert plan.handle_update_table(second, continues=False)["ok"]
+    await plan.read_back()
+    assert plan.reading(1).startswith("<table>")
+
+    # Said to go on, it does, wherever the page has it.
+    table = plan._by_id()[second]
+    assert plan.handle_update_table(second, continues=True)["ok"]
+    await plan.read_back()
+    assert plan.reading(1).startswith("<table continued>")
+
+    assert "no table" in plan.handle_update_table(first, continues=True)["error"]
+    table["num_cols"] += 1
+    assert "columns" in plan.handle_update_table(second, continues=True)["error"]

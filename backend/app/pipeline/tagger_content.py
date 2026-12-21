@@ -364,7 +364,8 @@ def _image_region_targets(
     decorative_figures: set[int],
     pictures: "FigurePictures",
 ) -> tuple[list[tuple[ContentRegion, int]], set[int]]:
-    """Figures that are part of a larger image, each with the image it is in.
+    """Figures, and words the file has no text for, that are part of a larger
+    image, each with the image it is in.
 
     An image belongs to at most one figure (see _figure_of) and a scan behind
     the page's text to none, so a described region of one may have no content
@@ -384,7 +385,8 @@ def _image_region_targets(
     ]
     for elem_idx, elem in enumerate(elements):
         box = elem.get("bbox")
-        if elem.get("type") != "figure" or not isinstance(box, dict):
+        words = _drawn_words(elem)
+        if (elem.get("type") != "figure" and not words) or not isinstance(box, dict):
             continue
         larger = [
             region for region in images
@@ -405,7 +407,9 @@ def _image_region_targets(
                 if marks.get(image.start_idx) == _ARTIFACT_MARK:
                     decorative_covered.add(elem_idx)
                 continue
-            if elem.get("_figure_text_box") or not _resolved_figure_alt_for_tagging(elem, alt_lookup):
+            if not words and (
+                elem.get("_figure_text_box") or not _resolved_figure_alt_for_tagging(elem, alt_lookup)
+            ):
                 continue
             overlay_targets.append((image, elem_idx))
         for region in larger:
@@ -564,9 +568,9 @@ def _figure_of_drawing(region: ContentRegion, elements: list[dict]) -> int | Non
 
 
 def _drawn_words(elem: dict) -> bool:
-    """Whether a text element's words are shapes on the page, which the file
-    holds no text for: its shapes are its content, and its /ActualText is what
-    they say."""
+    """Whether a text element's words are shapes on the page, or part of an
+    image, which the file holds no text for: those are its content, and its
+    /ActualText is what they say."""
     return bool(elem.get("drawn_words")) and elem.get("type") not in {"figure", "table", "artifact"}
 
 

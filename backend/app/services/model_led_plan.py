@@ -250,9 +250,31 @@ def _render_element_crop_sync(
     return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
 
 
-def _check_visual_fidelity_sync(
-    input_pdf: Path, output_pdf: Path, sample_pages: list[int]
-) -> dict[str, Any]:
+def _looks_different(before: pdfium.PdfDocument, after: pdfium.PdfDocument, page: int) -> bool:
+    """Whether a page is drawn differently. Tagging splits runs of text, and a
+    letter then rounded the other way, by far less than anyone could see, can
+    fall across an edge of the pixel grid. That depends on the grid, so what
+    is different at one size only is not a difference in the page."""
+    found: Image.Image | None = None
+    for scale in (2.0, 2.7):
+        drawn, now = (
+            doc[page].render(scale=scale).to_pil().convert("RGB") for doc in (before, after)
+        )
+        if drawn.size != now.size:
+            return True
+        red, green, blue = ImageChops.difference(drawn, now).split()
+        apart = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(lambda v: v and 255)
+        if apart.getbbox() is None:
+            return False
+        if found is not None:
+            here = apart.resize(found.size, Image.Resampling.BOX).point(lambda v: v and 255)
+            return ImageChops.multiply(found, here).getbbox() is not None
+        found = apart
+    return False
+
+
+def _check_visual_fidelity_sync(input_pdf: Path, output_pdf: Path) -> dict[str, Any]:
+    """Whether every page still looks the same."""
     with PDFIUM_LOCK:
         in_doc = pdfium.PdfDocument(str(input_pdf))
         out_doc = pdfium.PdfDocument(str(output_pdf))
@@ -262,18 +284,8 @@ def _check_visual_fidelity_sync(
                     "zero_diff": False,
                     "reason": f"page count changed {len(in_doc)} -> {len(out_doc)}",
                 }
-            checked = [p for p in sample_pages if 0 <= p < len(in_doc)][:6] or [0]
-            diff_pages = []
-            for p in checked:
-                im1 = in_doc[p].render(scale=1.0).to_pil().convert("RGB")
-                im2 = out_doc[p].render(scale=1.0).to_pil().convert("RGB")
-                if im1.size != im2.size or ImageChops.difference(im1, im2).getbbox() is not None:
-                    diff_pages.append(p)
-            return {
-                "zero_diff": len(diff_pages) == 0,
-                "checked_pages": checked,
-                "diff_pages": diff_pages,
-            }
+            diff_pages = [p for p in range(len(in_doc)) if _looks_different(in_doc, out_doc, p)]
+            return {"zero_diff": not diff_pages, "diff_pages": diff_pages}
         finally:
             in_doc.close()
             out_doc.close()
@@ -501,6 +513,14 @@ def _drawn_boxes_sync(
     return boxes
 
 
+def _images_sync(pdf_path: Path, page_index: int) -> list[dict[str, float]]:
+    """Where images are painted on a page, in PDF user space."""
+    with_images = _drawn_boxes_sync(pdf_path, page_index)
+    for shape in _drawn_boxes_sync(pdf_path, page_index, images=False):
+        with_images.remove(shape)
+    return with_images
+
+
 def _set_boxes(elem: dict[str, Any], boxes: list[dict[str, float]]) -> None:
     elem.pop("extra_bboxes", None)
     if boxes:
@@ -628,10 +648,15 @@ def _around(boxes: list[tuple[float, float, float, float]]) -> dict[str, float]:
 # (box number, character, its own box)
 Shown = tuple[int, str, tuple[float, float, float, float]]
 def _left_out(own: str, spoken: str) -> list[str]:
-    """Words of the file's own text that its replacement no longer says."""
-    said = _squeezed(unicodedata.normalize("NFKC", spoken))
+    """Words of the file's own text that its replacement no longer says, or
+    says fewer times."""
+    said, had = (_squeezed(unicodedata.normalize("NFKC", text)) for text in (spoken, own))
     words = re.findall(r"[^\W\d_]{4,}", unicodedata.normalize("NFKC", own))
-    return [word for word in dict.fromkeys(words) if _squeezed(word) not in said]
+    return [
+        word
+        for word in {_squeezed(word): word for word in reversed(words)}.values()
+        if said.count(_squeezed(word)) < had.count(_squeezed(word))
+    ]
 
 
 def _characters_in_sync(
@@ -727,9 +752,11 @@ class WordPlace:
     """One place words stand on a page."""
 
     chars: list[CharBox]
-    # Whether it begins and ends where the page has a space or a gap between
-    # words, as the tagger breaks them (tagger_ownership._measured_words).
-    whole: bool
+    # The letters of the printed words it begins and ends in that it leaves
+    # out. Words end where the page has a space or a gap, as the tagger breaks
+    # them (tagger_ownership._measured_words), and are tagged whole.
+    before: str
+    after: str
     # The page's text around it.
     around: str
 
@@ -772,13 +799,19 @@ def _word_places_sync(
     text, wanted = "".join(letter for letter, *_ in letters), _squeezed(words)
     places = []
     for match in re.finditer(re.escape(wanted), text) if wanted else ():
-        held = letters[match.start() : match.end()]
+        start, end = match.start(), match.end()
+        while start and not letters[start][2]:
+            start -= 1
+        while end < len(letters) and not letters[end][2]:
+            end += 1
+        held = letters[start:end]
         first, last = held[0][3], held[-1][3]
         around = "".join(char for char, _ in drawn[max(first - 30, 0) : last + 30])
         places.append(
             WordPlace(
                 chars=list(dict.fromkeys(box for _, box, _, _ in held)),
-                whole=held[0][2] and (match.end() == len(letters) or letters[match.end()][2]),
+                before="".join(char for char, _ in drawn[first : letters[match.start()][3]]).strip(),
+                after="".join(char for char, _ in drawn[letters[match.end() - 1][3] + 1 : last + 1]).strip(),
                 around=" ".join(around.split()),
             )
         )
@@ -1019,9 +1052,10 @@ class RemediationPlan:
         self._questioned.add((where, spoken))
         words = ", ".join(f'"{word}"' for word in left_out[:8])
         return (
-            f"{where} would no longer say {words}, so this was not applied. The author's words are "
-            "never corrected or left out, misspellings included. If the file's text is garbled and "
-            "yours is exactly what is printed, send the same words again."
+            f"Not applied yet: {where} would no longer say {words}, or say it fewer times. If the "
+            "page prints exactly the words you gave, because the file's text is garbled, send this "
+            "again and it will be applied. If the page prints it as the file has it, leave it: the "
+            "author's words are never corrected or left out, misspellings included."
         )
 
     def _cannot_be(self, elem: dict[str, Any], new_type: str) -> str | None:
@@ -1755,10 +1789,15 @@ class RemediationPlan:
         header_cols: int | None = None,
         caption: str | None = None,
         is_layout_table: bool | None = None,
+        continues: bool | None = None,
     ) -> dict[str, Any]:
         elem = self._by_id().get(elem_id)
         if not elem or elem.get("type") != "table":
             return {"ok": False, "error": f"Element {elem_id} is not a table"}
+        if continues and (error := self._cannot_continue(elem)):
+            return {"ok": False, "error": error}
+        if continues is not None:
+            elem["continues"] = continues
         updated = 0
         for cell in elem.get("cells") or []:
             if header_rows is not None or header_cols is not None or is_layout_table:
@@ -1797,6 +1836,21 @@ class RemediationPlan:
         self.edited_pages.add(int(elem.get("page", 0)))
         self.revision += 1
         return {"ok": True, "id": elem_id, "cells_updated": updated, "is_layout_table": bool(is_layout_table)}
+
+    def _cannot_continue(self, table: dict[str, Any]) -> str | None:
+        """Why a table can't go on from one on the page before."""
+        page = int(table.get("page", 0))
+        before = [e for _, e in self.page_elements(page - 1) if e.get("type") == "table"] if page else []
+        if not before:
+            return "The page before has no table for it to go on from."
+        columns, here = before[-1].get("num_cols"), table.get("num_cols")
+        if columns != here:
+            return (
+                f"The last table on the page before has {columns} columns and this one {here}. A "
+                "table goes on in the same columns: write this one again with write_table, with an "
+                "empty cell where a column has nothing."
+            )
+        return None
 
     def handle_update_cells(self, elem_id: int, edits: list[dict[str, Any]]) -> dict[str, Any]:
         elem = self._by_id().get(elem_id)
@@ -2075,6 +2129,8 @@ class RemediationPlan:
         )
         if not found:
             return {"ok": False, "error": f'"{words[:80]}" is not in its text as the file has it.'}
+        # As a word of its own, where it is one: "o" as a bullet, not every o.
+        found = [place for place in found if not (place.before or place.after)] or found
         if occurrence is not None and not 1 <= occurrence <= len(found):
             return {"ok": False, "error": f'"{words[:80]}" is in its text {len(found)} times, not {occurrence}.'}
         if occurrence is None and len(found) > 1:
@@ -2086,13 +2142,6 @@ class RemediationPlan:
             }
         place = found[(occurrence or 1) - 1]
         chars = place.chars
-        if not place.whole:
-            return {
-                "ok": False,
-                "error": f'"{words[:80]}" begins or ends inside a word as the page prints it, '
-                "such as \"boat\" in \"boats.\". Give whole printed words, up to the "
-                "spaces around them, and say all of them in `spoken`.",
-            }
         holders = {self._link_holding(page, char) for char in chars}
         if len(holders) > 1:
             inside = ", ".join(str(link) for link in sorted(h for h in holders if h is not None))
@@ -2103,7 +2152,9 @@ class RemediationPlan:
                 "words wholly inside the link, or wholly outside it. Where whole printed words "
                 "can't be split that way, these tools can't change them.",
             }
-        spoken = " ".join(spoken.split())
+        words, spoken = (
+            f"{place.before}{' '.join(text.split())}{place.after}" for text in (words, spoken)
+        )
         if question := self._question(f'"{words[:80]}" in element {elem_id}', {"text": words}, spoken):
             return {"ok": False, "error": question}
         boxes = [frame.to_docling(b) for b in _line_boxes(chars)]
@@ -2112,7 +2163,7 @@ class RemediationPlan:
             for p in owner.get("passages") or []
             if not ((p.get("spoken") or p.get("silent")) and p["boxes"] == boxes)
         ]
-        if spoken != " ".join(words.split()):
+        if spoken != words:
             passages.append({"words": words, "spoken": spoken, "silent": not spoken, "boxes": boxes})
         owner["passages"] = passages
         self._touched(page)
@@ -2309,7 +2360,7 @@ class RemediationPlan:
         return (
             f"{unknown} are not line ids from a never-spoken list. If those words are in no such "
             "list and in no element, the file holds no text for them: they are drawn as shapes, "
-            "or part of an image. Use add_element with a box around them."
+            "or part of an image. Use add_drawn_element with a box around them."
         )
 
     def _is_hidden(self, elem: dict[str, Any]) -> bool:
@@ -2379,12 +2430,12 @@ class RemediationPlan:
             and not any(_share_of(found, other) >= 0.9 for other in taken.values())
         ]
         if not drawn:
-            return (
-                "Nothing without an element is drawn inside that box"
-                if images
-                else "No shapes are drawn inside that box. If the words are part of an image, "
-                "describe it with add_element, as a figure."
-            )
+            # A part of a scan, or of another larger image, is tagged by
+            # itself (see tagger_content._image_region_targets).
+            in_image = _images_sync(self.input_pdf, page)
+            if any(_share_of(asked, frame.to_docling(image)) >= 0.95 for image in in_image):
+                return {side: round(value, 2) for side, value in asked.items()}
+            return "Nothing without an element is drawn inside that box"
         return {
             "l": round(min(b["l"] for b in drawn) - 0.5, 2),
             "b": round(min(b["b"] for b in drawn) - 0.5, 2),
@@ -2397,7 +2448,7 @@ class RemediationPlan:
     ) -> dict[str, Any]:
         """Tag a picture on the page that has no element yet."""
         if not alt_text.strip():
-            return {"ok": False, "error": "Give alt_text"}
+            return {"ok": False, "error": "Give its description"}
         found = self._drawn_in(page, box, images=True)
         if isinstance(found, str):
             return {"ok": False, "error": found}
@@ -2424,8 +2475,8 @@ class RemediationPlan:
         level: int | None = None,
         after_id: int | None = None,
     ) -> dict[str, Any]:
-        """Give words drawn as shapes, which the file holds no text for, an
-        element that says them."""
+        """Give words drawn as shapes, or part of an image, which the file
+        holds no text for, an element that says them."""
         if not words.strip():
             return {"ok": False, "error": "Give the words exactly as drawn"}
         if new_type not in VALID_TYPES - {"artifact", "figure", "table"}:
@@ -2749,7 +2800,6 @@ class RemediationPlan:
         )
 
     async def _check(self, out_pdf: Path) -> tuple[ValidationResult, dict[str, Any]]:
-        sample_pages = sorted({0, *sorted(self.edited_pages)[:5]})
         return await asyncio.gather(
             validate_pdf(
                 pdf_path=out_pdf,
@@ -2757,7 +2807,7 @@ class RemediationPlan:
                 flavour=self.settings.verapdf_flavour,
                 timeout_seconds=self.settings.subprocess_timeout_validation,
             ),
-            to_thread(_check_visual_fidelity_sync, self.input_pdf, out_pdf, sample_pages),
+            to_thread(_check_visual_fidelity_sync, self.input_pdf, out_pdf),
         )
 
     def _take_in(
@@ -2930,14 +2980,15 @@ class RemediationPlan:
             for rule in standard.get("failed_rules") or []
         ]
         if pictures and not pictures.get("zero_diff", True):
-            problems.append(
+            problems += [
                 Problem(
-                    page=None,
-                    kind="standard",
+                    page=page,
+                    kind="appearance",
                     quote="",
-                    problem=f"These pages no longer look the same: {pictures.get('diff_pages')}",
-                    fix="",
+                    problem="The page no longer looks the same as in the original file.",
+                    fix="Undo the change to this page that did it.",
                     models={CHECKS},
                 )
-            )
+                for page in pictures.get("diff_pages") or [None]
+            ]
         return problems

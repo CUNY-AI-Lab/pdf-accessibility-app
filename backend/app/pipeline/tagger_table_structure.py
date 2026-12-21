@@ -163,7 +163,14 @@ def _tables_in_line(
     previous: list[dict], current: list[dict], frames: tuple[PageFrame, PageFrame]
 ) -> tuple[dict, dict] | None:
     """A page's last body block and the next page's first, if both are tables
-    placed as one that runs over the page break is."""
+    placed as one that runs over the page break is. A table's own `continues`
+    says instead, when a person or a model that saw both pages set it."""
+    said = next((e for e in current if e.get("type") == "table" and "continues" in e), None)
+    if said is not None:
+        tables = [e for e in previous if e.get("type") == "table"]
+        if not said["continues"] or not tables or tables[-1].get("num_cols") != said.get("num_cols"):
+            return None
+        return tables[-1], said
     before, after = _body_blocks(previous), _body_blocks(current)
     if not before or not after:
         return None

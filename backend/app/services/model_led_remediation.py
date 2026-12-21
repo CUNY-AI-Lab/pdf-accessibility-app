@@ -124,7 +124,8 @@ How to work:
   of your changes first, ask for it with `inspect_pages` in the same turn. You can take as many
   turns as you need.
 - Account for every line listed as never spoken: speak it, or say why it should stay silent.
-  Words you can see that are in no list and no element are drawn as shapes: add_element with a box.
+  Words you can see that are in no list and no element are drawn, or part of an image:
+  add_drawn_element.
 - Zoom in when you can't read something. Never guess at words, numbers or names.
 - The first heading in the file is always spoken as level 1, and a skipped level is closed up,
   so set the levels you mean and check the result.
@@ -295,8 +296,11 @@ class Reviewers:
         ]
         if silent := plan.silent_note(page):
             notes.append(f"On page {page + 1} but not spoken:\n{silent}")
-        if annotations := plan.annotation_note(page):
-            notes.append(f"Links and form fields on page {page + 1}:\n{annotations}")
+        notes.append(
+            f"The links and form fields the file has on page {page + 1}. Anything else that looks "
+            "like one is only text, and is spoken as text:\n"
+            + (plan.annotation_note(page) or "(none)")
+        )
         if replaced := plan.replaced_note(page):
             notes.append(
                 f"On page {page + 1}, these words replace the file's own text. Only garbled symbols, "

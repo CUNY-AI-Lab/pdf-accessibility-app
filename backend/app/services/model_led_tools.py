@@ -14,7 +14,8 @@ FLAG = {"type": "boolean"}
 LEVEL = {"type": "integer", "minimum": 1, "maximum": 6}
 TYPE = {"type": "string", "enum": sorted(VALID_TYPES)}
 # A table and silence each have a tool of their own.
-ADDED_TYPE = {"type": "string", "enum": sorted(VALID_TYPES - {"artifact", "table"})}
+DRAWN_TYPE = {"type": "string", "enum": sorted(VALID_TYPES - {"artifact", "table"})}
+LINES_TYPE = {"type": "string", "enum": sorted(VALID_TYPES - {"artifact", "table", "figure"})}
 
 
 def _list(items: dict[str, Any]) -> dict[str, Any]:
@@ -108,14 +109,16 @@ PAGE_TOOLS = [
     ),
     _tool(
         "update_table",
-        "Set how many rows and columns of a table are headers, its caption, or that it is only a "
-        "layout grid. Its rows and columns stay as they are.",
+        "Set how many rows and columns of a table are headers, its caption, that it is only a "
+        "layout grid, or whether it `continues` the last table of the page before, whose column "
+        "headers are then its own. Its rows and columns stay as they are.",
         {
             "id": INTEGER,
             "header_rows": {"type": "integer", "minimum": 0, "maximum": 5},
             "header_cols": {"type": "integer", "minimum": 0, "maximum": 5},
             "caption": TEXT,
             "is_layout_table": FLAG,
+            "continues": FLAG,
         },
         "id",
     ),
@@ -177,9 +180,8 @@ PAGE_TOOLS = [
         "replace_words",
         "Speak other words in place of some words of an element as the file has them, such as "
         "garbled characters, a lost letter or a symbol said aloud. The rest of the element, and its "
-        "links, stay as they are. `words` are whole printed words, as the page has them; if they "
-        "are there more than once, `occurrence` says which, counting from 1. For a table, give the "
-        "cell's row and column. An empty `spoken` makes those words silent; the same words again "
+        "links, stay as they are. If the `words` are there more than once, `occurrence` says which, "
+        "counting from 1. For a table, give the cell's row and column. An empty `spoken` makes those words silent; the same words again "
         "as `spoken` undo a replacement.",
         {"id": INTEGER, "words": TEXT, "spoken": TEXT, "row": PAGE, "col": PAGE, "occurrence": {"type": "integer", "minimum": 1}},
         "id",
@@ -188,24 +190,33 @@ PAGE_TOOLS = [
     ),
     _tool(
         "add_element",
-        "Give something on the page that has no element one of its own. For text the file holds, "
-        "such as lines that are never spoken or a figure's `text_inside` that is not part of the "
-        "picture, give its `line_ids`; lines that belong together go in one call. For what the "
-        "file holds no text for, give its `page` and a `box` around it, [left, top, right, "
-        "bottom] from 0 to 1000 measured from the page's top left corner: a picture, as a "
-        "`figure` with `alt_text`, or words drawn as shapes, with the `words` exactly as drawn. "
-        "It is placed by its position on the page unless you give `after_id` (-1 for first).",
+        "Give text that the file holds, and that has no element, one of its own: lines that are "
+        "never spoken, or a figure's `text_inside` that is not part of the picture. Lines that "
+        "belong together go in one call. It is placed by its position on the page unless you give "
+        "`after_id` (-1 for first).",
+        {"line_ids": _list(TEXT), "type": LINES_TYPE, "level": LEVEL, "after_id": INTEGER},
+        "line_ids",
+        "type",
+    ),
+    _tool(
+        "add_drawn_element",
+        "Give something on the page that the file holds no text for an element: a picture, or words "
+        "that are drawn or are part of an image, such as a scan. `box` is around it: [left, top, "
+        "right, bottom] from 0 to 1000, measured from the page's top left corner. `spoken` is the "
+        "words exactly as printed, or for a `figure` its description. It is placed by its position "
+        "on the page unless you give `after_id` (-1 for first).",
         {
-            "type": ADDED_TYPE,
-            "level": LEVEL,
-            "line_ids": _list(TEXT),
             "page": PAGE,
             "box": BOX,
-            "words": TEXT,
-            "alt_text": TEXT,
+            "type": DRAWN_TYPE,
+            "spoken": TEXT,
+            "level": LEVEL,
             "after_id": INTEGER,
         },
+        "page",
+        "box",
         "type",
+        "spoken",
     ),
     _tool(
         "keep_silent",
@@ -412,16 +423,12 @@ async def run_tool(
     return _run_plain(plan, name, args), []
 
 
-def _add_element(plan: RemediationPlan, args: dict[str, Any]) -> dict[str, Any]:
-    kind, level, after = str(args["type"]), args.get("level"), args.get("after_id")
-    if args.get("line_ids"):
-        return plan.handle_speak_text(list(args["line_ids"]), kind, level, after)
-    if not isinstance(args.get("page"), int) or not args.get("box"):
-        return {"ok": False, "error": "Give `line_ids`, or a `page` and a `box`."}
-    page, box = int(args["page"]), list(args["box"])
+def _add_drawn_element(plan: RemediationPlan, args: dict[str, Any]) -> dict[str, Any]:
+    page, box, spoken = int(args["page"]), list(args["box"]), str(args["spoken"])
+    kind, after = str(args["type"]), args.get("after_id")
     if kind == "figure":
-        return plan.handle_add_picture(page, box, str(args.get("alt_text") or ""), after)
-    return plan.handle_speak_drawn_words(page, box, str(args.get("words") or ""), kind, level, after)
+        return plan.handle_add_picture(page, box, spoken, after)
+    return plan.handle_speak_drawn_words(page, box, spoken, kind, args.get("level"), after)
 
 
 def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -439,11 +446,16 @@ def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[s
                 args.get("header_cols"),
                 args.get("caption"),
                 args.get("is_layout_table"),
+                args.get("continues"),
             )
         case "update_cells":
             return plan.handle_update_cells(int(args["id"]), list(args["cells"]))
         case "add_element":
-            return _add_element(plan, args)
+            return plan.handle_speak_text(
+                list(args["line_ids"]), str(args["type"]), args.get("level"), args.get("after_id")
+            )
+        case "add_drawn_element":
+            return _add_drawn_element(plan, args)
         case "keep_silent":
             return plan.handle_keep_silent(list(args["line_ids"]), str(args["reason"]))
         case "set_link_labels":

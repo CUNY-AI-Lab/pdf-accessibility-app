@@ -264,7 +264,7 @@ async def test_words_drawn_as_shapes_get_a_heading_that_says_them(tmp_path: Path
     around = [100, 320, 270, 380]
 
     wrong = plan.handle_speak_text(["OFFICE HOURS"], "heading", 2)
-    assert not wrong["ok"] and "add_element" in wrong["error"]
+    assert not wrong["ok"] and "add_drawn_element" in wrong["error"]
     assert not plan.handle_speak_drawn_words(0, [0, 0, 90, 90], "OFFICE HOURS", "heading", 2)["ok"]
     assert plan.handle_speak_drawn_words(0, around, "OFFICE HOURS", "heading", 2)["ok"]
     assert not plan.handle_speak_drawn_words(0, around, "OFFICE HOURS", "heading", 2)["ok"]
@@ -805,6 +805,73 @@ async def test_text_wrongly_joined_to_the_page_before_can_stand_on_its_own(tmp_p
     assert not plan.handle_update_elements([{"id": ids[first], "starts_here": True}])["ok"]
 
 
+def _scan(path: Path) -> Path:
+    """A page that is one picture, with text recognized for its first line only."""
+    from PIL import Image, ImageDraw
+
+    page = Image.new("RGB", (612, 792), "white")
+    for y, text in ((180, BODY), (380, NOTICE)):
+        ImageDraw.Draw(page).text((72, y), text, fill="black")
+    _pdf(path, [[]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        image = pdf.make_stream(page.tobytes())
+        image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+        image.Width, image.Height, image.BitsPerComponent = 612, 792, 8
+        image.ColorSpace = pikepdf.Name.DeviceRGB
+        pdf.pages[0].Resources.XObject = pikepdf.Dictionary(Im0=image)
+        pdf.pages[0].Contents = pdf.make_stream(
+            f"q 612 0 0 792 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 72 600 Td ({BODY}) Tj ET\n".encode()
+        )
+        pdf.save(path)
+    return path
+
+
+async def test_words_that_text_recognition_missed_on_a_scan_can_be_added(tmp_path: Path) -> None:
+    plan = await _compiled(_scan(tmp_path / "scan.pdf"), _structure([_element("paragraph", BODY, 600)]))
+    assert BODY in plan.reading(0) and NOTICE not in plan.reading(0)
+
+    # From the top left, out of 1000: the second line, at 380 of 792 points.
+    box = [100, 470, 620, 500]
+    assert plan.handle_speak_drawn_words(0, box, NOTICE, "heading", 1, 0)["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert plan.reading(0).index(BODY) < plan.reading(0).index(f"# {NOTICE}")
+    assert plan.reading(0).count(NOTICE) == 1
+    assert checked["visual_fidelity"]["zero_diff"]
+
+
+async def test_each_way_to_add_an_element_works_with_what_it_requires(tmp_path: Path) -> None:
+    path = _pdf(
+        tmp_path / "added.pdf", [[(BODY, 12, 600), (TITLE, 12, 500)]],
+        shapes="0 0 0 rg 72 400 200 14 re f 72 200 200 90 re f\n",
+    )
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600), _element("artifact", TITLE, 500)]))
+    [line] = plan.undecided_lines(0)
+    for name, args in (
+        ("add_element", {"line_ids": [line], "type": "heading"}),
+        ("add_drawn_element", {"page": 0, "box": [100, 460, 480, 510], "type": "note", "spoken": NOTICE}),
+        ("add_drawn_element", {"page": 0, "box": [100, 620, 480, 760], "type": "figure", "spoken": "A black bar"}),
+    ):
+        result, _ = await run_tool(plan, name, args, pages=[0])
+        assert result["ok"], (name, result)
+    await plan.handle_compile_and_verify()
+    read = plan.reading(0)
+    assert read.index(BODY) < read.index(f"# {TITLE}") < read.index(NOTICE) < read.index("A black bar")
+
+
+async def test_a_list_items_replacement_text_is_what_is_read_back(tmp_path: Path) -> None:
+    """Over text the file has, and for words that it has no text for."""
+    path = _pdf(tmp_path / "item.pdf", [[(BODY, 12, 600)]], shapes="0 0 0 rg 72 400 200 14 re f\n")
+    plan = await _compiled(path, _structure([_element("list_item", BODY, 600)]))
+    garbled = plan._by_id()[0]
+    garbled["actual_text"] = "The survey counted forty boats."
+    plan.edits_count, plan.revision = plan.edits_count + 1, plan.revision + 1
+    assert plan.handle_speak_drawn_words(0, [100, 460, 480, 510], NOTICE, "list_item", 1, 0)["ok"]
+    await plan.handle_compile_and_verify()
+    assert [line for line in plan.reading(0).splitlines() if line] == [
+        "- The survey counted forty boats.", f"- {NOTICE}",
+    ]
+
+
 async def test_a_picture_with_no_text_cannot_become_a_silent_table(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "picture.pdf", [[(BODY, 12, 700)]], shapes="80 500 90 90 re f\n")
     box = {"l": 78.0, "b": 498.0, "r": 172.0, "t": 592.0}
@@ -1012,6 +1079,54 @@ async def test_a_symbol_can_be_made_silent_and_spoken_again(tmp_path: Path) -> N
     assert f"# {BODY}" in plan.reading(0) and not plan.replaced_note(0)
 
 
+async def test_words_inside_a_printed_word_are_replaced_in_it(tmp_path: Path) -> None:
+    """The tagger tags whole printed words, so the rest of the word is kept."""
+    path = _pdf(tmp_path / "part.pdf", [[(BODY, 12, 600)]])
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    assert (await plan.handle_replace_words(0, "ounted", "OUNTED"))["ok"]
+    assert (await plan.handle_replace_words(0, "harbor", "HARBOR"))["ok"]
+    # On its own once, and inside other words: the one on its own is meant.
+    assert (await plan.handle_replace_words(0, "in", "IN"))["ok"]
+    await plan.handle_compile_and_verify()
+    assert "cOUNTED forty boats IN" in plan.reading(0) and "HARBOR." in plan.reading(0)
+
+
+def test_a_word_said_fewer_times_is_left_out() -> None:
+    left_out = model_led_plan._left_out
+    assert left_out("CUNY www.hostos.cuny.edu/clip", "www.hostos.cuny.edu/clip") == ["CUNY"]
+    assert not left_out("www.hostos.cuny.edu/clip CUNY", "CUNY www.hostos.cuny.edu/clip")
+
+
+def test_any_page_that_looks_different_is_found_however_late(tmp_path: Path) -> None:
+    pages = [[(BODY, 12, 600), (NOTICE, 12, 400)] for _ in range(8)]
+    source = _pdf(tmp_path / "source.pdf", pages)
+    for name, page, moved, seen in (
+        ("same", 7, "600", []),
+        ("rounded", 7, "600.00003", []),
+        ("moved", 7, "600.3", [7]),
+        ("far", 0, "590", [0]),
+    ):
+        path = tmp_path / f"{name}.pdf"
+        with pikepdf.open(source) as pdf:
+            drawn = pdf.pages[page].Contents.read_bytes()
+            assert b"72 600 Td" in drawn
+            pdf.pages[page].Contents = pdf.make_stream(drawn.replace(b"72 600 Td", f"72 {moved} Td".encode()))
+            pdf.save(path)
+        checked = model_led_plan._check_visual_fidelity_sync(source, path)
+        assert checked == {"zero_diff": not seen, "diff_pages": seen}, name
+
+
+async def test_a_page_that_looks_different_goes_to_a_person(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = _pdf(tmp_path / "looks.pdf", [[(BODY, 12, 600)]])
+    monkeypatch.setattr(
+        model_led_plan, "_check_visual_fidelity_sync", lambda *_: {"zero_diff": False, "diff_pages": [0]}
+    )
+    fixer = Model("fixer", lambda text: _say("Nothing more to do."))
+    result = await _run(path, _structure([_element("paragraph", BODY, 600)]), fixer, [_happy("a"), _happy("b")])
+    assert result.audit["review"] == "unresolved"
+    assert [(p["page"], p["kind"]) for p in result.audit["unresolved"]] == [(1, "appearance")]
+
+
 async def test_words_made_silent_still_need_a_reason(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "words.pdf", [[(BODY, 12, 600)]])
     plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
@@ -1030,7 +1145,7 @@ async def test_replacing_words_must_name_one_place_of_whole_words_on_one_side_of
     _add_links(path, (_link_over(path, "forty boats"), "https://example.edu/boats"))
     plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
 
-    for words in ("the", "ounted", "counted forty", "eighty"):
+    for words in ("the", "counted forty", "eighty"):
         assert not (await plan.handle_replace_words(0, words, "something else"))["ok"], words
     assert not plan.structure["elements"][0].get("passages")
 
