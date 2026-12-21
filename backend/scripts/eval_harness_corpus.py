@@ -220,6 +220,7 @@ async def run_all(opts: argparse.Namespace) -> None:
         use_model_led_harness=True,
         llm_harness_workers=opts.workers,
         llm_harness_review_models=opts.reviewers,
+        llm_harness_judge_model=opts.judge,
         llm_harness_fixer_effort=opts.fixer_effort,
         llm_harness_review_effort=opts.review_effort,
         llm_model_rpm_limit=opts.rpm_limit,
@@ -251,6 +252,7 @@ def main() -> None:
     parser.add_argument("--fixer-effort", default="low")
     parser.add_argument("--review-effort", default="low")
     parser.add_argument("--reviewers", default="inkling-2-small,inkling-2-small")
+    parser.add_argument("--judge", default="", help="model that decides disputes (default: a reader)")
     parser.add_argument("--workers", type=int, default=24)
     parser.add_argument("--doc-concurrency", type=int, default=2)
     parser.add_argument("--rpm-limit", type=int, default=0)

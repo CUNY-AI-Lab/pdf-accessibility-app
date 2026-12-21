@@ -71,6 +71,7 @@ with a close-up and the file's own letters, because a model reads past an author
 | `USE_MODEL_LED_HARNESS` | `false` | Turns this version on |
 | `LLM_MODEL` | `inkling-2-small` | The fixer |
 | `LLM_HARNESS_REVIEW_MODELS` | `inkling-2-small,inkling-2-small` | Who reads each page, in turn. A model named twice reads twice |
+| `LLM_HARNESS_JUDGE_MODEL` | empty | Who decides whether a reported problem is real. Empty: a reader that did not report it |
 | `LLM_HARNESS_FIXER_EFFORT`, `LLM_HARNESS_REVIEW_EFFORT` | `low` | How much each thinks first |
 | `LLM_HARNESS_WORKERS` | `24` | Requests each model may have open at once for one document |
 | `LLM_MODEL_RPM_LIMIT` | `0` | Requests a minute to each model; 0 sets no pace |
@@ -79,8 +80,10 @@ The Worker's relay has to allow every model named here (`PDF_RELAY_MODELS` in
 `worker/wrangler.jsonc`).
 
 Cloudflare publishes a limit of 20 requests a minute to each model, shared by the whole account,
-but allowed far more when tested in December 2026. When it does refuse a request, every request to
-that model waits before trying again. A model still thinking after 60 seconds is asked again
+but allowed far more when tested in December 2026: a first burst of about 85 Inkling requests,
+then about 80 a minute. Each answer took about 2 seconds however many were open, so a long
+document's time is mostly its number of requests over that rate. When Cloudflare does refuse a
+request, every request to that model waits before trying again. A model still thinking after 60 seconds is asked again
 without thinking.
 
 ## Where the code is

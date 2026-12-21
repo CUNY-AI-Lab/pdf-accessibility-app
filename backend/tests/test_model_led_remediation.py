@@ -183,7 +183,14 @@ def _happy(name: str) -> Model:
     return Model(name, lambda text: _found())
 
 
-async def _run(path: Path, structure: dict[str, Any], fixer: Model, reviewers: list[Model], **settings: Any) -> Any:
+async def _run(
+    path: Path,
+    structure: dict[str, Any],
+    fixer: Model,
+    reviewers: list[Model],
+    judge: Model | None = None,
+    **settings: Any,
+) -> Any:
     return await remediate_with_harness(
         path,
         structure,
@@ -191,6 +198,7 @@ async def _run(path: Path, structure: dict[str, Any], fixer: Model, reviewers: l
         _settings(**settings),
         llm_client=fixer,  # type: ignore[arg-type]
         review_clients=reviewers,  # type: ignore[arg-type]
+        judge_client=judge,  # type: ignore[arg-type]
     )
 
 
@@ -1647,6 +1655,28 @@ async def test_one_model_can_read_every_page_twice(tmp_path: Path) -> None:
     assert result.audit["review"] == "passed"
     assert result.structure_json["elements"][1]["type"] == "heading"
     assert result.audit["read_by_one_reviewer"] == []
+
+
+async def test_a_judge_model_decides_whether_a_report_is_real(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "judged.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
+    structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])
+    problem = {"page": 1, "kind": "heading", "quote": NOTICE, "problem": "Not a heading"}
+    readings: list[str] = []
+
+    def review(text: str) -> dict[str, Any]:
+        if _is_arbiter(text) or _is_document_review(text):
+            return _found()
+        readings.append(text)
+        # Only the second reading reports it, so it needs a second opinion.
+        return _found(problem) if len(readings) == 2 else _found()
+
+    reviewer = Model("a", review)
+    judge = Model("j", lambda text: _say('{"real": false, "why": "It is ordinary text."}'))
+    result = await _run(path, structure, Model("fixer", _script()), [reviewer, reviewer], judge)
+
+    assert result.audit["review"] == "passed"
+    assert [p["quote"] for p in result.audit["settled"]] == [NOTICE]
+    assert judge.sent and not any(_is_arbiter(text) for text in reviewer.sent)
 
 
 async def test_a_spelling_report_is_judged_by_the_files_own_letters(tmp_path: Path) -> None:

@@ -197,10 +197,18 @@ class Reviewers:
     A verdict belongs to the exact words and silences it was given for.
     """
 
-    def __init__(self, plan: RemediationPlan, clients: list[LlmClient], effort: str):
+    def __init__(
+        self,
+        plan: RemediationPlan,
+        clients: list[LlmClient],
+        effort: str,
+        judge: LlmClient | None = None,
+    ):
         self.plan = plan
         self.clients = clients
         self.effort = effort
+        # Decides whether reported problems are real, when set.
+        self.judge = judge
         self._verdicts: dict[tuple[Place, str, int], list[Problem]] = {}
         # What each reader found wrong with each place when it last looked.
         self._found: dict[tuple[Place, int], list[Problem]] = {}
@@ -349,7 +357,7 @@ class Reviewers:
         opinions = await asyncio.gather(
             *(
                 self._judge(
-                    self.clients[0],
+                    self.judge or self.clients[0],
                     problem,
                     "The file has been changed since. Say whether this is still wrong as it is now.",
                 )
@@ -398,15 +406,18 @@ class Reviewers:
         ]
 
     async def second_opinion(self, problem: Problem, objection: str = "") -> tuple[bool, str]:
-        """Whether a problem is real, decided by a model that did not raise it,
-        or by a fresh look when there is only one model.
+        """Whether a problem is real, decided by the judge when there is one,
+        else by a model that did not raise it, or by a fresh look when there is
+        only one model.
 
         When putting it right would undo an earlier fix, this decides between
         the two, and the one that loses is not raised again.
         """
         if any(same_problem(problem, s) for s in self.settled):
             return False, "already decided"
-        fresh = next((c for c in self.clients if c.model not in problem.models), self.clients[0])
+        fresh = self.judge or next(
+            (c for c in self.clients if c.model not in problem.models), self.clients[0]
+        )
         about = f'"{problem.quote}": {problem.problem}'
         earlier = self.earlier(problem)
         notes = []
@@ -781,6 +792,7 @@ async def remediate_with_harness(
     *,
     llm_client: LlmClient | None = None,
     review_clients: list[LlmClient] | None = None,
+    judge_client: LlmClient | None = None,
     existing_alt_texts: list[dict[str, Any]] | None = None,
     user_instructions: str = "",
     on_progress: Callable[[dict[str, Any]], None] | None = None,
@@ -819,7 +831,12 @@ async def remediate_with_harness(
             fixer_client if model == fixer_client.model else connect(model)
             for model in _reviewer_models(settings)
         ]
-    reviewers = Reviewers(plan, review_clients, settings.llm_harness_review_effort)
+    judge = judge_client
+    judge_model = settings.llm_harness_judge_model.strip()
+    if judge is None and judge_model:
+        same = [c for c in [fixer_client, *review_clients] if c.model == judge_model]
+        judge = same[0] if same else connect(judge_model)
+    reviewers = Reviewers(plan, review_clients, settings.llm_harness_review_effort, judge)
     fixers = Fixers(
         plan,
         fixer_client,

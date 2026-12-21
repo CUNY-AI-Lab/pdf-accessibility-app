@@ -75,6 +75,9 @@ class Settings(BaseSettings):
     # Models that read every page in turn, separated by commas. One named twice
     # reads twice. Empty turns review off.
     llm_harness_review_models: str = "inkling-2-small,inkling-2-small"
+    # Model that decides whether a reported problem is real. Empty: a reader
+    # that did not report it.
+    llm_harness_judge_model: str = ""
     # How long models think before answering: none, low, medium or high.
     llm_harness_fixer_effort: str = "low"
     llm_harness_review_effort: str = "low"
