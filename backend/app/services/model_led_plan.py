@@ -1268,6 +1268,24 @@ class RemediationPlan:
             for match in re.finditer(r"^(#{1,6}) (.+)$", spoken_for_review(reading), re.MULTILINE)
         ]
 
+    def _levels_the_file_changes(self) -> dict[int, str]:
+        """The headings that come out at another level than the plan gives them,
+        by id, and why. The standard has no heading before the first level 1,
+        and no skipped levels."""
+        headings = [
+            e for e in sorted(self.elements, key=lambda e: int(e.get("page", 0)))
+            if e.get("type") == "heading" and not e.get("continuation") and not self._is_hidden(e)
+        ]
+        written = [dict(e) for e in headings]
+        _normalize_heading_hierarchy(written)
+        above = {1: "no level 1 heading is read before it"}
+        return {
+            planned["_id"]: f"{out['level']}, because "
+            + above.get(out["level"], f"the heading it comes under is level {out['level'] - 1}")
+            for planned, out in zip(headings, written, strict=True)
+            if planned.get("level") != out["level"]
+        }
+
     def _adopt_author_tags(self) -> None:
         """Start from what the author already tagged: header cells, heading
         levels and descriptions. A fixer can change any of it."""
@@ -1339,13 +1357,17 @@ class RemediationPlan:
         pc = self.page_count
         headings, figures, tables = [], [], []
         text_pages: dict[str, set[int]] = {}
+        changed_levels = self._levels_the_file_changes()
 
         for e in self.elements:
             p = int(e.get("page", 0))
             t = str(e.get("type", ""))
             txt = str(e.get("text") or "").strip()
             if t == "heading":
-                headings.append({"id": e["_id"], "page": p, "level": e.get("level"), "text": txt})
+                heading = {"id": e["_id"], "page": p, "level": e.get("level"), "text": txt}
+                if e["_id"] in changed_levels:
+                    heading["level_in_the_file"] = changed_levels[e["_id"]]
+                headings.append(heading)
             elif t == "figure":
                 ov = self.figure_overrides.get(e["_id"], {})
                 figures.append(

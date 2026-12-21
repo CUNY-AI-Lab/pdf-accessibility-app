@@ -479,6 +479,34 @@ async def test_the_fixers_order_title_and_levels_are_final(tmp_path: Path) -> No
     assert out["title_decided"] == "What the Harbor Holds"
 
 
+async def test_a_fixer_is_told_when_the_file_gives_a_heading_another_level(tmp_path: Path) -> None:
+    """A folded flyer has its cover, with the title, on the last panel."""
+    path = _pdf(tmp_path / "flyer.pdf", [[(NOTICE, 14, 700), (BODY, 12, 600), (TITLE, 24, 400)]])
+    plan = await _compiled(
+        path,
+        _structure(
+            [
+                _element("heading", NOTICE, 700, size=14, level=2),
+                _element("paragraph", BODY, 600),
+                _element("heading", TITLE, 400, size=24, level=1),
+            ]
+        ),
+    )
+
+    def told() -> list[str | None]:
+        return [h.get("level_in_the_file") for h in plan.handle_get_document_map()["headings"]]
+
+    assert plan.reading(0).lstrip().startswith(f"# {NOTICE}")
+    [section, title] = told()
+    assert section and section.startswith("1,") and title is None
+
+    section_id, body_id, title_id = [eid for eid, _ in plan.page_elements(0)]
+    plan.handle_reorder_page(0, [title_id, section_id, body_id])
+    await plan.read_back()
+    assert told() == [None, None]
+    assert f"## {NOTICE}" in plan.reading(0)
+
+
 async def test_an_order_that_leaves_an_element_out_keeps_it_in_place(tmp_path: Path) -> None:
     plan = await _compiled(*_report(tmp_path))
     title, body, notice = [eid for eid, _ in plan.page_elements(0)]
