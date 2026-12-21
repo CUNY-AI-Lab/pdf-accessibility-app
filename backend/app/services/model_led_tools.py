@@ -179,7 +179,8 @@ PAGE_TOOLS = [
         "garbled characters, a lost letter or a symbol said aloud. The rest of the element, and its "
         "links, stay as they are. `words` are whole printed words, as the page has them; if they "
         "are there more than once, `occurrence` says which, counting from 1. For a table, give the "
-        "cell's row and column. An empty `spoken` removes the replacement.",
+        "cell's row and column. An empty `spoken` makes those words silent; the same words again "
+        "as `spoken` undo a replacement.",
         {"id": INTEGER, "words": TEXT, "spoken": TEXT, "row": PAGE, "col": PAGE, "occurrence": {"type": "integer", "minimum": 1}},
         "id",
         "words",

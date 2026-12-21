@@ -78,7 +78,11 @@ def _passage_targets(
     return [
         ContentTarget(
             idx, cell_key, box, cell,
-            passage=(number, str(passage.get("lang") or ""), str(passage.get("spoken") or "")),
+            passage=(
+                number,
+                str(passage.get("lang") or ""),
+                None if passage.get("silent") else str(passage.get("spoken") or ""),
+            ),
         )
         for number, passage in enumerate(owner.get("passages") or [])
         for box in passage["boxes"]
@@ -293,15 +297,6 @@ def _link_over(box: dict[str, float], links: list[ContentTarget]) -> ContentTarg
     return min(held, key=lambda link: _bbox_area(link.box), default=None)
 
 
-def _middle_is_on(word: list[MeasuredGlyph], over: list[ContentTarget | None]) -> bool:
-    """Whether the one link over some of a word's letters is on them: they
-    hold the middle of its box, as its box holds the middle of a word."""
-    link = next(held for held in over if held)
-    letters = union_bbox(glyph.bbox for glyph, held in zip(word, over, strict=True) if held)
-    x, y = (link.box["l"] + link.box["r"]) / 2, (link.box["b"] + link.box["t"]) / 2
-    return letters is not None and letters["l"] <= x <= letters["r"] and letters["b"] <= y <= letters["t"]
-
-
 def _give_links_their_words(
     measured: dict[int, MeasuredTextOp],
     owners: dict[tuple, ContentTarget | None],
@@ -317,10 +312,9 @@ def _give_links_their_words(
     over one of the next word, does not cut the word. Only where that leaves a
     link in the word with none, as in "9,42" with a link on each number, or
     "197,335mt" with one on the unit, is the word shared by letter. A link
-    whose own middle is elsewhere, such as on a picture beside the word, is
-    not on those letters. A link has one place in the tags, so it is
-    in the element, cell or item with most of its letters, and any words of another
-    stay there as text. Silent text stays silent."""
+    has one place in the tags, so it is in the element, cell or item with most
+    of its letters, and any words of another stay there as text. Silent text
+    stays silent."""
     if not links:
         return {}
     words, spaces = _measured_words(measured, stream_starts)
@@ -336,7 +330,7 @@ def _give_links_their_words(
     parts: list[tuple[int, list[MeasuredGlyph], ContentTarget]] = []
     for number, word, over, link in whole:
         within = {held.link_key for held in over if held}
-        if not within <= speaking and (len(within) > 1 or _middle_is_on(word, over)):
+        if not within <= speaking:
             parts += [(number, [g], held) for g, held in zip(word, over, strict=True) if held]
         elif link:
             parts.append((number, word, link))

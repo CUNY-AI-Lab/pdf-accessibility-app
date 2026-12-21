@@ -996,6 +996,33 @@ async def test_some_words_are_replaced_and_the_links_keep_their_own(tmp_path: Pa
     assert "forty fishing boats" in plan.replaced_note(0)
 
 
+async def test_a_symbol_can_be_made_silent_and_spoken_again(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "symbol.pdf", [[(f"# {BODY}", 12, 600)]])
+    plan = await _compiled(path, _structure([_element("list_item", f"# {BODY}", 600)]))
+    assert f"# {BODY}" in plan.reading(0)
+
+    assert (await plan.handle_replace_words(0, "#", ""))["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert BODY in plan.reading(0) and "#" not in plan.reading(0)
+    assert "made silent" in plan.replaced_note(0)
+    assert not plan.undecided_lines(0) and checked["visual_fidelity"]["zero_diff"]
+
+    assert (await plan.handle_replace_words(0, "#", "#"))["ok"]
+    await plan.handle_compile_and_verify()
+    assert f"# {BODY}" in plan.reading(0) and not plan.replaced_note(0)
+
+
+async def test_words_made_silent_still_need_a_reason(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "words.pdf", [[(BODY, 12, 600)]])
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    first = await plan.handle_replace_words(0, "forty boats", "")
+    assert not first["ok"] and "boats" in first["error"]
+    assert (await plan.handle_replace_words(0, "forty boats", ""))["ok"]
+    await plan.handle_compile_and_verify()
+    assert "forty boats" not in plan.reading(0)
+    assert [line.text for line in plan.undecided_lines(0).values()] == ["forty boats"]
+
+
 async def test_replacing_words_must_name_one_place_of_whole_words_on_one_side_of_a_link(
     tmp_path: Path,
 ) -> None:

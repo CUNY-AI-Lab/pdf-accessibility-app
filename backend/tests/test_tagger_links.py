@@ -173,13 +173,6 @@ async def test_a_link_box_that_stops_short_does_not_cut_a_word(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_link_on_something_else_does_not_take_letters_it_brushes(tmp_path):
-    """Its middle is past the word, as on a picture beside it."""
-    said, _ = await _linked(tmp_path, "a cohort of 197,335mt         ", "mt         ")
-    assert "197,335mt" in said
-
-
-@pytest.mark.asyncio
 async def test_a_link_goes_to_the_line_whose_words_it_is_over(tmp_path):
     """Layout can draw each line's box a little high, so a link's box fits the
     next line's better than its own."""

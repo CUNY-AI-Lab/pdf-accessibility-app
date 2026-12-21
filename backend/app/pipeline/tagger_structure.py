@@ -20,7 +20,7 @@ from app.pipeline.tagger_tables import (
 from app.services.pdf_objects import pdf_text
 
 
-def _passage_attributes(passage: tuple[int, str, str]) -> dict[str, str]:
+def _passage_attributes(passage: tuple[int, str, str | None]) -> dict[str, str]:
     """A passage's Span attributes: its language, and the words spoken for it
     (ISO 32000-1, 14.9.2 and 14.9.4)."""
     _, lang, spoken = passage
@@ -1019,14 +1019,14 @@ class StructTreeBuilder:
                 break
 
     def put_mcid_in_passage(
-        self, owner: pikepdf.Object, mcid: int, passage: tuple[int, str, str]
+        self, owner: pikepdf.Object, mcid: int, passage: tuple[int, str, str | None]
     ) -> None:
         """Move a just-allocated text fragment into a Span that names its
         language, or speaks other words for it, or both."""
         self._put_mcid_in_span(owner, mcid, passage, _passage_attributes(passage))
 
     def put_link_mcid_in_passage(
-        self, owner: pikepdf.Object, mcid: int, passage: tuple[int, str, str]
+        self, owner: pikepdf.Object, mcid: int, passage: tuple[int, str, str | None]
     ) -> None:
         """Move a text fragment just put in its Link (put_mcid_in_link) into a
         Span inside that Link, so the words stay the Link's own. The Link's

@@ -692,9 +692,12 @@ def _holds(box: dict[str, float], glyph: Glyph, room: float = 0.0) -> bool:
 
 
 def _replaced_words(owner: dict[str, Any]) -> list[dict[str, str]]:
-    """The stretches of an element's or cell's text spoken as other words."""
+    """The stretches of an element's or cell's text spoken as other words, or
+    not at all."""
     return [
-        {"words": p["words"], "spoken": p["spoken"]} for p in owner.get("passages") or [] if p.get("spoken")
+        {"words": p["words"], "spoken": p["spoken"]}
+        for p in owner.get("passages") or []
+        if p.get("spoken") or p.get("silent")
     ]
 
 
@@ -1010,7 +1013,7 @@ class RemediationPlan:
 
     def _question(self, where: str, owner: dict[str, Any], spoken: str) -> str | None:
         """Why a replacement may be wrong, the first time it is sent."""
-        left_out = _left_out(str(owner.get("text") or ""), spoken) if spoken else []
+        left_out = _left_out(str(owner.get("text") or ""), spoken)
         if not left_out or owner.get("type") == "formula" or (where, spoken) in self._questioned:
             return None
         self._questioned.add((where, spoken))
@@ -1195,7 +1198,8 @@ class RemediationPlan:
         ]
         parts = [(p["words"], p["spoken"]) for owner in owners for p in _replaced_words(owner)]
         return "\n".join(
-            f'- the file has "{spoken_for_review(own[:300])}", spoken as "{spoken[:300]}"'
+            f'- the file has "{spoken_for_review(own[:300])}", '
+            + (f'spoken as "{spoken[:300]}"' if spoken else "made silent")
             for own, spoken in [*whole, *parts]
         )
 
@@ -1666,7 +1670,7 @@ class RemediationPlan:
                         "are wrong, use replace_words."
                     )
                     continue
-                if question := self._question(f"Element {eid}", elem, txt):
+                if txt and (question := self._question(f"Element {eid}", elem, txt)):
                     errors.append(question)
                     continue
                 if txt:
@@ -1832,7 +1836,11 @@ class RemediationPlan:
                     if key in ed:
                         value = str(ed[key] or "").strip()
                         at = f"The cell at row {cell.get('row')}, column {cell.get('col')} of {elem_id}"
-                        if key == "actual_text" and (question := self._question(at, cell, value)):
+                        if (
+                            key == "actual_text"
+                            and value
+                            and (question := self._question(at, cell, value))
+                        ):
                             errors.append(question)
                             continue
                         if value:
@@ -2039,7 +2047,8 @@ class RemediationPlan:
     ) -> dict[str, Any]:
         """Speak other words for one stretch of an element's text, or of one
         table cell's, leaving the rest of it and its links as they are: the
-        stretch becomes a Span with its own /ActualText (ISO 32000-1, 14.9.4)."""
+        stretch becomes a Span with its own /ActualText (ISO 32000-1, 14.9.4),
+        or, to be silent, an artifact. Its own words again undo that."""
         elem = self._by_id().get(elem_id)
         if not elem or elem.get("type") in {"figure", "artifact"}:
             return {"ok": False, "error": f"Element {elem_id} holds no text that is spoken"}
@@ -2094,15 +2103,17 @@ class RemediationPlan:
                 "words wholly inside the link, or wholly outside it. Where whole printed words "
                 "can't be split that way, these tools can't change them.",
             }
-        spoken = spoken.strip()
+        spoken = " ".join(spoken.split())
         if question := self._question(f'"{words[:80]}" in element {elem_id}', {"text": words}, spoken):
             return {"ok": False, "error": question}
         boxes = [frame.to_docling(b) for b in _line_boxes(chars)]
         passages = [
-            p for p in owner.get("passages") or [] if not (p.get("spoken") and p["boxes"] == boxes)
+            p
+            for p in owner.get("passages") or []
+            if not ((p.get("spoken") or p.get("silent")) and p["boxes"] == boxes)
         ]
-        if spoken:
-            passages.append({"words": words, "spoken": spoken, "boxes": boxes})
+        if spoken != " ".join(words.split()):
+            passages.append({"words": words, "spoken": spoken, "silent": not spoken, "boxes": boxes})
         owner["passages"] = passages
         self._touched(page)
         return {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}

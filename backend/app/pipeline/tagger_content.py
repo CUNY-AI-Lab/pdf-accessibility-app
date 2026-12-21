@@ -1022,6 +1022,10 @@ def _rewrite_content_stream(
                 new_instructions.append(_make_bmc_artifact(elem))
                 active = mark
                 return
+            if isinstance(mark, ContentTarget) and mark.passage is not None and mark.passage[2] is None:
+                new_instructions.append(_make_bmc_artifact())
+                active = mark
+                return
             allocated: tuple[str, int, str | None] | None = None
             if isinstance(mark, ContentTarget) and mark.cell is not None:
                 cell = builder.add_table_cell_fragment(
