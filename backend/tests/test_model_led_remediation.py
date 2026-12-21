@@ -1039,6 +1039,29 @@ async def test_replacing_words_must_name_one_place_of_whole_words_on_one_side_of
     assert "The survey" in plan.reading(0) and "in a harbor." in plan.reading(0)
 
 
+async def test_a_later_reader_is_told_what_was_changed_and_why(tmp_path: Path) -> None:
+    """A reader who sees only how things are now can ask for the opposite of
+    what another reader had changed, page or whole document."""
+    path = _pdf(tmp_path / "changed.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
+    structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])
+    problem = {"page": 1, "kind": "heading", "quote": NOTICE, "problem": "It heads a part", "fix": "Make it a heading"}
+
+    def reader(text: str) -> dict[str, Any]:
+        wrong = "Page 1, as a" in text and not _is_arbiter(text) and f"# {NOTICE}" not in text
+        return _found(problem) if wrong else _found()
+
+    fixer = Model("fixer", _script(_say("Done."), _call(("update_elements", {"edits": [{"id": 1, "type": "heading", "level": 1}]}))))
+    first, second = Model("a", reader), Model("b", reader)
+    await _run(path, structure, fixer, [first, second])
+
+    pages = [text for text in [*first.sent, *second.sent] if "Page 1, as a" in text and not _is_document_review(text)]
+    before = [text for text in pages if f"# {NOTICE}" not in text]
+    after = [text for text in pages if f"# {NOTICE}" in text]
+    assert before and after
+    assert "Make it a heading" not in before[0]
+    assert all("It heads a part" in text and "Make it a heading" in text for text in after)
+
+
 async def test_a_problem_the_fixer_cannot_fix_goes_to_a_person_without_a_judge(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "left.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
     structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])

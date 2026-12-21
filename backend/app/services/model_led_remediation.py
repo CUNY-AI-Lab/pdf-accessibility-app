@@ -319,6 +319,23 @@ class Reviewers:
         here = [text for page, text in self.decisions if place is None or page in (place, None)]
         return ["Already decided, so not to be reported again:\n" + "\n".join(here)] if here else []
 
+    def changed(self, place: Place) -> list[str]:
+        """What was reported here before and worked on since. A reader sees only
+        how things are now, so without this it can ask for a change to be
+        turned back that another reader asked for."""
+        here = [
+            f'- "{was.quote}": {was.problem} It asked for: {was.fix or "a correction"}'
+            for was in self.worked_on
+            if (was.page is None if place is None else was.where == place) and not self.closed(was)
+        ]
+        if not here:
+            return []
+        return [
+            "Reported before, and worked on since. Report one again if it is still wrong. Ask for "
+            "the opposite of one only if the page shows it was a mistake:\n"
+            + "\n".join(dict.fromkeys(here))
+        ]
+
     async def page_parts(self) -> list[list[tuple[Sequence[int], str]]]:
         """Every page, small, in as few parts as one request can carry."""
         parts: list[list[tuple[Sequence[int], str]]] = [[]]
@@ -369,7 +386,10 @@ class Reviewers:
         if before is not None and reader > 0:
             found = await self._still_wrong(before)
         elif place is None:
-            contents = [await self.document_content(part) for part in await self.page_parts()]
+            changed = [*map(_text, self.changed(None))]
+            contents = [
+                [*await self.document_content(part), *changed] for part in await self.page_parts()
+            ]
             readings = await asyncio.gather(
                 *(
                     review_with(
@@ -389,7 +409,7 @@ class Reviewers:
             found = await review_with(
                 client,
                 PAGE_REVIEW_PROMPT,
-                await self.page_content(place),
+                [*await self.page_content(place), *map(_text, self.changed(place))],
                 pages=[place],
                 effort=self.effort,
             )
