@@ -333,6 +333,11 @@ def merge_problems(found: Iterable[Problem]) -> list[Problem]:
 # about a minute. The rest ran on until the Gateway stopped them at four.
 ANSWER_SECONDS = 60
 
+# The setting Inkling's maker trained, tested and serves it at. Makers of other
+# thinking models warn that lower settings can make a model repeat itself
+# without end.
+TEMPERATURE = 1.0
+
 
 async def chat(
     client: LlmClient, messages: list[dict[str, Any]], *, effort: str, **options: Any
@@ -341,14 +346,14 @@ async def chat(
     without thinking, because asking the same way again runs on again."""
     try:
         return await client.chat_completion(
-            messages, temperature=0.0, reasoning_effort=effort, **options
+            messages, temperature=TEMPERATURE, reasoning_effort=effort, **options
         )
     except httpx.ReadTimeout:
         if effort == "none":
             raise
         logger.warning("%s was still thinking after %ss; asking without", client.model, ANSWER_SECONDS)
     return await client.chat_completion(
-        messages, temperature=0.0, reasoning_effort="none", **options
+        messages, temperature=TEMPERATURE, reasoning_effort="none", **options
     )
 
 
