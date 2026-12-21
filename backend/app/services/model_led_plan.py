@@ -1169,11 +1169,13 @@ class RemediationPlan:
         snapshots = [self.page_snapshot(page) for page in sorted(pages)]
         return page_digest([{**s, "silent": sorted(s["silent"].items())} for s in snapshots])
 
-    def page_review_digest(self, page: int) -> str:
-        """Changes when what a reviewer would judge on the page changes. Heading
-        levels are judged with the whole outline, not page by page."""
-        spoken = re.sub(r"^#{1,6} ", "# ", self.reading(page), flags=re.MULTILINE)
-        return page_digest(spoken, self.silent_note(page), self.annotation_note(page))
+    def page_review_digest(self, page: int, *, levels: bool) -> str:
+        """Changes when what a reviewer would judge on the page changes, its
+        heading ``levels`` among it or not."""
+        spoken = self.reading(page)
+        if not levels:
+            spoken = re.sub(r"^#{1,6} ", "# ", spoken, flags=re.MULTILINE)
+        return page_digest(levels, spoken, self.silent_note(page), self.annotation_note(page))
 
     def reading(self, page: int) -> str:
         return spoken_for_review(self.readings[page]) if page < len(self.readings) else ""

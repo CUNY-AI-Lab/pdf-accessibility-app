@@ -1947,7 +1947,7 @@ async def test_a_list_inside_another_is_spoken_set_in(tmp_path: Path) -> None:
     )
     plan = await _compiled(path, structure)
     assert plan.reading(0) == "- Boats\n\n- Sail\n\n- Motor"
-    flat = plan.page_review_digest(0)
+    flat = plan.page_review_digest(0, levels=False)
 
     inner = {"Sail", "Motor", "Steam"}
     edits = [{"id": e["_id"], "level": 2} for e in plan.elements if e["text"] in inner]
@@ -1956,7 +1956,7 @@ async def test_a_list_inside_another_is_spoken_set_in(tmp_path: Path) -> None:
 
     assert plan.reading(0) == "- Boats\n\n  - Sail\n\n  - Motor"
     assert plan.reading(1) == "  - Steam\n\n- Docks"
-    assert plan.page_review_digest(0) != flat
+    assert plan.page_review_digest(0, levels=False) != flat
 
 
 async def test_a_paragraph_inside_a_list_item_keeps_the_list_open(
@@ -2142,6 +2142,40 @@ async def test_two_readers_who_want_different_things_are_settled(tmp_path: Path)
 
     assert result.audit["review"] == "passed"
     assert result.structure_json["elements"][1]["type"] == "paragraph"
+
+
+async def test_a_level_put_right_on_a_page_does_not_leave_it_stuck(tmp_path: Path) -> None:
+    """A page's reader is not asked about levels, but may report one. The page
+    is read again once it is fixed, and what is found next is fixed too."""
+    path = _pdf(tmp_path / "level.pdf", [[(TITLE, 24, 700), (NOTICE, 12, 650), (BODY, 12, 600)]])
+    structure = _structure(
+        [
+            _element("heading", TITLE, 700, size=24, level=1),
+            _element("heading", NOTICE, 650, level=1),
+            _element("paragraph", BODY, 600),
+        ]
+    )
+
+    def read(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            return _say('{"real": true, "undoes": false, "why": "it is"}')
+        if _is_document_review(text):
+            return _found()
+        if f"\n# {NOTICE}" in text:
+            return _found({"page": 1, "kind": "heading", "quote": NOTICE, "problem": "Too high", "fix": "Level 2"})
+        if f"# {BODY}" not in text:
+            return _found({"page": 1, "kind": "heading", "quote": BODY, "problem": "Not a heading", "fix": "Make it one"})
+        return _found()
+
+    def fix(text: str) -> dict[str, Any]:
+        if "Too high" in text:
+            return _call(("update_elements", {"edits": [{"id": 1, "level": 2}]}))
+        if "Not a heading" in text:
+            return _call(("update_elements", {"edits": [{"id": 2, "type": "heading", "level": 2}]}))
+        return _call(("finish", {"summary": "Looks right."}))
+
+    result = await _run(path, structure, Model("fixer", fix), [Model("a", read), _happy("b")])
+    assert result.audit["review"] == "passed", result.audit["unresolved"]
 
 
 async def test_two_readers_who_want_opposite_things_of_one_kind_are_settled(tmp_path: Path) -> None:

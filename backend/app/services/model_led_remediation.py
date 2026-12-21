@@ -243,9 +243,15 @@ class Reviewers:
             (problem.where, f'- "{problem.quote}": {problem.problem} A person will check this.')
         )
 
-    def _digest(self, place: Place) -> str:
+    def _digest(self, place: Place, *, found: bool) -> str:
+        """What a verdict that ``found`` problems, or none, was given for.
+
+        Heading levels are judged with the whole outline, so a page that passed
+        still passes when only they change. A report stands only while the page
+        is just as it was: a reader may have reported a level, and one that is
+        put right has to be read again to be seen as right."""
         if place is not None:
-            return self.plan.page_review_digest(place)
+            return self.plan.page_review_digest(place, levels=found)
         structure = self.plan.structure
         return page_digest(
             structure.get("title"), structure.get("language"), self.plan.outline(), self.plan.bookmarks
@@ -256,11 +262,11 @@ class Reviewers:
 
     def verdicts(self, place: Place) -> dict[int, list[Problem]]:
         """What each reader, by its turn, says about this place as it is now."""
-        digest = self._digest(place)
+        now = [self._digest(place, found=found) for found in (True, False)]
         return {
             reader: self._verdicts[key]
             for reader in range(len(self.clients))
-            if (key := (place, digest, reader)) in self._verdicts
+            if (key := next((k for d in now if (k := (place, d, reader)) in self._verdicts), None))
         }
 
     def unreviewed(self) -> list[Place]:
@@ -385,7 +391,7 @@ class Reviewers:
 
     async def _read(self, reader: int, place: Place) -> None:
         client = self.clients[reader]
-        digest = self._digest(place)
+        digests = {found: self._digest(place, found=found) for found in (True, False)}
         before = self._found.get((place, reader))
         if before is not None and reader > 0:
             found = await self._still_wrong(before)
@@ -424,7 +430,7 @@ class Reviewers:
             # a round of fixing and reading.
             await self.confirm(found)
         if found is not None:
-            self._verdicts[(place, digest, reader)] = found
+            self._verdicts[(place, digests[bool(found)], reader)] = found
             self._found[(place, reader)] = found
 
     async def _still_wrong(self, before: list[Problem]) -> list[Problem]:
@@ -507,8 +513,8 @@ class Reviewers:
         opinion = await self._judge(fresh, problem, *notes)
         # What readers said about this place as it was at other times, before
         # this was decided, no longer stands: it may come back to such a state.
-        now = self._digest(problem.where)
-        for key in [k for k in self._verdicts if k[0] == problem.where and k[1] != now]:
+        now = [self._digest(problem.where, found=found) for found in (True, False)]
+        for key in [k for k in self._verdicts if k[0] == problem.where and k[1] not in now]:
             del self._verdicts[key]
         if opinion.real:
             self.confirmed.append(problem)
