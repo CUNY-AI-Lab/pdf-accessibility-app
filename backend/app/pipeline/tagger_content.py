@@ -520,7 +520,8 @@ def _figure_of(
     content_owner,
     page,
 ) -> int | None:
-    """The figure an image belongs to: the one whose box and the image's
+    """The figure an image belongs to, or the words it shows (see
+    _drawn_words): the one whose box and the image's
     overlap by at least half of the smaller of the two (an image cropped to
     the figure, or a figure made of several images). A full-page scan
     behind a page's text belongs to none, and an image that fills its form
@@ -533,9 +534,11 @@ def _figure_of(
     best_share = 0.5
     for idx, elem in sorted(enumerate(elements), key=lambda pair: pair[1].get("_docling_order", pair[0])):
         figure_box = elem.get("bbox")
-        if elem.get("type") != "figure" or not isinstance(figure_box, dict):
+        words = _drawn_words(elem)
+        if (elem.get("type") != "figure" and not words) or not isinstance(figure_box, dict):
             continue
-        if fills_form and _is_much_larger(box, figure_box):
+        # Words in a larger picture are a part of it, and not what it shows.
+        if (fills_form or words) and _is_much_larger(box, figure_box):
             continue
         smaller = min(_bbox_area(box), _bbox_area(figure_box))
         share = _bbox_intersection(box, figure_box) / smaller if smaller > 0 else 0.0

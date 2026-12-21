@@ -82,6 +82,8 @@ class Table:
     cells: list[Cell]
     num_rows: int
     num_cols: int
+    # The rows at which each table begins, when several were written at once.
+    starts: list[int] = field(default_factory=lambda: [0])
 
 
 @dataclass
@@ -100,12 +102,14 @@ class _Reader(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.rows: list[list[dict[str, Any]]] = []
         self.cell: dict[str, Any] | None = None
-        self.tables = 0
+        self.starts: list[int] = []
         self.lists = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "table":
-            self.tables += 1
+            if self.cell is not None:
+                raise ValueError("A cell can't hold a table: write its words in the cell.")
+            self.starts.append(len(self.rows))
         elif tag == "tr":
             self.cell = None
             self.rows.append([])
@@ -165,13 +169,16 @@ def _words_and_items(text: str) -> tuple[list[str], list[Item | None]]:
 
 
 def parse_table(html: str) -> Table:
-    """The cells of one HTML table, each at its row and column."""
+    """The cells of an HTML table, each at its row and column, or of several
+    tables, one below the other."""
     reader = _Reader()
     reader.feed(html)
     reader.close()
-    if reader.tables > 1:
-        raise ValueError("Write one table at a time.")
-    rows = [row for row in reader.rows if row]
+    rows, starts = [], [0]
+    for r, row in enumerate(reader.rows):
+        if r in reader.starts and len(rows) > starts[-1]:
+            starts.append(len(rows))
+        rows += [row] if row else []
     if not rows:
         raise ValueError("There are no rows in that: write <table>, with <tr>, <th> and <td>.")
     cells: list[Cell] = []
@@ -182,7 +189,8 @@ def parse_table(html: str) -> Table:
         for made in row:
             while (r, col) in taken:
                 col += 1
-            row_span = min(made["rows"], len(rows) - r)
+            end = next((start for start in starts if start > r), len(rows))
+            row_span = min(made["rows"], end - r)
             taken |= {(r + i, col + j) for i in range(row_span) for j in range(made["cols"])}
             header = None
             if made["th"]:
@@ -193,7 +201,7 @@ def parse_table(html: str) -> Table:
             words, items = _words_and_items(made["text"])
             cells.append(Cell(r, col, row_span, made["cols"], " ".join(words), header, items))
             col += made["cols"]
-    return Table(cells, len(rows), 1 + max(col for _, col in taken))
+    return Table(cells, len(rows), 1 + max(col for _, col in taken), starts)
 
 
 def _breaks_before(glyphs: list[Glyph], i: int) -> bool:

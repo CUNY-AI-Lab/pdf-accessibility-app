@@ -95,9 +95,11 @@ NOT_PROBLEMS = """\
 - where a link can be clicked and where it goes: those are the author's. A link may cover only
   part of an address, and underlined words may not be a link in the file
 - \u25af in the spoken text: a symbol a later step repairs
-- which level a heading has: the whole document's levels are checked separately
 - letters, signs and subscripts inside a sentence of math, when each of them is spoken
 - wording or level choices that are a matter of taste"""
+
+# For a reading of a page alone.
+LEVELS_ELSEWHERE = "- which level a heading has: the whole document's levels are checked separately"
 
 PROBLEM_KINDS = (
     "missing_text",
@@ -132,6 +134,7 @@ to, a picture or table they can't follow, or something that misleads them.
 
 Not problems:
 {NOT_PROBLEMS}
+{LEVELS_ELSEWHERE}
 
 Reply with only JSON:
 {{"problems": [{{"page": 3, "kind": "{'" | "'.join(PROBLEM_KINDS)}", "quote": "the exact words on
@@ -161,7 +164,12 @@ Reply with only JSON:
 "quote": "the exact words it concerns", "problem": "what is wrong", "fix": "what it should be"}}]}}
 An empty list means it passes."""
 
-ARBITER_PROMPT = f"""\
+def _arbiter_prompt(*, whole: bool) -> str:
+    """The judge's instructions, for a report about a page or the whole document."""
+    where, not_problems = (
+        ("in a document", NOT_PROBLEMS) if whole else ("on a page", f"{NOT_PROBLEMS}\n{LEVELS_ELSEWHERE}")
+    )
+    return f"""\
 A reviewer reported a problem with a PDF for a blind reader. You have not seen it before. Decide
 whether it is real, from the page's picture and the exact words a screen reader speaks for it.
 
@@ -169,8 +177,8 @@ whether it is real, from the page's picture and the exact words a screen reader 
 
 {SPOKEN_FORM}
 
-These are not real problems on a page:
-{NOT_PROBLEMS}
+These are not real problems {where}:
+{not_problems}
 
 Reply with only JSON: {{"real": true or false, "undoes": true or false, "why": "one sentence"}}
 "real" is true if leaving it as it is would cost a listener something, whether or not it can be
@@ -418,12 +426,14 @@ class Opinion:
 
 
 async def arbitrate(
-    client: LlmClient, content: list[dict[str, Any]], *, effort: str
+    client: LlmClient, content: list[dict[str, Any]], *, effort: str, whole: bool = False
 ) -> Opinion:
-    """Whether a disputed problem is real. No readable answer keeps it."""
+    """Whether a disputed problem, on a page or in the ``whole`` document, is
+    real. No readable answer keeps it."""
+    prompt = _arbiter_prompt(whole=whole)
     for _ in range(READ_ATTEMPTS):
         try:
-            parsed = read_json(await ask(client, ARBITER_PROMPT, content, effort=effort))
+            parsed = read_json(await ask(client, prompt, content, effort=effort))
         except (ModelAccessRefused, asyncio.CancelledError):
             raise
         except Exception as exc:  # noqa: BLE001

@@ -547,7 +547,7 @@ class Reviewers:
         content.append(_text("\n\n".join([claim, *notes])))
         if problem.page is not None and problem.kind in WORD_KINDS:
             content += await self.plan.close_up(problem.page, problem.quote)
-        return await arbitrate(client, content, effort=self.effort)
+        return await arbitrate(client, content, effort=self.effort, whole=problem.page is None)
 
     async def confirm(self, problems: Iterable[Problem]) -> None:
         """Get a second opinion on problems only one model has vouched for, and
@@ -605,9 +605,12 @@ class Fixers:
         return "\n\n".join([*notes, *self.reviewers.decided(page)])
 
     def _document_now(self) -> str:
-        return (
-            f"The document, as it is now:\n{_json(self.plan.handle_get_document_map())}\n\n"
-            f"Bookmarks:\n{_json(self.plan.bookmarks)}"
+        return "\n\n".join(
+            [
+                f"The document, as it is now:\n{_json(self.plan.handle_get_document_map())}",
+                f"Bookmarks:\n{_json(self.plan.bookmarks)}",
+                *self.reviewers.decided(None),
+            ]
         )
 
     async def _after_changes(self, places: Section, digests: dict[int, str]) -> str:

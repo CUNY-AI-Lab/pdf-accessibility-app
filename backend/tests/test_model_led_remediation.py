@@ -10,7 +10,7 @@ import json
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pikepdf
@@ -22,7 +22,7 @@ from app.services import llm_client, model_led_plan, model_led_remediation
 from app.services.figure_state import FigureStatus
 from app.services.llm_client import ModelAccessRefused, make_llm_client_with_overrides
 from app.services.model_led_plan import RemediationPlan
-from app.services.model_led_remediation import remediate_with_harness
+from app.services.model_led_remediation import Fixers, Reviewers, remediate_with_harness
 from app.services.model_led_review import (
     Problem,
     is_false_alarm,
@@ -883,6 +883,66 @@ async def test_a_picture_with_no_text_cannot_become_a_silent_table(tmp_path: Pat
         assert plan.handle_update_elements([{"id": 1, "type": new_type}])["errors"]
     await plan.read_back()
     assert "Grades: A is 4.0" in plan.reading(0)
+
+
+@pytest.mark.parametrize("drawn", ["shapes", "image", "masked image"])
+async def test_a_picture_of_words_can_become_a_heading_that_says_them(tmp_path: Path, drawn: str) -> None:
+    shapes = "80 500 90 90 re f\n" if drawn == "shapes" else "q 90 0 0 90 80 500 cm /Im0 Do Q\n"
+    path = _pdf(tmp_path / "masthead.pdf", [[(BODY, 12, 700)]], shapes=shapes)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+
+        def image(color_space: pikepdf.Name, data: bytes) -> pikepdf.Stream:
+            return pdf.make_stream(
+                data, Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Image, Width=2, Height=2,
+                BitsPerComponent=8, ColorSpace=color_space,
+            )
+
+        shown = image(pikepdf.Name.DeviceRGB, bytes(12))
+        if drawn == "masked image":
+            shown.SMask = image(pikepdf.Name.DeviceGray, bytes([255, 0, 255, 0]))
+        pdf.pages[0].Resources.XObject = pikepdf.Dictionary(Im0=shown)
+        pdf.save(path)
+    box = {"l": 78.0, "b": 498.0, "r": 172.0, "t": 592.0}
+    figure = {"type": "figure", "text": "", "page": 0, "bbox": box, "figure_index": 0}
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 700), figure]))
+    plan.handle_update_elements([{"id": 1, "alt_text": "Newsletter"}])
+    changed = plan.handle_update_elements([{"id": 1, "type": "heading", "level": 1, "actual_text": TITLE}])
+    assert not changed.get("errors"), changed
+    checked = await plan.handle_compile_and_verify()
+    assert f"# {TITLE}" in plan.reading(0) and "Newsletter" not in plan.reading(0)
+    assert checked["visual_fidelity"]["zero_diff"] and checked["verapdf"]["compliant"]
+
+
+async def test_a_report_about_the_document_is_judged_by_its_rules(tmp_path: Path) -> None:
+    """A page is not blamed for its heading levels, which are the document's."""
+    path = _pdf(tmp_path / "judged.pdf", [[(TITLE, 24, 700), (BODY, 12, 600)]])
+    plan = await _compiled(
+        path, _structure([_element("heading", TITLE, 700, size=24, level=1), _element("paragraph", BODY, 600)])
+    )
+    asked: list[str] = []
+
+    def judge(text: str) -> dict[str, Any]:
+        asked.append(text)
+        return _say('{"real": true, "undoes": false, "why": "it is"}')
+
+    client = Model("judge", judge)
+    for page in (0, None):
+        problem = Problem(
+            page=page, kind="heading", quote=TITLE, problem="Wrong level", fix="Level 2", models={"a"}, about=0
+        )
+        reviewers = Reviewers(plan, [cast(Any, client)], "low")
+        await reviewers._judge(cast(Any, client), problem)
+    levels = "which level a heading has"
+    assert [levels in text for text in asked] == [True, False]
+
+
+async def test_whoever_looks_after_the_document_is_told_what_was_decided(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "decided.pdf", [[(BODY, 12, 600)]])
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    client = cast(Any, Model("a", lambda text: _found()))
+    reviewers = Reviewers(plan, [client], "low")
+    reviewers.decisions.append((0, "- This is a heading, and stays."))
+    assert "This is a heading, and stays." in Fixers(plan, client, reviewers, "", "low")._document_now()
 
 
 async def test_joined_cells_can_be_taken_apart(tmp_path: Path) -> None:

@@ -1058,17 +1058,23 @@ class RemediationPlan:
             "author's words are never corrected or left out, misspellings included."
         )
 
-    def _cannot_be(self, elem: dict[str, Any], new_type: str) -> str | None:
-        """Why a change of type would leave an element with nothing to speak."""
+    def _cannot_be(self, elem: dict[str, Any], new_type: str, spoken: str) -> str | None:
+        """Why a change of type would leave an element with nothing to speak,
+        when it is also given ``spoken`` to say."""
         eid, now = elem["_id"], elem.get("type")
         if new_type in {now, "artifact", "figure"}:
             return None
         if now == "figure" and eid in self.wordless:
-            return (
-                f"Element {eid} is a picture that holds no text in the file, so only its alt_text "
-                f"can be spoken: it can't be a {new_type}. If it shows a table, put every row in "
-                "alt_text."
-            )
+            if new_type == "table":
+                return (
+                    f"Element {eid} is a picture that holds no text in the file, so it can't be a "
+                    "table: put every row in its alt_text."
+                )
+            if not spoken:
+                return (
+                    f"Element {eid} is a picture that holds no text in the file. To make it a "
+                    f"{new_type}, give the words it shows as its actual_text in the same edit."
+                )
         if new_type == "table" and not elem.get("cells"):
             return f"Element {eid} has no cells. Use write_table to make it a table."
         return None
@@ -1649,9 +1655,12 @@ class RemediationPlan:
             elem = id_map[eid]
             self.edited_pages.add(int(elem.get("page", 0)))
             if "type" in ed and ed["type"] in VALID_TYPES:
-                if error := self._cannot_be(elem, ed["type"]):
+                if error := self._cannot_be(elem, ed["type"], str(ed.get("actual_text") or "").strip()):
                     errors.append(error)
                     continue
+                if eid in self.wordless and ed["type"] not in {"figure", "artifact"}:
+                    # Its picture is now what holds the words it says.
+                    elem |= {"drawn_words": True, "text": str(ed["actual_text"]).strip()}
                 self._set_type(elem, ed["type"])
                 applied += 1
             if "level" in ed and isinstance(ed["level"], int) and 1 <= ed["level"] <= 6:
@@ -2011,26 +2020,36 @@ class RemediationPlan:
                 made |= {key: same[key] for key in CELL_HEADERS if key in same}
             _set_boxes(made, own)
             cells.append(made)
-        keep = ("_id", "page", "_docling_order", "lang", *(("caption",) if tables else ()))
-        new = {key: kept[key] for key in keep if key in kept}
-        new |= {
-            "type": "table",
-            "bbox": _around([(b["l"], b["b"], b["r"], b["t"]) for c in cells for b in _boxes_of(c)]),
-            "num_rows": table.num_rows,
-            "num_cols": table.num_cols,
-            "cells": cells,
-            "cells_written": True,
-        }
+        written: list[dict[str, Any]] = []
+        for start, end in zip(table.starts, [*table.starts[1:], table.num_rows], strict=True):
+            own_cells = [c | {"row": c["row"] - start} for c in cells if start <= c["row"] < end]
+            if not own_cells:
+                continue
+            keep = ("page", "_docling_order", "lang")
+            if not written:
+                keep += ("_id", *(("caption", "continues") if tables else ()))
+            columns = max(c.col + c.col_span for c in table.cells if start <= c.row < end)
+            around = [(b["l"], b["b"], b["r"], b["t"]) for c in own_cells for b in _boxes_of(c)]
+            written.append(
+                {"_id": self._new_id() if written else kept["_id"]}
+                | {key: kept[key] for key in keep if key in kept}
+                | {
+                    "type": "table",
+                    "bbox": _around(around),
+                    "num_rows": end - start,
+                    "num_cols": columns,
+                    "cells": own_cells,
+                    "cells_written": True,
+                }
+            )
         place = min(i for i, e in enumerate(self.elements) if any(e is m for m in members))
-        self.elements[place] = new
+        self.elements[place : place + 1] = written
         self.elements[:] = [e for e in self.elements if not any(e is m for m in members)]
         self._touched(page)
-        result: dict[str, Any] = {
-            "ok": True,
-            "id": new["_id"],
-            "rows": table.num_rows,
-            "columns": table.num_cols,
-        }
+        made_now = [{"id": e["_id"], "rows": e["num_rows"], "columns": e["num_cols"]} for e in written]
+        result: dict[str, Any] = {"ok": True} | (
+            made_now[0] if len(made_now) == 1 else {"tables": made_now}
+        )
         if found.missing:
             result["not_in_the_file"] = (
                 f"The file has no such words there, so they are not spoken: {_some(found.missing)}."

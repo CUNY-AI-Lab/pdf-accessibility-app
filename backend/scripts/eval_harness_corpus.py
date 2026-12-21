@@ -166,8 +166,7 @@ async def run_one(
                 if v.severity == "error" and "-7.21." not in v.rule_id
             )
             pc = int(structure.get("page_count", 1))
-            sample_pages = sorted({0, pc // 2, max(0, pc - 1)})
-            vf = await to_thread(_check_visual_fidelity_sync, input_pdf, out_pdf, sample_pages)
+            vf = await to_thread(_check_visual_fidelity_sync, input_pdf, out_pdf)
 
             est_cost = estimate_cost(settings.llm_model, usage.prompt_tokens, usage.completion_tokens)
             audit = result.audit

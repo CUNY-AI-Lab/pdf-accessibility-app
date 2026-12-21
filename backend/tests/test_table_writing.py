@@ -116,6 +116,20 @@ async def test_cells_drawn_with_no_gap_between_them_are_told_apart(tmp_path: Pat
     assert "<td>Evidence</td><td>Data collection</td>" in plan.reading(0)
 
 
+async def test_what_was_taken_for_one_table_can_be_written_as_two(tmp_path: Path) -> None:
+    plan = await _compiled(_draw(tmp_path / "t.pdf", SCHEDULE), _structure([_joined_grid()]))
+    rows = WRITTEN.removeprefix("<table>").removesuffix("</table>").split("</tr>")
+    first, second = ("</tr>".join(part) for part in (rows[:3], rows[3:]))
+    made = await plan.handle_write_table([0], f"<table>{first}</tr></table><table>{second}</table>")
+    assert made["ok"], made
+    assert [(t["rows"], t["columns"]) for t in made["tables"]] == [(3, 3), (1, 3)]
+    assert [eid for eid, _ in plan.page_elements(0)] == [t["id"] for t in made["tables"]]
+    await plan.handle_compile_and_verify()
+    spoken = plan.reading(0)
+    assert spoken.count("<table>") == 2
+    assert spoken.index("Lunch") < spoken.rindex("<table>") < spoken.index("Tuesday")
+
+
 async def test_paragraphs_can_be_made_one_table_and_others_keep_their_words(tmp_path: Path) -> None:
     rows = [[("Name", 72), ("Score", 272)], [("Alice", 72), ("98", 272)]]
     path = _draw(tmp_path / "t.pdf", rows, f"BT /F1 12 Tf 72 600 Td ({BODY}) Tj ET\n")
@@ -150,7 +164,8 @@ def test_headers_and_spans_are_read_from_html() -> None:
         (2, 2, 1, 1, "2,635", None),
         (3, 0, 1, 3, "Later", "column"),
     ]
-    for wrong in ("Name, Score", "<table></table>", "<table><tr><td>a</td></tr></table>" * 2):
+    nested = "<table><tr><td><table><tr><td>a</td></tr></table></td></tr></table>"
+    for wrong in ("Name, Score", "<table></table>", nested):
         with pytest.raises(ValueError):
             parse_table(wrong)
 
