@@ -1621,6 +1621,13 @@ class RemediationPlan:
                     errors.append(f"element {eid} can have no level")
                     continue
                 applied += 1
+            if ed.get("starts_here"):
+                ref = elem.get("continued_ref")
+                if not ref or self._parts(ref)[0] is elem:
+                    errors.append(f"element {eid} does not continue from the page before")
+                    continue
+                elem["starts_here"] = True
+                applied += 1
             if ("alt_text" in ed or "decorative" in ed) and elem.get("type") != "figure":
                 errors.append(f"element {eid} is not a figure")
             elif "alt_text" in ed or "decorative" in ed:

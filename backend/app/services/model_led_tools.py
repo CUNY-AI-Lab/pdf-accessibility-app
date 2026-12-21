@@ -54,10 +54,11 @@ PAGE_TOOLS = [
         "figure or formula, the level of the list item it belongs inside. `alt_text`, `decorative`: "
         "for figures. `text_in_description`: a figure's description already says the text inside "
         "it, its `text_inside`, which is otherwise spoken after the description. `lang`: a BCP-47 "
-        "code, for an element in another language. `actual_text`: spoken in place of all the "
-        "element's own characters, exactly as written, such as a formula said aloud; an empty "
-        "string removes it. It stands for everything in the element, links included, so to "
-        "change only some of its words use replace_words.",
+        "code, for an element in another language. `starts_here`: true for an element marked as "
+        "continuing from the page before that is really a new one. `actual_text`: spoken in "
+        "place of all the element's own characters, exactly as written, such as a formula said "
+        "aloud; an empty string removes it. It stands for everything in the element, links "
+        "included, so to change only some of its words use replace_words.",
         {
             "edits": _list(
                 _object(
@@ -68,6 +69,7 @@ PAGE_TOOLS = [
                         "alt_text": TEXT,
                         "decorative": FLAG,
                         "text_in_description": FLAG,
+                        "starts_here": FLAG,
                         "actual_text": TEXT,
                         "lang": TEXT,
                     },

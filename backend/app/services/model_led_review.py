@@ -147,7 +147,7 @@ decided otherwise.
 
 Use the small pages to see what each heading in the outline is where it is printed: which ones
 look alike, what each one heads, and which only repeat a running header. Every heading in the
-outline is real text in the file, on a page that looks like a flyer or a poster too.
+outline is real text in the file, whatever it looks like in the picture.
 
 {ACCESSIBILITY_RULES}
 

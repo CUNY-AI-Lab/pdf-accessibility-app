@@ -776,6 +776,35 @@ async def test_part_of_a_paragraph_can_be_split_off_or_made_something_else(tmp_p
     assert "#" not in plan.reading(0)
 
 
+async def test_text_wrongly_joined_to_the_page_before_can_stand_on_its_own(tmp_path: Path) -> None:
+    """The rest of a paragraph is read before anything else on its page, so
+    text that was never the rest of one is read above its own heading."""
+    first, rest = "Come to all four sessions.", "Earn a badge by doing the following."
+    path = _pdf(tmp_path / "badge.pdf", [[(first, 12, 80)], [(TITLE, 24, 700), (rest, 12, 600)]])
+    joined = {"continued_ref": "#/texts/0"}
+    plan = await _compiled(
+        path,
+        _structure(
+            [
+                {**_element("paragraph", f"{first} {rest}", 80), **joined},
+                _element("heading", TITLE, 700, page=1, size=24, level=1),
+                {**_element("paragraph", f"{first} {rest}", 600, page=1), **joined, "continuation": True},
+            ],
+            pages=2,
+        ),
+    )
+    ids = {elem["text"]: eid for page in (0, 1) for eid, elem in plan.page_elements(page)}
+    plan.handle_reorder_page(1, [ids[TITLE], ids[rest]])
+    await plan.read_back()
+    assert plan.reading(1).index(rest) < plan.reading(1).index(TITLE)
+
+    assert plan.handle_update_elements([{"id": ids[rest], "starts_here": True}])["ok"]
+    await plan.read_back()
+    assert plan.reading(1).index(TITLE) < plan.reading(1).index(rest)
+    assert first in plan.reading(0) and rest not in plan.reading(0)
+    assert not plan.handle_update_elements([{"id": ids[first], "starts_here": True}])["ok"]
+
+
 async def test_a_picture_with_no_text_cannot_become_a_silent_table(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "picture.pdf", [[(BODY, 12, 700)]], shapes="80 500 90 90 re f\n")
     box = {"l": 78.0, "b": 498.0, "r": 172.0, "t": 592.0}
