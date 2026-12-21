@@ -181,6 +181,26 @@ class MarkedContentReader:
 
         return "".join(parts)
 
+    def replaced(self, refs: list[tuple[int | None, pikepdf.Object | None, int]], text: str) -> str:
+        """Words spoken in place of the marked content ``refs`` draw within a
+        line, with a space before them where the page breaks a word there, as
+        for any marked content. The text after them is judged the same way."""
+        drawn: list[tuple[int, int]] = []
+        for page, stream, mcid in refs:
+            if page is None:
+                continue
+            if page not in self.marked:
+                self.marked[page] = self.glyphs.page(page).marked
+                self.form_paths[page] = _form_paths(self.pdf.pages[page].obj)
+            path = () if stream is None else self.form_paths[page].get(stream.objgen)
+            drawn += [(page, i) for i in self.pages_text[page].marked.get((path, mcid), [])] if path is not None else []
+        previous, self.last_read = self.last_read, (drawn[-1] if drawn else None)
+        if previous is None or not drawn:
+            return text
+        page, first = drawn[0]
+        apart = previous[0] != page or self.pages_text[page].breaks_between(previous[1], first)
+        return f" {text}" if apart else text
+
 
 def screen_reader_text(pdf_path: Path, *, figure_text: bool = False, markdown: bool = False) -> str:
     return _screen_reader_text(pdf_path, figure_text=figure_text, markdown=markdown)[0]
@@ -373,6 +393,17 @@ def _screen_reader_text(
                 return index, kid.get("/Stm"), int(kid.MCID)
             return None
 
+        def marked_refs(node, page) -> list:
+            """The marked content under a structure element, in order."""
+            kids = node.get("/K")
+            found = []
+            for kid in kids if isinstance(kids, pikepdf.Array) else [kids] if kids is not None else []:
+                if (ref := marked_ref(kid, page)) is not None:
+                    found.append(ref)
+                elif isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") != "/OBJR":
+                    found += marked_refs(kid, page)
+            return found
+
         # The plan's elements being read, innermost last.
         within: list[int] = []
 
@@ -528,10 +559,13 @@ def _screen_reader_text(
                 marked.pop()
                 return
             if "/ActualText" in node:
-                emit(said(str(node.ActualText)), page if page is not None else first_page(node), out)
-                reader.last_read = None
+                where = page if page is not None else first_page(node)
                 if role in BLOCK_ROLES:
-                    emit("\n", page if page is not None else first_page(node), out)
+                    emit(said(str(node.ActualText)), where, out)
+                    reader.last_read = None
+                    emit("\n", where, out)
+                else:
+                    emit(reader.replaced(marked_refs(node, where), said(str(node.ActualText))), where, out)
                 return
             if figure_descriptions and role == "Figure" and str(node.get("/Alt") or "").strip():
                 emit(

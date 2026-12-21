@@ -890,11 +890,12 @@ async def test_a_link_that_speaks_the_pages_words_takes_no_label(tmp_path: Path)
     assert "<link>Map of the boats</link>" in plan.reading(0)
 
 
-async def test_a_link_is_listed_by_the_words_it_speaks_and_a_replacement_says_it_takes_them(
+async def test_a_link_is_listed_by_the_words_it_speaks_and_a_replacement_cannot_take_them(
     tmp_path: Path,
 ) -> None:
     """A file's own label for a link, such as one its software made, is not
-    what the link speaks when it holds the page's words."""
+    what the link speaks when it holds the page's words. Replacing all of the
+    element's words would leave the link none, so it is refused."""
     path = _pdf(tmp_path / "links.pdf", [[(BODY, 12, 600)]])
     _add_links(path, ([72, 596, 100, 612], "https://example.edu/boats"))
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:
@@ -907,7 +908,71 @@ async def test_a_link_is_listed_by_the_words_it_speaks_and_a_replacement_says_it
     assert "jump to destination" not in plan.annotation_note(0)
 
     replaced = plan.handle_update_elements([{"id": 0, "actual_text": BODY}])
-    assert replaced["ok"] and "links 0" in replaced["note"]
+    assert not replaced["ok"] and replaced["applied"] == 0
+    assert "replace_words" in replaced["errors"][0]
+    assert "actual_text" not in plan.structure["elements"][0]
+
+
+def _link_over(path: Path, words: str) -> list[float]:
+    """A link box around these words where the page draws them."""
+    [chars] = model_led_plan._word_matches_sync(path, 0, [{"l": 0, "b": 0, "r": 612, "t": 792}], words)
+    return [min(c[0] for c in chars), min(c[1] for c in chars), max(c[2] for c in chars), max(c[3] for c in chars)]
+
+
+async def test_some_words_are_replaced_and_the_links_keep_their_own(tmp_path: Path) -> None:
+    """Words replaced inside a paragraph leave its other words, and the links
+    on them, as they are; words replaced inside a link stay the link's."""
+    path = _pdf(tmp_path / "words.pdf", [[(BODY, 12, 600)]])
+    _add_links(path, (_link_over(path, "survey"), "https://example.edu/survey"), (_link_over(path, "harbor."), "https://example.edu/harbor"))
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+
+    assert (await plan.handle_replace_words(0, "forty boats", "forty fishing boats"))["ok"]
+    assert (await plan.handle_replace_words(0, "harbor.", "harbor, Maine."))["ok"]
+    await plan.handle_compile_and_verify()
+
+    spoken = plan.reading(0)
+    assert "forty fishing boats" in spoken and "forty boats" not in spoken
+    assert "<link>survey</link>" in spoken and "<link>harbor, Maine.</link>" in spoken
+    assert all(link["own_words"] for link in plan.annotations[0]["links"])
+    assert "forty fishing boats" in plan.replaced_note(0)
+
+
+async def test_replacing_words_must_name_one_place_of_whole_words_on_one_side_of_a_link(
+    tmp_path: Path,
+) -> None:
+    path = _pdf(tmp_path / "words.pdf", [[(BODY, 12, 600)]])
+    _add_links(path, (_link_over(path, "forty boats"), "https://example.edu/boats"))
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+
+    for words in ("the", "ounted", "counted forty", "eighty"):
+        assert not (await plan.handle_replace_words(0, words, "something else"))["ok"], words
+    assert not plan.structure["elements"][0].get("passages")
+
+    assert (await plan.handle_replace_words(0, "the", "a", occurrence=2))["ok"]
+    await plan.handle_compile_and_verify()
+    assert "The survey" in plan.reading(0) and "in a harbor." in plan.reading(0)
+
+
+async def test_a_problem_the_fixer_cannot_fix_goes_to_a_person_without_a_judge(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "left.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
+    structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])
+    problem = {"page": 1, "kind": "other", "quote": NOTICE, "problem": "Read in the wrong place"}
+    reviewer = _content_with("a", problem, NOTICE)
+    left: list[str] = []
+
+    def fixer(text: str) -> dict[str, Any]:
+        if "Problems to fix" in text and not left:
+            left.append(text)
+            return _call(("cannot_fix", {"problem_id": "P1", "reason": "No tool moves it."}))
+        return _say("Nothing more to do.")
+
+    judge = Model("j", lambda text: _say('{"real": false, "why": "No."}'))
+    result = await _run(path, structure, Model("fixer", fixer), [reviewer, reviewer], judge)
+
+    assert result.audit["review"] == "unresolved"
+    [unresolved] = result.audit["unresolved"]
+    assert (unresolved["quote"], unresolved["cannot_fix"]) == (NOTICE, "No tool moves it.")
+    assert not judge.sent and len(left) == 1
 
 
 async def test_words_quoted_with_the_readers_marks_are_found_close_up(tmp_path: Path) -> None:

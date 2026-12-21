@@ -42,9 +42,11 @@ from app.pipeline.page_frame import PageFrame
 from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import SourceReading, TaggingResult, annotation_rect, tag_pdf
+from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
 from app.pipeline.tagger_bookmarks import _bookmark_plan_entries
 from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, place_by_position
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy
+from app.pipeline.tagger_ownership import _word_break
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.tagger_table_structure import GO_IN_LIST_ITEMS
 from app.pipeline.validator import ValidationResult, validate_pdf
@@ -655,22 +657,106 @@ def _holds(box: dict[str, float], glyph: Glyph, room: float = 0.0) -> bool:
     )
 
 
+def _replaced_words(owner: dict[str, Any]) -> list[dict[str, str]]:
+    """The stretches of an element's or cell's text spoken as other words."""
+    return [
+        {"words": p["words"], "spoken": p["spoken"]} for p in owner.get("passages") or [] if p.get("spoken")
+    ]
+
+
+CharBox = tuple[float, float, float, float]
+
+
 def _word_boxes_sync(
     input_pdf: Path, page_index: int, boxes: list[dict[str, float]], words: str
 ) -> list[dict[str, float]]:
     """A box for each line of each place these words stand inside the boxes."""
-    shown = _characters_in_sync(input_pdf, page_index, boxes)
-    text, wanted = "".join(char for _, char, _ in shown), _squeezed(words)
-    found: list[dict[str, float]] = []
+    return [
+        box
+        for chars in _word_matches_sync(input_pdf, page_index, boxes, words)
+        for box in _line_boxes(chars)
+    ]
+
+
+def _word_matches_sync(
+    input_pdf: Path, page_index: int, boxes: list[dict[str, float]], words: str
+) -> list[list[CharBox]]:
+    """The characters of each place these words stand inside the boxes."""
+    return [place.chars for place in _word_places_sync(input_pdf, page_index, boxes, words)]
+
+
+@dataclass(frozen=True)
+class WordPlace:
+    """One place words stand on a page."""
+
+    chars: list[CharBox]
+    # Whether it begins and ends where the page has a space or a gap between
+    # words, as the tagger breaks them (tagger_ownership._measured_words).
+    whole: bool
+    # The page's text around it.
+    around: str
+
+
+def _word_places_sync(
+    input_pdf: Path, page_index: int, boxes: list[dict[str, float]], words: str
+) -> list[WordPlace]:
+    """Each place these words stand inside the boxes, in the order the page's
+    text runs."""
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(str(input_pdf))
+        try:
+            page = doc[page_index].get_textpage()
+            drawn = [
+                (page.get_text_range(i, 1), page.get_charbox(i, loose=True))
+                for i in range(page.count_chars())
+            ]
+        finally:
+            doc.close()
+    # Each squeezed letter with its character's box and number, and whether a word starts there.
+    letters: list[tuple[str, CharBox, bool, int]] = []
+    previous: CharBox | None = None
+    for number, (char, box) in enumerate(drawn):
+        if not (squeezed := _squeezed(char)):
+            previous = None
+            continue
+        if not any(
+            held["l"] - 3 <= 0.5 * (box[0] + box[2]) <= held["r"] + 3
+            and held["b"] - 3 <= 0.5 * (box[1] + box[3]) <= held["t"] + 3
+            for held in boxes
+        ):
+            previous = box
+            continue
+        starts = previous is None or _word_break(
+            {"l": previous[0], "b": previous[1], "r": previous[2], "t": previous[3]},
+            {"l": box[0], "b": box[1], "r": box[2], "t": box[3]},
+        )
+        letters += [(letter, box, starts and at == 0, number) for at, letter in enumerate(squeezed)]
+        previous = box
+    text, wanted = "".join(letter for letter, *_ in letters), _squeezed(words)
+    places = []
     for match in re.finditer(re.escape(wanted), text) if wanted else ():
-        lines: list[list[tuple[float, float, float, float]]] = []
-        for _, _, box in shown[match.start() : match.end()]:
-            if lines and lines[-1][-1][1] <= 0.5 * (box[1] + box[3]) <= lines[-1][-1][3]:
-                lines[-1].append(box)
-            else:
-                lines.append([box])
-        found += [_around(line) for line in lines]
-    return found
+        held = letters[match.start() : match.end()]
+        first, last = held[0][3], held[-1][3]
+        around = "".join(char for char, _ in drawn[max(first - 30, 0) : last + 30])
+        places.append(
+            WordPlace(
+                chars=list(dict.fromkeys(box for _, box, _, _ in held)),
+                whole=held[0][2] and (match.end() == len(letters) or letters[match.end()][2]),
+                around=" ".join(around.split()),
+            )
+        )
+    return places
+
+
+def _line_boxes(chars: list[CharBox]) -> list[dict[str, float]]:
+    """A box around each line of these characters."""
+    lines: list[list[CharBox]] = []
+    for box in chars:
+        if lines and lines[-1][-1][1] <= 0.5 * (box[1] + box[3]) <= lines[-1][-1][3]:
+            lines[-1].append(box)
+        else:
+            lines.append([box])
+    return [_around(line) for line in lines]
 
 
 def _found_after(text: str, needle: str, at: int) -> int | None:
@@ -1053,12 +1139,17 @@ class RemediationPlan:
             if not self._is_hidden(elem)
             for owner in [elem, *(elem.get("cells") or [])]
         ]
-        return "\n".join(
-            f'- the file has "{spoken_for_review(own[:300])}", spoken as "{spoken[:300]}"'
+        whole = [
+            (own, spoken)
             for owner in owners
             if (own := str(owner.get("text") or "").strip())
             and (spoken := str(owner.get("actual_text") or "").strip())
             and _squeezed(own) != _squeezed(spoken)
+        ]
+        parts = [(p["words"], p["spoken"]) for owner in owners for p in _replaced_words(owner)]
+        return "\n".join(
+            f'- the file has "{spoken_for_review(own[:300])}", spoken as "{spoken[:300]}"'
+            for own, spoken in [*whole, *parts]
         )
 
     def _find_wordless(self, pages: Collection[int]) -> set[int]:
@@ -1296,6 +1387,8 @@ class RemediationPlan:
             for key in ("actual_text", "lang", "caption"):
                 if elem.get(key):
                     entry[key] = elem[key]
+            if replaced := _replaced_words(elem):
+                entry["replaced_words"] = replaced
             if note := self._continues(elem):
                 entry["continues"] = note
             if elem.get("type") == "figure":
@@ -1429,7 +1522,6 @@ class RemediationPlan:
         id_map = self._by_id()
         applied = 0
         errors = []
-        notes: list[str] = []
         for ed in edits:
             eid = ed.get("id")
             if eid not in id_map:
@@ -1476,17 +1568,21 @@ class RemediationPlan:
                 )
             elif "actual_text" in ed:
                 txt = str(ed["actual_text"] or "").strip()
+                if txt and (held := self._links_cut_off_by_replacing(elem)):
+                    # An element's /ActualText stands for everything inside it,
+                    # so its links would be left with no words of their own.
+                    errors.append(
+                        f"Element {eid} holds links {', '.join(map(str, held))} on page "
+                        f"{int(elem.get('page', 0))}, which speak its words, and actual_text would "
+                        "leave them none, so this was not applied. To change only the words that "
+                        "are wrong, use replace_words."
+                    )
+                    continue
                 if question := self._question(f"Element {eid}", elem, txt):
                     errors.append(question)
                     continue
                 if txt:
                     elem["actual_text"] = txt
-                    if held := self._links_speaking_in(elem):
-                        notes.append(
-                            f"Element {eid} holds links {', '.join(map(str, held))}, which speak its "
-                            "words. Its actual_text replaces their words too: they will have none of "
-                            "their own, and are spoken after it by their labels."
-                        )
                 else:
                     elem.pop("actual_text", None)
                 applied += 1
@@ -1500,9 +1596,33 @@ class RemediationPlan:
         if applied:
             self.edits_count += applied
             self.revision += 1
-        return {"ok": not errors, "applied": applied, "errors": errors} | (
-            {"note": " ".join(notes)} if notes else {}
-        )
+        return {"ok": not errors, "applied": applied, "errors": errors}
+
+    def _link_holding(self, page: int, char: CharBox) -> int | None:
+        """The link, by index, that holds the middle of a character in user
+        space, as a link holds the words whose middles it holds (see
+        tagger_ownership._give_links_their_words)."""
+        x, y = (char[0] + char[2]) / 2, (char[1] + char[3]) / 2
+        for link in self.annotations[page].get("links", []) if page < len(self.annotations) else []:
+            rect = link.get("rect") or []
+            if len(rect) == 4 and not link.get("hidden"):
+                left, bottom, right, top = min(rect[0], rect[2]), min(rect[1], rect[3]), max(rect[0], rect[2]), max(rect[1], rect[3])
+                if left <= x <= right and bottom <= y <= top:
+                    return int(link["index"])
+        return None
+
+    def _links_cut_off_by_replacing(self, elem: dict[str, Any]) -> list[int]:
+        """The links that replacing all of an element's words would leave with
+        none of their own. A link that is the whole element speaks the
+        replacement itself (tagger_structure.add_link_annotation)."""
+        held = self._links_speaking_in(elem)
+        if len(held) == 1:
+            page = int(elem.get("page", 0))
+            [link] = [entry for entry in self.annotations[page]["links"] if entry["index"] == held[0]]
+            own = _squeezed(str(elem.get("text") or ""))
+            if len(_squeezed(str(link.get("words") or ""))) >= WHOLE_LINK_SHARE * len(own):
+                return []
+        return held
 
     def _links_speaking_in(self, elem: dict[str, Any]) -> list[int]:
         """The links on an element's page, by index, that the file as last made
@@ -1801,7 +1921,11 @@ class RemediationPlan:
         )
         if not boxes:
             return {"ok": False, "error": f'"{words[:80]}" is not in its text as the file has it.'}
-        passages = [p for p in owner.get("passages") or [] if _squeezed(p["words"]) != _squeezed(words)]
+        passages = [
+            p
+            for p in owner.get("passages") or []
+            if not (p.get("lang") and _squeezed(p["words"]) == _squeezed(words))
+        ]
         if lang.strip():
             passages.append(
                 {"lang": lang.strip(), "words": words, "boxes": [frame.to_docling(b) for b in boxes]}
@@ -1810,7 +1934,90 @@ class RemediationPlan:
         self.edits_count += 1
         self.edited_pages.add(page)
         self.revision += 1
-        return {"ok": True, "id": elem_id, "marked": [f'{p["lang"]}: {p["words"]}' for p in passages]}
+        return {
+            "ok": True,
+            "id": elem_id,
+            "marked": [f'{p["lang"]}: {p["words"]}' for p in passages if p.get("lang")],
+        }
+
+    async def handle_replace_words(
+        self,
+        elem_id: int,
+        words: str,
+        spoken: str,
+        row: int | None = None,
+        col: int | None = None,
+        occurrence: int | None = None,
+    ) -> dict[str, Any]:
+        """Speak other words for one stretch of an element's text, or of one
+        table cell's, leaving the rest of it and its links as they are: the
+        stretch becomes a Span with its own /ActualText (ISO 32000-1, 14.9.4)."""
+        elem = self._by_id().get(elem_id)
+        if not elem or elem.get("type") in {"figure", "artifact"}:
+            return {"ok": False, "error": f"Element {elem_id} holds no text that is spoken"}
+        owner = elem
+        if elem.get("type") == "table" and elem.get("cells"):
+            hit = [c for c in elem["cells"] if row is not None and col is not None and _cell_is_at(c, row, col)]
+            if not hit:
+                return {"ok": False, "error": "Give the row and column of a cell in this table."}
+            [owner, *_] = hit
+        if str(owner.get("actual_text") or "").strip():
+            return {
+                "ok": False,
+                "error": "All its words are replaced by actual_text. To change only some of them, "
+                "first remove that by setting actual_text to an empty string.",
+            }
+        page = int(elem.get("page", 0))
+        frame = self.frames()[page]
+        found = await to_thread(
+            _word_places_sync,
+            self.input_pdf,
+            page,
+            [frame.to_user_space(box) for box in _boxes_of(owner) or _boxes_of(elem)],
+            words,
+        )
+        if not found:
+            return {"ok": False, "error": f'"{words[:80]}" is not in its text as the file has it.'}
+        if occurrence is not None and not 1 <= occurrence <= len(found):
+            return {"ok": False, "error": f'"{words[:80]}" is in its text {len(found)} times, not {occurrence}.'}
+        if occurrence is None and len(found) > 1:
+            listed = "; ".join(f'{n}: "…{place.around}…"' for n, place in enumerate(found, 1))
+            return {
+                "ok": False,
+                "error": f'"{words[:80]}" is in its text {len(found)} times. Give `occurrence` to say '
+                f"which: {listed}",
+            }
+        place = found[(occurrence or 1) - 1]
+        chars = place.chars
+        if not place.whole:
+            return {
+                "ok": False,
+                "error": f'"{words[:80]}" begins or ends inside a word as the page prints it, '
+                "such as \"boat\" in \"boats.\". Give whole printed words, up to the "
+                "spaces around them, and say all of them in `spoken`.",
+            }
+        holders = {self._link_holding(page, char) for char in chars}
+        if len(holders) > 1:
+            inside = ", ".join(str(link) for link in sorted(h for h in holders if h is not None))
+            return {
+                "ok": False,
+                "error": f'"{words[:80]}" is partly the words of link {inside} and partly not, so '
+                "this was not applied: the link would be left with none of its own words. Replace "
+                "words wholly inside the link, or wholly outside it. Where whole printed words "
+                "can't be split that way, these tools can't change them.",
+            }
+        spoken = spoken.strip()
+        if question := self._question(f'"{words[:80]}" in element {elem_id}', {"text": words}, spoken):
+            return {"ok": False, "error": question}
+        boxes = [frame.to_docling(b) for b in _line_boxes(chars)]
+        passages = [
+            p for p in owner.get("passages") or [] if not (p.get("spoken") and p["boxes"] == boxes)
+        ]
+        if spoken:
+            passages.append({"words": words, "spoken": spoken, "boxes": boxes})
+        owner["passages"] = passages
+        self._touched(page)
+        return {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}
 
     def _set_labels(
         self, store: str, kind: str, field: str, updates: list[dict[str, Any]]

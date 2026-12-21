@@ -1053,6 +1053,8 @@ def _rewrite_content_stream(
             if isinstance(mark, ContentTarget) and mark.annotation is not None:
                 builder.put_mcid_in_link(stream_owner or page_ref, mcid, page_ref, mark.annotation)
                 tag, actual_text = "Link", None
+                if mark.passage is not None:
+                    builder.put_link_mcid_in_passage(stream_owner or page_ref, mcid, mark.passage)
             elif isinstance(mark, ContentTarget) and mark.passage is not None:
                 builder.put_mcid_in_passage(stream_owner or page_ref, mcid, mark.passage)
                 tag, actual_text = "Span", None

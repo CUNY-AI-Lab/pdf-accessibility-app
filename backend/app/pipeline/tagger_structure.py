@@ -20,6 +20,13 @@ from app.pipeline.tagger_tables import (
 from app.services.pdf_objects import pdf_text
 
 
+def _passage_attributes(passage: tuple[int, str, str]) -> dict[str, str]:
+    """A passage's Span attributes: its language, and the words spoken for it
+    (ISO 32000-1, 14.9.2 and 14.9.4)."""
+    _, lang, spoken = passage
+    return {**({"/Lang": lang} if lang else {}), **({"/ActualText": spoken} if spoken else {})}
+
+
 def _source_key(source_element: dict[str, Any]) -> Any:
     """The structure element an element's content goes to: its own, or, for
     text Docling continues on a later page, the one it continues
@@ -1012,11 +1019,44 @@ class StructTreeBuilder:
                 break
 
     def put_mcid_in_passage(
-        self, owner: pikepdf.Object, mcid: int, passage: tuple[int, str]
+        self, owner: pikepdf.Object, mcid: int, passage: tuple[int, str, str]
     ) -> None:
         """Move a just-allocated text fragment into a Span that names its
-        language."""
-        self._put_mcid_in_span(owner, mcid, passage, {"/Lang": passage[1]})
+        language, or speaks other words for it, or both."""
+        self._put_mcid_in_span(owner, mcid, passage, _passage_attributes(passage))
+
+    def put_link_mcid_in_passage(
+        self, owner: pikepdf.Object, mcid: int, passage: tuple[int, str, str]
+    ) -> None:
+        """Move a text fragment just put in its Link (put_mcid_in_link) into a
+        Span inside that Link, so the words stay the Link's own. The Link's
+        OBJR stays last."""
+        link = self._struct_elem_for_mcid(owner, mcid)
+        if link is None or link.get("/S") != "/Link":
+            self.put_mcid_in_passage(owner, mcid, passage)
+            return
+        kids = list(link.K) if isinstance(link.get("/K"), pikepdf.Array) else [link.K]
+        objr, mcr = kids.pop(), kids.pop()
+        key = (link.objgen, passage)
+        if key not in self._inside:
+            span = self.pdf.make_indirect(pikepdf.Dictionary({
+                "/Type": pikepdf.Name.StructElem, "/S": pikepdf.Name("/Span"),
+                "/P": link, "/K": pikepdf.Array([]),
+                **{name: pikepdf.String(value) for name, value in _passage_attributes(passage).items()},
+            }))
+            if isinstance(mcr, pikepdf.Dictionary) and "/Pg" in mcr:
+                span["/Pg"] = mcr.Pg
+            kids.append(span)
+            self._inside[key] = span
+            self._struct_elems_created += 1
+        span = self._inside[key]
+        span.K.append(mcr)
+        link["/K"] = pikepdf.Array([*kids, objr])
+        entries = self._content_owner_entries[self._content_owner_key(owner)]["mcids"]
+        for index, (registered_mcid, _elem) in enumerate(entries):
+            if registered_mcid == mcid:
+                entries[index] = (mcid, span)
+                break
 
     def put_mcid_in_replaced_part(
         self, owner: pikepdf.Object, mcid: int, part: dict[str, Any], text: str

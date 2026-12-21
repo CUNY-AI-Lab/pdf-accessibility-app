@@ -58,6 +58,7 @@ from app.services.model_led_review import (
     same_words,
 )
 from app.services.model_led_tools import (
+    CANNOT_FIX_TOOL,
     DISPUTE_TOOL,
     DOCUMENT_TOOLS,
     PAGE_TOOLS,
@@ -85,6 +86,7 @@ COMPLETE_IN_ONE_TURN = {
     "update_elements",
     "update_table",
     "mark_language",
+    "replace_words",
     "keep_silent",
     "set_link_labels",
     "set_form_field_labels",
@@ -94,6 +96,7 @@ COMPLETE_IN_ONE_TURN = {
     "set_bookmark_plan",
     "set_page_labels",
     DISPUTE_TOOL["function"]["name"],
+    CANNOT_FIX_TOOL["function"]["name"],
 }
 
 Place = int | None  # a zero-based page, or None for the document as a whole
@@ -124,8 +127,9 @@ How to work:
 - The first heading in the file is always spoken as level 1, and a skipped level is closed up,
   so set the levels you mean and check the result.
 - If you are given problems, fix the cause of every one before you finish. If the page already
-  does what it should, dispute the problem. Don't make a change you think is wrong to satisfy a
-  reviewer.
+  does what it should, dispute the problem. If a problem is real but these tools can't fix it,
+  say so with `cannot_fix`, and a person will check it. Don't make a change you think is wrong to
+  satisfy a reviewer.
 - If nothing needs changing, just call `finish`."""
 
 
@@ -215,10 +219,26 @@ class Reviewers:
         # Problems a fresh reader decided were real, or were not.
         self.confirmed: list[Problem] = []
         self.settled: list[Problem] = []
+        # Problems a fixer said are real but can't be fixed, and why: a person
+        # checks them, so they are not given to a fixer or a judge again.
+        self.left: list[tuple[Problem, str]] = []
         # Every problem a fixer has been given.
         self.worked_on: list[Problem] = []
         # What has been decided, by page, so it is not reported again.
         self.decisions: list[tuple[Place, str]] = []
+
+    def closed(self, problem: Problem) -> bool:
+        """Whether a problem has been decided, or left for a person."""
+        return any(same_problem(problem, s) for s in [*self.settled, *(p for p, _ in self.left)])
+
+    def leave(self, problem: Problem, reason: str) -> None:
+        """Leave a problem for a person, as a fixer says it can't be fixed."""
+        if self.closed(problem):
+            return
+        self.left.append((problem, reason.strip()))
+        self.decisions.append(
+            (problem.where, f'- "{problem.quote}": {problem.problem} A person will check this.')
+        )
 
     def _digest(self, place: Place) -> str:
         if place is not None:
@@ -353,7 +373,7 @@ class Reviewers:
 
     async def _still_wrong(self, before: list[Problem]) -> list[Problem]:
         """Which of these problems are left now that the file has changed."""
-        left = [p for p in before if not any(same_problem(p, s) for s in self.settled)]
+        left = [p for p in before if not self.closed(p)]
         opinions = await asyncio.gather(
             *(
                 self._judge(
@@ -381,9 +401,7 @@ class Reviewers:
             )
             checks = found.get(place, [])
             for problem in raised:
-                if any(same_problem(problem, s) for s in self.settled) or any(
-                    same_problem(problem, c) for c in checks
-                ):
+                if self.closed(problem) or any(same_problem(problem, c) for c in checks):
                     continue
                 found.setdefault(place, []).append(problem)
         number = 0
@@ -402,7 +420,7 @@ class Reviewers:
             if same_words(was, problem)
             and (was.kind, was.quote, was.problem, was.fix)
             != (problem.kind, problem.quote, problem.problem, problem.fix)
-            and not any(same_problem(was, s) for s in self.settled)
+            and not self.closed(was)
         ]
 
     async def second_opinion(self, problem: Problem, objection: str = "") -> tuple[bool, str]:
@@ -413,7 +431,7 @@ class Reviewers:
         When putting it right would undo an earlier fix, this decides between
         the two, and the one that loses is not raised again.
         """
-        if any(same_problem(problem, s) for s in self.settled):
+        if self.closed(problem):
             return False, "already decided"
         fresh = self.judge or next(
             (c for c in self.clients if c.model not in problem.models), self.clients[0]
@@ -629,7 +647,7 @@ class Fixers:
         tools = [
             *PAGE_TOOLS,
             *(DOCUMENT_TOOLS if whole else []),
-            *([DISPUTE_TOOL] if disputable else []),
+            *([DISPUTE_TOOL, CANNOT_FIX_TOOL] if disputable else []),
         ]
         offered = {tool["function"]["name"] for tool in tools}
 
@@ -719,13 +737,15 @@ class Fixers:
             news = images
             if self.plan.revision != before:
                 news = [*news, _text(await self._after_changes(run.places, digests))]
-            if len(problems) > 1 and finished is None and names <= COMPLETE_IN_ONE_TURN:
-                listed = "\n".join(f"- {p.id}: {p.problem}" for p in problems)
+            open_problems = [p for p in problems if not self.reviewers.closed(p)]
+            if len(problems) > 1 and open_problems and finished is None and names <= COMPLETE_IN_ONE_TURN:
+                listed = "\n".join(f"- {p.id}: {p.problem}" for p in open_problems)
                 news = [
                     *news,
                     _text(
                         "Compare what is spoken now with each problem you were given:\n"
-                        f"{listed}\nFix or dispute any that is left. If none is, call `finish`."
+                        f"{listed}\nFix, dispute or say you cannot fix any that is left. If none is, "
+                        "call `finish`."
                     ),
                 ]
             if finished is not None:
@@ -748,6 +768,12 @@ class Fixers:
                     raise ToolError("That is not a reviewer's problem on your list.")
                 real, why = await self.reviewers.second_opinion(problem, str(args.get("reason") or ""))
                 return {"ok": True, "still_a_problem": real, "why": why}, []
+            if name == CANNOT_FIX_TOOL["function"]["name"]:
+                problem = disputable.get(str(args.get("problem_id")))
+                if problem is None:
+                    raise ToolError("That is not a reviewer's problem on your list.")
+                self.reviewers.leave(problem, str(args.get("reason") or ""))
+                return {"ok": True, "left_for_a_person": problem.id}, []
             return await run_tool(self.plan, name, args, pages=scope)
         except ToolError as exc:
             return {"ok": False, "error": str(exc)}, []
@@ -1006,7 +1032,7 @@ def _audit(
         p.as_dict()
         for p in _listed(reviewers.problems(reviewers.places()))
         if not (CHECKS in p.models and p.kind in {"standard", "picture"})
-    ]
+    ] + [p.as_dict() | {"cannot_fix": reason} for p, reason in reviewers.left]
     unreviewed = reviewers.unreviewed()
     if not reviewers.clients:
         status = "off"

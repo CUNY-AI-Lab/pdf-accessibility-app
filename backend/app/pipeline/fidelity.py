@@ -3152,6 +3152,7 @@ def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) 
                     problem.get("problem"),
                     f"The words: \u201c{problem['quote']}\u201d." if problem.get("quote") else "",
                     problem.get("fix"),
+                    f"Not fixed automatically: {problem['cannot_fix']}" if problem.get("cannot_fix") else "",
                 )
                 if part
             ),

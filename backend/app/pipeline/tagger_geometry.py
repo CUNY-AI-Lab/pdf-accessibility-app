@@ -430,8 +430,9 @@ class ContentTarget:
     list_label: bool = False
     link_key: tuple[int, int] | None = None
     annotation: pikepdf.Object | None = field(default=None, compare=False, hash=False)
-    # Which of its owner's passages in another language, and the language.
-    passage: tuple[int, str] | None = None
+    # Which of its owner's passages, the language it is in when that is not
+    # its owner's (or ""), and the words spoken for it (or "").
+    passage: tuple[int, str, str] | None = None
     # Which of its cell's lists, and which item of them all.
     item: tuple[int, int] | None = None
 

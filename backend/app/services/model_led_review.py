@@ -166,7 +166,8 @@ These are not real problems on a page:
 {NOT_PROBLEMS}
 
 Reply with only JSON: {{"real": true or false, "undoes": true or false, "why": "one sentence"}}
-"real" is true if leaving it as it is would cost a listener something. "undoes" is true if fixing
+"real" is true if leaving it as it is would cost a listener something, whether or not it can be
+fixed. "undoes" is true if fixing
 it would undo an earlier change you are told about."""
 
 _UNREADABLE_SYMBOL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd\ufffe\ufeff\ue000-\uf8ff]+")

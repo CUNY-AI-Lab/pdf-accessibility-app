@@ -54,9 +54,10 @@ PAGE_TOOLS = [
         "figure or formula, the level of the list item it belongs inside. `alt_text`, `decorative`: "
         "for figures. `text_in_description`: a figure's description already says the text inside "
         "it, its `text_inside`, which is otherwise spoken after the description. `lang`: a BCP-47 "
-        "code, for an element in another language. `actual_text`: spoken in place of the "
-        "element's own characters, exactly as written, such as a formula said aloud or words "
-        "whose characters are garbled; an empty string removes it.",
+        "code, for an element in another language. `actual_text`: spoken in place of all the "
+        "element's own characters, exactly as written, such as a formula said aloud; an empty "
+        "string removes it. It stands for everything in the element, links included, so to "
+        "change only some of its words use replace_words.",
         {
             "edits": _list(
                 _object(
@@ -164,6 +165,18 @@ PAGE_TOOLS = [
         "lang",
     ),
     _tool(
+        "replace_words",
+        "Speak other words in place of some words of an element as the file has them, such as "
+        "garbled characters, a lost letter or a symbol said aloud. The rest of the element, and its "
+        "links, stay as they are. `words` are whole printed words, as the page has them; if they "
+        "are there more than once, `occurrence` says which, counting from 1. For a table, give the "
+        "cell's row and column. An empty `spoken` removes the replacement.",
+        {"id": INTEGER, "words": TEXT, "spoken": TEXT, "row": PAGE, "col": PAGE, "occurrence": {"type": "integer", "minimum": 1}},
+        "id",
+        "words",
+        "spoken",
+    ),
+    _tool(
         "add_element",
         "Give something on the page that has no element one of its own. For text the file holds, "
         "such as lines that are never spoken or a figure's `text_inside` that is not part of the "
@@ -231,7 +244,18 @@ PAGE_TOOLS = [
 
 DISPUTE_TOOL = _tool(
     "dispute_problem",
-    "Say why a reported problem is not one. Someone who has seen neither side decides at once.",
+    "Say why a reported problem is not one. Someone who has seen neither side decides at once. "
+    "For a problem that is real but that you can't fix, use cannot_fix.",
+    {"problem_id": TEXT, "reason": TEXT},
+    "problem_id",
+    "reason",
+)
+
+CANNOT_FIX_TOOL = _tool(
+    "cannot_fix",
+    "Say that a reported problem is real but these tools can't fix it, and why, in words the person "
+    "checking it can follow. A person is shown the problem and your reason, and the document is "
+    "marked as needing that check.",
     {"problem_id": TEXT, "reason": TEXT},
     "problem_id",
     "reason",
@@ -354,6 +378,15 @@ async def run_tool(
     if name == "mark_language":
         return await plan.handle_mark_language(
             int(args["id"]), str(args["words"]), str(args["lang"]), args.get("row"), args.get("col")
+        ), []
+    if name == "replace_words":
+        return await plan.handle_replace_words(
+            int(args["id"]),
+            str(args["words"]),
+            str(args["spoken"]),
+            args.get("row"),
+            args.get("col"),
+            args.get("occurrence"),
         ), []
     if name == "read_page":
         await plan.read_back()

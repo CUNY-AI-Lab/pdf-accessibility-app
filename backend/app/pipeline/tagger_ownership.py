@@ -76,7 +76,10 @@ def _passage_targets(
 ) -> list[ContentTarget]:
     cell = owner if cell_key is not None else None
     return [
-        ContentTarget(idx, cell_key, box, cell, passage=(number, passage["lang"]))
+        ContentTarget(
+            idx, cell_key, box, cell,
+            passage=(number, str(passage.get("lang") or ""), str(passage.get("spoken") or "")),
+        )
         for number, passage in enumerate(owner.get("passages") or [])
         for box in passage["boxes"]
     ]
@@ -219,7 +222,8 @@ def _word_owners(
     glyphs in drawing order, broken at white space and by _word_break. A
     space glyph (some PDFs draw every word space) goes with the word before
     it, or the first word if none precedes it, so the words around it stay
-    apart when read. Words and boxes are judged in the direction the text
+    apart when read; it is in a passage spoken as other words only between
+    two of its words. Words and boxes are judged in the direction the text
     runs, as a page drawn sideways for /Rotate runs up."""
     written = [
         target
@@ -252,7 +256,15 @@ def _word_owners(
         diagnostic["after"] = sum(owner is None for owner in word_owner)
     for glyph, word_index in spaces:
         if word_owner:
-            owners[_glyph_key(glyph)] = word_owner[max(word_index, 0)]
+            owner = word_owner[max(word_index, 0)]
+            after = word_owner[word_index + 1] if 0 <= word_index < len(word_owner) - 1 else None
+            if owner is not None and owner.passage and owner.passage[2] and (
+                after is None or after.passage != owner.passage
+            ):
+                # Words spoken in place of a passage stand for its words, not
+                # the space after them, which is read with the text around.
+                owner = dataclasses.replace(owner, passage=None)
+            owners[_glyph_key(glyph)] = owner
     return owners
 
 
