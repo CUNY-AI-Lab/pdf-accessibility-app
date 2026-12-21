@@ -141,6 +141,7 @@ async def _linked(tmp_path, line: str, *linked: str, raised: str = "") -> tuple[
         ("the SAW/SARC update", ["SAW"], "the <link>SAW</link>/SARC update"),
         ("as others found 9,42 before", ["9", "42"],
          "as others found <link>9</link>,<link>42</link> before"),
+        ("a cohort of 197,335mt in fall", ["mt"], "a cohort of 197,335<link>mt</link> in fall"),
     ],
 )
 async def test_each_link_in_a_shared_word_speaks_its_own_part(tmp_path, line, linked, spoken):
@@ -169,6 +170,13 @@ async def test_a_notes_link_drawn_over_the_word_before_does_not_cut_it(tmp_path)
 async def test_a_link_box_that_stops_short_does_not_cut_a_word(tmp_path):
     said, _ = await _linked(tmp_path, "Campus rules 178 and more", "Campus rules 17")
     assert said == "<link>Campus rules 178</link> and more"
+
+
+@pytest.mark.asyncio
+async def test_a_link_on_something_else_does_not_take_letters_it_brushes(tmp_path):
+    """Its middle is past the word, as on a picture beside it."""
+    said, _ = await _linked(tmp_path, "a cohort of 197,335mt         ", "mt         ")
+    assert "197,335mt" in said
 
 
 @pytest.mark.asyncio

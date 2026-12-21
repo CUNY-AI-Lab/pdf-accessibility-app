@@ -58,6 +58,8 @@ Rules for what a screen reader should speak:
   of". Don't repeat the caption. Don't guess who a person is or anything the picture doesn't
   show. A logo is the organization's name plus "logo". Words drawn as a picture are described
   by exactly those words. A picture that adds nothing is decorative and stays silent.
+- A picture's description, and a label written for a link or a form field, is in the document's
+  language, which is the voice that reads it. Words quoted from the page stay as they are.
 - Real text in a box, a sample or a sidebar is spoken as text, and needs no picture description
   as well.
 - A link says where it goes and includes its visible words. A form field's name is its visible

@@ -287,7 +287,10 @@ class Reviewers:
 
     async def page_content(self, page: int) -> list[dict[str, Any]]:
         plan = self.plan
-        notes = [f"Page {page + 1}, as a screen reader speaks it:\n{plan.reading(page) or '(nothing)'}"]
+        notes = [
+            f"The document's language: {plan.structure.get('language') or '(none)'}",
+            f"Page {page + 1}, as a screen reader speaks it:\n{plan.reading(page) or '(nothing)'}",
+        ]
         if silent := plan.silent_note(page):
             notes.append(f"On page {page + 1} but not spoken:\n{silent}")
         if annotations := plan.annotation_note(page):
@@ -587,7 +590,8 @@ class Fixers:
         title = plan.structure.get("title")
         intro = (
             f"Your job is {' and '.join(jobs)}.\nThe document is {plan.original_filename!r}, "
-            f"titled {title!r}, with {plan.page_count} pages."
+            f"titled {title!r}, with {plan.page_count} pages. Its language is "
+            f"{plan.structure.get('language') or 'not set'}."
         )
         if pages and not whole:
             outline = [
