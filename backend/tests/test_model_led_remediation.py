@@ -394,6 +394,8 @@ async def test_one_split_makes_as_many_parts_as_it_is_given(tmp_path: Path) -> N
     assert plan.reading(0).split() == " ".join(f"- {text}" for text, _ in terms).split()
     assert plan.reading(0).count("- ") == 3
 
+    unsaid = await plan.handle_split_element(0, [{"type": "list_item"}, {"type": "list_item"}])
+    assert not unsaid["ok"] and "[2]" in unsaid["error"] and len(plan.elements) == 3
     wrong_order = await plan.handle_split_element(split["parts"][0]["id"], [{"type": "list_item"}, {"starts_with": "Commission", "type": "list_item"}, {"starts_with": "ASMFC", "type": "list_item"}])
     assert not wrong_order["ok"] and len(plan.elements) == 3
 

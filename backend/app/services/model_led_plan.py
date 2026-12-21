@@ -74,6 +74,8 @@ from app.services.unspoken_text import (
 logger = logging.getLogger(__name__)
 
 MAX_MAP_ITEMS = 400
+# The row or column that means all of them.
+EVERY = -1
 # Pages shown together, small: the most in one picture, how they are laid out,
 # and the box each is fitted in, in pixels.
 TOGETHER_PAGES, TOGETHER_COLUMNS = 8, 4
@@ -1770,7 +1772,7 @@ class RemediationPlan:
         changed: list[dict[str, Any]] = []
         errors: list[str] = []
         for ed in edits:
-            row, col = ed.get("row"), ed.get("col")
+            row, col = (None if ed.get(key) == EVERY else ed.get(key) for key in ("row", "col"))
             if row is None and col is None:
                 errors.append("Give a row, a column or both.")
                 continue
@@ -2421,10 +2423,16 @@ class RemediationPlan:
         return {"ok": True, "count": len(cleaned)}
 
     async def handle_split_element(self, elem_id: int, parts: list[dict[str, Any]]) -> dict[str, Any]:
-        """Split an element into parts in reading order, each after the first
-        starting at its ``starts_with``, each of its own type and level."""
-        if len(parts) < 2 or any(not str(part.get("starts_with") or "").strip() for part in parts[1:]):
-            return {"ok": False, "error": "Give two parts or more, and the words every part after the first starts with."}
+        """Split an element into parts in reading order, each starting at its
+        ``starts_with``, each of its own type and level."""
+        if len(parts) < 2:
+            return {"ok": False, "error": "Give two parts or more."}
+        if missing := [n for n, part in enumerate(parts[1:], 2) if not str(part.get("starts_with") or "").strip()]:
+            return {
+                "ok": False,
+                "error": f"Nothing was split: parts {missing} have no `starts_with`. Give the first "
+                "words of every part, copied from the element's text.",
+            }
         needles = [str(part["starts_with"]) for part in parts[1:]]
         elem = next((e for e in self.elements if e["_id"] == elem_id), None)
         if elem is None:
@@ -2446,6 +2454,14 @@ class RemediationPlan:
                 return {**result, "parts": made}
             made[-1] = result["first"]
             made.append(result["second"])
+        opening = str(parts[0].get("starts_with") or "").strip()
+        if not text.strip().lower().startswith(opening.lower()):
+            return {
+                "ok": True,
+                "parts": made,
+                "note": f"The first part begins where the element does, at {text.strip()[:40]!r}, "
+                f"not at {opening!r}.",
+            }
         return {"ok": True, "parts": made}
 
     async def _split_once(

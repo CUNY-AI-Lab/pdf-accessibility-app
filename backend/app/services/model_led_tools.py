@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
-from app.services.model_led_plan import MAX_PAGES_ACROSS, VALID_TYPES, RemediationPlan
+from app.services.model_led_plan import EVERY, MAX_PAGES_ACROSS, VALID_TYPES, RemediationPlan
 
 INTEGER = {"type": "integer"}
 PAGE = {"type": "integer", "minimum": 0}
@@ -80,12 +80,17 @@ PAGE_TOOLS = [
     _tool(
         "split_element",
         "Split one element that holds several things into its parts, in reading order, such as "
-        "a heading run together with its paragraph. Give each part its `type` and `level`; every "
-        "part after the first also gives the words it `starts_with`.",
+        "a heading run together with its paragraph or a list run together as one. Give each part "
+        "its `type`, its `level`, and the first few words it `starts_with`, copied from the "
+        "element's text.",
         {
             "id": INTEGER,
             "parts": {
-                **_list(_object({"starts_with": TEXT, "type": TYPE, "level": LEVEL}, "type")),
+                **_list(
+                    _object(
+                        {"starts_with": TEXT, "type": TYPE, "level": LEVEL}, "starts_with", "type"
+                    )
+                ),
                 "minItems": 2,
             },
         },
@@ -115,7 +120,7 @@ PAGE_TOOLS = [
     _tool(
         "update_cells",
         "Change single cells of a table. Rows and columns count from 0 in the part of the table on "
-        "this page; leave out `row` for a whole column, or `col` for a whole row. `lang` marks a "
+        f"this page, and {EVERY} is every row or every column. `lang` marks a "
         "cell in another language than the rest of the table, whose own `lang` is set with "
         "update_elements. `row_span` and `col_span` join the cells from there into one; 1 takes them "
         "apart again. "
@@ -127,14 +132,16 @@ PAGE_TOOLS = [
             "cells": _list(
                 _object(
                     {
-                        "row": PAGE,
-                        "col": PAGE,
+                        "row": {"type": "integer", "minimum": EVERY},
+                        "col": {"type": "integer", "minimum": EVERY},
                         "header": {"type": "string", "enum": ["none", "column", "row", "both"]},
                         "lang": TEXT,
                         "actual_text": TEXT,
                         "row_span": {"type": "integer", "minimum": 1},
                         "col_span": {"type": "integer", "minimum": 1},
-                    }
+                    },
+                    "row",
+                    "col",
                 )
             ),
         },
