@@ -470,6 +470,23 @@ def _give_links_their_words(
         owner = owners.get(_glyph_key(glyph))
         return owner.part if owner else None
 
+    # The first and last letter of each part of a text (see _number_parts).
+    ends: dict[tuple | None, dict[tuple[int, int], list[MeasuredGlyph]]] = {}
+    for glyph in (glyph for word in words for glyph in word):
+        if (part := part_of(glyph)) is not None:
+            ends.setdefault(place(glyph), {}).setdefault(part, [glyph, glyph])[1] = glyph
+
+    def goes_on(before: MeasuredGlyph, after: MeasuredGlyph) -> bool:
+        """Whether a text is read straight on from one letter to the other."""
+        here, there = part_of(before), part_of(after)
+        if here is None or there is None or here == there:
+            return here == there
+        of = ends[place(before)]
+        return (
+            there in of and there == min((part for part in of if part > here), default=None)
+            and of[here][1] is before and of[there][0] is after
+        )
+
     # Each link by the first of the ones it is the rest of, or by itself.
     whole_link = {link.link_key: link for *_, link in parts}
     for (number, before, link), (following, after, more) in pairwise(drawn_on):
@@ -477,7 +494,7 @@ def _give_links_their_words(
             link and more and following - number <= 1
             # In the same text, or both in text that stays silent.
             and homes.get(link.link_key) == homes.get(more.link_key)
-            and part_of(before[-1]) == part_of(after[0])
+            and goes_on(before[-1], after[0])
             and (first := whole_link[link.link_key]).link_key != whole_link[more.link_key].link_key
             and link_destination(link.annotation) == link_destination(more.annotation) is not None
         ):
