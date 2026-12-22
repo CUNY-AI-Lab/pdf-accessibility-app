@@ -856,6 +856,8 @@ async def test_a_fixer_cannot_touch_another_fixers_page(tmp_path: Path) -> None:
     [(other, _)] = plan.page_elements(1)
     with pytest.raises(ToolError):
         await run_tool(plan, "update_elements", {"edits": [{"id": other, "type": "note"}]}, pages=[0])
+    # Looking changes nothing.
+    assert (await run_tool(plan, "inspect_pages", {"pages": [1]}, pages=[0]))[1]
 
 
 async def test_header_cells_and_layout_tables(tmp_path: Path) -> None:
@@ -1877,6 +1879,39 @@ async def test_what_the_fixer_cannot_fix_goes_to_a_person_if_it_is_a_problem(tmp
     assert [(p["quote"], p["cannot_fix"]) for p in result.audit["unresolved"]] == (
         [(NOTICE, "No tool moves it.")] if real else []
     )
+
+
+@pytest.mark.parametrize("solved", [True, False])
+async def test_what_needs_two_pages_changed_goes_to_a_fixer_who_can_change_both(tmp_path: Path, solved: bool) -> None:
+    """A page's own fixer keeps to it while others work on the rest."""
+    path = _pdf(tmp_path / "both.pdf", [[(BODY, 12, 600)], [(NOTICE, 12, 600)], [("Closing words.", 12, 600)]])
+    texts = (BODY, NOTICE, "Closing words.")
+    structure = _structure([_element("paragraph", text, 600, page=n) for n, text in enumerate(texts)], pages=3)
+    problem = {"page": 1, "kind": "heading", "quote": BODY, "problem": "It heads the notice", "fix": "Join them"}
+    calls: list[str] = []
+
+    def reads(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            return _say(json.dumps({"real": f"# {BODY}" not in text, "why": "I looked."}))
+        return _found(problem) if not _is_document_review(text) and "Page 1, as it looks" in text and f"# {BODY}" not in text else _found()
+
+    def fixer(text: str) -> dict[str, Any]:
+        if "Problems to fix" not in text:
+            return _say("Nothing more to do.")
+        if "Your job is pages [0, 1]." in text and "The notice has to change." in text:
+            calls.append("both")
+            if solved:
+                edits = [{"id": 0, "type": "heading", "level": 1}, {"id": 1, "type": "heading", "level": 2}]
+                return _call(("update_elements", {"edits": edits}), ("finish", {"summary": "done"}))
+        else:
+            calls.append("one")
+        return _call(("cannot_fix", {"problem_id": "P1", "reason": "The notice has to change."}))
+
+    result = await _run(path, structure, Model("fixer", fixer), [Model("a", reads)])
+    assert calls == ["one", "both"]
+    assert result.audit["review"] == ("passed" if solved else "unresolved")
+    assert [p["quote"] for p in result.audit["unresolved"]] == ([] if solved else [BODY])
+    assert [e["type"] for e in result.structure_json["elements"]][:2] == ["heading" if solved else "paragraph"] * 2
 
 
 async def test_a_page_is_not_read_for_what_only_the_whole_document_shows(tmp_path: Path) -> None:

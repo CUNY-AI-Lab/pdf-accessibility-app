@@ -118,7 +118,7 @@ PAGE_TOOLS = [
         "(`continued_from_page_before`) or the first on the next (`continues_on_next_page`): the "
         "header row is then the one it began with, and `header_cols` counts for all its pages. The "
         "two `row_` fields say whether a row was cut in two at that page break. Its rows and columns "
-        "stay as they are.",
+        "stay as they are: two rows run together, or a cell in the wrong place, take write_table.",
         {
             "id": INTEGER,
             "header_rows": {"type": "integer", "minimum": 0, "maximum": 5},
@@ -294,9 +294,10 @@ DISPUTE_TOOL = _tool(
 
 CANNOT_FIX_TOOL = _tool(
     "cannot_fix",
-    "Say that a reported problem is real but these tools can't fix it, and why, in words the person "
-    "checking it can follow. If someone who has seen neither side agrees that it is real, a person "
-    "is shown the problem and your reason, and the document is marked as needing that check.",
+    "Say that a reported problem is real but these tools can't fix it, or not without changing "
+    "another page, and why, in words the person checking it can follow. If someone who has seen "
+    "neither side agrees that it is real, it goes to a fixer who can change the pages around it as "
+    "well, once the others are done, and then to a person, with your reason.",
     {"problem_id": TEXT, "reason": TEXT},
     "problem_id",
     "reason",
@@ -385,6 +386,10 @@ DOCUMENT_TOOLS = [
 ]
 
 
+# Tools that change nothing, and so can be used on anyone's page.
+LOOKING = frozenset({"inspect_pages", "zoom_element", "look_across_pages", "read_page"})
+
+
 class ToolError(Exception):
     """A call that can't be carried out, with what to tell the model."""
 
@@ -415,8 +420,10 @@ async def run_tool(
     """
     if pages is not None:
         outside = _pages_touched(plan, args) - set(pages)
-        if outside:
-            raise ToolError(f"Pages {sorted(outside)} are not yours to change.")
+        if outside and name not in LOOKING:
+            raise ToolError(
+                f"Pages {sorted(outside)} are not yours to change, though you can look at them."
+            )
     if name == "inspect_pages":
         return await plan.handle_inspect_pages(list(args["pages"]))
     if name == "look_across_pages":

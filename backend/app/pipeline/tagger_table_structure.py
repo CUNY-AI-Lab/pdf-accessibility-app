@@ -222,17 +222,15 @@ def tables_in_line(
 
 
 def share_header_columns(pages: dict[int, list[dict]], frames: list[PageFrame]) -> None:
-    """Give a table that is said to go on over pages one header column. Each
+    """Give a table that goes on over pages one header column. Each
     of its pages may have been decided on apart from the others, so what was
     said last about a column counts on all of them, and a guess gives way to
     it. A column whose cells were told apart stays as it is."""
     tables: list[list[dict]] = []
     for number in sorted(pages):
-        if not any(e.get("continues") for e in pages[number] if e.get("type") == "table"):
+        if number - 1 not in pages:
             continue
-        parts = tables_in_line(
-            pages.get(number - 1, []), pages[number], (frames[number - 1], frames[number])
-        )
+        parts = tables_in_line(pages[number - 1], pages[number], (frames[number - 1], frames[number]))
         if parts is None:
             continue
         before, part = parts

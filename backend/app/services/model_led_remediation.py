@@ -199,6 +199,16 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+@dataclass
+class Left:
+    """A problem a fixer said is real but can't be fixed, and why."""
+
+    problem: Problem
+    reason: str
+    # How its place was when that was said.
+    state: str
+
+
 class Reviewers:
     """The models that check the file, and what each has said so far.
 
@@ -230,9 +240,8 @@ class Reviewers:
         # place that was decided about, and those it decided were not.
         self.confirmed: list[tuple[Problem, str]] = []
         self.settled: list[Problem] = []
-        # Problems a fixer said are real but can't be fixed, and why: a person
-        # checks them, so they are not given to a fixer again.
-        self.left: list[tuple[Problem, str]] = []
+        # What a person checks, unless a fixer of the pages around it can fix it.
+        self.left: list[Left] = []
         # Every problem a fixer has been given.
         self.worked_on: list[Problem] = []
         # What has been decided, by page, so it is not reported again.
@@ -240,16 +249,30 @@ class Reviewers:
 
     def closed(self, problem: Problem) -> bool:
         """Whether a problem has been decided, or left for a person."""
-        return any(same_problem(problem, s) for s in [*self.settled, *(p for p, _ in self.left)])
+        return any(same_problem(problem, s) for s in [*self.settled, *(left.problem for left in self.left)])
 
     def leave(self, problem: Problem, reason: str) -> None:
         """Leave a problem for a person, as a fixer says it can't be fixed."""
         if self.closed(problem):
             return
-        self.left.append((problem, reason.strip()))
-        self.decisions.append(
-            (problem.where, f'- "{problem.quote}": {problem.problem} A person will check this.')
-        )
+        self.left.append(Left(problem, reason.strip(), self._digest(problem.where, found=True)))
+        self.decisions.append((problem.where, self._for_a_person(problem)))
+
+    @staticmethod
+    def _for_a_person(problem: Problem) -> str:
+        return f'- "{problem.quote}": {problem.problem} A person will check this.'
+
+    async def take_back(self, page: int) -> list[Left]:
+        """Problems left on a page that are still wrong, to be worked on again."""
+        taken = [left for left in self.left if left.problem.page == page]
+        self.left = [left for left in self.left if left.problem.page != page]
+        for left in taken:
+            note = (left.problem.where, self._for_a_person(left.problem))
+            self.decisions = [made for made in self.decisions if made != note]
+        now = self._digest(page, found=True)
+        changed = [left for left in taken if left.state != now]
+        still = await self.still_wrong([left.problem for left in changed])
+        return [left for left in taken if left not in changed or left.problem in still]
 
     def _digest(self, place: Place, *, found: bool) -> str:
         """What a verdict that ``found`` problems, or none, was given for.
@@ -416,7 +439,7 @@ class Reviewers:
         digests = {found: self._digest(place, found=found) for found in (True, False)}
         before = self._found.get((place, reader))
         if before is not None and reader > 0:
-            found = await self._still_wrong(before)
+            found = await self.still_wrong(before)
         elif place is None:
             changed = [*map(_text, self.changed(None))]
             contents = [
@@ -455,7 +478,7 @@ class Reviewers:
             self._verdicts[(place, digests[bool(found)], reader)] = found
             self._found[(place, reader)] = found
 
-    async def _still_wrong(self, before: list[Problem]) -> list[Problem]:
+    async def still_wrong(self, before: list[Problem]) -> list[Problem]:
         """Which of these problems are left now that the file has changed."""
         left = [p for p in before if not self.closed(p)]
         opinions = await asyncio.gather(
@@ -1019,6 +1042,7 @@ async def remediate_with_harness(
         # What suits the outline can be wrong on a page, and the other way
         # round. If they still disagree after this, a person decides.
         for _ in range(STUCK_ROUNDS):
+            await work.finish_left()
             changed = [s for s in sections if reviewers.score(s) != (0, 0) and s not in work.stuck]
             if changed:
                 tell("reviewing", "Checking the pages that changed")
@@ -1057,6 +1081,8 @@ class _Work:
         self.stuck: set[Section] = set()
         # The most times any section went back to a fixer.
         self.rounds = 0
+        # Problems a fixer of several pages has had, whatever came of it.
+        self.had_together: list[Problem] = []
 
     async def _read(self, section: Section, first_reader_only: bool = False) -> None:
         plan, reviewers = self.plan, self.reviewers
@@ -1132,6 +1158,44 @@ class _Work:
             run = await self.fixers.fix(section, problems, attempts)
 
 
+    async def finish_left(self) -> None:
+        """Give what a page's fixer couldn't fix to one that can change the
+        pages on either side too. Fixers keep to their own pages only because
+        others are at work on the rest, so this waits until they are done."""
+        waiting = sorted(
+            {
+                left.problem.page
+                for left in self.reviewers.left
+                if left.problem.page is not None
+                and not any(same_problem(left.problem, had) for had in self.had_together)
+            }
+        )
+        while waiting and self.plan.page_count > 1:
+            together: list[int] = []
+            for page in waiting:
+                if not together or page - together[-1] > 2:
+                    together.append(page)
+            waiting = [page for page in waiting if page not in together]
+            await asyncio.gather(*(self._finish_around(page) for page in together))
+
+    async def _finish_around(self, page: int) -> None:
+        reviewers = self.reviewers
+        taken = await reviewers.take_back(page)
+        if not taken:
+            return
+        problems = [left.problem for left in taken]
+        self.had_together += problems
+        for number, problem in enumerate(problems, 1):
+            problem.id = f"P{number}"
+        section: Section = tuple(p for p in (page - 1, page, page + 1) if 0 <= p < self.plan.page_count)
+        said = [f"A fixer who could change only page {page} said of {left.problem.id}: {left.reason}" for left in taken]
+        run = await self.fixers.fix(section, problems, said)
+        await self.settle(section)
+        for problem in await reviewers.still_wrong(problems):
+            why = next(left.reason for left in taken if left.problem is problem)
+            reviewers.leave(problem, run.summary or why)
+
+
 def _listed(found: dict[Place, list[Problem]]) -> list[Problem]:
     return [problem for problems in found.values() for problem in problems]
 
@@ -1148,7 +1212,7 @@ def _audit(
         p.as_dict()
         for p in _listed(reviewers.problems(reviewers.places()))
         if not (CHECKS in p.models and p.kind in {"standard", "picture"})
-    ] + [p.as_dict() | {"cannot_fix": reason} for p, reason in reviewers.left]
+    ] + [left.problem.as_dict() | {"cannot_fix": left.reason} for left in reviewers.left]
     unreviewed = reviewers.unreviewed()
     if not reviewers.clients:
         status = "off"

@@ -679,7 +679,7 @@ async def test_a_table_goes_on_only_from_one_that_ends_its_page(tmp_path: Path) 
     after = _element("artifact", "These fees may change.", 300)
     plan = await _compiled(path, _structure([_grid(FEES), after, _grid(FEES, page=1)], pages=2))
     done = plan.handle_update_table(2, header_rows=0, continued_from_page_before=True)
-    assert "not_joined" not in done["joined_to_page_before"]
+    assert done["ok"]
     await plan.read_back()
     assert plan.reading(1).startswith("<table continued>") and CONTINUES in plan.reading(0)
 
@@ -687,7 +687,12 @@ async def test_a_table_goes_on_only_from_one_that_ends_its_page(tmp_path: Path) 
     await plan.read_back()
     assert plan.reading(1).startswith("<table>") and CONTINUES not in plan.reading(0)
     done = plan.handle_update_table(2, continued_from_page_before=True)
-    assert "These fees may change." in done["joined_to_page_before"]["not_joined"]
+    assert not done["ok"] and "These fees may change." in done["error"]
+
+    # It was said, so it holds as soon as the page before is put right.
+    assert plan.handle_update_elements([{"id": 1, "type": "artifact"}])["ok"]
+    await plan.read_back()
+    assert plan.reading(1).startswith("<table continued>") and CONTINUES in plan.reading(0)
 
 
 @pytest.mark.parametrize("goes_on", ["continued_from_page_before", "continues_on_next_page"])

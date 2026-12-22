@@ -2354,11 +2354,10 @@ class RemediationPlan:
             )
             if not table is row is None
         ]
-        for _, rest, table, _ in breaks:
-            if rest is None:
-                return {"ok": False, "error": self._no_table_after(elem)}
-            if table and (error := self._cannot_continue(rest)):
-                return {"ok": False, "error": error}
+        if any(rest is None for _, rest, _, _ in breaks):
+            return {"ok": False, "error": self._no_table_after(elem)}
+        if continued_from_page_before and not elem.get("page"):
+            return {"ok": False, "error": "This is the first page, so there is no table before it."}
         for _, rest, table, row in breaks:
             if table is not None:
                 rest["continues"] = table
@@ -2407,28 +2406,19 @@ class RemediationPlan:
         self.revision += 1
         done = {"ok": True, "id": elem_id, "cells_updated": updated, "is_layout_table": bool(is_layout_table)}
         for side, rest, table, _ in breaks:
-            if table and rest is not None:
-                done[f"joined_to_{side}"] = self._table_break(rest)
+            if not table or rest is None:
+                continue
+            if apart := self._still_apart(rest):
+                done |= {"ok": False, "error": apart}
+                continue
+            # So that whoever sees one of the two pages can tell whether a row was cut.
+            before = [e for _, e in self.page_elements(int(rest.get("page", 0)) - 1) if e.get("type") == "table"]
+            done[f"joined_to_{side}"] = {
+                "last_row_before_break": [text[-60:] for text in _row_texts(before[-1], -1)],
+                "first_row_after_break": [text[:60] for text in _row_texts(rest, 0)],
+                "one_row_cut_in_two": bool(rest.get("row_continues")),
+            }
         return done
-
-    def _table_break(self, rest: dict[str, Any]) -> dict[str, Any]:
-        """Both sides of a page break in a table, so that whoever sees one of
-        the pages can tell whether a row was cut."""
-        before = [e for _, e in self.page_elements(int(rest.get("page", 0)) - 1)]
-        last = [e for e in before if e.get("type") == "table"][-1]
-        found: dict[str, Any] = {
-            "last_row_before_break": [text[-60:] for text in _row_texts(last, -1)],
-            "first_row_after_break": [text[:60] for text in _row_texts(rest, 0)],
-            "one_row_cut_in_two": bool(rest.get("row_continues")),
-        }
-        if after := text_after_last_table(before):
-            found["not_joined"] = (
-                f"Text is read after the last table on the earlier page (element {after['_id']}, "
-                f"\"{str(after.get('text') or '')[:80]}\"), so that table ends there and the next is a "
-                "table of its own for as long as that is so. If the first row after the break is only "
-                "the rest of that text, it can be taken out with take_apart_table and joined as text."
-            )
-        return found
 
     def _no_table_after(self, table: dict[str, Any]) -> str:
         page = int(table.get("page", 0))
@@ -2437,20 +2427,30 @@ class RemediationPlan:
             return f"Table {last['_id']} comes after it on this page, so it does not go on to the next."
         return "The next page has no table for it to go on to."
 
-    def _cannot_continue(self, table: dict[str, Any]) -> str | None:
-        """Why a table can't go on from one on the page before it."""
+    def _still_apart(self, table: dict[str, Any]) -> str | None:
+        """Why a table said to go on from the page before doesn't yet. It does
+        as soon as that page allows it, since another fixer may be changing it."""
         page = int(table.get("page", 0))
-        before = [e for _, e in self.page_elements(page - 1) if e.get("type") == "table"] if page else []
-        if not before:
-            return "The page before has no table for it to go on from."
-        columns, here = before[-1].get("num_cols"), table.get("num_cols")
-        if columns != here:
-            return (
+        before = [e for _, e in self.page_elements(page - 1)] if page else []
+        tables = [e for e in before if e.get("type") == "table"]
+        texts = [e for e in before if e.get("type") in LINK_TEXT_ELEMENT_TYPES - {"note", "caption"}]
+        if not tables or text_after_last_table(before):
+            why = (
+                f"Page {page - 1} ends with text, not a table (element {texts[-1]['_id']}, "
+                f"\"…{_words_of(texts[-1])[-80:]}\"). If the first row after the break is only the rest of "
+                "that text, take the row out with take_apart_table and join it as text."
+                if texts
+                else f"Page {page - 1} has no table."
+            )
+        elif (columns := tables[-1].get("num_cols")) != (here := table.get("num_cols")):
+            why = (
                 f"The last table on page {page - 1} has {columns} columns and table {table['_id']} on page "
                 f"{page} has {here}. A table goes on in the same columns: write one of them again with "
                 "write_table, with an empty cell where a column has nothing."
             )
-        return None
+        else:
+            return None
+        return f"Not joined yet. {why} The two become one table once nothing stands between them."
 
     def handle_update_cells(self, elem_id: int, edits: list[dict[str, Any]]) -> dict[str, Any]:
         elem = self._by_id().get(elem_id)

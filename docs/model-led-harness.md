@@ -27,7 +27,8 @@ Text recognition, layout, tagging, the PDF/UA check and the fidelity checks stay
    up. The second reading waits until every page is done. Pages this changed are read again.
    Each page is fixed on its own, so a running footer can end up silent on some pages and spoken on
    others. Whoever works on the whole document is given a list of those, and whoever works on one
-   page is told which of its text is printed in the same place on other pages. A table that runs
+   page is told which of its text is printed in the same place on other pages. A fixer can look at
+   any page, and change only its own. A table that runs
    over pages has one header row, the one it began with, and one header column, as a fixer of any
    of its pages last said.
 
@@ -38,6 +39,9 @@ There is no limit on turns or rounds. Work ends only when it has stopped helping
 - A fixer that keeps making the same call from the same state is ended.
 - A page with a problem that has had three rounds without getting better is put back to its best
   version. What is still wrong is named for a person.
+- A fixer that says a problem is real but beyond its tools or its page is done with it. Once every
+  page is finished, a fixer who can change that page and the ones on either side has a try. Fixers
+  keep to one page only because others are at work on the rest. Then it is named for a person.
 
 A reviewer can be wrong. A problem that outlives a fix gets a fresh look, from a reviewer that is
 only asked whether it is real. A fixer can also dispute a problem, which asks for the same look.
@@ -80,7 +84,8 @@ with a close-up and the file's own letters, because a model reads past an author
   directions are separate fields: with one called `continues`, 10 of 53 joins in December 2026
   trials were set on a page's last text, and so joined it to the page before. A table row cut by the
   page break can be said to be one row too. A table goes on only from one that ends its page: text
-  after it means it ended there. The tagger's own rules for all this apply only when nobody has
+  after it means it ended there. What a fixer says holds from when the page allows it, since the
+  fixer of the other page may be about to put that right. The tagger's own rules for all this apply only when nobody has
   said. Fixers and reviewers of a page are shown how the page before it ends and how the next one
   begins, so they can tell a new paragraph from the rest of one.
 - **In two columns.** Text with several boxes is read in the order of its boxes, whatever order the

@@ -1,6 +1,7 @@
 """Structure-only recovery keeps visible text and marked-content owners."""
 
 import copy
+import re
 import textwrap
 
 import pikepdf
@@ -884,6 +885,14 @@ async def test_a_fixer_says_whether_a_table_goes_on_from_the_page_before(tmp_pat
     [first], [second] = (
         [eid for eid, e in plan.page_elements(page) if e["type"] == "table"] for page in (0, 1)
     )
+
+    # Nobody has said that it goes on, and it still has one header column.
+    for page, headers in ((first, 1), (second, 0), (first, 1)):
+        assert plan.handle_update_table(page, header_cols=headers)["ok"]
+        await plan.read_back()
+        for reading in map(plan.reading, (0, 1)):
+            body = [row for row in re.findall("<tr>.*</tr>", reading) if "<td>" in row]
+            assert body and all(row.startswith("<tr><th>") == bool(headers) for row in body)
 
     assert plan.handle_update_table(second, continued_from_page_before=False)["ok"]
     await plan.read_back()
