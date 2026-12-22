@@ -144,7 +144,8 @@ PAGE_TOOLS = [
         "update_elements. `row_span` and `col_span` join the cells from there into one; 1 takes them "
         "apart again. `heading` makes the words of a cell a heading of that level as well, 0 for none. "
         "`html` is everything one cell holds, written out as in write_table, to set which of its "
-        "words are lists, headings, paragraphs and tables. "
+        "words are lists, headings, paragraphs and tables. Cells written in one call share their "
+        "words, so one that is in the wrong cell moves when you write both. "
         "`actual_text` is spoken instead of garbled characters, exactly as written: markup in it "
         "is read out as characters, so a list in a cell is made with `html`. The result says "
         "which cells changed.",

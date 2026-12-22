@@ -4,12 +4,13 @@ import dataclasses
 import math
 import re
 from collections import Counter
-from itertools import pairwise
+from itertools import accumulate, pairwise
 from typing import Any
 
 import pikepdf
 import regex
 
+from app.pipeline.element_text import beside_leaders
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import MeasuredGlyph, MeasuredTextOp, union_bbox
 from app.pipeline.tagger_content_geometry import (
@@ -257,6 +258,11 @@ def _word_owners(
         and elements is not None and elements[target.elem_idx].get("cells_written")
     ]
     words, spaces = _measured_words(measured, stream_starts, written)
+    if cells := [t for t in targets if t.cell is not None and t.passage is None and t.item is None]:
+        parted = [_parted_by_cells(word, cells) for word in words]
+        ends = list(accumulate(map(len, parted)))
+        words = [part for parts in parted for part in parts]
+        spaces = [(glyph, ends[at] - 1 if at >= 0 else at) for glyph, at in spaces]
     owners: dict[tuple, ContentTarget | None] = {}
     word_owner: list[ContentTarget | None] = []
     for word in words:
@@ -307,6 +313,19 @@ def _written_words(word: list[MeasuredGlyph]) -> list[list[MeasuredGlyph]]:
         written[-1].append(glyph)
         at, size = at + len(glyph.text), glyph.font_size
     return written
+
+
+def _parted_by_cells(
+    word: list[MeasuredGlyph], cells: list[ContentTarget]
+) -> list[list[MeasuredGlyph]]:
+    """The dots that lead to a page number, drawn with no space before the
+    number, and the number, when they are in different cells of a table."""
+    parts = [word[start:end] for start, end in beside_leaders([glyph.text for glyph in word])]
+    if len(parts) == 1:
+        return parts
+    owners = [_owner_of(union_bbox(glyph.bbox for glyph in part), cells, word[0].turn) for part in parts]
+    held = {(owner.elem_idx, owner.cell_key) for owner in owners if owner is not None}
+    return parts if len(held) > 1 else [word]
 
 
 def _link_over(box: dict[str, float], links: list[ContentTarget]) -> ContentTarget | None:

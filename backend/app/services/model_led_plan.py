@@ -72,6 +72,7 @@ from app.services.table_writing import (
     Cell,
     Found,
     Glyph,
+    Table,
     cell_boxes,
     letters_of,
     parse_table,
@@ -2643,29 +2644,91 @@ class RemediationPlan:
         others = [{k: v for k, v in ed.items() if k != "html"} for ed in edits if ed.keys() - {"row", "col", "html"}]
         written = [ed for ed in edits if "html" in ed]
         result = self.handle_update_cells(elem_id, others) if others or not written else {"ok": True, "changed": []}
+        as_it_was = list((self._by_id().get(elem_id) or {}).get("cells") or [])
+        before = await self._share_words(elem_id, written)
+        refused = False
         for ed in written:
             found = await self._write_cell(elem_id, int(ed["row"]), int(ed["col"]), str(ed["html"]))
             if isinstance(found, str):
+                refused = True
                 result |= {"ok": False, "error": " ".join(filter(None, (result.get("error"), found)))}
             else:
                 result["changed"].append(
                     {"row": ed["row"], "col": ed["col"], "written": True} | _heard_otherwise(found)
                 )
+        if refused and before:
+            # Words that were to go from one cell to another go with all of it or not at all.
+            for cell, was in before:
+                cell.clear()
+                cell.update(was)
+            self._by_id()[elem_id]["cells"] = as_it_was
+            result["changed"] = [made for made in result["changed"] if "written" not in made]
         return result
 
-    async def _write_cell(self, elem_id: int, row: int, col: int, html: str) -> str | Found:
-        """Set out a cell's words in the lists, headings and paragraphs a model
-        wrote, or say why not. They stay the file's own, and the cell's."""
-        elem = self._by_id().get(elem_id) or {}
-        where = f"the cell at row {row}, column {col} of {elem_id}"
-        cell = next((c for c in elem.get("cells") or [] if (c.get("row", 0), c.get("col", 0)) == (row, col)), None)
-        if cell is None or not (own := _boxes_of(cell)):
-            return f"There are no words in {where}."
-        table = parse_table(f"<table><tr><td>{html}</td></tr></table>")
-        if len(table.cells) != 1:
-            return "`html` is what one cell holds, without <td> or <tr>. For more of the table, use write_table."
+    async def _share_words(
+        self, elem_id: int, written: list[dict[str, Any]]
+    ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        """When one of several cells written at once lacks a word that another
+        has and was written without, give each the words written in it. Returns
+        those cells, each with what it was before."""
+        if (elem := self._by_id().get(elem_id)) is None:
+            return []
         page = int(elem.get("page", 0))
         glyphs = await to_thread(_glyphs_sync, self.input_pdf, page, self.frames()[page])
+        # Another page's fixer may have changed the table meanwhile.
+        elem = self._by_id().get(elem_id) or {}
+        with_blanks = elem | {}
+        _fill_grid(with_blanks)
+        at = {(c.get("row", 0), c.get("col", 0)): c for c in with_blanks.get("cells") or []}
+        places = list(dict.fromkeys((int(ed["row"]), int(ed["col"])) for ed in written))
+        if len(places) < 2 or len(places) < len(written) or any(place not in at for place in places):
+            return []
+        cells = [at[place] for place in places]
+        if any(cell.get("drawn") for cell in cells):
+            return []
+        rows, cols = (sorted({place[way] for place in places}) for way in (0, 1))
+        together = Table([], len(rows), len(cols))
+        drawn: dict[int, Glyph] = {}
+        lacking: set[str] = set()
+        spare: set[str] = set()
+        for ed, place, cell in zip(written, places, cells, strict=True):
+            alone = parse_table(f"<table><tr><td>{ed['html']}</td></tr></table>")
+            if len(alone.cells) != 1:
+                return []
+            own, _ = self._letters_in(elem, cell, page, glyphs)
+            drawn |= {id(glyph): glyph for glyph in own}
+            [as_written] = alone.cells
+            together.cells.append(
+                replace(as_written, row=rows.index(place[0]), col=cols.index(place[1]), lines=[], listed={}, said={})
+            )
+            found = place_words(alone, own, all_its_own=True)
+            words = as_written.text.split()
+            lacking |= set(map(_squeezed, found.missing if own else words))
+            spare |= set(map(_squeezed, [*found.kept, *found.unwritten] if words else _words_of(cell).split()))
+        if not lacking & spare:
+            return []
+        elem["cells"] = with_blanks["cells"]
+        place_words(together, [glyph for glyph in glyphs if id(glyph) in drawn], all_its_own=True)
+        before = [(cell, copy.deepcopy(cell)) for cell in cells]
+        filled = [cell for cell in together.cells if cell.lines]
+        boxes = dict(zip(map(id, filled), cell_boxes(filled), strict=True))
+        for cell, made in zip(cells, together.cells, strict=True):
+            cell.pop("bbox", None)
+            for key in ("items", "tables", "actual_text"):
+                cell.pop(key, None)
+            _set_boxes(cell, boxes.get(id(made), []))
+            cell["text"] = made.spoken
+        _share_passages([passage for _, was in before for passage in was.get("passages") or []], cells)
+        return before
+
+    def _letters_in(
+        self, elem: dict[str, Any], cell: dict[str, Any], page: int, glyphs: list[Glyph]
+    ) -> tuple[list[Glyph], list[dict[str, float]] | None]:
+        """The letters of the page that are a cell's, and its boxes with room
+        for all of them when one stops short of some."""
+        own = _boxes_of(cell)
+        if not own:
+            return [], None
         around = max(map(_area, own))
         others = [
             box
@@ -2699,6 +2762,26 @@ class RemediationPlan:
         _mark_replaced(drawn, [cell])
         for number, piece in enumerate(only_drawn):
             drawn += letters_of(piece["text"], piece["bbox"], number)
+        return drawn, own if sticks_out else None
+
+    async def _write_cell(self, elem_id: int, row: int, col: int, html: str) -> str | Found:
+        """Set out a cell's words in the lists, headings and paragraphs a model
+        wrote, or say why not. They stay the file's own, and the cell's."""
+        elem = self._by_id().get(elem_id) or {}
+        where = f"the cell at row {row}, column {col} of {elem_id}"
+        cell = next((c for c in elem.get("cells") or [] if (c.get("row", 0), c.get("col", 0)) == (row, col)), None)
+        if cell is None:
+            return f"There is no {where.removeprefix('the ')}."
+        table = parse_table(f"<table><tr><td>{html}</td></tr></table>")
+        if len(table.cells) != 1:
+            return "`html` is what one cell holds, without <td> or <tr>. For more of the table, use write_table."
+        if not _boxes_of(cell):
+            if not table.cells[0].text.strip():
+                return Found()
+            return f"There are no words in {where}. If another cell holds them, write both in one call."
+        page = int(elem.get("page", 0))
+        glyphs = await to_thread(_glyphs_sync, self.input_pdf, page, self.frames()[page])
+        drawn, roomier = self._letters_in(elem, cell, page, glyphs)
         found = place_words(table, drawn, all_its_own=True)
         if found.share < 0.5:
             return f"Nothing was changed: most of those words are not in {where}, which holds: {_words_of(cell)[:300]}"
@@ -2714,14 +2797,14 @@ class RemediationPlan:
                 if words
             ]
             return (
-                f"Nothing was changed in {where}. {' '.join(unlike)} Write all it holds. Words that are in the "
-                "wrong cell take write_table. If you mean it as it is, send the same again: what is printed stays."
+                f"Nothing was changed in {where}. {' '.join(unlike)} Write all it holds. Words that belong "
+                "in another cell move to it when you write both in one call. If you mean it as it is, send the same again: what is printed stays."
             )
         # Another page's fixer may have changed the table while words were found.
         if not any(e is elem for e in self.elements) or not any(c is cell for c in elem["cells"]):
             return f"Element {elem_id} was changed meanwhile."
-        if sticks_out:
-            _set_boxes(cell, own)
+        if roomier:
+            _set_boxes(cell, roomier)
         if pieces := pieces_of(table.cells[0]):
             cell["items"] = [piece | {"page": page} for piece in pieces]
             cell["tables"] = table.cells[0].tables

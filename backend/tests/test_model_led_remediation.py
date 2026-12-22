@@ -1403,6 +1403,50 @@ async def test_words_left_out_of_a_written_cell_are_named_until_they_are_silent(
     assert not checked["verapdf"]["failed_rules"] and checked["visual_fidelity"]["zero_diff"]
 
 
+async def test_a_word_in_the_wrong_cell_moves_when_both_are_written(tmp_path: Path) -> None:
+    """The layout step gave the second row the first row's page number too, and
+    left the first row's cell out. A number is drawn right after its line."""
+    lines = [("Boats ________27", 600), ("Docks ________28", 580), ("Crew ________28", 560)]
+    path = _pdf(tmp_path / "contents.pdf", [[(TITLE, 24, 700)] + [(text, 12, y) for text, y in lines]])
+    with PdfGlyphReader(path) as reader:
+        drawn = [glyph.bbox for op in reader.page(0).ops[()] for glyph in op.glyphs if glyph.text in "278"]
+    left = min(box["l"] for box in drawn) - 0.5
+    ends = {"l": left, "r": max(box["r"] for box in drawn) + 1}
+    table = {
+        "type": "table", "text": "", "page": 0, "bbox": {"l": 70.0, "b": 555.0, "r": 300.0, "t": 614.0}, "num_rows": 3, "num_cols": 2,
+        "cells": [
+            {"row": row, "col": 0, "text": text[:-2], "bbox": {"l": 70.0, "b": y - 3.0, "r": left, "t": y + 10.0}}
+            for row, (text, y) in enumerate(lines)
+        ] + [
+            {"row": 1, "col": 1, "text": "27 28", "bbox": ends | {"b": 577.0, "t": 610.0}},
+            {"row": 2, "col": 1, "text": "28", "bbox": ends | {"b": 557.0, "t": 570.0}},
+        ],
+    }
+    plan = await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), table]))
+    [table_id] = [eid for eid, elem in plan.page_elements(0) if elem["type"] == "table"]
+    assert "27 28</td>" in plan.reading(0)
+
+    async def write(*cells: tuple[int, str]) -> dict[str, Any]:
+        edits = [{"row": row, "col": 1, "html": html} for row, html in cells]
+        return await plan.handle_write_cells(table_id, edits)
+
+    refused = await write((1, "28"))
+    assert not refused["ok"] and "you did not write: 27" in refused["error"]
+    assert not (await write((0, "27")))["ok"]
+    as_it_was = plan.plan_digest()
+    refused = await write((0, "27"), (1, "29"))
+    assert not refused["ok"] and not refused["changed"] and plan.plan_digest() == as_it_was
+
+    moved = await write((0, "27"), (1, "28"))
+    assert moved["ok"] and [made["row"] for made in moved["changed"]] == [0, 1], moved
+    assert not any("still_spoken" in made for made in moved["changed"])
+    checked = await plan.handle_compile_and_verify()
+    heard = re.sub(r"\s*(</?t[dhr]>)\s*", r"\1", plan.reading(0))
+    for name, number in (("Boats", 27), ("Docks", 28), ("Crew", 28)):
+        assert re.search(rf"{name} _+</t[dh]><td>{number}</td>", heard), heard
+    assert not checked["verapdf"]["failed_rules"] and checked["visual_fidelity"]["zero_diff"]
+
+
 async def test_words_past_the_edge_of_a_cell_are_read_where_they_are_written(tmp_path: Path) -> None:
     """The box the layout step gave the cell stops in the middle of the last word
     of its first line, and before nearly all of the last word of its second."""

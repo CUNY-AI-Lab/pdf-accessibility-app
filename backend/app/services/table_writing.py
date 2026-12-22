@@ -19,6 +19,8 @@ from typing import Any
 
 from scipy.optimize import linear_sum_assignment
 
+from app.pipeline.element_text import beside_leaders
+
 Box = dict[str, float]
 # The last two are how pdfium gives a hyphen at the end of a line.
 _PLAIN = str.maketrans("\u2018\u2019\u201c\u201d\u2010\u2011\u2013\u2014\x02\ufffe", "''\"\"------")
@@ -367,13 +369,20 @@ def _breaks_before(glyphs: list[Glyph], i: int) -> bool:
 
 def words_held(glyphs: list[Glyph], held: Callable[[Glyph], bool]) -> list[Glyph]:
     """The characters of each word that is at least half held. A box can stop
-    short of a word's last letter, or of the comma after it."""
+    short of a word's last letter, or of the comma after it, or between the
+    dots that lead to a page number and the number."""
     words: list[list[Glyph]] = []
     for i, glyph in enumerate(glyphs):
         if not i or _breaks_before(glyphs, i):
             words.append([])
         words[-1].append(glyph)
-    return [glyph for word in words if 2 * sum(map(held, word)) >= len(word) for glyph in word]
+    kept: list[Glyph] = []
+    for word in words:
+        inside = [held(glyph) for glyph in word]
+        for start, end in beside_leaders([glyph.text for glyph in word]):
+            if 2 * sum(inside[start:end]) >= end - start:
+                kept += word[start:end]
+    return kept
 
 
 def _new_line(before: Glyph, after: Glyph) -> bool:

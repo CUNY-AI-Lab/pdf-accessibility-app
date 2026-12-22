@@ -11,6 +11,7 @@ Either text gets ligatures read as letters.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 
 from rapidfuzz.distance import Levenshtein
@@ -71,3 +72,19 @@ def _letters(text: str) -> str:
         for char in unicodedata.normalize("NFKD", readable(text).casefold())
         if char.isalnum() and char not in SPACING_ACCENTS
     )
+
+
+# A row of one mark, as the dots that lead to a page number or a line to write on.
+_LEADER = re.compile(r"([^\w\s]|_)\1{2,}")
+
+
+def beside_leaders(letters: list[str]) -> list[tuple[int, int]]:
+    """Where to part characters drawn with no space between them so that a
+    leader and what it leads to, or from, are apart."""
+    edges = {edge for leader in _LEADER.finditer("".join(letters)) for edge in leader.span()}
+    starts, at = [], 0
+    for i, letter in enumerate(letters):
+        if not i or at in edges:
+            starts.append(i)
+        at += len(letter)
+    return list(zip(starts, [*starts[1:], len(letters)], strict=True))
