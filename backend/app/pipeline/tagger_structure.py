@@ -41,6 +41,20 @@ def _is_list(node: pikepdf.Object) -> bool:
     return isinstance(node, pikepdf.Dictionary) and node.get("/S") == "/L"
 
 
+def _goes_on_as_table(above: pikepdf.Object, below: pikepdf.Object) -> bool:
+    """Whether the tables that end and begin the two halves of a cell cut by a
+    page break are one: they have the same columns, and the second none of its
+    own column headers."""
+    if not all(isinstance(node, pikepdf.Dictionary) and node.get("/S") == "/Table" for node in (above, below)):
+        return False
+
+    def first_row(table: pikepdf.Object) -> list[pikepdf.Dictionary]:
+        return [cell.get("/A") or pikepdf.Dictionary() for cell in table.K[0].K] if len(table.K) else []
+
+    columns, more = (sum(int(cell.get("/ColSpan", 1)) for cell in first_row(table)) for table in (above, below))
+    return columns == more and not any(cell.get("/Scope") == "/Column" for cell in first_row(below))
+
+
 def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> None:
     """Make each list, and each table of contents, the entries that follow one
     another in ``elements``, which are in the order decided for them. The
@@ -923,8 +937,10 @@ class StructTreeBuilder:
             return
         self._give_content(cell, into)
         rest = list(cell.K)
-        if len(into.K) and _is_list(into.K[-1]) and _is_list(rest[0]):
-            # A list the page break cut, as it did the cell.
+        if len(into.K) and (
+            (_is_list(into.K[-1]) and _is_list(rest[0])) or _goes_on_as_table(into.K[-1], rest[0])
+        ):
+            # A list or table the page break cut, as it did the cell.
             for item in rest.pop(0).K:
                 item["/P"] = into.K[-1]
                 into.K[-1].K.append(item)

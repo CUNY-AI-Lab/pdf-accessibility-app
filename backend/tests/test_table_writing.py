@@ -644,6 +644,49 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
         assert len(rules.K) == 3 and all(item.P.objgen == rules.objgen for item in rules.K)
 
 
+@pytest.mark.parametrize("own_header", [False, True])
+async def test_a_table_in_a_cell_cut_by_a_page_break_is_one_table(tmp_path: Path, own_header: bool) -> None:
+    import pikepdf
+
+    head = [["Dates", "Week", "Topic"], ["", "One", "Boats"]]
+    tail = [["", "Two", "Docks"], ["Help", "Ask early", ""]]
+    path = _draw_grid(tmp_path / "t.pdf", head)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages.append(pdf.pages[0])
+        pdf.pages[1].Contents = pdf.make_stream(
+            b"".join(
+                b"BT /F1 12 Tf %d %d Td (%s) Tj ET\n" % (72 + 100 * c, 700 - 20 * r, text.encode())
+                for r, row in enumerate(tail) for c, text in enumerate(row) if text
+            )
+        )
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_grid(head), _grid(tail, page=1)], pages=2))
+    began = (
+        '<table><tr><th scope="row">Dates</th><td><table><tr><th>Week</th><th>Topic</th></tr>'
+        "<tr><td>One</td><td>Boats</td></tr></table></td></tr></table>"
+    )
+    cell = "th" if own_header else "td"
+    rest = (
+        f"<table><tr><td></td><td><table><tr><{cell}>Two</{cell}><{cell}>Docks</{cell}></tr></table></td></tr>"
+        '<tr><th scope="row">Help</th><td>Ask early</td></tr></table>'
+    )
+    assert (await plan.handle_write_table([0], began))["ok"]
+    assert (await plan.handle_write_table([1], rest))["ok"]
+    assert plan.handle_update_table(1, continued_from_page_before=True, row_continued_from_page_before=True)["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert not checked["verapdf"]["failed_rules"]
+    assert "Boats" in plan.reading(0) and "Docks" not in plan.reading(0)
+    assert f"<{cell}>Two</{cell}><{cell}>Docks</{cell}>" in plan.reading(1).replace("> ", ">").replace(" <", "<")
+    made = tmp_path / "made.pdf"
+    await tag_pdf(path, made, plan.export_clean_plan()[0], [], language="en")
+    with pikepdf.open(made) as pdf:
+        [document] = pdf.Root.StructTreeRoot.K
+        [table] = [node for node in document.K if node.S == "/Table"]
+        inner = [kid for kid in table.K[0].K[1].K if kid.get("/S") == "/Table"]
+        assert [len(kid.K) for kid in inner] == ([2, 1] if own_header else [3])
+        assert all(row.P.objgen == kid.objgen for kid in inner for row in kid.K)
+
+
 def _table_over_two_pages(tmp_path: Path, headed: tuple[bool, bool]) -> tuple[Path, dict[str, Any]]:
     """Opening hours that go on over a page, and whether each page's part has
     the names in its first column as headers."""

@@ -2507,7 +2507,9 @@ class RemediationPlan:
             why = (
                 f"The last table on page {page - 1} has {columns} columns and table {table['_id']} on page "
                 f"{page} has {here}. A table goes on in the same columns: write one of them again with "
-                "write_table, with an empty cell where a column has nothing."
+                "write_table, with an empty cell where a column has nothing. The rest of a table printed inside "
+                "a cell is written the same way: a row in the columns of the table around it, with a <table> in "
+                "its cell."
             )
         else:
             return None
