@@ -113,7 +113,8 @@ PAGE_TOOLS = [
         "update_table",
         "Set how many rows and columns of a table are headers, its caption, that it is only a "
         "layout grid, or whether it `continues` the last table of the page before, whose column "
-        "headers are then its own. Its rows and columns stay as they are.",
+        "headers are then its own. `row_continues`: its first row is the rest of a row that the page "
+        "break cut in two. Its rows and columns stay as they are.",
         {
             "id": INTEGER,
             "header_rows": {"type": "integer", "minimum": 0, "maximum": 5},
@@ -121,6 +122,7 @@ PAGE_TOOLS = [
             "caption": TEXT,
             "is_layout_table": FLAG,
             "continues": FLAG,
+            "row_continues": FLAG,
         },
         "id",
     ),
@@ -459,6 +461,7 @@ def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[s
                 args.get("caption"),
                 args.get("is_layout_table"),
                 args.get("continues"),
+                args.get("row_continues"),
             )
         case "update_cells":
             return plan.handle_update_cells(int(args["id"]), list(args["cells"]))

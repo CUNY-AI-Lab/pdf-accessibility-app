@@ -882,6 +882,43 @@ class StructTreeBuilder:
         tag = str(cell_elem["/S"]).lstrip("/")
         return tag, mcid
 
+    def move_cell_content(self, cell: pikepdf.Object, into: pikepdf.Object) -> None:
+        """Put what a table cell holds at the end of another. The language and
+        the words spoken for either stay with its own part."""
+        if not len(cell.K):
+            return
+        if "/ActualText" in into:
+            into.K = pikepdf.Array([self._cell_content(into, into, ("/ActualText",))])
+            del into["/ActualText"]
+        if "/ActualText" in cell or "/Lang" in cell:
+            into.K.append(self._cell_content(cell, into, ("/ActualText", "/Lang")))
+            return
+        self._give_content(cell, into)
+        into.K.extend(list(cell.K))
+
+    def _cell_content(
+        self, cell: pikepdf.Object, parent: pikepdf.Object, attributes: tuple[str, ...]
+    ) -> pikepdf.Object:
+        """A Span with a cell's content and these of its attributes."""
+        span = self.pdf.make_indirect(pikepdf.Dictionary({
+            "/Type": pikepdf.Name.StructElem, "/S": pikepdf.Name.Span, "/P": parent, "/K": cell.K,
+            **{name: cell[name] for name in attributes if name in cell},
+        }))
+        self._struct_elems_created += 1
+        self._give_content(cell, span)
+        return span
+
+    def _give_content(self, before: pikepdf.Object, after: pikepdf.Object) -> None:
+        """Name another tag as the parent of what one directly holds."""
+        for kid in before.K:
+            if isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/StructElem":
+                kid["/P"] = after
+        for entry in self._content_owner_entries.values():
+            entry["mcids"] = [
+                (mcid, after if elem is not None and elem.objgen == before.objgen else elem)
+                for mcid, elem in entry["mcids"]
+            ]
+
     def add_list_item(
         self,
         page_index: int,

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from app.pipeline.tagger import tag_pdf
+from app.services.structure_text import CONTINUED, CONTINUES
 from app.services.table_writing import Glyph, cell_boxes, parse_table, place_words
 from tests.test_model_led_remediation import BODY, _compiled, _element, _pdf, _structure
 
@@ -506,3 +508,67 @@ async def test_a_table_said_to_go_on_from_the_page_before_does(tmp_path: Path, b
     if after == "guessed":
         assert "<th>" not in plan.reading(1)
     assert not checked["verapdf"]["failed_rules"]
+
+
+async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
+    import pikepdf
+
+    head = [["Day", "Rules"], ["Monday", "Bring a card, and"]]
+    tail = [["", "sign in at the desk"], ["Tuesday", "Closed"]]
+    path = _draw_grid(tmp_path / "t.pdf", head)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages.append(pdf.pages[0])
+        pdf.pages[1].Contents = pdf.make_stream(
+            b"".join(
+                b"BT /F1 12 Tf %d %d Td (%s) Tj ET\n" % (72 + 100 * c, 700 - 20 * r, text.encode())
+                for r, row in enumerate(tail) for c, text in enumerate(row) if text
+            )
+        )
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_grid(head), _grid(tail, page=1)], pages=2))
+    assert plan.handle_update_table(0, header_rows=1, header_cols=1)["ok"]
+    assert plan.handle_update_table(1, header_rows=0, header_cols=1)["ok"]
+    joined = plan.handle_update_table(1, continues=True)
+    assert joined["last_row_before"] == head[1] and joined["first_row"] == tail[0]
+    await plan.read_back()
+    assert f"<td>Bring a card, and</td></tr>\n{CONTINUES}</table>" in plan.reading(0)
+
+    assert plan.handle_update_table(1, row_continues=True)["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert f"<th>Monday</th><td>Bring a card, and {CONTINUES}</td></tr>" in plan.reading(0)
+    first, second = re.findall("<tr>.*</tr>", plan.reading(1))
+    assert first == f"<tr><th></th><td>{CONTINUED} sign in at the desk</td></tr>"
+    assert second == "<tr><th>Tuesday</th><td>Closed</td></tr>"
+    assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
+    # One row in the file, with one cell for the rule.
+    made = tmp_path / "made.pdf"
+    await tag_pdf(path, made, plan.structure, [], language="en")
+    with pikepdf.open(made) as pdf:
+        [document] = pdf.Root.StructTreeRoot.K
+        [table] = [node for node in document.K if node.S == "/Table"]
+        assert len(table.K) == 3
+        assert {mcr.Pg.objgen for mcr in table.K[1].K[1].K} == {page.obj.objgen for page in pdf.pages}
+
+
+async def test_a_table_goes_on_only_from_one_that_ends_its_page(tmp_path: Path) -> None:
+    """A fixer can say so before another finds that the page before has text
+    after its last table. Its page is then read again."""
+    import pikepdf
+
+    path = _draw_grid(tmp_path / "t.pdf", FEES)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages.append(pdf.pages[0])
+        pdf.pages[0].Contents = pdf.make_stream(
+            pdf.pages[0].Contents.read_bytes() + b"BT /F1 12 Tf 72 300 Td (These fees may change.) Tj ET\n"
+        )
+        pdf.save(path)
+    after = _element("artifact", "These fees may change.", 300)
+    plan = await _compiled(path, _structure([_grid(FEES), after, _grid(FEES, page=1)], pages=2))
+    assert "not_joined" not in plan.handle_update_table(2, header_rows=0, continues=True)
+    await plan.read_back()
+    assert plan.reading(1).startswith("<table continued>") and CONTINUES in plan.reading(0)
+
+    assert plan.handle_update_elements([{"id": 1, "type": "paragraph"}])["ok"]
+    await plan.read_back()
+    assert plan.reading(1).startswith("<table>") and CONTINUES not in plan.reading(0)
+    assert "These fees may change." in plan.handle_update_table(2, continues=True)["not_joined"]

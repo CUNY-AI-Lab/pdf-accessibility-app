@@ -446,10 +446,11 @@ def _make_clipped_image_figure_instructions(
     *,
     stream_owner: pikepdf.Object | None = None,
 ) -> list[pikepdf.ContentStreamInstruction]:
-    """Paint one figure's part of an image again, as that figure's content.
+    """Paint one figure's part of an image, as that figure's content.
 
-    For use right after the image's own Do: its graphics state and clip still
-    apply, and whatever the page paints later stays on top."""
+    For use right before the image's own Do, whose graphics state and clip
+    already apply. The whole image then covers it, so the page looks as it
+    did: a renderer blends the edge of a part a little differently."""
     clip_bbox = _bbox_intersection_box(elem.get("bbox"), region.bbox)
     if not clip_bbox:
         return []
@@ -1088,16 +1089,11 @@ def _rewrite_content_stream(
 
     for idx, instr in enumerate(instructions):
         mark = mark_by_idx.get(idx)
-        if mark != active:
-            close_active()
-            if mark is not None and mark != _PASSTHROUGH_MARK:
-                open_mark(mark)
         if mark is not None:
-            new_instructions.append(instr)
             for image, elem_idx in overlays.get(idx, ()):
                 close_active()
                 with builder.at_reading_order(elements[elem_idx].get("reading_order")):
-                    overlay = _make_clipped_image_figure_instructions(
+                    part = _make_clipped_image_figure_instructions(
                         image,
                         elements[elem_idx],
                         builder,
@@ -1107,9 +1103,15 @@ def _rewrite_content_stream(
                         decorative_figures,
                         stream_owner=stream_owner,
                     )
-                if overlay:
-                    new_instructions.extend(overlay)
+                if part:
+                    new_instructions.extend(part)
                     tagged.add(elem_idx)
+        if mark != active:
+            close_active()
+            if mark is not None and mark != _PASSTHROUGH_MARK:
+                open_mark(mark)
+        if mark is not None:
+            new_instructions.append(instr)
             continue
         op = str(instr.operator)
         if op in PATH_CONSTRUCTION_OPERATORS or (pending_path and op in PATH_PAINTING_OPERATORS):

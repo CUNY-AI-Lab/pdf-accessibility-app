@@ -19,11 +19,12 @@ import math
 import re
 import tempfile
 import unicodedata
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
-from itertools import groupby
+from itertools import accumulate, groupby, pairwise
 from pathlib import Path
 from typing import Any, cast
 
@@ -51,7 +52,7 @@ from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, place_by_posit
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy
 from app.pipeline.tagger_ownership import _word_break
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
-from app.pipeline.tagger_table_structure import GO_IN_LIST_ITEMS
+from app.pipeline.tagger_table_structure import GO_IN_LIST_ITEMS, text_after_last_table
 from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
 from app.services.model_led_review import Problem, page_digest, spoken_for_review, without_marks
@@ -530,6 +531,17 @@ def _images_sync(pdf_path: Path, page_index: int) -> list[dict[str, float]]:
     return with_images
 
 
+def _row_texts(table: dict[str, Any], at: int) -> list[str]:
+    """What each cell says of one of a table's rows, counted from its end if below 0."""
+    rows: dict[int, list[dict[str, Any]]] = {}
+    for cell in table.get("cells") or []:
+        rows.setdefault(int(cell.get("row", 0)), []).append(cell)
+    if not rows:
+        return []
+    row = rows[sorted(rows)[at]]
+    return [str(cell.get("text") or "") for cell in sorted(row, key=lambda cell: int(cell.get("col", 0)))]
+
+
 def _set_boxes(elem: dict[str, Any], boxes: list[dict[str, float]]) -> None:
     elem.pop("extra_bboxes", None)
     if boxes:
@@ -562,9 +574,10 @@ def _held_by(elem: dict[str, Any]) -> str:
 
 
 UNHEARD = (
-    "everything drawn in its box belongs to other elements. If those say all that it shows, mark it "
-    "decorative. If its description should be heard in place of silent text there, set its "
-    "text_in_description. If its box is wrong, make another one with add_drawn_element."
+    "everything drawn in its box belongs to other elements. If those say all that it shows, mark a "
+    "picture decorative, or make anything else an artifact. If a picture's description should be heard "
+    "in place of silent text there, set its text_in_description. If its box is wrong, make another one "
+    "with add_drawn_element."
 )
 
 
@@ -922,15 +935,24 @@ def _found_after(text: str, needle: str, at: int) -> int | None:
 
 def _places_in(text: str, shown: list[Shown]) -> list[int]:
     """Where in an element's text each character shown in its boxes is. The
-    boxes need not be in the order the text runs, nor the page's letters be
-    quite the text's: a hyphen printed at a line's end is not in it."""
+    boxes need not be in the order the text runs, nor a line's words, nor the
+    page's letters be quite the text's: a hyphen printed at a line's end is not
+    in it."""
     left, places = text, []
     for _, box in groupby(shown, key=lambda item: item[0]):
         own = "".join(char for _, char, _ in box)
         found: list[int | None] = [None] * len(own)
-        for here, there, size in SequenceMatcher(None, own, left, autojunk=False).get_matching_blocks():
-            found[here : here + size] = range(there, there + size)
-            left = left[:there] + "\0" * size + left[there + size :]
+        # Each look finds what is in the same order in both, and the next one
+        # what is still unmatched. A letter by itself could be any.
+        while same := [
+            match
+            for match in SequenceMatcher(None, own, left, autojunk=False).get_matching_blocks()
+            if match.size > 1
+        ]:
+            for here, there, size in same:
+                found[here : here + size] = range(there, there + size)
+                own = own[:here] + "\1" * size + own[here + size :]
+                left = left[:there] + "\0" * size + left[there + size :]
         # What is only printed goes with what is before it, or else after it.
         near = next((place for place in found if place is not None), len(text))
         for place in found:
@@ -940,41 +962,46 @@ def _places_in(text: str, shown: list[Shown]) -> list[int]:
 
 
 def _split_boxes_sync(
-    input_pdf: Path,
-    page_index: int,
-    boxes: list[dict[str, float]],
-    first_text: str,
-    second_text: str,
-) -> tuple[list[dict[str, float]], list[dict[str, float]]]:
-    """Share out an element's boxes, in user space, between the two halves of
-    its text. A line that holds the end of one and the start of the other is
-    divided where they meet."""
+    input_pdf: Path, page_index: int, boxes: list[dict[str, float]], texts: list[str]
+) -> list[list[dict[str, float]]]:
+    """Share out an element's boxes, in user space, between the parts of its
+    text. A line that holds the end of one and the start of the next is divided
+    where they meet."""
     shown = _characters_in_sync(input_pdf, page_index, boxes)
-    first, second = _squeezed(first_text), _squeezed(second_text)
-    placed = sorted(zip(_places_in(first + second, shown), shown), key=lambda item: item[0])
-    cut = sum(place < len(first) for place, _ in placed)
-    shown = [item for _, item in placed]
-    if not 0 < cut < len(shown):
-        if len(boxes) > 1:
-            return boxes[:1], boxes[1:]
-        [box] = boxes
-        share = max(0.15, min(0.85, len(first) / max(1, len(first) + len(second))))
-        middle = round(box["t"] - (box["t"] - box["b"]) * share, 2)
-        return [{**box, "b": middle}], [{**box, "t": middle}]
+    ends = list(accumulate(len(_squeezed(text)) for text in texts))
+    parts: list[list[Shown]] = [[] for _ in texts]
+    places = _places_in("".join(map(_squeezed, texts)), shown)
+    for place, item in sorted(zip(places, shown, strict=True), key=lambda pair: pair[0]):
+        parts[min(bisect_right(ends, place), len(texts) - 1)].append(item)
+    if not all(parts):
+        return _shared_by_length(boxes, [len(_squeezed(text)) for text in texts])
 
-    at, _, (_, low, _, high) = shown[cut]
+    def on_line_of(item: Shown, start: Shown) -> bool:
+        middle = 0.5 * (item[2][1] + item[2][3])
+        return item[0] == start[0] and start[2][1] <= middle <= start[2][3]
 
-    def half(part: list[Shown]) -> list[dict[str, float]]:
-        whole = []
-        for number in dict.fromkeys(n for n, _, _ in part):
-            mine = [box for n, _, box in part if n == number]
-            on_cut_line = [b for b in mine if number == at and low <= 0.5 * (b[1] + b[3]) <= high]
-            others = [b for b in mine if b not in on_cut_line]
-            groups = [others, on_cut_line] if part[0] is shown[0] else [on_cut_line, others]
-            whole += [_around(group) for group in groups if group]
-        return whole
+    shared = []
+    for number, part in enumerate(parts):
+        starts = [other[0] for other in parts[max(1, number) : number + 2]]
+        groups: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
+        for item in part:
+            line = next((n for n, start in enumerate(starts) if on_line_of(item, start)), -1)
+            groups[item[0], line].append(item[2])
+        shared.append([_around(group) for group in groups.values()])
+    return shared
 
-    return half(shown[:cut]), half(shown[cut:])
+
+def _shared_by_length(
+    boxes: list[dict[str, float]], lengths: list[int]
+) -> list[list[dict[str, float]]]:
+    """Boxes shared out from the top between texts of these lengths, for words
+    the file has no letters for."""
+    if len(boxes) >= len(lengths) > 1:
+        return [[box] for box in boxes[: len(lengths) - 1]] + [boxes[len(lengths) - 1 :]]
+    around = _around([(b["l"], b["b"], b["r"], b["t"]) for b in boxes])
+    height, total = around["t"] - around["b"], max(1, sum(lengths))
+    tops = [round(around["t"] - height * end / total, 2) for end in accumulate(lengths, initial=0)]
+    return [[{**around, "t": top, "b": bottom}] for top, bottom in pairwise(tops)]
 
 
 def _as_bookmarks(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1098,10 +1125,10 @@ class RemediationPlan:
         self._questioned: set[tuple[str, str]] = set()
         # Pages with a picture nobody has described.
         self.undescribed_on: set[int] = set()
-        # Pictures with no text of the file's own inside.
+        # Elements with no text of the file's own inside.
         self.wordless: set[int] = set()
-        # Pictures the last file made has no tag for, so that their
-        # descriptions are never heard.
+        # Elements the last file made has no tag for, so that the words given
+        # them are never heard.
         self._untagged: set[int] = set()
         # Line -> id, so a line keeps its id however often the file is remade.
         self._line_ids: dict[tuple[object, ...], str] = {}
@@ -1349,7 +1376,7 @@ class RemediationPlan:
         return "\n".join(
             f'- "{str(self.figure_overrides.get(eid, {}).get("text") or "")[:80]}"'
             for eid, elem in self.page_elements(page)
-            if eid in self.wordless and not self._is_hidden(elem)
+            if eid in self.wordless and elem.get("type") == "figure" and not self._is_hidden(elem)
         )
 
     def replaced_note(self, page: int) -> str:
@@ -1379,7 +1406,7 @@ class RemediationPlan:
             return {
                 eid
                 for eid, elem in self._by_id().items()
-                if elem.get("type") == "figure"
+                if elem.get("type") not in {"table", "artifact"}
                 and int(elem.get("page", 0)) in pages
                 and (boxes := _boxes_of(elem))
                 and not words.in_boxes(
@@ -1878,9 +1905,6 @@ class RemediationPlan:
                 if error := self._cannot_be(elem, ed["type"], str(ed.get("actual_text") or "").strip()):
                     errors.append(error)
                     continue
-                if eid in self.wordless and ed["type"] not in {"figure", "artifact"}:
-                    # Its picture is now what holds the words it says.
-                    elem |= {"drawn_words": True, "text": str(ed["actual_text"]).strip()}
                 self._set_type(elem, ed["type"])
                 applied += 1
             if elem.get("type") != "artifact":
@@ -1945,6 +1969,9 @@ class RemediationPlan:
                     continue
                 if txt:
                     elem["actual_text"] = txt
+                    if eid in self.wordless:
+                        # What is drawn there is then what holds the words.
+                        elem |= {"drawn_words": True, "text": txt}
                 else:
                     elem.pop("actual_text", None)
                 applied += 1
@@ -2028,14 +2055,19 @@ class RemediationPlan:
         caption: str | None = None,
         is_layout_table: bool | None = None,
         continues: bool | None = None,
+        row_continues: bool | None = None,
     ) -> dict[str, Any]:
         elem = self._by_id().get(elem_id)
         if not elem or elem.get("type") != "table":
             return {"ok": False, "error": f"Element {elem_id} is not a table"}
+        if row_continues:
+            continues = True
         if continues and (error := self._cannot_continue(elem)):
             return {"ok": False, "error": error}
         if continues is not None:
             elem["continues"] = continues
+        if row_continues is not None or not elem.get("continues"):
+            elem["row_continues"] = bool(row_continues)
         updated = 0
         if not (header_rows is header_cols is is_layout_table is None):
             elem["table_decided"] = True
@@ -2076,7 +2108,22 @@ class RemediationPlan:
         self.edits_count += 1
         self.edited_pages.add(int(elem.get("page", 0)))
         self.revision += 1
-        return {"ok": True, "id": elem_id, "cells_updated": updated, "is_layout_table": bool(is_layout_table)}
+        done = {"ok": True, "id": elem_id, "cells_updated": updated, "is_layout_table": bool(is_layout_table)}
+        if continues:
+            # So that whoever sees one of the two pages can tell whether a row was cut.
+            before = [e for _, e in self.page_elements(int(elem.get("page", 0)) - 1)]
+            done["last_row_before"] = [
+                text[-60:] for text in _row_texts([e for e in before if e.get("type") == "table"][-1], -1)
+            ]
+            done["first_row"] = [text[:60] for text in _row_texts(elem, 0)]
+            done["row_continues"] = bool(elem.get("row_continues"))
+            if after := text_after_last_table(before):
+                done["not_joined"] = (
+                    f"Text is read after the last table on the page before (element {after['_id']}, "
+                    f"\"{str(after.get('text') or '')[:80]}\"), so that table ends there and this one is a "
+                    "table of its own for as long as that is so."
+                )
+        return done
 
     def _cannot_continue(self, table: dict[str, Any]) -> str | None:
         """Why a table can't go on from one on the page before."""
@@ -2283,7 +2330,7 @@ class RemediationPlan:
                 continue
             keep = ("page", "_docling_order", "lang")
             if not written:
-                keep += ("_id", *(("caption", "continues") if tables else ()))
+                keep += ("_id", *(("caption", "continues", "row_continues") if tables else ()))
             columns = max(c.col + c.col_span for c in table.cells if start <= c.row < end)
             around = [(b["l"], b["b"], b["r"], b["t"]) for c in own_cells for b in _boxes_of(c)]
             written.append(
@@ -2560,16 +2607,23 @@ class RemediationPlan:
         ]
 
     def _unheard(self, page: int) -> list[int]:
-        """Pictures with a description that the file as last made never speaks."""
+        """Elements given words, or a description, that the file as last made
+        never speaks."""
         return [
             eid
             for eid, elem in self.page_elements(page)
             if eid in self._untagged
-            and elem.get("type") == "figure"
             and eid not in self.read_as_text
             and not self._is_hidden(elem)
-            and str(self.figure_overrides.get(eid, {}).get("text") or "").strip()
+            and self._given_words(elem)
         ]
+
+    def _given_words(self, elem: dict[str, Any]) -> str:
+        """What the plan says an element should be heard as, in place of what
+        it holds."""
+        described = elem.get("type") == "figure"
+        given = self.figure_overrides.get(elem["_id"], {}).get("text") if described else elem.get("actual_text")
+        return str(given or "").strip()
 
     def unfinished(self, pages: Iterable[int]) -> list[str]:
         """What a fixer still has to decide on these pages, as the plan stands."""
@@ -2583,7 +2637,7 @@ class RemediationPlan:
                 f"Picture {eid} has no description. Describe it, or mark it decorative."
                 for eid in self._undescribed(page)
             ]
-            left += [f"Picture {eid} is never heard: {UNHEARD}" for eid in self._unheard(page)]
+            left += [f"Element {eid} is never heard: {UNHEARD}" for eid in self._unheard(page)]
         return left
 
     def _insert(self, page: int, elem: dict[str, Any], after_id: int | None) -> None:
@@ -2873,6 +2927,7 @@ class RemediationPlan:
                 part.pop("extra_bboxes", None)
                 if made:
                     part.pop("continues", None)
+                    part.pop("row_continues", None)
                 made.append(
                     part
                     | {
@@ -2922,99 +2977,56 @@ class RemediationPlan:
                 "error": "A table's words are in its cells. take_apart_table makes its cells, or those "
                 "of some rows, elements of their own; write_table can make several tables of it.",
             }
-        text, at = str(elem.get("text") or ""), 0
+        text, cuts = str(elem.get("text") or ""), [0]
         for needle in needles:
+            at = cuts[-1]
             found = _found_after(text, needle.strip(), at)
             if found is None:
                 where = "after the start of the element's text" if at == 0 else f"after {text[at:at + 40]!r}"
                 return {"ok": False, "error": f"Could not find {needle.strip()!r} {where}"}
-            at = found
-        made = [{"id": elem_id}]
-        for this, after in zip(parts, parts[1:], strict=False):
-            result = await self._split_once(
-                made[-1]["id"], str(after["starts_with"]).strip(), str(this["type"]), str(after["type"]),
-                this.get("level"), after.get("level"),
-            )
-            if not result["ok"]:
-                return {**result, "parts": made}
-            made[-1] = result["first"]
-            made.append(result["second"])
-        opening = str(parts[0].get("starts_with") or "").strip()
-        if not text.strip().lower().startswith(opening.lower()):
-            return {
-                "ok": True,
-                "parts": made,
-                "note": f"The first part begins where the element does, at {text.strip()[:40]!r}, "
-                f"not at {opening!r}.",
-            }
-        return {"ok": True, "parts": made}
-
-    async def _split_once(
-        self,
-        elem_id: int,
-        needle: str,
-        first_type: str,
-        second_type: str,
-        first_level: int | None,
-        second_level: int | None,
-    ) -> dict[str, Any]:
-        pos = next((i for i, e in enumerate(self.elements) if e["_id"] == elem_id), None)
-        if pos is None:
-            return {"ok": False, "error": f"Unknown element id {elem_id}"}
-        elem = self.elements[pos]
-        full_text = str(elem.get("text") or "")
-        idx = _found_after(full_text, needle, 0)
-        if idx is None:
-            return {"ok": False, "error": f"Could not find {needle!r} after start of element text"}
-        first_text, second_text = full_text[:idx].strip(), full_text[idx:].strip()
-        if not first_text or not second_text:
-            return {"ok": False, "error": "Split would produce an empty half"}
+            cuts.append(found)
+        texts = [text[start:end].strip() for start, end in pairwise([*cuts, len(text)])]
+        if not all(texts):
+            return {"ok": False, "error": "Split would produce an empty part"}
 
         page = int(elem.get("page", 0))
-        boxes = _boxes_of(elem)
-        halves: tuple[list[dict[str, float]], list[dict[str, float]]] = ([], [])
-        if boxes:
+        shares: list[list[dict[str, float]]] = [[] for _ in texts]
+        if boxes := _boxes_of(elem):
             frame = self.frames()[page]
-            halves = await to_thread(
-                _split_boxes_sync,
-                self.input_pdf,
-                page,
-                [frame.to_user_space(box) for box in boxes],
-                first_text,
-                second_text,
+            found_boxes = await to_thread(
+                _split_boxes_sync, self.input_pdf, page, [frame.to_user_space(box) for box in boxes], texts
             )
-            halves = tuple([frame.to_docling(box) for box in half] for half in halves)  # type: ignore[assignment]
+            shares = [[frame.to_docling(box) for box in share] for share in found_boxes]
 
         # Another page's fixer may have edited the list while boxes were measured.
         pos = next((i for i, e in enumerate(self.elements) if e is elem), None)
         if pos is None:
             return {"ok": False, "error": f"Element {elem_id} was changed meanwhile"}
-        next_id = self._new_id()
-        first_elem = copy.deepcopy(elem)
-        first_elem["text"] = first_text
-        second_elem = copy.deepcopy(elem)
-        second_elem.update({"_id": next_id, "text": second_text})
-        second_elem.pop("figure_index", None)
-        if second_elem.get("continued_ref"):
-            # The first half belongs to the page before, the second to the next.
-            second_elem["starts_here"] = True
-        for half, own in zip((first_elem, second_elem), halves):
-            _set_boxes(half, own)
-        for half, half_type, half_level in (
-            (first_elem, first_type, first_level),
-            (second_elem, second_type, second_level),
-        ):
-            self._set_type(half, half_type)
-            self._set_level(half, half_level)
-        self.elements[pos : pos + 1] = [first_elem, second_elem]
-        self.edits_count += 1
-        self.edited_pages.add(page)
-        self.revision += 1
-        return {
+        made = []
+        for number, (part, own_text, share) in enumerate(zip(parts, texts, shares, strict=True)):
+            new = copy.deepcopy(elem) | {"text": own_text}
+            if number:
+                new["_id"] = self._new_id()
+                new.pop("figure_index", None)
+                if new.get("continued_ref"):
+                    # The first part belongs to the page before, the rest to the next.
+                    new["starts_here"] = True
+            _set_boxes(new, share)
+            self._set_type(new, str(part["type"]))
+            self._set_level(new, part.get("level"))
+            made.append(new)
+        self.elements[pos : pos + 1] = made
+        self._touched(page)
+        result: dict[str, Any] = {
             "ok": True,
-            "first": {"id": first_elem["_id"], "type": first_type, "text": first_text[:100]},
-            "second": {"id": second_elem["_id"], "type": second_type, "text": second_text[:100]},
+            "parts": [{"id": new["_id"], "type": new["type"], "text": new["text"][:100]} for new in made],
         }
+        opening = str(parts[0].get("starts_with") or "").strip()
+        if not text.strip().lower().startswith(opening.lower()):
+            result["note"] = (
+                f"The first part begins where the element does, at {text.strip()[:40]!r}, not at {opening!r}."
+            )
+        return result
 
     def handle_merge_elements(
         self, ids: list[int], new_type: str | None = None, level: int | None = None
@@ -3183,7 +3195,7 @@ class RemediationPlan:
         self._untagged = (self._untagged & elsewhere) | {
             eid
             for eid, elem in self._by_id().items()
-            if eid in made_from and elem.get("type") == "figure"
+            if eid in made_from and not elem.get("continued_ref")
             and int(elem.get("page", 0)) in made and eid not in read_back.held
         }
         self._read_revision = revision
@@ -3364,9 +3376,9 @@ class RemediationPlan:
         problems += [
             Problem(
                 page=page,
-                kind="picture",
-                quote=str(self.figure_overrides[eid]["text"])[:200],
-                problem=f"The description of picture {eid} is never heard.",
+                kind="picture" if self._by_id()[eid].get("type") == "figure" else "missing_text",
+                quote=self._given_words(self._by_id()[eid])[:200],
+                problem=f"The words given to element {eid} are never heard.",
                 fix=UNHEARD,
                 models={CHECKS},
             )

@@ -241,25 +241,29 @@ _MARKED = "\ue001"
 # heading or list item: the number of that page.
 _TURN = re.compile("\ue002(\\d+)\ue002")
 _OPEN_OR_CLOSED = re.compile(r"<(/?)(link|lang)\b[^>]*>")
+_OPEN_OR_CLOSED_IN_CELL = re.compile(r"<(/?)(link|lang|ul|li|p)\b[^>]*>")
 CONTINUES = "<continues on a later page>"
 CONTINUED = "<continued from an earlier page>"
 _PRINTED_MARK = re.compile(rf"^([ \t]*{_ITEM_SET_IN}?)(?=(?:#{{1,6}}|-) )", re.MULTILINE)
 
 
-def _by_page(text: str, page: int) -> list[tuple[int, str]]:
-    """What is said on each page of text that begins on ``page``. A link or a
-    language that runs over is closed on one page and opened on the next."""
+def _by_page(
+    text: str, page: int, marks: re.Pattern[str] = _OPEN_OR_CLOSED
+) -> list[tuple[int, str]]:
+    """What is said on each page of text that begins on ``page``. A link, a
+    language or another of ``marks`` that runs over is closed on one page and
+    opened on the next."""
     pieces = _TURN.split(text)
     parts, inside = [], []
     for number, piece in zip([page, *map(int, pieces[1::2])], pieces[::2], strict=True):
         opened = "".join(inside)
-        for tag in _OPEN_OR_CLOSED.finditer(piece):
+        for tag in marks.finditer(piece):
             if not tag[1]:
                 inside.append(tag[0])
             elif inside:
                 inside.pop()
         closed = "".join(f"</{re.split('[<> ]', tag)[1]}>" for tag in reversed(inside))
-        words = _OPEN_OR_CLOSED.sub("", piece).strip()
+        words = marks.sub("", piece).strip()
         parts.append((number, f"{opened}{piece}{closed}" if words or len(pieces) == 1 else ""))
     return parts
 
@@ -356,6 +360,10 @@ def _screen_reader_text(
         row_page: list[int | None] = [None]
         table_page: list[int | None] = [None]
         table_language = [""]
+        # The pages of the table row being read when a page break cuts it, and
+        # its cells: how each opens and closes, and what it says on each page.
+        cut_row: list[list[int]] = [[]]
+        cut_cells: list[tuple[str, str, dict[int, str]]] = []
         # The pages each block being read has spoken on so far, innermost last.
         spoken_on: list[set[int]] = [set()]
 
@@ -394,7 +402,7 @@ def _screen_reader_text(
             if text is None:
                 return
             text = said(text)
-            if figure_descriptions and block_page and not in_cell[0]:
+            if figure_descriptions and block_page and (cut_row[0] or not in_cell[0]):
                 if block_page[-1] not in (None, page):
                     text = f"\ue002{page}\ue002{text}"
                 block_page[-1] = page
@@ -496,6 +504,13 @@ def _screen_reader_text(
                     )
                     (later if later or (place and is_block) else own).append(part)
             return own, later
+
+        def turn_table(page: int, out: list[str]) -> None:
+            """End the table's part on one page and begin the next, when a row is on another."""
+            if page != table_page[0]:
+                emit(f"{CONTINUES}</table>\n", table_page[0], out)
+                emit(f"\n<table continued{table_language[0]}>", page, out)
+                table_page[0] = page
 
         def speak(node, page, out: list[str]) -> int | None:
             if isinstance(node, pikepdf.Array):
@@ -599,8 +614,16 @@ def _screen_reader_text(
                 spoken_in = f' lang="{language}"' if language else ""
                 if tag in ("th", "td"):
                     was, in_cell[0] = in_cell[0], True
+                    if cut_row[0]:
+                        block_page.append(cut_row[0][0])
                     text = inline(node, page)
                     in_cell[0] = was
+                    if cut_row[0]:
+                        block_page.pop()
+                        on = dict(_by_page(text, cut_row[0][0], _OPEN_OR_CLOSED_IN_CELL))
+                        cut_cells.append((f"<{tag}{_cell_spans(node)}{spoken_in}>", f"</{tag}>", on))
+                        marked.pop()
+                        return
                     where = page if page is not None else first_page(node)
                     emit(
                         f"<{tag}{_cell_spans(node)}{spoken_in}>{text}</{tag}>",
@@ -611,12 +634,30 @@ def _screen_reader_text(
                     if tag == "table":
                         table_page[0] = where
                         table_language[0] = spoken_in
+                    elif tag == "tr" and figure_descriptions and len(
+                        on_pages := sorted({ref[0] for ref in marked_refs(node, page) if ref[0] is not None})
+                    ) > 1:
+                        cut_row[0] = on_pages
+                        cut_cells.clear()
+                        walk(node.K, page, [])
+                        cut_row[0] = []
+                        for number in on_pages:
+                            turn_table(number, out)
+                            emit(f"\n<{tag}{spoken_in}>", number, out)
+                            for opened, closed, on in cut_cells:
+                                words = on.get(number, "").strip()
+                                if words and any(on.get(n) for n in on_pages if n < number):
+                                    words = f"{CONTINUED} {words}"
+                                if words and any(on.get(n) for n in on_pages if n > number):
+                                    words = f"{words} {CONTINUES}"
+                                emit(f"{opened}{words}{closed}", number, out)
+                            emit(f"</{tag}>\n", number, out)
+                        marked.pop()
+                        return
                     elif tag == "tr":
                         row_page[0] = where
-                        if figure_descriptions and where is not None and where != table_page[0]:
-                            emit(f"{CONTINUES}</table>\n", table_page[0], out)
-                            emit(f"\n<table continued{table_language[0]}>", where, out)
-                            table_page[0] = where
+                        if figure_descriptions and where is not None:
+                            turn_table(where, out)
                     emit(f"\n<{tag}{spoken_in}>", where, out)
                     if node.get("/K") is not None:
                         walk(node.K, page, out)

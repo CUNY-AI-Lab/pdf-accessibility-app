@@ -67,8 +67,9 @@ with a close-up and the file's own letters, because a model reads past an author
   picture between two items ends one list and starts another.
   An item's level says how deep its list is, so a list can sit inside another.
 - **Over a page.** A table or text can be said to continue from the page before, and is then one
-  table or paragraph over both pages. The tagger's own rules for that apply only when nobody has
-  said.
+  table or paragraph over both pages. A table row cut by the page break can be said to be one row
+  too. A table goes on only from one that ends its page: text after it means it ended there. The
+  tagger's own rules for all this apply only when nobody has said.
 - **In two columns.** Text with several boxes is read in the order of its boxes, whatever order the
   file draws them in. Elements that are joined are read in the order given.
 - **Links.** Links to the same place with nothing between their words are one link, as when a link

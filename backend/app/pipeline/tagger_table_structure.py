@@ -24,7 +24,7 @@ header rows stripped.
 
 import re
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from statistics import median
 from typing import TYPE_CHECKING
 
@@ -32,6 +32,7 @@ import pikepdf
 
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import MeasuredGlyph, union_bbox
+from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES
 from app.pipeline.tagger_ownership import _content_targets, _owner_of
 from app.services.table_decisions import has_headers, header_selection, is_decided, table_action
 
@@ -160,6 +161,19 @@ def _page_height(frame: PageFrame) -> float:
     return frame.top - frame.bottom
 
 
+def text_after_last_table(elements: list[dict]) -> dict | None:
+    """The first of a page's text to be read after its last table, which then
+    ends there. Notes, captions and pictures can follow a table that goes on."""
+    last = max((i for i, e in enumerate(elements) if e.get("type") == "table"), default=len(elements))
+    return next(
+        (
+            e for e in elements[last + 1 :]
+            if e.get("type") in LINK_TEXT_ELEMENT_TYPES - {"note", "caption"} and not e.get("_figure_text")
+        ),
+        None,
+    )
+
+
 def _tables_in_line(
     previous: list[dict], current: list[dict], frames: tuple[PageFrame, PageFrame]
 ) -> tuple[dict, dict] | None:
@@ -169,7 +183,12 @@ def _tables_in_line(
     said = next((e for e in current if e.get("type") == "table" and "continues" in e), None)
     if said is not None:
         tables = [e for e in previous if e.get("type") == "table"]
-        if not said["continues"] or not tables or tables[-1].get("num_cols") != said.get("num_cols"):
+        if (
+            not said["continues"]
+            or not tables
+            or tables[-1].get("num_cols") != said.get("num_cols")
+            or text_after_last_table(previous)
+        ):
             return None
         return tables[-1], said
     before, after = _body_blocks(previous), _body_blocks(current)
@@ -295,6 +314,9 @@ def _mark_table_continuation(root: dict, table: dict, elements: list[dict]) -> b
     )
     if repeated and not apart and not said:
         return False
+    if repeated and not apart:
+        # Its first row is then the header, which is no other row's rest.
+        table["row_continues"] = False
     if repeated and apart:
         table["cells"] = [{**c, "row": c.get("row", 0) - repeated} for c in kept]
         table["num_rows"] = table.get("num_rows", 0) - repeated
@@ -381,9 +403,9 @@ def _table_has_headers(node) -> bool:
     return any(c.get("/S") == "/TH" for row in node.K for c in row.K)
 
 
-def _associate_columns(node) -> None:
-    occupied_until = {}
-    headers = []
+def _placed_cells(node) -> Iterator[tuple[int, int, int, int, pikepdf.Object]]:
+    """A tagged table's cells, each with its row, column, height and width."""
+    occupied_until: dict[int, int] = {}
     for row_index, row in enumerate(node.K):
         col = 0
         for cell in row.K:
@@ -394,18 +416,51 @@ def _associate_columns(node) -> None:
             height = max(1, int(attrs.get("/RowSpan", 1)))
             for c in range(col, col + width):
                 occupied_until[c] = row_index + height
-            if cell.get("/S") == "/TH" and attrs.get("/Scope") == "/Column" and cell.get("/ID"):
-                headers.append((col, col + width, cell.ID))
-            elif cell.get("/S") == "/TD":
-                ids = [ident for start, end, ident in headers if start < col + width and end > col]
-                if ids:
-                    if not isinstance(attrs, pikepdf.Dictionary):
-                        attrs = pikepdf.Dictionary()
-                    attrs["/O"] = pikepdf.Name.Table
-                    existing = list(attrs.get("/Headers") or [])
-                    attrs["/Headers"] = pikepdf.Array(existing + [i for i in ids if i not in existing])
-                    cell.A = attrs
+            yield row_index, col, height, width, cell
             col += width
+
+
+def _associate_columns(node) -> None:
+    headers = []
+    for _, col, _, width, cell in _placed_cells(node):
+        attrs = cell.get("/A", {})
+        if cell.get("/S") == "/TH" and attrs.get("/Scope") == "/Column" and cell.get("/ID"):
+            headers.append((col, col + width, cell.ID))
+        elif cell.get("/S") == "/TD":
+            ids = [ident for start, end, ident in headers if start < col + width and end > col]
+            if ids:
+                if not isinstance(attrs, pikepdf.Dictionary):
+                    attrs = pikepdf.Dictionary()
+                attrs["/O"] = pikepdf.Name.Table
+                existing = list(attrs.get("/Headers") or [])
+                attrs["/Headers"] = pikepdf.Array(existing + [i for i in ids if i not in existing])
+                cell.A = attrs
+
+
+def _join_cut_row(builder: "StructTreeBuilder", node, more) -> bool:
+    """Put the first row of ``more`` in the last row of the table ``node``,
+    cell by cell: a page break cut the row in two."""
+    last = len(node.K) - 1
+    above = {
+        c: (row, height, cell)
+        for row, col, height, width, cell in _placed_cells(node)
+        for c in range(col, col + width)
+        if row <= last < row + height
+    }
+    rest = [placed for placed in _placed_cells(more) if placed[0] == 0]
+    if last < 0 or any(col not in above for _, col, _, _, _ in rest):
+        return False
+    for _, col, height, _, cell in rest:
+        row, reaches, whole = above[col]
+        if last - row + height > reaches:
+            attrs = whole.get("/A") or pikepdf.Dictionary(O=pikepdf.Name.Table)
+            attrs["/RowSpan"] = last - row + height
+            whole.A = attrs
+        if "/Lang" in more and "/Lang" not in cell and str(more.Lang) != str(node.get("/Lang") or ""):
+            cell["/Lang"] = more.Lang
+        builder.move_cell_content(cell, whole)
+    more.K = pikepdf.Array(list(more.K)[1:])
+    return True
 
 
 def _finish_table_structure(builder: "StructTreeBuilder", pages: dict[int, list[dict]]) -> int:
@@ -474,6 +529,11 @@ def _finish_table_structure(builder: "StructTreeBuilder", pages: dict[int, list[
             if a is None or b is None or a == b:
                 continue
             table["_joined_row_offset"] = len(a.K)
+            if table.get("row_continues") and _join_cut_row(builder, a, b):
+                table["_joined_row_offset"] -= 1
+                cached = builder._fragmented_table_cache[id(table)]
+                for place in [place for place in cached if place[0] == 0]:
+                    del cached[place]
             for row in b.K:
                 # The language of this part, which the Table it joins may not share.
                 if "/Lang" in b and "/Lang" not in row and str(b.Lang) != str(a.get("/Lang") or ""):

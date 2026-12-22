@@ -288,6 +288,28 @@ async def test_a_page_is_read_knowing_what_is_a_heading_on_the_others(tmp_path: 
     assert "Plan (page 1)" in told and BODY not in told
 
 
+async def test_words_given_to_an_element_are_heard_or_reported(tmp_path: Path) -> None:
+    """The layout step finds a formula where the file has only a drawing, and
+    another where it has nothing."""
+    path = _pdf(tmp_path / "formula.pdf", [[(BODY, 12, 600)]], shapes="72 500 80 20 re f\n")
+    drawn = _element("formula", "", 500) | {"bbox": {"l": 70.0, "b": 498.0, "r": 154.0, "t": 522.0}}
+    plan = await _compiled(
+        path, _structure([_element("paragraph", BODY, 600), drawn, _element("formula", "", 300)])
+    )
+    given = [{"id": 1, "actual_text": "x equals 2"}, {"id": 2, "actual_text": "y equals 3"}]
+    assert plan.handle_update_elements(given)["ok"]
+    await plan.handle_compile_and_verify()
+    assert plan.reading(0).count("x equals 2") == 1 and "y equals 3" not in plan.reading(0)
+    [unheard] = plan.found_by_checks()
+    assert unheard.quote == "y equals 3" and unheard.page == 0
+    assert any("Element 2" in left for left in plan.unfinished([0]))
+
+    # Its type can change later without its words.
+    assert plan.handle_update_elements([{"id": 1, "type": "paragraph"}, {"id": 2, "type": "artifact"}])["ok"]
+    await plan.handle_compile_and_verify()
+    assert plan.reading(0).count("x equals 2") == 1 and not plan.found_by_checks()
+
+
 async def test_a_missed_picture_can_be_added(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "shapes.pdf", [[(BODY, 12, 600)]], shapes="300 100 80 20 re f\n")
     plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
@@ -501,6 +523,26 @@ async def test_one_split_makes_as_many_parts_as_it_is_given(tmp_path: Path) -> N
     assert not unsaid["ok"] and "[2]" in unsaid["error"] and len(plan.elements) == 3
     wrong_order = await plan.handle_split_element(split["parts"][0]["id"], [{"type": "list_item"}, {"starts_with": "Commission", "type": "list_item"}, {"starts_with": "ASMFC", "type": "list_item"}])
     assert not wrong_order["ok"] and len(plan.elements) == 3
+
+
+async def test_a_line_is_split_in_whatever_order_its_words_are_listed(tmp_path: Path) -> None:
+    """The element lists them in another order than the page, whose line also
+    has letters that a text recognizer made of a drawing."""
+    from tests.test_table_writing import _draw
+
+    line = [("RR NC", 510), ("Colombia", 170), ("Pakistan", 270), ("Japan", 370), ("Brazil", 440), ("Myanmar", 72)]
+    path = _draw(tmp_path / "line.pdf", [line])
+    words = ["Colombia", "Japan", "Brazil", "Pakistan", "Myanmar"]
+    countries = _element("paragraph", " ".join(words), 700) | {
+        "bbox": {"l": 70.0, "b": 696.0, "r": 560.0, "t": 712.0}
+    }
+    plan = await _compiled(path, _structure([countries]))
+    plan.elements[0]["text"] = " ".join(words)
+    split = await plan.handle_split_element(0, [{"starts_with": word, "type": "list_item"} for word in words])
+    assert [part["text"] for part in split["parts"]] == words
+    await plan.read_back()
+    heard = [item for item in plan.reading(0).splitlines() if item]
+    assert [[word for word in item.split() if word in words] for item in heard] == [[word] for word in words]
 
 
 async def test_a_table_the_file_has_no_text_for_is_a_picture(tmp_path: Path) -> None:

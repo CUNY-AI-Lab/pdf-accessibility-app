@@ -83,7 +83,8 @@ number or letter follows it; \\- or \\# begins a line where a dash or # is only 
 empty line is where a paragraph, or anything else, ends; <table> marks a table, and
 <table continued> one that began on the page before; where a paragraph, list item or table runs
 over pages, <continues on a later page> ends its part on one and <continued from an earlier
-page>, or <table continued>, begins the rest, which is heard straight after that part;
+page>, or <table continued>, begins the rest, which is heard straight after that part; a table
+row cut by a page break is one row, shown on each page with that page's part of its cells;
 <ul> and <li> mark a list in a cell, and <p> each of its paragraphs when it has several;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
 lang="es" a table, row or cell, as being in that language. The words come from the file itself.
