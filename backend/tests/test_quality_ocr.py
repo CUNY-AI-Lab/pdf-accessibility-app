@@ -213,3 +213,19 @@ async def test_mixed_pipeline_sends_only_selected_pages_to_ocr_and_extracts_its_
     )
     assert calls == [tmp_path / "ocred.pdf", "extracted"]
     await engine.dispose()
+
+
+@pytest.mark.parametrize("native,forced", [(400, []), (20, [0])])
+def test_one_undecodable_symbol_does_not_discard_a_page_of_readable_text(tmp_path, native, forced):
+    """Forced OCR replaces every native character on the page, so an ornament
+    drawn with a Type 3 font is no reason to use it on a page of text."""
+    source = tmp_path / "input.pdf"
+    type3_document(source)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[0]
+        page.Resources.Font.F2 = helvetica(pdf)
+        page.contents_add(
+            f"BT /F2 8 Tf 20 700 Td ({'a' * native}) Tj ET".encode(), prepend=False
+        )
+        pdf.save(source)
+    assert unmapped_type3_pages(source) == forced
