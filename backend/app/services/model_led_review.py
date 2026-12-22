@@ -89,15 +89,18 @@ SPOKEN_FORM = """\
 In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " means "list item", set
 in by two spaces for each list around its own: it stands for a printed bullet, and a printed
 number or letter follows it; <new list> between two list items means that a second list begins,
-and not that the first goes on; <list continued> means that a list with items
-on an earlier page goes on here, and is not said of one that was only introduced there;
-<contents entry> begins each entry of a table of contents, set in like a list item; \\- or \\# begins a line where a dash or # is only printed; an empty line is
-where a paragraph, or anything else, ends; <table> marks a table, and
-<table continued> one that began on the page before; where a paragraph, list item or table runs
-over pages, <continues on a later page> ends its part on one and <continued from an earlier
-page>, or <table continued>, begins the rest, which is heard straight after that part; a table
+and not that the first goes on; <list continued> means that a list with items on an earlier
+page goes on here, and is not said of one that was only introduced there; <contents entry>
+begins each entry of a table of contents, set in like a list item; \\- or \\# begins a line
+where a dash or # is only printed; an empty line is where a paragraph, or anything else, ends;
+<table> marks a table, and <table continued> one that began on the page before; where a
+paragraph, list item or table runs over pages, <continues on a later page> ends its part on one
+and <continued from an earlier page>, or <table continued>, begins the rest, which is heard
+straight after that part; a table
 row cut by a page break is one row, shown on each page with that page's part of its cells, after
-the first as <tr continued>, where a cell with nothing more to say is empty;
+the first as <tr continued>, where a cell with nothing more to say is empty, and one that was
+cut inside a list begins with <ul continued>, inside an item of it with <li continued> as well,
+and inside a paragraph with <p continued>;
 <ul> and <li> mark a list in a cell, <h1> to <h6> a heading there, <table> a table printed
 inside it, and <p> each of its paragraphs when it has several;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
@@ -121,6 +124,8 @@ NOT_PROBLEMS = """\
   part of an address, and underlined words may not be a link in the file
 - \u25af in the spoken text: a symbol a later step repairs
 - letters, signs and subscripts inside a sentence of math, when each of them is spoken
+- a mistake the author made, such as a misspelling, a wrong number or a broken cross-reference,
+  being spoken as it is printed: only the author can correct it
 - wording or level choices that are a matter of taste"""
 
 # For a reading of a page alone.

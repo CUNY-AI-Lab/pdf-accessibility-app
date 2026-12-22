@@ -274,7 +274,7 @@ def _by_page(
         closed = "".join(f"</{re.split('[<> ]', tag)[1]}>" for tag in reversed(open_here))
         words = marks.sub("", piece).strip()
         parts.append((number, f"{opened}{piece}{closed}" if words or len(pieces) == 1 else ""))
-        goes_on = re.sub(r"<(table|tr)>", r"<\1 continued>", "".join(open_here))
+        goes_on = re.sub(r"<(table|tr|ul|li|p|h[1-6])>", r"<\1 continued>", "".join(open_here))
         opened = goes_on + "".join(inside[len(open_here) :])
     return parts
 

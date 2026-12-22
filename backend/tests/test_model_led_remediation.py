@@ -3728,7 +3728,7 @@ async def test_whoever_works_on_a_page_is_told_how_the_page_before_ends(tmp_path
         element.pop("continuation", None)
 
     def join(text: str) -> dict[str, Any]:
-        begins_there = first in text and "Your job is page 1." in text and CONTINUED not in text
+        begins_there = first in text and "Your job is page 1." in text and f"{CONTINUED} {rest}" not in text
         return _call(
             *([("update_elements", {"edits": [{"id": 2, "continued_from_page_before": True}]})] if begins_there else []),
             ("finish", {"summary": "done"}),

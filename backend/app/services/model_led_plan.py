@@ -569,15 +569,16 @@ def _images_sync(pdf_path: Path, page_index: int) -> list[dict[str, float]]:
     return with_images
 
 
-def _row_texts(table: dict[str, Any], at: int) -> list[str]:
-    """What each cell says of one of a table's rows, counted from its end if below 0."""
+def _row_texts(table: dict[str, Any], at: int) -> dict[int, str]:
+    """What each cell says of one of a table's rows, counted from its end if
+    below 0, by its column."""
     rows: dict[int, list[dict[str, Any]]] = {}
     for cell in table.get("cells") or []:
         rows.setdefault(int(cell.get("row", 0)), []).append(cell)
     if not rows:
-        return []
-    row = rows[sorted(rows)[at]]
-    return [str(cell.get("text") or "") for cell in sorted(row, key=lambda cell: int(cell.get("col", 0)))]
+        return {}
+    row = sorted(rows[sorted(rows)[at]], key=lambda cell: int(cell.get("col", 0)))
+    return {int(cell.get("col", 0)): str(cell.get("text") or "") for cell in row}
 
 
 def _set_boxes(elem: dict[str, Any], boxes: list[dict[str, float]]) -> None:
@@ -2255,7 +2256,7 @@ class RemediationPlan:
             part, name = found, f"Part {[round(side) for side in box]}"
         else:
             missing = "box" if box is None else "page"
-            return {"ok": False, "error": f"`{missing}` is missing. Give an element's id, or a page and a box."}, []
+            return {"ok": False, "error": f"`{missing}` is missing. Give the page, and an element's id or a box."}, []
         padding = 24 if elem_id is not None else 0
         uri = await to_thread(_render_part_sync, self.input_pdf, page, part, padding)
         return {"ok": True, "page": page}, [
@@ -2614,11 +2615,17 @@ class RemediationPlan:
                 continue
             # So that whoever sees one of the two pages can tell whether a row was cut.
             before = [e for _, e in self.page_elements(int(rest.get("page", 0)) - 1) if e.get("type") == "table"]
-            done[f"joined_to_{side}"] = {
-                "last_row_before_break": [text[-60:] for text in _row_texts(before[-1], -1)],
-                "first_row_after_break": [text[:60] for text in _row_texts(rest, 0)],
-                "one_row_cut_in_two": bool(rest.get("row_continues")),
-            } | self._read_twice(rest)
+            last, first = _row_texts(before[-1], -1), _row_texts(rest, 0)
+            done[f"joined_to_{side}"] = (
+                {"cells_heard_as_one": [
+                    f"{last.get(col, '')[-60:]} + {first.get(col, '')[:60]}" for col in sorted({*last, *first})
+                ]}
+                if rest.get("row_continues")
+                else {
+                    "last_row_before_break": [text[-60:] for text in last.values()],
+                    "first_row_after_break": [text[:60] for text in first.values()],
+                }
+            ) | self._read_twice(rest)
         return done
 
     def _read_twice(self, table: dict[str, Any]) -> dict[str, Any]:

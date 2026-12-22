@@ -85,6 +85,8 @@ class Cell:
     tables: list[dict[str, Any]] = field(default_factory=list)
     # Which of its lists are ordered, by the numbers they have in those places.
     ordered: frozenset[int] = frozenset()
+    # Whether its first piece is the rest of one that began on the page before.
+    goes_on: bool = False
     # What the page has for it: the characters, line by line, and as text.
     lines: list[list[Glyph]] = field(default_factory=list)
     spoken: str = ""
@@ -157,6 +159,22 @@ class _Reader(HTMLParser):
                 break
         return False
 
+    def _went_on(self, role: str) -> bool:
+        """A closing tag without its opening one, after text that the cell
+        begins with: a page break cut the cell, and the text is the rest of an
+        item or paragraph of the page before."""
+        # The first place is the cell itself, where its text begins.
+        first = self.cell["text"].split()[1:2]
+        if self.inside or not first or first[0].startswith(_HERE) or (role == "P" and len(self.cell["places"]) > 1):
+            return False
+        around = (("L", self.made), ("LI", self.made + 1)) if role == "LI" else ((role, self.made),)
+        self.cell["goes_on"] = True
+        self.cell["places"] = [(*around, *place) for place in self.cell["places"]]
+        if role == "LI":
+            self.inside, self.last_item[self.made] = [around[0]], self.made + 1
+        self.made += len(around)
+        return True
+
     def _inner_rows(self) -> list[list[dict[str, Any]]] | None:
         """The rows of the table inside the cell that is being read, if one is."""
         number = next((n for role, n in reversed(self.inside) if role == "Table"), None)
@@ -199,7 +217,7 @@ class _Reader(HTMLParser):
             }
             rows[-1].append(made)
             if inner is None:
-                self.cell = made | {"text": "", "places": [], "tables": {}, "ordered": set()}
+                self.cell = made | {"text": "", "goes_on": False, "places": [], "tables": {}, "ordered": set()}
                 rows[-1][-1] = self.cell
                 self.inside, self.last_item, self.made = [], {}, 0
             else:
@@ -212,16 +230,18 @@ class _Reader(HTMLParser):
             self._open("L")
             if tag == "ol" and self.inside[-1][0] == "L":
                 self.cell["ordered"].add(self.inside[-1][1])
-        elif tag == "li" and (
-            open_lists := [at for at, (role, _) in enumerate(self.inside) if role in {"L", "TD"}]
-        ) and self.inside[open_lists[-1]][0] == "L":
-            del self.inside[open_lists[-1] + 1 :]
+        elif tag == "li":
+            around = [at for at, (role, _) in enumerate(self.inside) if role in {"L", "TD"}]
+            if around and self.inside[around[-1]][0] == "L":
+                del self.inside[around[-1] + 1 :]
+            else:
+                self._open("L")
             self._open("LI")
         elif tag in {"p", "div"}:
             self._open("P")
         elif tag in _HEADINGS:
             self._open(tag.upper())
-        elif tag in {"br", "li"}:
+        elif tag == "br":
             self.cell["text"] += " "
             return
         else:
@@ -242,7 +262,9 @@ class _Reader(HTMLParser):
             roles = {"P"}
         elif tag in _HEADINGS:
             roles = {tag.upper()}
-        if self.cell is not None and self._close(roles):
+        if self.cell is not None and (
+            self._close(roles) or (tag in {"li", "p"} and self._went_on("LI" if tag == "li" else "P"))
+        ):
             self._here()
 
     def handle_data(self, data: str) -> None:
@@ -250,8 +272,9 @@ class _Reader(HTMLParser):
             self.cell["text"] += data
 
 
-def _words_and_pieces(text: str, places: list[Place]) -> tuple[list[str], list[Piece | None]]:
-    """A cell's words as written, and the piece of it each is in."""
+def _words_and_pieces(text: str, places: list[Place], goes_on: bool) -> tuple[list[str], list[Piece | None]]:
+    """A cell's words as written, and the piece of it each is in. ``goes_on``
+    is whether the first is the rest of one that began on the page before."""
     words: list[str] = []
     where: list[Place] = []
     here: Place = ()
@@ -262,13 +285,16 @@ def _words_and_pieces(text: str, places: list[Place]) -> tuple[list[str], list[P
         else:
             words.append(word)
             where.append(here)
-    # What each cell, list or item holds. One paragraph is the whole of it.
+    # What each cell, list or item holds. One paragraph is the whole of it,
+    # unless it began on the page before.
     held: dict[Place, set[tuple[str, int] | None]] = defaultdict(set)
     for place in where:
         for at in range(len(place) + 1):
             held[place[:at]].add(place[at] if at < len(place) else None)
     where = [
-        place[:-1] if place and place[-1][0] == "P" and len(held[place[:-1]]) == 1 else place
+        place[:-1]
+        if place and place[-1][0] == "P" and len(held[place[:-1]]) == 1 and not (goes_on and len(place) == 1)
+        else place
         for place in where
     ]
     if not any(where):
@@ -295,12 +321,12 @@ def parse_table(html: str) -> Table:
     if not rows:
         raise ValueError("There are no rows in that: write <table>, with <tr>, <th> and <td>.")
     for made in (made for row in rows for made in row):
-        made["words"], made["pieces"] = _words_and_pieces(made["text"], made["places"])
+        made["words"], made["pieces"] = _words_and_pieces(made["text"], made["places"], made["goes_on"])
     laid_out, num_cols = _laid_out(rows, starts)
     cells = [
         Cell(
             r, col, row_span, made["cols"], " ".join(made["words"]), header, made["pieces"],
-            _inner_tables(made), frozenset(made["ordered"]),
+            _inner_tables(made), frozenset(made["ordered"]), made["goes_on"],
         )
         for r, col, row_span, made, header in laid_out
     ]
@@ -805,7 +831,8 @@ def letters_of(words: str, box: Box, number: int) -> list[Glyph]:
 def pieces_of(cell: Cell) -> list[dict[str, Any]]:
     """The pieces of a cell that holds several, each with where it is in the
     cell and a box for each of its lines. One that is a heading is made like a
-    heading of the page, with its level and words."""
+    heading of the page, with its level and words. The first is marked when it
+    is the rest of one that began on the page before."""
     pieces = []
     for (number, place), lines in sorted(cell.listed.items()):
         piece: dict[str, Any] = {
@@ -813,6 +840,8 @@ def pieces_of(cell: Cell) -> list[dict[str, Any]]:
         }
         if place and (role := place[-1][0]).lower() in _HEADINGS:
             piece |= {"type": "heading", "level": int(role[1:]), "text": cell.said[number, place]}
+        if cell.goes_on and number == 0:
+            piece["goes_on"] = True
         pieces.append(piece)
     return pieces
 

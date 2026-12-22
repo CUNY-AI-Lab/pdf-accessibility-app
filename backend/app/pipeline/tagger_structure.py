@@ -37,8 +37,12 @@ def _source_key(source_element: dict[str, Any]) -> Any:
     return source_element.get("continued_ref") or id(source_element)
 
 
+def _tag_name(node: pikepdf.Object) -> str | None:
+    return str(node.get("/S")) if isinstance(node, pikepdf.Dictionary) and "/S" in node else None
+
+
 def _is_list(node: pikepdf.Object) -> bool:
-    return isinstance(node, pikepdf.Dictionary) and node.get("/S") == "/L"
+    return _tag_name(node) == "/L"
 
 
 def _goes_on_as_table(above: pikepdf.Object, below: pikepdf.Object) -> bool:
@@ -948,9 +952,10 @@ class StructTreeBuilder:
             cells = self._ensure_fragmented_table(table)
         return cells.get(tuple(_as_positive_int(cell.get(key, 0), default=0) for key in ("row", "col")))
 
-    def move_cell_content(self, cell: pikepdf.Object, into: pikepdf.Object) -> None:
+    def move_cell_content(self, cell: pikepdf.Object, into: pikepdf.Object, goes_on: bool = False) -> None:
         """Put what a table cell holds at the end of another. The language and
-        the words spoken for either stay with its own part."""
+        the words spoken for either stay with its own part. ``goes_on`` is
+        whether the page break cut an item or a paragraph as it did the cell."""
         if not len(cell.K):
             return
         if "/ActualText" in into:
@@ -959,15 +964,22 @@ class StructTreeBuilder:
         if "/ActualText" in cell or "/Lang" in cell:
             into.K.append(self._cell_content(cell, into, ("/ActualText", "/Lang")))
             return
-        self._give_content(cell, into)
-        rest = list(cell.K)
-        if len(into.K) and (
-            (_is_list(into.K[-1]) and _is_list(rest[0])) or _goes_on_as_table(into.K[-1], rest[0])
-        ):
-            # A list or table the page break cut, as it did the cell.
-            for item in rest.pop(0).K:
-                item["/P"] = into.K[-1]
-                into.K[-1].K.append(item)
+        self._join_content(cell, into, goes_on)
+
+    def _join_content(self, part: pikepdf.Object, into: pikepdf.Object, goes_on: bool) -> None:
+        """Put what a tag holds at the end of another. A list or table that
+        ends the one and begins the other is one, and so, with ``goes_on``, is
+        an item or a paragraph."""
+        self._give_content(part, into)
+        rest = list(part.K)
+        if len(into.K) and rest:
+            above, below = into.K[-1], rest[0]
+            if (
+                (_is_list(above) and _is_list(below))
+                or _goes_on_as_table(above, below)
+                or (goes_on and _tag_name(above) == _tag_name(below) and _tag_name(above) in {"/LI", "/LBody", "/P"})
+            ):
+                self._join_content(rest.pop(0), above, goes_on)
         into.K.extend(rest)
 
     def _cell_content(

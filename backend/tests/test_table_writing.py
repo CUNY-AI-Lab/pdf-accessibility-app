@@ -300,7 +300,9 @@ def test_what_is_outside_a_table_in_a_cell_is_not_ended_from_inside_it() -> None
     ).cells
     outer, within = ["L", "LI"], ["L", "LI", "Table", "TD"]
     assert cell.text.split() == ["Dates", "May", "1", "2", "are", "set", "Rooms"]
-    assert [[role for role, _ in place] for _, place in filter(None, cell.items)] == [outer, *[within] * 3, *[outer] * 3]
+    assert [[role for role, _ in place] for _, place in filter(None, cell.items)] == [
+        outer, *[within] * 2, [*within, "L", "LI"], *[outer] * 3
+    ]
     [inner] = cell.tables
     assert (inner["num_rows"], inner["num_cols"]) == (2, 2)
     assert [(c["row"], c["col"], c["row_span"]) for c in inner["cells"]] == [(0, 0, 2), (0, 1, 1), (1, 1, 1)]
@@ -509,7 +511,35 @@ def test_the_words_of_each_list_item_are_told_apart() -> None:
     assert table.cells[0].items == [
         (0, ()), (1, outer), (2, (*outer, ("L", 2), ("LI", 3))), (3, ()), (4, (("L", 4), ("LI", 5)))
     ]
-    assert table.cells[1].items == [None]
+    # An item written without its list is still an item.
+    assert table.cells[1].items == [(0, (("L", 0), ("LI", 1)))]
+
+
+@pytest.mark.parametrize(
+    ("html", "places"),
+    [
+        ("the rest</li><li>next</li></ul>", {"the rest": "L LI", "next": "L LI"}),
+        ("the rest</li></ul></li><li>next</li></ul>after", {"the rest": "L LI L LI", "next": "L LI", "after": ""}),
+        ("the rest</p><p>next</p>", {"the rest": "P", "next": "P"}),
+        ("the rest</p>", {"the rest": "P"}),
+        ("the rest</p></li><li>next</li></ul>", {"the rest": "L LI", "next": "L LI"}),
+    ],
+)
+def test_a_cell_can_begin_with_the_rest_of_an_item_or_paragraph(html: str, places: dict[str, str]) -> None:
+    [cell] = parse_table(f"<table><tr><td>{html}</td></tr></table>").cells
+    found: dict[str, list[str]] = {}
+    for word, piece in zip(cell.text.split(), cell.items, strict=True):
+        found.setdefault(" ".join(role for role, _ in piece[1]), []).append(word)
+    wanted: dict[str, list[str]] = {}
+    for words, inside in places.items():
+        wanted.setdefault(inside, []).extend(words.split())
+    assert found == wanted and cell.goes_on
+
+
+@pytest.mark.parametrize("html", ["<p>a<ul><li>b</li></ul></p>", "<ul><li>a</li></li><li>b</li></ul></ul>", "a<br>b", "a<p>b</p></p>"])
+def test_a_closing_tag_too_many_does_not_say_that_a_cell_goes_on(html: str) -> None:
+    [cell] = parse_table(f"<table><tr><td>{html}</td></tr></table>").cells
+    assert not cell.goes_on
 
 
 def test_the_words_of_each_paragraph_in_a_cell_are_told_apart() -> None:
@@ -673,7 +703,8 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
     await plan.read_back()
     assert f"<td>Bring a card, and</td></tr>\n{CONTINUES}</table>" in plan.reading(0)
 
-    assert plan.handle_update_table(1, row_continued_from_page_before=True)["ok"]
+    joined = plan.handle_update_table(1, row_continued_from_page_before=True)["joined_to_page_before"]
+    assert joined["cells_heard_as_one"] == ["Monday + ", "Bring a card, and + sign in at the desk"]
     checked = await plan.handle_compile_and_verify()
     assert f"<th>Monday</th><td>Bring a card, and {CONTINUES}</td></tr>" in plan.reading(0)
     first, second = re.findall("<tr.*</tr>", plan.reading(1))
@@ -707,7 +738,7 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
     assert (await plan.handle_write_table([0], html))["ok"]
     checked = await plan.handle_compile_and_verify()
     assert re.search(rf"<ul><li>Bring a card, and</li>\s*</ul> {CONTINUES}", plan.reading(0))
-    assert f"<td>{CONTINUED} <ul><li>sign in</li> <li>at the desk</li></ul></td>" in plan.reading(1)
+    assert f"<td>{CONTINUED} <ul continued><li>sign in</li> <li>at the desk</li></ul></td>" in plan.reading(1)
     assert not checked["verapdf"]["failed_rules"]
     await tag_pdf(path, made, plan.export_clean_plan()[0], [], language="en")
     with pikepdf.open(made) as pdf:
@@ -715,6 +746,85 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
         [table] = [node for node in document.K if node.S == "/Table"]
         [rules] = [kid for kid in table.K[1].K[1].K if kid.get("/S") == "/L"]
         assert len(rules.K) == 3 and all(item.P.objgen == rules.objgen for item in rules.K)
+
+
+@pytest.mark.parametrize(
+    ("ends", "begins", "first", "second", "tags"),
+    [
+        (
+            "<ul><li>Bring a card</li><li>and then</li></ul>",
+            "sign in</li><li>at the desk</li></ul>",
+            "<ul><li>Bring a card</li> <li>and then</li></ul>",
+            "<ul continued><li continued>sign in</li> <li>at the desk</li></ul>",
+            {"/L": 1, "/LI": 3, "/LBody": 3},
+        ),
+        (
+            "<ul><li>Bring a card<ul><li>and then",
+            "sign in</li></ul></li><li>at the desk</li></ul>",
+            "<ul><li>Bring a card <ul><li>and then</li></ul></li></ul>",
+            "<ul continued><li continued><ul continued><li continued>sign in</li></ul></li> <li>at the desk</li></ul>",
+            {"/L": 2, "/LI": 3, "/LBody": 3},
+        ),
+        (
+            "<p>Bring a card</p><p>and then",
+            "sign in</p><p>at the desk</p>",
+            "<p>Bring a card</p> <p>and then</p>",
+            "<p continued>sign in</p> <p>at the desk</p>",
+            {"/P": 3},
+        ),
+        # Told only that the row was cut, what each page has stays apart.
+        (
+            "<p>Bring a card</p><p>and then</p>",
+            "<p>sign in</p><p>at the desk</p>",
+            "<p>Bring a card</p> <p>and then</p>",
+            "<p>sign in</p> <p>at the desk</p>",
+            {"/P": 4},
+        ),
+    ],
+)
+async def test_what_a_page_break_cuts_inside_a_cell_is_one(
+    tmp_path: Path, ends: str, begins: str, first: str, second: str, tags: dict[str, int]
+) -> None:
+    import pikepdf
+
+    head = [["Day", "Rules"], ["Monday", "Bring a card"], ["", "and then"]]
+    tail = [["", "sign in"], ["", "at the desk"], ["Tuesday", "Closed"]]
+    path = _draw_grid(tmp_path / "t.pdf", head)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages.append(pdf.pages[0])
+        pdf.pages[1].Contents = pdf.make_stream(
+            b"".join(
+                b"BT /F1 12 Tf %d %d Td (%s) Tj ET\n" % (72 + 100 * c, 700 - 20 * r, text.encode())
+                for r, row in enumerate(tail) for c, text in enumerate(row) if text
+            )
+        )
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_grid(head), _grid(tail, page=1)], pages=2))
+    top = f'<table><tr><th>Day</th><th>Rules</th></tr><tr><th scope="row">Monday</th><td>{ends}</td></tr></table>'
+    rest = f'<table><tr><td></td><td>{begins}</td></tr><tr><th scope="row">Tuesday</th><td>Closed</td></tr></table>'
+    assert (await plan.handle_write_table([0], top))["ok"] and (await plan.handle_write_table([1], rest))["ok"]
+    assert plan.handle_update_table(1, continued_from_page_before=True, row_continued_from_page_before=True)["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert f"<td>{first} {CONTINUES}</td>" in " ".join(plan.reading(0).split())
+    assert f"<td>{CONTINUED} {second}</td>" in re.sub(r"(<(?:p|li)[^>]*>) ", r"\1", plan.reading(1))
+    assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
+
+    made = tmp_path / "made.pdf"
+    await tag_pdf(path, made, plan.export_clean_plan()[0], [], language="en")
+    counts: dict[str, int] = {}
+
+    def count(node) -> None:
+        for kid in node.K:
+            if isinstance(kid, pikepdf.Dictionary) and "/S" in kid:
+                assert kid.P.objgen == node.objgen
+                counts[str(kid.S)] = counts.get(str(kid.S), 0) + 1
+                count(kid)
+
+    with pikepdf.open(made) as pdf:
+        [document] = pdf.Root.StructTreeRoot.K
+        [table] = [node for node in document.K if node.S == "/Table"]
+        count(table.K[1].K[1])
+    assert counts == tags
 
 
 @pytest.mark.parametrize("own_header", [False, True])
@@ -908,7 +1018,7 @@ async def test_a_table_can_be_joined_or_parted_from_either_page(tmp_path: Path, 
 
     cut = plan.handle_update_table(mine, **{f"row_{goes_on}": True})
     [sides] = (value for key, value in cut.items() if key.startswith("joined_to_"))
-    assert sides["last_row_before_break"][0] == "Library" and sides["first_row_after_break"][0] == "Lab"
+    assert sides["cells_heard_as_one"][0] == "Library + Lab"
     await plan.read_back()
     assert "<tr continued>" in plan.reading(1)
     assert plan.handle_update_table(mine, **{f"row_{goes_on}": False})["ok"]

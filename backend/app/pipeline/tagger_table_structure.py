@@ -510,9 +510,9 @@ def _associate_columns(node) -> None:
                 cell.A = attrs
 
 
-def _join_cut_row(builder: "StructTreeBuilder", node, more) -> bool:
-    """Put the first row of ``more`` in the last row of the table ``node``,
-    cell by cell: a page break cut the row in two."""
+def _join_cut_row(builder: "StructTreeBuilder", node, more, table: dict) -> bool:
+    """Put the first row of ``more``, the tag of ``table``, in the last row of
+    the table ``node``, cell by cell: a page break cut the row in two."""
     last = len(node.K) - 1
     above = {
         c: (row, height, cell)
@@ -523,6 +523,11 @@ def _join_cut_row(builder: "StructTreeBuilder", node, more) -> bool:
     rest = [placed for placed in _placed_cells(more) if placed[0] == 0]
     if last < 0 or any(col not in above for _, col, _, _, _ in rest):
         return False
+    cut = {
+        builder.table_cell(table, cell).objgen
+        for cell in table.get("cells") or []
+        if any(piece.get("goes_on") for piece in cell.get("items") or [])
+    }
     for _, col, height, _, cell in rest:
         row, reaches, whole = above[col]
         if last - row + height > reaches:
@@ -531,7 +536,7 @@ def _join_cut_row(builder: "StructTreeBuilder", node, more) -> bool:
             whole.A = attrs
         if "/Lang" in more and "/Lang" not in cell and str(more.Lang) != str(node.get("/Lang") or ""):
             cell["/Lang"] = more.Lang
-        builder.move_cell_content(cell, whole)
+        builder.move_cell_content(cell, whole, cell.objgen in cut)
     more.K = pikepdf.Array(list(more.K)[1:])
     return True
 
@@ -602,7 +607,7 @@ def _finish_table_structure(builder: "StructTreeBuilder", pages: dict[int, list[
             if a is None or b is None or a == b:
                 continue
             table["_joined_row_offset"] = len(a.K)
-            if table.get("row_continues") and _join_cut_row(builder, a, b):
+            if table.get("row_continues") and _join_cut_row(builder, a, b, table):
                 table["_joined_row_offset"] -= 1
                 cached = builder._fragmented_table_cache[id(table)]
                 for place in [place for place in cached if place[0] == 0]:
