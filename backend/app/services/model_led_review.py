@@ -174,7 +174,8 @@ outline is real text in the file, whatever it looks like in the picture.
 Report a problem only when it would cost a listener something: a title that doesn't identify the
 document (a file name, the wrong title, run-together words), the wrong language, an outline
 where sections of the same rank have different levels or a part sits under the wrong section,
-or headings that are clearly not headings. Matters of taste are not problems.
+headings that are clearly not headings, or a running header or footer that is listed as spoken
+on some pages and silent on others. Matters of taste are not problems.
 
 Reply with only JSON:
 {{"problems": [{{"page": 1, "kind": "title" | "language" | "heading" | "bookmarks" | "other",

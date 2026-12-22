@@ -104,6 +104,8 @@ COMPLETE_IN_ONE_TURN = {
 
 SAME_BOOKMARKS = "One for every heading, in the same order, at its level and going to its page."
 
+SPOKEN_AGAIN = "Printed in the same place on several pages, and spoken on some but silent on others:"
+
 Place = int | None  # a zero-based page, or None for the document as a whole
 
 FIXER_PROMPT = f"""\
@@ -258,7 +260,8 @@ class Reviewers:
             return self.plan.page_review_digest(place, levels=found)
         structure = self.plan.structure
         return page_digest(
-            structure.get("title"), structure.get("language"), self.plan.outline(), self.plan.bookmarks
+            structure.get("title"), structure.get("language"), self.plan.outline(), self.plan.bookmarks,
+            self.plan.spoken_again(),
         )
 
     def places(self) -> list[Place]:
@@ -400,6 +403,7 @@ class Reviewers:
                 f"Heading outline:\n{self.outline() or '(no headings)'}\n\n"
                 f"Bookmarks:\n{bookmarks or '(none)'}"
             ),
+            *([_text(f"{SPOKEN_AGAIN}\n{again}")] if (again := _spoken_again(plan, 1)) else []),
             *map(_text, self.decided(None)),
         ]
 
@@ -637,6 +641,7 @@ class Fixers:
                 f"The document, as it is now:\n{_json(self.plan.handle_get_document_map())}",
                 "Bookmarks:\n"
                 + (SAME_BOOKMARKS if self.plan.bookmarks_are_the_headings() else _json(self.plan.bookmarks)),
+                *([f"{SPOKEN_AGAIN}\n{again}"] if (again := _spoken_again(self.plan, 0)) else []),
                 *self.reviewers.decided(None),
             ]
         )
@@ -879,6 +884,15 @@ class Fixers:
             return {"ok": False, "error": f"Missing argument {exc}"}, []
         except (TypeError, ValueError, AttributeError) as exc:
             return {"ok": False, "error": f"Those arguments do not work: {exc}"}, []
+
+
+def _spoken_again(plan: RemediationPlan, first_page: int) -> str:
+    """The running lines that are not silent everywhere, with pages numbered from ``first_page``."""
+    return "\n".join(
+        f'- "{words}": spoken on {", ".join(str(p + first_page) for p in spoken)}; '
+        f"silent on {', '.join(str(p + first_page) for p in silent)}"
+        for words, (spoken, silent) in plan.spoken_again().items()
+    )
 
 
 def _what_changed(calls: list[dict[str, Any]]) -> str:

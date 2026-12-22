@@ -3208,3 +3208,36 @@ async def test_whoever_works_on_a_page_is_told_how_the_page_before_ends(tmp_path
     apart, last = (e for e in result.structure_json["elements"] if e["text"] in (first, rest))
     assert apart["continued_ref"] == last["continued_ref"]
     assert any(f"{first} {CONTINUES}" in sent and f"{CONTINUED} {rest}" in sent for sent in reader.sent)
+
+
+async def test_a_footer_silent_on_some_pages_only_is_told_to_whoever_sees_the_whole_document(tmp_path: Path) -> None:
+    pages = [[(f"Chapter {n}", 24, 700), (BODY, 12, 600), (NOTICE, 9, 40)] for n in range(4)]
+    path = _pdf(tmp_path / "footer.pdf", pages)
+    kinds = ["paragraph", "artifact", "paragraph", "artifact"]
+    structure = _structure(
+        [
+            element
+            for n, kind in enumerate(kinds)
+            for element in (
+                _element("heading", f"Chapter {n}", 700, size=24, level=1, page=n),
+                _element("paragraph", BODY, 600, page=n),
+                _element(kind, NOTICE, 40, page=n),
+            )
+        ],
+        pages=4,
+    )
+    plan = await _compiled(path, structure)
+    # Speaking it where it is first printed is right.
+    assert plan.spoken_again() == {NOTICE: ([2], [1, 3])}
+
+    def settle(text: str) -> dict[str, Any]:
+        uneven = "The document, as it is now" in text and "spoken on 2; silent on 1, 3" in text
+        change = {"filter": {"text_exact": NOTICE, "min_page": 1}, "set": {"type": "artifact", "reason": "footer"}}
+        return _call(*([("bulk_update_elements", change)] if uneven else []), ("finish", {"summary": "done"}))
+
+    reader = _happy("a")
+    await _run(path, structure, Model("idle", lambda _: _call(("finish", {"summary": "done"}))), [reader])
+    assert any("spoken on 3; silent on 2, 4" in sent for sent in reader.sent)
+    result = await _run(path, structure, Model("fixer", settle), [_happy("a")])
+    spoken = [e["page"] for e in result.structure_json["elements"] if e["text"] == NOTICE and e["type"] != "artifact"]
+    assert spoken == [0]

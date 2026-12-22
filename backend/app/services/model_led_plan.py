@@ -1500,6 +1500,37 @@ class RemediationPlan:
                 notes.append(f'- "{words}" (left silent on purpose{f": {reason}" if reason else ""})')
         return "\n".join(notes)
 
+    def spoken_again(self) -> dict[str, tuple[list[int], list[int]]]:
+        """Text printed in one place on several pages and silent on some of
+        them, by its words: the pages where it is spoken after it was first
+        printed, and those where it is silent."""
+        printed: dict[str, list[tuple[int, bool, list[dict[str, float]]]]] = defaultdict(list)
+        as_printed: dict[str, str] = {}
+        for elem in self.elements:
+            if elem.get("type") not in {"figure", "table"} and (words := line_key(str(elem.get("text") or ""))):
+                silent = elem.get("type") == "artifact"
+                as_printed.setdefault(words, " ".join(str(elem["text"]).split()))
+                printed[words].append((int(elem.get("page", 0)), silent, _boxes_of(elem)))
+        for line in (line for lines in self.silent for line in lines):
+            box = self.frames()[line.page].to_docling(line.bbox)
+            printed[line_key(line.text)].append((line.page, True, [box]))
+        found = {}
+        for words, places in printed.items():
+            first = min(page for page, _, _ in places)
+            silent = [(page, boxes) for page, is_silent, boxes in places if is_silent]
+            again = {
+                page: {
+                    other
+                    for other, there in silent
+                    if other != page and any(_share_of(a, b) > 0 for a in boxes for b in there)
+                }
+                for page, is_silent, boxes in places
+                if not is_silent and page != first
+            }
+            if on := sorted(page for page, others in again.items() if others):
+                found[as_printed[words]] = on, sorted(set().union(*(again[page] for page in on)))
+        return found
+
     def picture_note(self, page: int) -> str:
         """The pictures whose words, if any, only a description can speak."""
         return "\n".join(

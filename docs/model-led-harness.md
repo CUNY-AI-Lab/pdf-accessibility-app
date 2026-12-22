@@ -25,6 +25,8 @@ Text recognition, layout, tagging, the PDF/UA check and the fidelity checks stay
 5. **Document.** The title, language, heading levels and bookmarks are settled the same way. This
    starts when every page has been fixed and read once, so a page that takes longer doesn't hold it
    up. The second reading waits until every page is done. Pages this changed are read again.
+   Each page is fixed on its own, so a running footer can end up silent on some pages and spoken on
+   others. Whoever works on the whole document is given a list of those.
 
 ## When it stops
 
