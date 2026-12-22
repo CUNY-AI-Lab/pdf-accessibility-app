@@ -920,7 +920,7 @@ async def tag_pdf(
                            if target.elem_idx in recovered_indices),
                          *_covered_text_targets(page_elems, set(alt_lookup), decorative_figures)],
                         stream_starts=stream_starts,
-                    ))
+                    ), page_elems)
                     link_words = _give_links_their_words(
                         measured, page_word_owners, page_elems,
                         _page_link_targets(page, builder), stream_starts,

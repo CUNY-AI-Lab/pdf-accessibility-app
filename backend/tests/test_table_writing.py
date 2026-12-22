@@ -418,5 +418,91 @@ def test_the_words_of_each_list_item_are_told_apart() -> None:
         "<table><tr><td>a<ul><li>b<ul><li>c</li></ul></li></ul>d<ol><li>e</li></ol></td><td><li>f</li></td></tr></table>"
     )
     assert table.cells[0].text == "a b c d e"
-    assert table.cells[0].items == [None, (0, 0), (0, 1), None, (1, 0)]
+    assert table.cells[0].items == [None, (0, 0), (0, 1), None, (1, 2)]
     assert table.cells[1].items == [None]
+
+
+def test_the_words_of_each_paragraph_in_a_cell_are_told_apart() -> None:
+    table = parse_table(
+        "<table><tr><td>a<p>b c</p><p>d<ul><li>e<p>f</p></li></ul></td><td><p>g h</p></td></tr></table>"
+    )
+    assert table.cells[0].items == [None, (None, 0), (None, 0), (None, 1), (0, 2), (0, 2)]
+    # One paragraph is all the cell is.
+    assert table.cells[1].items == [None, None]
+
+
+async def test_the_paragraphs_of_a_cell_are_heard_apart(tmp_path: Path) -> None:
+    lines = [[("Week 1", 72), ("Concept map", 172)], [("Case studies", 172)], [("Week 2", 72), ("Lab visit", 172)]]
+    table = _grid([["Week 1", "Concept map Case studies"], ["", ""], ["Week 2", "Lab visit"]])
+    plan = await _compiled(_draw(tmp_path / "t.pdf", lines), _structure([table]))
+    written = (
+        '<table><tr><th scope="row">Week 1</th><td><p>Concept map</p><p>Case studies</p></td></tr>'
+        '<tr><th scope="row">Week 2</th><td><p>Lab visit</p></td></tr></table>'
+    )
+    assert (await plan.handle_write_table([0], written))["ok"]
+    checked = await plan.handle_compile_and_verify()
+    spoken = " ".join(plan.reading(0).split())
+    assert "<td><p>Concept map</p> <p>Case studies</p></td>" in spoken
+    assert "<td>Lab visit</td>" in spoken
+    assert not checked["verapdf"]["failed_rules"]
+
+
+async def test_words_a_table_was_written_without_stay_elements_and_can_go_back(tmp_path: Path) -> None:
+    plan = await _compiled(_draw(tmp_path / "t.pdf", SCHEDULE), _structure([_joined_grid()]))
+    header = WRITTEN[WRITTEN.index("<tr>") : WRITTEN.index("</tr>") + len("</tr>")]
+    done = await plan.handle_write_table([0], WRITTEN.replace(header, ""))
+    assert done["ok"], done
+    left = done["left_out"]["elements"]
+    assert " ".join(e["text"] for e in left) == "Day Time Activity"
+    await plan.read_back()
+    assert plan.reading(0).index("Activity") < plan.reading(0).index("<table>")
+
+    # Without them the table would have a blank header row.
+    refused = await plan.handle_write_table([0], WRITTEN)
+    assert not refused["ok"] and str([e["id"] for e in left]) in refused["error"]
+    assert (await plan.handle_write_table([*(e["id"] for e in left), 0], WRITTEN))["ok"]
+    await plan.read_back()
+    assert "<tr><th>Day</th><th>Time</th><th>Activity</th></tr>" in plan.reading(0)
+    assert plan.reading(0).count("Activity") == 1
+
+
+async def test_what_is_silent_beside_a_table_stays_silent_when_it_is_written(tmp_path: Path) -> None:
+    number = _element("artifact", "Page 7", 720) | {"bbox": {"l": 70.0, "b": 716.0, "r": 130.0, "t": 732.0}}
+    path = _draw(tmp_path / "t.pdf", SCHEDULE, "BT /F1 12 Tf 72 720 Td (Page 7) Tj ET\n")
+    table = _joined_grid()
+    table["bbox"]["t"] = 734.0
+    plan = await _compiled(path, _structure([number, table]))
+    done = await plan.handle_write_table([1], WRITTEN)
+    assert done["ok"] and "left_out" not in done
+    await plan.read_back()
+    assert "Page 7" not in plan.reading(0)
+
+
+@pytest.mark.parametrize("before", ["no headers", "headers"])
+@pytest.mark.parametrize("after", ["guessed", "headers"])
+async def test_a_table_said_to_go_on_from_the_page_before_does(tmp_path: Path, before: str, after: str) -> None:
+    """Whatever headers either part has: the fixer that sees both pages says."""
+    import pikepdf
+
+    path = _draw_grid(tmp_path / "t.pdf", FEES)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages.append(pdf.pages[0])
+        pdf.pages[1].Contents = pdf.make_stream(
+            b"".join(
+                b"BT /F1 12 Tf %d %d Td (%s) Tj ET\n" % (72 + 100 * c, 700 - 20 * r, text.encode())
+                for r, row in enumerate(HOURS[1:]) for c, text in enumerate(row[:2])
+            )
+        )
+        pdf.save(path)
+    first, rest = _grid(FEES), _grid([row[:2] for row in HOURS[1:]], page=1)
+    plan = await _compiled(path, _structure([first, rest], pages=2))
+    assert plan.handle_update_table(0, header_rows=1 if before == "headers" else 0)["ok"]
+    if after == "headers":
+        assert plan.handle_update_table(1, header_rows=1)["ok"]
+    assert plan.handle_update_table(1, continues=True)["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert "<table continued>" in plan.reading(1)
+    assert "Studio" in plan.reading(1) and "<table continued>" not in plan.reading(0)
+    if after == "guessed":
+        assert "<th>" not in plan.reading(1)
+    assert not checked["verapdf"]["failed_rules"]

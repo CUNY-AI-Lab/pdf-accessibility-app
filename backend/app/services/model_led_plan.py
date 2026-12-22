@@ -19,6 +19,7 @@ import math
 import re
 import tempfile
 import unicodedata
+from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
@@ -558,6 +559,13 @@ def _held_by(elem: dict[str, Any]) -> str:
     return json.dumps([elem.get("text"), _boxes_of(elem)], sort_keys=True)
 
 
+UNHEARD = (
+    "everything drawn in its box belongs to other elements. If those say all that it shows, mark it "
+    "decorative. If its description should be heard in place of silent text there, set its "
+    "text_in_description. If its box is wrong, make another one with add_drawn_element."
+)
+
+
 def _some(words: list[str]) -> str:
     listed = " ".join(words[:60])
     return f"{listed} (and {len(words) - 60} more)" if len(words) > 60 else listed
@@ -1090,6 +1098,9 @@ class RemediationPlan:
         self.undescribed_on: set[int] = set()
         # Pictures with no text of the file's own inside.
         self.wordless: set[int] = set()
+        # Pictures the last file made has no tag for, so that their
+        # descriptions are never heard.
+        self._untagged: set[int] = set()
         # Line -> id, so a line keeps its id however often the file is remade.
         self._line_ids: dict[tuple[object, ...], str] = {}
         self._images: dict[tuple[int, int], str] = {}
@@ -1636,6 +1647,38 @@ class RemediationPlan:
         if elem.get("starts_here"):
             merged["starts_here"] = True
 
+    def _set_continues(self, elem: dict[str, Any], continues: bool) -> str | None:
+        """Make text the rest of the last such text on the page before, or no
+        longer that, or say why it can't be."""
+        eid, ref = elem["_id"], elem.get("continued_ref")
+        joined = bool(ref) and self._parts(ref)[0] is not elem
+        if not continues:
+            if not joined:
+                return f"element {eid} does not continue from the page before"
+            elem["starts_here"] = True
+            return None
+        if joined:
+            elem.pop("starts_here", None)
+            return None
+        if elem.get("type") not in LINK_TEXT_ELEMENT_TYPES - {"formula"}:
+            return f"element {eid} is not text. A table goes on from another page with update_table."
+        page = int(elem.get("page", 0))
+        kind = (elem.get("type"), elem.get("level"))
+        before = [
+            e for _, e in self.page_elements(page - 1) if (e.get("type"), e.get("level")) == kind
+        ] if page else []
+        if not before:
+            return f"The page before has no {elem.get('type')} for element {eid} to go on from."
+        first = before[-1]
+        mine = first.get("continued_ref") or f"joined-{first['_id']}"
+        if taken := next((e for e in self._parts(mine) if int(e.get("page", 0)) == page), None):
+            return f"Element {taken['_id']} is already the rest of that text."
+        first["continued_ref"] = mine
+        for part in self._parts(ref) if ref else [elem]:
+            part["continued_ref"] = mine
+        elem.pop("starts_here", None)
+        return None
+
     def _continues(self, elem: dict[str, Any]) -> str | None:
         """Which neighboring pages hold the rest of this element."""
         if not elem.get("continued_ref"):
@@ -1843,12 +1886,10 @@ class RemediationPlan:
                     errors.append(f"element {eid} can have no level")
                     continue
                 applied += 1
-            if ed.get("starts_here"):
-                ref = elem.get("continued_ref")
-                if not ref or self._parts(ref)[0] is elem:
-                    errors.append(f"element {eid} does not continue from the page before")
+            if ed.get("continues") is not None:
+                if error := self._set_continues(elem, bool(ed["continues"])):
+                    errors.append(error)
                     continue
-                elem["starts_here"] = True
                 applied += 1
             if ("alt_text" in ed or "decorative" in ed) and elem.get("type") != "figure":
                 errors.append(f"element {eid} is not a figure")
@@ -2128,6 +2169,7 @@ class RemediationPlan:
             for owner in (e, *(e.get("cells") or []))
             for box in _boxes_of(owner)
         ]
+        held_in = boxes
         # Text in another element's smaller box is that element's, not the table's.
         around = max(map(_area, boxes), default=0.0)
         others = [
@@ -2150,6 +2192,14 @@ class RemediationPlan:
                 "in a figure's alt_text, with every row.",
             }
         found = place_words(table, drawn)
+        spare = Counter(map(_squeezed, found.missing))
+        holding = [
+            e["_id"]
+            for _, e in self.page_elements(page)
+            if e not in members
+            and (own := Counter(map(_squeezed, str(e.get("text") or "").split())))
+            and own <= spare
+        ]
         if found.share < 0.5:
             elsewhere = sorted(
                 {i for i, box in others for g in glyphs if _holds(box, g)}
@@ -2169,6 +2219,16 @@ class RemediationPlan:
                 f"did not write: {_some(found.unwritten)}. Write the whole table again with each of "
                 "them in its cell. If your table is right and these are only the file's garbled "
                 "characters, send the same again.",
+            }
+
+        question = (str(sorted(ids)), " ".join(found.missing))
+        if holding and question not in self._questioned:
+            self._questioned.add(question)
+            return {
+                "ok": False,
+                "error": f"Nothing was changed, because elements {holding} hold words you wrote: "
+                f"{_some(found.missing)}. Write the table again with those ids as well. If they are "
+                "other words that only read the same, send the same again.",
             }
 
         # Another page's fixer may have edited the list while words were found.
@@ -2225,8 +2285,38 @@ class RemediationPlan:
                     "cells_written": True,
                 }
             )
+        # Words that were these elements' and are not in the table keep an
+        # element: one for each box they shared, before the table or after it.
+        theirs = [
+            box
+            for _, e in self.page_elements(page)
+            if not any(e is m for m in members)
+            for owner in (e, *(e.get("cells") or []))
+            for box in _boxes_of(owner)
+        ]
+        left: dict[tuple[bool, int], list[list[Glyph]]] = defaultdict(list)
+        for word in found.outside:
+            holding_it = [i for i, box in enumerate(held_in) if _holds(box, word[0])]
+            if not holding_it:
+                continue
+            own = min(holding_it, key=lambda i: _area(held_in[i]))
+            if not any(_holds(box, word[0]) and _area(box) <= _area(held_in[own]) for box in theirs):
+                left[word[0].y < written[0]["bbox"]["t"], own].append(word)
+        above, below = [], []
+        for (after, _), words in left.items():
+            (below if after else above).append(
+                {key: kept[key] for key in ("page", "_docling_order", "lang") if key in kept}
+                | {
+                    "_id": self._new_id(),
+                    "type": "paragraph",
+                    "text": " ".join("".join(g.text for g in word) for word in words),
+                    "bbox": _around(
+                        [(g.box["l"], g.box["b"], g.box["r"], g.box["t"]) for w in words for g in w]
+                    ),
+                }
+            )
         place = min(i for i, e in enumerate(self.elements) if any(e is m for m in members))
-        self.elements[place : place + 1] = written
+        self.elements[place : place + 1] = [*above, *written, *below]
         self.elements[:] = [e for e in self.elements if not any(e is m for m in members)]
         self._touched(page)
         made_now = [{"id": e["_id"], "rows": e["num_rows"], "columns": e["num_cols"]} for e in written]
@@ -2237,11 +2327,11 @@ class RemediationPlan:
             result["not_in_the_file"] = (
                 f"The file has no such words there, so they are not spoken: {_some(found.missing)}."
             )
-        if found.outside:
-            result["left_out"] = (
-                f"These are outside the table you wrote, so no element has them now: "
-                f"{_some(found.outside)}. Give them one with add_element."
-            )
+        if above or below:
+            result["left_out"] = {
+                "why": "These words are outside the table you wrote, so they are elements of their own.",
+                "elements": [{"id": e["_id"], "text": e["text"][:80]} for e in (*above, *below)],
+            }
         return result
 
     async def handle_mark_language(
@@ -2456,6 +2546,18 @@ class RemediationPlan:
             and not str(self.figure_overrides.get(eid, {}).get("text") or "").strip()
         ]
 
+    def _unheard(self, page: int) -> list[int]:
+        """Pictures with a description that the file as last made never speaks."""
+        return [
+            eid
+            for eid, elem in self.page_elements(page)
+            if eid in self._untagged
+            and elem.get("type") == "figure"
+            and eid not in self.read_as_text
+            and not self._is_hidden(elem)
+            and str(self.figure_overrides.get(eid, {}).get("text") or "").strip()
+        ]
+
     def unfinished(self, pages: Iterable[int]) -> list[str]:
         """What a fixer still has to decide on these pages, as the plan stands."""
         left = []
@@ -2468,6 +2570,7 @@ class RemediationPlan:
                 f"Picture {eid} has no description. Describe it, or mark it decorative."
                 for eid in self._undescribed(page)
             ]
+            left += [f"Picture {eid} is never heard: {UNHEARD}" for eid in self._unheard(page)]
         return left
 
     def _insert(self, page: int, elem: dict[str, Any], after_id: int | None) -> None:
@@ -2592,9 +2695,7 @@ class RemediationPlan:
         self.edits_count += 1
         return {"ok": True, "silent": len(lines)}
 
-    def _drawn_in(
-        self, page: int, box: list[float], *, images: bool
-    ) -> dict[str, float] | str:
+    def _drawn_in(self, page: int, box: list[float]) -> dict[str, float] | str:
         """The box around what is drawn in this part of a page and has no
         element of its own yet, or why there is none."""
         if not 0 <= page < self.page_count:
@@ -2625,7 +2726,7 @@ class RemediationPlan:
             found
             for found in (
                 frame.to_docling(b)
-                for b in _drawn_boxes_sync(self.input_pdf, page, images=images)
+                for b in _drawn_boxes_sync(self.input_pdf, page)
             )
             if _share_of(found, asked) >= 0.6
             and not any(_share_of(found, other) >= 0.9 for other in taken.values())
@@ -2650,7 +2751,7 @@ class RemediationPlan:
         """Tag a picture on the page that has no element yet."""
         if not alt_text.strip():
             return {"ok": False, "error": "Give its description"}
-        found = self._drawn_in(page, box, images=True)
+        found = self._drawn_in(page, box)
         if isinstance(found, str):
             return {"ok": False, "error": found}
         elem: dict[str, Any] = {
@@ -2682,7 +2783,7 @@ class RemediationPlan:
             return {"ok": False, "error": "Give the words exactly as drawn"}
         if new_type not in VALID_TYPES - {"artifact", "figure", "table"}:
             return {"ok": False, "error": f"Words can't be a {new_type}"}
-        found = self._drawn_in(page, box, images=False)
+        found = self._drawn_in(page, box)
         if isinstance(found, str):
             return {"ok": False, "error": found}
         elem: dict[str, Any] = {
@@ -3066,6 +3167,12 @@ class RemediationPlan:
             if e.get("type") == "figure" and e.get("figure_index") in as_text
         }
         self.wordless = (self.wordless & elsewhere) | wordless
+        self._untagged = (self._untagged & elsewhere) | {
+            eid
+            for eid, elem in self._by_id().items()
+            if eid in made_from and elem.get("type") == "figure"
+            and int(elem.get("page", 0)) in made and eid not in read_back.held
+        }
         self._read_revision = revision
         for page in made:
             self._headings[page] = [h for h in tagged.headings if h["page_index"] == page]
@@ -3240,6 +3347,18 @@ class RemediationPlan:
             # A picture drawn as shapes is in the file only once it is described.
             for page in range(self.page_count)
             if page in self.undescribed_on or self._undescribed(page)
+        ]
+        problems += [
+            Problem(
+                page=page,
+                kind="picture",
+                quote=str(self.figure_overrides[eid]["text"])[:200],
+                problem=f"The description of picture {eid} is never heard.",
+                fix=UNHEARD,
+                models={CHECKS},
+            )
+            for page in range(self.page_count)
+            for eid in self._unheard(page)
         ]
         problems += [
             Problem(

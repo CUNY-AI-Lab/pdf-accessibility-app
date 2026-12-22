@@ -56,8 +56,8 @@ PAGE_TOOLS = [
         "figure or formula, the level of the list item it belongs inside. `alt_text`, `decorative`: "
         "for figures. `text_in_description`: a figure's description already says the text inside "
         "it, its `text_inside`, which is otherwise spoken after the description. `lang`: a BCP-47 "
-        "code, for an element in another language. `starts_here`: true for an element marked as "
-        "continuing from the page before that is really a new one. `actual_text`: spoken in "
+        "code, for an element in another language. `continues`: whether text is the rest of the last "
+        "element of its type on the page before, so that both are heard as one. `actual_text`: spoken in "
         "place of all the element's own characters, exactly as written, such as a formula said "
         "aloud; an empty string removes it. It stands for everything in the element, links "
         "included, so to change only some of its words use replace_words.",
@@ -72,7 +72,7 @@ PAGE_TOOLS = [
                         "alt_text": TEXT,
                         "decorative": FLAG,
                         "text_in_description": FLAG,
-                        "starts_here": FLAG,
+                        "continues": FLAG,
                         "actual_text": TEXT,
                         "lang": TEXT,
                     },
@@ -161,7 +161,7 @@ PAGE_TOOLS = [
         "place, or rows missing. It can also make one table of elements that aren't one yet. `ids` "
         "are all the elements that hold its words. `html` is the whole table as this page prints "
         "it, or several <table>s if it is really more than one, with <table>, <tr>, <th>, <td>, colspan and rowspan; on a <th> that heads its row, put "
-        'scope="row". Write a list inside a cell as <ul><li>, without its bullets. Copy every word into its cell and leave empty cells empty. What is spoken is '
+        'scope="row". Write a list inside a cell as <ul><li>, without its bullets, and each paragraph of a cell that has several as <p>. Copy every word into its cell and leave empty cells empty. What is spoken is '
         "still the file's own text: your words only show which cell each belongs in.",
         {"ids": {**_list(INTEGER), "minItems": 1}, "html": TEXT},
         "ids",

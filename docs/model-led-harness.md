@@ -60,6 +60,12 @@ with a close-up and the file's own letters, because a model reads past an author
   page, and the cells are made from the file's own text. The HTML only says which words share a
   cell. If the page has words the fixer left out, nothing changes and it is told which ones.
   A list inside a cell is written with `<ul>` and `<li>`, and becomes a real list in that cell.
+  Separate paragraphs in a cell are written with `<p>`. Words of the old table that the new one
+  doesn't have become elements of their own.
+- A table or text can be said to continue from the page before, and is then one table or paragraph
+  over both pages. The tagger's own rules for that apply only when nobody has said.
+- A picture whose description the finished file never speaks is reported to the fixer, like text
+  that is never spoken.
 - **Lists.** A list is whatever list items follow one another in the decided order. A heading or
   picture between two items ends one list and starts another.
   An item's level says how deep its list is, so a list can sit inside another.

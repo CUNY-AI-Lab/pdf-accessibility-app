@@ -108,6 +108,12 @@ def _kids(node: pikepdf.Dictionary) -> list:
     return list(kids) if isinstance(kids, pikepdf.Array) else [kids]
 
 
+def _is_one_of_several(node: pikepdf.Dictionary) -> bool:
+    """Whether a structure element's parent holds more than it."""
+    parent = node.get("/P")
+    return isinstance(parent, pikepdf.Dictionary) and len(_kids(parent)) > 1
+
+
 def _standard_role(node: pikepdf.Dictionary, role_map) -> str:
     """The structure type after following the role map (and, in PDF 2.0,
     the element's namespace role map)."""
@@ -558,6 +564,9 @@ def _screen_reader_text(
                 # As in a list outside a table, the item's bullet is the mark.
                 text = re.sub(rf"^{_BULLET_MARK}", "", inline(node, page)) if tag == "li" else inline(node, page)
                 emit(f"{text}</{tag}>", where, out)
+                return
+            if in_cell[0] and role == "P" and _is_one_of_several(node):
+                emit(f" <p>{inline(node, page)}</p>", page if page is not None else first_page(node), out)
                 return
             if markdown and role == "LI":
                 set_in = "  " * max(0, lists_around[0] - 1)

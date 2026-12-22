@@ -242,11 +242,13 @@ def _continued_table(
     """The table the first body block of this page continues, and that
     block, judged before its own headers are inferred: the first table of
     the run (it carries the header rows or the model's layout), and this
-    page's part."""
+    page's part. A table said to go on does, whatever headers it has."""
     if (in_line := _tables_in_line(previous, current, frames)) is None:
         return None
     last, first = in_line
     root = last.get("_continues_table") or last
+    if first.get("continues"):
+        return root, first
     header = _header_rows(root)
     # A layout the model made of the table (_model_table_layout) has no header.
     layout = (root.get("_layout_table") or {}).get("model_kind")
@@ -271,26 +273,29 @@ def _continued_table(
 def _mark_table_continuation(root: dict, table: dict, elements: list[dict]) -> bool:
     """Once this page's headers are inferred, mark ``table`` as rows of
     ``root`` (_finish_table_structure joins them), unless it now has a
-    header row of its own. A header row repeating the root's becomes an
-    Artifact element over its cells, and the rows after it are renumbered."""
+    header row of its own, which it can have if it was said to go on. A
+    header row repeating the root's becomes an Artifact element over its
+    cells, and the rows after it are renumbered."""
     if table.get("_layout_table") or table.get("_external_table_headers"):
         return False
+    said = bool(table.get("continues"))
     header = _header_rows(root)
-    if header is None:
+    if header is None and not said:
         return False
-    repeated = _repeated_rows(header, table)
-    if not set(_column_header_rows(table)) <= set(range(repeated)):
+    repeated = _repeated_rows(header, table) if header else 0
+    if not said and not set(_column_header_rows(table)) <= set(range(repeated)):
         return False
     cells = _cells(table)
-    if repeated:
-        repeat = [c for c in cells if c.get("row", 0) < repeated]
-        kept = [c for c in cells if c.get("row", 0) >= repeated]
-        if (
-            not kept
-            or not all(isinstance(c.get("bbox"), dict) for c in cells if _text(c.get("text")))
-            or any(c.get("row", 0) + c.get("row_span", 1) > repeated for c in repeat)
-        ):
-            return False
+    repeat = [c for c in cells if c.get("row", 0) < repeated]
+    kept = [c for c in cells if c.get("row", 0) >= repeated]
+    apart = (
+        bool(kept)
+        and all(isinstance(c.get("bbox"), dict) for c in cells if _text(c.get("text")))
+        and not any(c.get("row", 0) + c.get("row_span", 1) > repeated for c in repeat)
+    )
+    if repeated and not apart and not said:
+        return False
+    if repeated and apart:
         table["cells"] = [{**c, "row": c.get("row", 0) - repeated} for c in kept]
         table["num_rows"] = table.get("num_rows", 0) - repeated
         elements.append(
@@ -319,6 +324,7 @@ def _plan_external_table_headers(elements: list[dict], glyphs: list[MeasuredGlyp
         and not t.get("_table_readability")
         and not t.get("_layout_table")
         and not is_decided(t)
+        and not t.get("continues")
         and not any(c.get(f) for c in t.get("cells", []) for f in HEADER_FLAGS)
     ]
     if not any(

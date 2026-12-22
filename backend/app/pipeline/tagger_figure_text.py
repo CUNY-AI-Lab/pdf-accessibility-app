@@ -253,9 +253,24 @@ def _figures_on_plain_ground(
 def _recover_figure_text_owners(
     owners: dict[tuple, ContentTarget | None],
     recovered: dict[tuple, ContentTarget | None],
+    elements: list[dict],
 ) -> None:
     # Preserve paragraphs, tables, links, and explicit furniture ownership.
     # A decorative decision cannot claim their glyphs, even when boxes overlap.
+    # Silent text in a picture whose description covers its text is part of the
+    # picture: that adds nothing to what is spoken but the description, which
+    # needs something of the picture's to belong to.
     for key, target in recovered.items():
-        if target is not None and owners.get(key) is None:
+        if target is None:
+            continue
+        owner = owners.get(key)
+        if owner is None or (
+            elements[target.elem_idx].get("type") == "figure"
+            and elements[owner.elem_idx].get("type") == "artifact"
+        ):
             owners[key] = target
+    # A picture is not its text when none of that text is spoken.
+    spoken = {id(elements[owner.elem_idx]) for owner in owners.values() if owner is not None}
+    for elem in elements:
+        if (paragraph := elem.get("_figure_text_box")) and id(paragraph) not in spoken:
+            del elem["_figure_text_box"]

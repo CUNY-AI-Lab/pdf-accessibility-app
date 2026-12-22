@@ -434,8 +434,9 @@ class ContentTarget:
     # its owner's (or ""), and the words spoken for it ("" for its own, None
     # for a passage that is silent).
     passage: tuple[int, str, str | None] | None = None
-    # Which of its cell's lists, and which item of them all.
-    item: tuple[int, int] | None = None
+    # Which of its cell's lists, or None for a paragraph, and which of all the
+    # items and paragraphs there.
+    item: tuple[int | None, int] | None = None
 
 
 def _glyph_key(glyph: MeasuredGlyph) -> tuple:

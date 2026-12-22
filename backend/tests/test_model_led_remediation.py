@@ -970,11 +970,64 @@ async def test_text_wrongly_joined_to_the_page_before_can_stand_on_its_own(tmp_p
     await plan.read_back()
     assert plan.reading(1).index(rest) < plan.reading(1).index(TITLE)
 
-    assert plan.handle_update_elements([{"id": ids[rest], "starts_here": True}])["ok"]
+    assert plan.handle_update_elements([{"id": ids[rest], "continues": False}])["ok"]
     await plan.read_back()
     assert plan.reading(1).index(TITLE) < plan.reading(1).index(rest)
     assert first in plan.reading(0) and rest not in plan.reading(0)
-    assert not plan.handle_update_elements([{"id": ids[first], "starts_here": True}])["ok"]
+    assert not plan.handle_update_elements([{"id": ids[first], "continues": False}])["ok"]
+
+
+async def test_text_can_be_joined_to_the_page_before(tmp_path: Path) -> None:
+    """A layout step that parted a reference at the end of a page leaves two."""
+    first, rest = "Benbunan-Fich, R. The ethics of online research: from A/B", "testing to C/D experimentation."
+    path = _pdf(tmp_path / "ref.pdf", [[(TITLE, 24, 700), (first, 12, 80)], [(rest, 12, 700), (BODY, 12, 600)]])
+    plan = await _compiled(
+        path,
+        _structure(
+            [
+                _element("heading", TITLE, 700, size=24, level=1),
+                _element("paragraph", first, 80),
+                _element("paragraph", rest, 700, page=1),
+                _element("paragraph", BODY, 600, page=1),
+            ],
+            pages=2,
+        ),
+    )
+    assert plan.handle_update_elements([{"id": 2, "continues": True}])["ok"]
+    taken = plan.handle_update_elements([{"id": 3, "continues": True}])
+    assert not taken["ok"] and "2" in taken["errors"][0]
+    checked = await plan.handle_compile_and_verify()
+    assert f"{first} {CONTINUES}" in plan.reading(0) and f"{CONTINUED} {rest}" in plan.reading(1)
+    assert CONTINUED not in plan.reading(1).split(rest)[1]
+    assert not checked["verapdf"]["failed_rules"]
+
+    assert plan.handle_update_elements([{"id": 2, "continues": False}])["ok"]
+    await plan.read_back()
+    assert CONTINUES not in plan.reading(0) and rest in plan.reading(1)
+
+    # There is no heading on that page's page before to be the rest of.
+    plan.handle_update_elements([{"id": 1, "type": "list_item"}])
+    assert not plan.handle_update_elements([{"id": 3, "continues": True}])["ok"]
+
+
+async def test_a_picture_nobody_hears_is_reported(tmp_path: Path) -> None:
+    """A logo set in type, which another element already holds as silent text."""
+    path = _pdf(tmp_path / "logo.pdf", [[(BODY, 12, 700), ("1 3", 24, 500)]])
+    box = {"l": 70.0, "b": 494.0, "r": 120.0, "t": 526.0}
+    silent = _element("artifact", "1 3", 500, size=24) | {"bbox": box}
+    logo = {"type": "figure", "text": "", "page": 0, "bbox": box, "figure_index": 0}
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 700), silent, logo]))
+    plan.handle_update_elements([{"id": 2, "alt_text": "Springer logo", "decorative": False}])
+    await plan.read_back()
+    assert "Springer logo" not in plan.reading(0)
+    [problem] = [p for p in plan.found_by_checks() if p.kind == "picture"]
+    assert problem.quote == "Springer logo"
+    assert plan.unfinished([0])
+
+    assert plan.handle_update_elements([{"id": 2, "text_in_description": True}])["ok"]
+    await plan.read_back()
+    assert "Springer logo" in plan.reading(0) and "1 3" not in plan.reading(0)
+    assert not plan.found_by_checks() and not plan.unfinished([0])
 
 
 def _scan(path: Path) -> Path:
@@ -1055,6 +1108,24 @@ async def test_a_picture_with_no_text_cannot_become_a_silent_table(tmp_path: Pat
         assert plan.handle_update_elements([{"id": 1, "type": new_type}])["errors"]
     await plan.read_back()
     assert "Grades: A is 4.0" in plan.reading(0)
+
+
+async def test_words_in_a_small_image_can_be_given_an_element(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "date.pdf", [[(BODY, 12, 700)]], shapes="q 120 0 0 14 80 500 cm /Im0 Do Q\n")
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Resources.XObject = pikepdf.Dictionary(
+            Im0=pdf.make_stream(
+                bytes(12), Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Image, Width=2, Height=2,
+                BitsPerComponent=8, ColorSpace=pikepdf.Name.DeviceRGB,
+            )
+        )
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 700)]))
+    done = plan.handle_speak_drawn_words(0, [110, 335, 350, 385], "Published online: 30 June", "paragraph")
+    assert done["ok"], done
+    checked = await plan.handle_compile_and_verify()
+    assert "Published online: 30 June" in plan.reading(0)
+    assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
 
 
 @pytest.mark.parametrize("drawn", ["shapes", "image", "masked image"])

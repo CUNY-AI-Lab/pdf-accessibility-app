@@ -1071,12 +1071,15 @@ class StructTreeBuilder:
             self._replaced_by_span[span.objgen] = whole
 
     def put_mcid_in_cell_item(
-        self, owner: pikepdf.Object, mcid: int, item: tuple[int, int]
+        self, owner: pikepdf.Object, mcid: int, item: tuple[int | None, int]
     ) -> None:
         """Move a just-allocated text fragment of a table cell into an item of
-        a list in that cell."""
+        a list in that cell, or into a paragraph of its own there."""
         cell = self._struct_elem_for_mcid(owner, mcid)
         if cell is None:
+            return
+        if item[0] is None:
+            self._put_mcid_inside(owner, mcid, [("P", (cell.objgen, "paragraph", item), {})])
             return
         self._put_mcid_inside(
             owner, mcid,
