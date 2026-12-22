@@ -157,10 +157,6 @@ def _letters(text: str) -> str:
     return re.sub(r"[^\w#]", "", line_key(text))
 
 
-def _is_silent(elem: dict[str, Any] | None) -> bool:
-    return elem is None or elem.get("type") == "artifact"
-
-
 def _same_place(boxes: list[dict[str, float]], others: list[dict[str, float]]) -> bool:
     return any(_share_of(a, b) > 0 for a in boxes for b in others)
 
@@ -213,6 +209,44 @@ def _render_page_image_sync(
                 draw.text((lx + 2, y0), label, fill=(255, 255, 255), font=font)
 
     return _picture_url(img)
+
+
+def _same_pictures_sync(pdf_path: Path, figures: list[dict[str, Any]]) -> dict[int, int]:
+    """The pictures that look the same in the same place on several pages, by
+    id: each with the id of the first of them. Boxes drawn around one picture
+    differ a little from page to page, so what is compared is all that either
+    box holds."""
+    overlapping = [
+        elem
+        for elem in figures
+        if any(elem["page"] != e["page"] and _same_place(_boxes_of(elem), _boxes_of(e)) for e in figures)
+    ]
+    looks: dict[int, Any] = {}
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(str(pdf_path))
+        try:
+            for number in {elem["page"] for elem in overlapping}:
+                looks[number] = doc[number].render(grayscale=True).to_numpy().copy()
+        finally:
+            doc.close()
+
+    def same(elem: dict[str, Any], other: dict[str, Any]) -> bool:
+        page, there = looks[elem["page"]], looks[other["page"]]
+        if elem["page"] == other["page"] or page.shape != there.shape or not _same_place(_boxes_of(elem), _boxes_of(other)):
+            return False
+        around = _around([(b["l"], b["b"], b["r"], b["t"]) for e in (elem, other) for b in _boxes_of(e)])
+        rows = slice(max(0, math.floor(len(page) - around["t"])), math.ceil(len(page) - around["b"]))
+        columns = slice(max(0, math.floor(around["l"])), math.ceil(around["r"]))
+        return bool((page[rows, columns] == there[rows, columns]).all())
+
+    first: dict[int, int] = {}
+    kinds: list[dict[str, Any]] = []
+    for elem in sorted(overlapping, key=lambda e: e["page"]):
+        if (known := next((kind for kind in kinds if same(kind, elem)), None)) is None:
+            kinds.append(elem)
+        else:
+            first[known["_id"]] = first[elem["_id"]] = known["_id"]
+    return first
 
 
 def _render_pages_together_sync(pdf_path: Path, pages: Sequence[int], first_number: int) -> str:
@@ -1271,6 +1305,8 @@ class RemediationPlan:
         self.source = SourceReading()
         # The upright lines and the characters of pages with tables.
         self._drawn_on: dict[int, tuple[list[dict[str, float]], list[Glyph]]] = {}
+        # A picture printed in the same place on several pages -> the first of them.
+        self._same_picture: dict[int, int] = {}
         self.original_filename = original_filename
         self.settings = settings
         self.structure: dict[str, Any] = copy.deepcopy(structure_json)
@@ -1621,6 +1657,12 @@ class RemediationPlan:
             for _, elem in self.page_elements(page)
             if elem.get("text_in_description") and (unsaid := self._left_out_of_description(elem))
         ]
+        same_on_pages = self._same_on_pages(page)
+        notes += [
+            "- [Picture] (the same picture is printed in the same place on other pages)"
+            for eid, elem in self.page_elements(page)
+            if elem.get("type") == "figure" and eid in same_on_pages and self._is_hidden(elem)
+        ]
         # Words that are drawn, or in a picture, are in none of those lines.
         listed = _squeezed(" ".join(line.text for line in (self.silent[page] if page < len(self.silent) else [])))
         for _, elem in self.page_elements(page):
@@ -1631,15 +1673,20 @@ class RemediationPlan:
         return "\n".join(notes)
 
     def _printed(self) -> dict[str, list[tuple[int, dict[str, Any] | None, str, list[dict[str, float]]]]]:
-        """Where each text is printed, by its letters: the page, the element
-        it is in unless it is a line that stays silent, its words and its
-        boxes. Its hyphens are left out, because only what is spoken has them
-        as the file does."""
+        """Where each text is printed, by its letters, and each picture that
+        several pages have: the page, the element it is in unless it is a line
+        that stays silent, its words and its boxes. Its hyphens are left out,
+        because only what is spoken has them as the file does."""
         printed = defaultdict(list)
         for elem in self.elements:
             words = " ".join(str(elem.get("text") or "").split())
             if elem.get("type") not in {"figure", "table"} and (letters := _letters(words)):
                 printed[letters].append((int(elem.get("page", 0)), elem, words, _boxes_of(elem)))
+            elif elem.get("type") == "figure" and (first := self._same_picture.get(elem["_id"])) is not None:
+                described = str(self.figure_overrides.get(elem["_id"], {}).get("text") or "")
+                printed[f"picture {first}"].append(
+                    (int(elem["page"]), elem, f"[Picture: {described}]" if described else "[Picture]", _boxes_of(elem))
+                )
         for line in (line for lines in self.silent for line in lines):
             if letters := _letters(line.text):
                 box = self.frames()[line.page].to_docling(line.bbox)
@@ -1647,24 +1694,24 @@ class RemediationPlan:
         return printed
 
     def spoken_again(self) -> dict[str, tuple[list[int], list[int]]]:
-        """Text printed in one place on several pages and silent on some of
-        them, by its words: the pages where it is spoken after it was first
+        """Text or a picture printed in one place on several pages and silent on
+        some of them, by its words: the pages where it is spoken after it was first
         printed, and those where it is silent."""
         found = {}
         for places in self._printed().values():
             first = min(page for page, *_ in places)
-            silent = [(page, boxes) for page, elem, _, boxes in places if _is_silent(elem)]
+            silent = [(page, boxes) for page, elem, _, boxes in places if elem is None or self._is_hidden(elem)]
             again = {
                 page: {other for other, there in silent if other != page and _same_place(boxes, there)}
                 for page, elem, _, boxes in places
-                if not _is_silent(elem) and page != first
+                if elem is not None and not self._is_hidden(elem) and page != first
             }
             if on := sorted(page for page, others in again.items() if others):
-                found[places[0][2]] = on, sorted(set().union(*(again[page] for page in on)))
+                found[next(words for page, _, words, _ in places if page == on[0])] = on, sorted(set().union(*(again[page] for page in on)))
         return found
 
     def _same_on_pages(self, page: int) -> dict[int, list[int]]:
-        """The other pages with the same words in the same place, by element."""
+        """The other pages with the same words, or picture, in the same place, by element."""
         return {
             elem["_id"]: others
             for places in self._printed().values()
@@ -4078,6 +4125,9 @@ class RemediationPlan:
                 structure, alts, _ = self.export_clean_plan(with_ids=True)
                 draft = await tag()
                 self._adopt_table_headers(draft.table_headers)
+                self._same_picture = await to_thread(
+                    _same_pictures_sync, self.input_pdf, [e for e in self.elements if e.get("type") == "figure"]
+                )
                 await to_thread(self.adopt_page_plans, draft.page_plans)
             # Others may go on editing while this is made.
             revision, claimed = self.revision, set(self._claimed)

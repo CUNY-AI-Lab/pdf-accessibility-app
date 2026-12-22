@@ -3761,6 +3761,36 @@ async def test_whoever_works_on_a_page_is_told_how_the_next_one_begins(tmp_path:
     assert any(f"{first} {CONTINUES}" in sent and f"{CONTINUED} {rest}" in sent for sent in reader.sent)
 
 
+async def test_a_picture_printed_again_on_other_pages_is_told_as_a_running_line_is(tmp_path: Path) -> None:
+    """A logo at the top of every page would be spoken on every page."""
+    path = _pdf(tmp_path / "logo.pdf", [[(BODY, 12, 600)] for _ in range(4)])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        for n, page in enumerate(pdf.pages):
+            # Another picture stands there on the third.
+            page.contents_add(f"q 0 0.4 {int(n == 2)} rg 72 720 40 40 re f Q".encode())
+        pdf.save(path)
+    logos = [
+        # A layout model's box is not quite the same on each page.
+        _element("figure", "", 720, page=n, figure_index=n)
+        | {"bbox": {"l": 72.0 - n, "b": 720.0, "r": 112.0, "t": 760.0 + n}}
+        for n in range(4)
+    ]
+    structure = _structure(
+        [e for n, logo in enumerate(logos) for e in (logo, _element("paragraph", f"{BODY} {n}", 600, page=n))], pages=4
+    )
+    plan = await _compiled(path, structure)
+    first, _, second, _, other, _, last, _ = (e["_id"] for e in plan.elements)
+    told = [plan.serialize_page_elements(n)[0].get("same_on_pages") for n in range(4)]
+    assert told == [[1, 3], [0, 3], None, [0, 1]]
+
+    describe = [{"id": i, "alt_text": "Lab logo"} for i in (first, other, last)]
+    assert plan.handle_update_elements([*describe, {"id": second, "decorative": True}])["ok"]
+    await plan.read_back()
+    assert plan.spoken_again() == {"[Picture: Lab logo]": ([3], [1])}
+    # A reviewer, who sees it and does not hear it, is told why.
+    assert "same picture" in plan.silent_note(1) and not plan.silent_note(3)
+
+
 async def test_a_footer_silent_on_some_pages_only_is_told_to_whoever_sees_the_whole_document(tmp_path: Path) -> None:
     pages = [[(f"Chapter {n}", 24, 700), (BODY, 12, 600), (NOTICE, 9, 40)] for n in range(4)]
     path = _pdf(tmp_path / "footer.pdf", pages)
