@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from app.pipeline.tagger import tag_pdf
+from app.services.model_led_remediation import Reviewers
 from app.services.structure_text import CONTENTS_ENTRY, CONTINUED, CONTINUES
-from app.services.table_writing import Glyph, cell_boxes, parse_table, place_words
-from tests.test_model_led_remediation import BODY, _compiled, _element, _pdf, _structure
+from app.services.table_writing import Glyph, cell_boxes, divided_by_lines, parse_table, place_words
+from tests.test_model_led_remediation import (
+    BODY,
+    Model,
+    _compiled,
+    _element,
+    _found,
+    _pdf,
+    _structure,
+)
 
 SCHEDULE = [
     [("Day", 72), ("Time", 172), ("Activity", 272)],
@@ -325,6 +335,48 @@ def _set_in_lines(lines: list[str]) -> list[Glyph]:
                 box = {"l": 6.0 * i, "b": -20.0 * r, "r": 6.0 * i + 6, "t": 10.0 - 20 * r}
                 glyphs.append(Glyph(char, box, i == 0 or line[i - 1] == " "))
     return glyphs
+
+
+def _upright(x: float, top: float, bottom: float) -> dict[str, float]:
+    return {"l": x, "r": x, "b": bottom, "t": top}
+
+
+@pytest.mark.parametrize(
+    ("lines", "parts"),
+    [
+        ([_upright(45, 10, 0)], [["Year 5", "Internship"]]),
+        # The edges of a box around every line, or one line drawn twice.
+        ([_upright(-1, 10, -20), _upright(110, 10, -20)], []),
+        ([_upright(45, 10, 0), _upright(45.4, 10, -20)], [["Year 5 Fall", "Internship Spring"]]),
+        # Each row's own line, not in the same place.
+        ([_upright(45, 10, 0), _upright(30, -10, -20)], [["Year 5", "Internship"], ["Fall", "Spring"]]),
+        # A line through a word, or between two of its letters, is not between words.
+        ([_upright(57, 10, 0), _upright(60, 10, 0)], []),
+    ],
+)
+def test_the_words_a_line_is_drawn_between_are_told_apart(
+    lines: list[dict[str, float]], parts: list[list[str]]
+) -> None:
+    assert divided_by_lines(_set_in_lines(["Year 5  Internship", "Fall    Spring"]), lines) == parts
+
+
+async def test_a_line_drawn_through_a_cell_is_shown_to_the_fixer_and_the_readers(tmp_path: Path) -> None:
+    words = [["Term", "Course"], ["Year 5 Internship", ""]]
+    drawn = [[("Term", 72), ("Course", 172)], [("Year 5", 72), ("Internship", 172)]]
+    table = _grid(words)
+    table["cells"][-1]["bbox"]["r"] = 270.0
+    plan = await _compiled(_draw(tmp_path / "t.pdf", drawn, "165 676 m 165 712 l S\n"), _structure([table]))
+    readers = Reviewers(plan, [cast(Any, Model("a", lambda text: _found()))], "low")
+
+    [shown], _ = await plan.page_view(0)
+    assert shown["line_drawn_between"] == [{"row": 1, "col": 0, "words": ["Year 5", "Internship"]}]
+    assert '\\"Year 5\\" | \\"Internship\\"' in json.dumps(await readers.page_content(0))
+
+    html = "<table><tr><th>Term</th><th>Course</th></tr><tr><td>Year 5</td><td>Internship</td></tr></table>"
+    assert (await plan.handle_write_table([0], html))["ok"]
+    await plan.handle_compile_and_verify()
+    [shown], _ = await plan.page_view(0)
+    assert "line_drawn_between" not in shown and not await plan.divided_note(0)
 
 
 def test_an_ordered_list_stands_for_the_numbers_printed_before_its_items() -> None:

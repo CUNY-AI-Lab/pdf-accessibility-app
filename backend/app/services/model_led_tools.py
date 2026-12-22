@@ -189,11 +189,17 @@ PAGE_TOOLS = [
     ),
     _tool(
         "take_apart_table",
-        "Turn a table, or only the `rows` you list, back into ordinary elements in its place: one "
-        "for each cell with words in it, or with `whole_rows` one for each row. `type` is what they "
-        "become, a paragraph if you don't say. Rows above and below stay tables. Rows count from 0.",
-        {"id": INTEGER, "rows": _list(PAGE), "whole_rows": FLAG, "type": TYPE},
+        "Turn a table, or only the `rows` you list, back into ordinary elements in its place: "
+        "`one_for_each` row, or cell with words in it. `type` is what they become, a paragraph if you "
+        "don't say. Rows above and below stay tables. Rows count from 0.",
+        {
+            "id": INTEGER,
+            "one_for_each": {"type": "string", "enum": ["row", "cell"]},
+            "rows": _list(PAGE),
+            "type": TYPE,
+        },
         "id",
+        "one_for_each",
     ),
     _tool(
         "mark_language",
@@ -512,7 +518,7 @@ def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[s
             )
         case "take_apart_table":
             return plan.handle_take_apart_table(
-                int(args["id"]), args.get("rows"), args.get("type"), bool(args.get("whole_rows"))
+                int(args["id"]), args.get("rows"), args.get("type"), args.get("one_for_each") == "row"
             )
         case "add_element":
             return plan.handle_speak_text(

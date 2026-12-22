@@ -51,7 +51,7 @@ from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
 from app.pipeline.tagger_bookmarks import _bookmark_plan_entries
 from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, place_by_position
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy, headings_in
-from app.pipeline.tagger_ownership import _word_break
+from app.pipeline.tagger_ownership import _page_vertical_rules, _word_break
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.tagger_structure import group_lists_in_order
 from app.pipeline.tagger_table_structure import (
@@ -74,6 +74,7 @@ from app.services.table_writing import (
     Glyph,
     Table,
     cell_boxes,
+    divided_by_lines,
     letters_of,
     parse_table,
     pieces_of,
@@ -879,6 +880,13 @@ def _glyphs_sync(input_pdf: Path, page_index: int, frame: PageFrame) -> list[Gly
     return glyphs
 
 
+def _upright_lines_sync(input_pdf: Path, page_index: int, frame: PageFrame) -> list[dict[str, float]]:
+    """The upright straight lines a page draws, edges of boxes among them."""
+    with pikepdf.open(input_pdf) as pdf:
+        lines = [frame.to_docling(line) for line in _page_vertical_rules(pdf.pages[page_index])]
+    return [line for line in lines if line["r"] - line["l"] <= line["t"] - line["b"]]
+
+
 def _holds(box: dict[str, float], glyph: Glyph, room: float = 0.0) -> bool:
     return (
         box["l"] - room <= glyph.x <= box["r"] + room
@@ -1256,6 +1264,8 @@ class RemediationPlan:
     ):
         self.input_pdf = input_pdf
         self.source = SourceReading()
+        # The upright lines and the characters of pages with tables.
+        self._drawn_on: dict[int, tuple[list[dict[str, float]], list[Glyph]]] = {}
         self.original_filename = original_filename
         self.settings = settings
         self.structure: dict[str, Any] = copy.deepcopy(structure_json)
@@ -2140,11 +2150,47 @@ class RemediationPlan:
             items.append(entry)
         return items
 
+    async def divided_cells(self, page: int) -> dict[int, list[dict[str, Any]]]:
+        """The cells of each table on a page that the page draws an upright line
+        through, with the words on each side of it."""
+        tables = [elem for _, elem in self.page_elements(page) if elem.get("type") == "table"]
+        if not tables:
+            return {}
+        frame = self.frames()[page]
+        if page not in self._drawn_on:
+            self._drawn_on[page] = (
+                await to_thread(_upright_lines_sync, self.input_pdf, page, frame),
+                await to_thread(_glyphs_sync, self.input_pdf, page, frame),
+            )
+        lines, glyphs = self._drawn_on[page]
+        divided = {
+            table["_id"]: [
+                {"row": cell.get("row", 0), "col": cell.get("col", 0), "words": [part[:60] for part in parts]}
+                for cell in table.get("cells") or []
+                for parts in divided_by_lines(
+                    [glyph for glyph in glyphs if any(_holds(box, glyph) for box in _boxes_of(cell))], lines
+                )
+            ]
+            for table in tables
+        }
+        return {eid: cells for eid, cells in divided.items() if cells}
+
+    async def divided_note(self, page: int) -> str:
+        """The same, for a reviewer."""
+        return "\n".join(
+            "- " + " | ".join(f'"{part}"' for part in cell["words"])
+            for cells in (await self.divided_cells(page)).values()
+            for cell in cells
+        )
+
     async def page_view(self, page: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """A page's elements, and its picture with each one boxed and numbered."""
         elements = self.serialize_page_elements(page)
         by_id = self._by_id()
+        divided = await self.divided_cells(page)
         for item in elements:
+            if item["id"] in divided:
+                item["line_drawn_between"] = divided[item["id"]]
             box = by_id[item["id"]].get("bbox")
             if item["type"] == "figure" and isinstance(box, dict):
                 urls = await to_thread(_decode_figure_qr_urls_sync, self.input_pdf, page, box)

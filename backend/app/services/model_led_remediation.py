@@ -120,6 +120,8 @@ text it never says. Pages are numbered from 0 here. Boxes are [left, top, right,
 to 1000. An element laid out in several places has `more_boxes`, with the same number.
 `same_on_pages` lists the other pages with the same words, though not always the same numbers, in
 the same place.
+`line_drawn_between` lists table cells with an upright line, or the edge of a colored box, drawn
+between their words. If the picture shows it dividing two columns, those words are different cells.
 
 {SPOKEN_FORM}
 
@@ -350,6 +352,12 @@ class Reviewers:
             "like one is only text, and is spoken as text:\n"
             + (plan.annotation_note(page) or "(none)")
         )
+        if divided := await plan.divided_note(page):
+            notes.append(
+                f"On page {page + 1} these words are spoken as one table cell, and the file draws an "
+                "upright line, or the edge of a colored box, between them. See in the picture whether "
+                f"it divides two columns, whose words are then different cells:\n{divided}"
+            )
         if replaced := plan.replaced_note(page):
             notes.append(
                 f"On page {page + 1}, these words replace the file's own text. Only garbled symbols, "

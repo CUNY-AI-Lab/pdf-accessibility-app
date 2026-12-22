@@ -11,7 +11,7 @@ from __future__ import annotations
 import unicodedata
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
 from itertools import zip_longest
@@ -748,6 +748,32 @@ def _list_the_rest(
     for i in range(1, len(glyphs)):
         if i not in within and owner[i] is owner[i - 1] is not None:
             within[i] = within.get(i - 1)
+
+
+def divided_by_lines(glyphs: list[Glyph], lines: Iterable[Box]) -> list[list[str]]:
+    """The words of a cell that upright lines are drawn between, in the parts
+    they make, for each group of words that has the same lines beside it and is
+    not within another. A line inside a word divides nothing."""
+    between: dict[tuple[int, ...], set[float]] = {}
+    for line in lines:
+        x = (line["l"] + line["r"]) / 2
+        beside = tuple(at for at, glyph in enumerate(glyphs) if line["b"] <= glyph.y <= line["t"])
+        if {glyphs[at].x < x for at in beside} == {True, False} and not any(
+            glyphs[at].box["l"] + 1 < x < glyphs[at].box["r"] - 1
+            or (at and not glyphs[at].spaced and glyphs[at - 1].x < x < glyphs[at].x)
+            for at in beside
+        ):
+            between.setdefault(beside, set()).add(x)
+    divided = []
+    for beside, places in between.items():
+        if any(set(beside) < set(others) for others in between):
+            continue
+        parts: dict[int, str] = {}
+        for at in beside:
+            part = sum(x < glyphs[at].x for x in places)
+            parts[part] = parts.get(part, "") + (" " if glyphs[at].spaced else "") + glyphs[at].text
+        divided.append([parts[part].strip() for part in sorted(parts)])
+    return divided
 
 
 def _around(glyphs: list[Glyph]) -> Box:
