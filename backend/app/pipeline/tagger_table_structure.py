@@ -152,6 +152,16 @@ def _repeated_rows(header: list[list[tuple[int, int, str]]], table: dict) -> int
     return 0
 
 
+def other_header(root: dict, table: dict) -> tuple[list[str], list[str]] | None:
+    """The header rows of a table and of its part on a later page, when that
+    part has some of its own that are not a repeat, and so are read as well."""
+    header, own = _header_rows(root), _header_rows(table)
+    if table is root or not header or not own or _repeated_rows(header, table):
+        return None
+    begun, here = ([text for row in rows for _, _, text in row if text] for rows in (header, own))
+    return begun, here
+
+
 def _body_blocks(elements: list[dict]) -> list[dict]:
     return [
         e

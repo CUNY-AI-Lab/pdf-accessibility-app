@@ -760,6 +760,30 @@ async def test_what_was_said_last_about_a_header_column_counts_on_every_page(tmp
     assert "<th>Room</th><th>Opens</th>" in plan.reading(0)
 
 
+@pytest.mark.parametrize("again", ["Room", "Office"])
+async def test_a_fixer_that_joins_tables_with_other_headers_is_told(tmp_path: Path, again: str) -> None:
+    import pikepdf
+
+    parts = [[["Room", "Opens"], ["Library", "9:30"]], [[again, "Opens"], ["Lab", "10:45"]]]
+    path = _draw_grid(tmp_path / "t.pdf", parts[0])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf, pikepdf.open(
+        _draw_grid(tmp_path / "rest.pdf", parts[1])
+    ) as rest:
+        pdf.pages.extend(rest.pages)
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_grid(part, page=page) for page, part in enumerate(parts)], pages=2))
+    assert plan.handle_update_table(0, header_rows=1)["ok"]
+    done = plan.handle_update_table(1, header_rows=1, continued_from_page_before=True)
+    await plan.read_back()
+    heard = "<th>Opens</th>" in plan.reading(1)
+    assert heard is (again == "Office")
+    if heard:
+        told = done["joined_to_page_before"]["header_rows"]
+        assert (told["where_the_table_begins"], told["after_the_break"]) == (parts[0][0], parts[1][0])
+    else:
+        assert "header_rows" not in done["joined_to_page_before"]
+
+
 async def test_the_headings_in_a_cell_can_be_made_plain_text(tmp_path: Path) -> None:
     """In a cell with other things in it too, which stay as they are."""
     path = _draw_grid(tmp_path / "t.pdf", [["Week", "Topic"], ["One", "Reading list"], ["", "Chapter two"]])

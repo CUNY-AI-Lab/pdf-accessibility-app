@@ -56,6 +56,7 @@ from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.tagger_structure import group_lists_in_order
 from app.pipeline.tagger_table_structure import (
     GO_IN_LIST_ITEMS,
+    other_header,
     share_header_columns,
     tables_in_line,
     text_after_last_table,
@@ -2505,8 +2506,27 @@ class RemediationPlan:
                 "last_row_before_break": [text[-60:] for text in _row_texts(before[-1], -1)],
                 "first_row_after_break": [text[:60] for text in _row_texts(rest, 0)],
                 "one_row_cut_in_two": bool(rest.get("row_continues")),
-            }
+            } | self._read_twice(rest)
         return done
+
+    def _read_twice(self, table: dict[str, Any]) -> dict[str, Any]:
+        """The header row of a table's later page, if it isn't the one the table began with."""
+        begun, page = table, int(table.get("page", 0))
+        while begun.get("continues") and page:
+            page -= 1
+            before = [e for _, e in self.page_elements(page) if e.get("type") == "table"]
+            if not before:
+                break
+            begun = before[-1]
+        if not (headers := other_header(begun, table)):
+            return {}
+        return {
+            "header_rows": {
+                "where_the_table_begins": headers[0],
+                "after_the_break": headers[1],
+                "why": "They are not the same words, so both are read. Another header can mean another table.",
+            }
+        }
 
     def _no_table_after(self, table: dict[str, Any]) -> str:
         page = int(table.get("page", 0))
