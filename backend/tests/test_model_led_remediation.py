@@ -1349,6 +1349,39 @@ async def test_a_link_over_two_lines_of_a_cell_is_one_link_once_it_is_set_out(tm
     assert not checked["verapdf"]["failed_rules"]
 
 
+async def test_words_left_out_of_a_written_cell_are_named_until_they_are_silent(tmp_path: Path) -> None:
+    lines = [("Bring one of:", 600), ("o a photo card", 580), ("o two letters", 560)]
+    path = _pdf(tmp_path / "marks.pdf", [[(TITLE, 24, 700), ("Week 1", 12, 600)]], shapes=_beside(*lines))
+    said = " ".join(text for text, _ in lines)
+    table = {
+        "type": "table", "text": "", "page": 0, "bbox": {"l": 70.0, "b": 550.0, "r": 400.0, "t": 614.0}, "num_rows": 1, "num_cols": 2,
+        "cells": [
+            {"row": 0, "col": 0, "text": "Week 1", "bbox": {"l": 70.0, "b": 550.0, "r": 180.0, "t": 614.0}},
+            {"row": 0, "col": 1, "text": said, "bbox": {"l": 190.0, "b": 550.0, "r": 400.0, "t": 614.0}},
+        ],
+    }
+    plan = await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), table]))
+    [table_id] = [eid for eid, elem in plan.page_elements(0) if elem["type"] == "table"]
+    held = "<p>Bring one of:</p><ul><li>a photo card</li><li>two letters</li></ul>"
+    cell = {"row": 0, "col": 1, "html": held}
+    [made] = (await plan.handle_write_cells(table_id, [cell]))["changed"]
+    assert made["still_spoken"] == ["o", "o"]
+    await plan.read_back()
+    assert "<li>o a photo card</li>" in plan.reading(0)
+
+    # "o" is a word here, and a letter of others.
+    for occurrence in (1, 2):
+        done = await plan.handle_replace_words(table_id, "o", "", row=0, col=1, occurrence=occurrence)
+        assert done["ok"], done
+    [made] = (await plan.handle_write_cells(table_id, [cell]))["changed"]
+    assert "still_spoken" not in made
+    whole = f"<table><tr><th>Week 1</th><td>{held}</td></tr></table>"
+    assert "still_spoken" not in await plan.handle_write_table([table_id], whole)
+    checked = await plan.handle_compile_and_verify()
+    assert "<li>a photo card</li> <li>two letters</li>" in plan.reading(0)
+    assert not checked["verapdf"]["failed_rules"] and checked["visual_fidelity"]["zero_diff"]
+
+
 async def test_words_past_the_edge_of_a_cell_are_read_where_they_are_written(tmp_path: Path) -> None:
     """The box the layout step gave the cell stops in the middle of the last word
     of its first line, and before nearly all of the last word of its second."""

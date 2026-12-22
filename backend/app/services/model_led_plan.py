@@ -632,6 +632,24 @@ UNSAID = (
 )
 
 
+def _mark_replaced(glyphs: list[Glyph], owners: Iterable[dict[str, Any]]) -> None:
+    """Mark the letters that replace_words has silenced or given other words."""
+    boxes = [box for owner in owners for p in owner.get("passages") or [] if _is_replaced(p) for box in p["boxes"]]
+    for glyph in glyphs:
+        glyph.replaced = any(_holds(box, glyph) for box in boxes)
+
+
+def _still_spoken(unwritten: list[str]) -> dict[str, Any]:
+    """What a tool says of printed words left out of what a model wrote."""
+    if not unwritten:
+        return {}
+    return {
+        "still_spoken": unwritten[:60],
+        "why": "These words are printed there and you did not write them. replace_words can make "
+        "words silent, or speak others for them.",
+    }
+
+
 def _some(words: list[str]) -> str:
     listed = " ".join(words[:60])
     return f"{listed} (and {len(words) - 60} more)" if len(words) > 60 else listed
@@ -1004,7 +1022,7 @@ def _word_places_sync(
     input_pdf: Path, page_index: int, boxes: list[dict[str, float]], words: str
 ) -> list[WordPlace]:
     """Each place these words stand inside the boxes, in the order the page's
-    text runs."""
+    text runs: as words of their own if they are there, else within others."""
     drawn = _characters(input_pdf, page_index)
     # Each squeezed letter with its character's box and number, and whether a word starts there.
     letters: list[tuple[str, CharBox, bool, int]] = []
@@ -1045,7 +1063,7 @@ def _word_places_sync(
                 around=" ".join(around.split()),
             )
         )
-    return places
+    return [place for place in places if not place.before and not place.after] or places
 
 
 def _line_boxes(chars: list[CharBox]) -> list[dict[str, float]]:
@@ -2499,7 +2517,8 @@ class RemediationPlan:
             why = (
                 f"Page {page - 1} ends with text, not a table (element {texts[-1]['_id']}, "
                 f"\"…{_words_of(texts[-1])[-80:]}\"). If the first row after the break is only the rest of "
-                "that text, take the row out with take_apart_table and join it as text."
+                "that text, take the row out with take_apart_table and join it as text. If that text is in the "
+                "table too, write it there with write_table."
                 if texts
                 else f"Page {page - 1} has no table."
             )
@@ -2596,15 +2615,17 @@ class RemediationPlan:
         written = [ed for ed in edits if "html" in ed]
         result = self.handle_update_cells(elem_id, others) if others or not written else {"ok": True, "changed": []}
         for ed in written:
-            if error := await self._write_cell(elem_id, int(ed["row"]), int(ed["col"]), str(ed["html"])):
-                result |= {"ok": False, "error": " ".join(filter(None, (result.get("error"), error)))}
+            kept = await self._write_cell(elem_id, int(ed["row"]), int(ed["col"]), str(ed["html"]))
+            if isinstance(kept, str):
+                result |= {"ok": False, "error": " ".join(filter(None, (result.get("error"), kept)))}
             else:
-                result["changed"].append({"row": ed["row"], "col": ed["col"], "written": True})
+                result["changed"].append({"row": ed["row"], "col": ed["col"], "written": True} | _still_spoken(kept))
         return result
 
-    async def _write_cell(self, elem_id: int, row: int, col: int, html: str) -> str | None:
+    async def _write_cell(self, elem_id: int, row: int, col: int, html: str) -> str | list[str]:
         """Set out a cell's words in the lists, headings and paragraphs a model
-        wrote, or say why not. They stay the file's own, and the cell's."""
+        wrote, or say why not. They stay the file's own, and the cell's: those
+        the model left out are returned."""
         elem = self._by_id().get(elem_id) or {}
         where = f"the cell at row {row}, column {col} of {elem_id}"
         cell = next((c for c in elem.get("cells") or [] if (c.get("row", 0), c.get("col", 0)) == (row, col)), None)
@@ -2645,6 +2666,7 @@ class RemediationPlan:
                 )
                 own[at] = own[at] | _around([(b["l"], b["b"], b["r"], b["t"]) for b in (own[at], g.box)])
         drawn = words_held(glyphs, held)
+        _mark_replaced(drawn, [cell])
         for number, piece in enumerate(only_drawn):
             drawn += letters_of(piece["text"], piece["bbox"], number)
         found = place_words(table, drawn, all_its_own=True)
@@ -2663,7 +2685,7 @@ class RemediationPlan:
             ]
             return (
                 f"Nothing was changed in {where}. {' '.join(unlike)} Write all it holds. Words that are in the "
-                "wrong cell take write_table. If these are only characters the file garbles, send the same again."
+                "wrong cell take write_table. If you mean it as it is, send the same again: what is printed stays."
             )
         # Another page's fixer may have changed the table while words were found.
         if not any(e is elem for e in self.elements) or not any(c is cell for c in elem["cells"]):
@@ -2678,7 +2700,7 @@ class RemediationPlan:
         else:
             cell.pop("items", None)
         self._touched(page)
-        return None
+        return [*found.kept, *found.unwritten]
 
     async def handle_write_table(self, ids: list[int], html: str) -> dict[str, Any]:
         """Make one table of elements, with its cells as a model wrote them
@@ -2728,6 +2750,7 @@ class RemediationPlan:
             and not any(_holds(box, g) for _, box in others)
             and not any(_holds(piece["bbox"], g) for piece in only_drawn),
         )
+        _mark_replaced(drawn, [owner for e in members for owner in (e, *(e.get("cells") or []))])
         for number, piece in enumerate(only_drawn):
             drawn += letters_of(piece["text"], piece["bbox"], number)
         if not drawn:
@@ -2763,8 +2786,7 @@ class RemediationPlan:
                 "ok": False,
                 "error": "Nothing was changed, because the page has words inside this table that you "
                 f"did not write: {_some(found.unwritten)}. Write the whole table again with each of "
-                "them in its cell. If your table is right and these are only the file's garbled "
-                "characters, send the same again.",
+                "them in its cell. If you mean it as it is, send the same again: what is printed stays.",
             }
 
         placed: dict[int, list[Cell]] = defaultdict(list)
@@ -2904,7 +2926,7 @@ class RemediationPlan:
         made_now = [{"id": e["_id"], "rows": e["num_rows"], "columns": e["num_cols"]} for e in written]
         result: dict[str, Any] = {"ok": True} | (
             made_now[0] if len(made_now) == 1 else {"tables": made_now}
-        )
+        ) | _still_spoken([*found.kept, *found.unwritten])
         if found.missing:
             result["not_in_the_file"] = (
                 f"The file has no such words there, so they are not spoken: {_some(found.missing)}. "

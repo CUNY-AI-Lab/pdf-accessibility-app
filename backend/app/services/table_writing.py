@@ -54,6 +54,8 @@ class Glyph:
     spaced: bool = False
     # Which of the words drawn as shapes, or part of an image, it is a letter of.
     drawn: int | None = None
+    # Whether it is silent, or other words are spoken for it, so nobody has to write it.
+    replaced: bool = False
 
     @property
     def x(self) -> float:
@@ -100,9 +102,11 @@ class Table:
 
 @dataclass
 class Found:
-    """Where the words went: those of the page that nobody wrote, inside the
-    table and outside it, and those written that the page does not have."""
+    """Where the words went: those of the page that nobody wrote, between the
+    words of one cell, elsewhere inside the table and outside it, and those
+    written that the page does not have."""
 
+    kept: list[str] = field(default_factory=list)
     unwritten: list[str] = field(default_factory=list)
     outside: list[list[Glyph]] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
@@ -674,13 +678,16 @@ def _place_the_rest(
         )
         cell = joined or (before if before is after else None)
         word = "".join(g.text for g in part)
+        told = any(char.isalnum() for char in word) and not all(g.replaced for g in part)
+        if cell is not None and not joined and told:
+            found.kept.append(word)
         if cell is None:
             if not all_its_own and not (edge["l"] <= x <= edge["r"] and edge["b"] <= y <= edge["t"]):
                 found.outside.append(part)
                 start = end
                 continue
             cell = min(table.cells, key=lambda c: grid.distance(c, x, y))
-            if any(char.isalnum() for char in word):
+            if told:
                 found.unwritten.append(word)
         owner[start:end] = [cell] * (end - start)
         start = end
