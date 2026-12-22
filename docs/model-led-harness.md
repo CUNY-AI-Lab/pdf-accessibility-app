@@ -70,12 +70,14 @@ with a close-up and the file's own letters, because a model reads past an author
 - **Tables.** The layout step often runs rows together or puts text in the wrong column. A fixer
   can write the table out as HTML, the way the page prints it. Each word is then found on the
   page, and the cells are made from the file's own text. The HTML only says which words share a
-  cell. If the page has words the fixer left out, nothing changes and it is told which ones.
+  cell. Printed words the fixer left out are never dropped: one between two words of a cell stays
+  there, and the fixer is told it is still spoken; for any other, nothing changes until the fixer
+  writes it or sends the same table again. `replace_words` is what makes words silent.
   A list inside a cell is written with `<ul>` and `<li>`, and becomes a real list in that cell,
   as does a list inside its items. A heading in a cell is written with `<h1>` to `<h6>`,
   separate paragraphs with `<p>`, and a table printed inside the cell with a `<table>` of its
-  own. Words of the old table that the new one
-  doesn't have become elements of their own. Words the file has no text for, such as a check mark
+  own. A list or table in a cell that a page break cuts is one list or table in the file. Words
+  of the old table that the new one doesn't have become elements of their own. Words the file has no text for, such as a check mark
   drawn as a shape or a row a scan's text recognition missed, are first made an element with
   `add_drawn_element` and then written in their cell like any others.
 - **Lists.** A list is whatever list items follow one another in the decided order. A heading or
