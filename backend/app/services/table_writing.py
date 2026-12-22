@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import unicodedata
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from itertools import zip_longest
@@ -285,6 +285,17 @@ def _breaks_before(glyphs: list[Glyph], i: int) -> bool:
         glyphs[i].box["l"] - glyphs[i - 1].box["r"]
         > 0.25 * (glyphs[i].box["t"] - glyphs[i].box["b"])
     )
+
+
+def words_held(glyphs: list[Glyph], held: Callable[[Glyph], bool]) -> list[Glyph]:
+    """The characters of each word that is at least half held. A box can stop
+    short of a word's last letter, or of the comma after it."""
+    words: list[list[Glyph]] = []
+    for i, glyph in enumerate(glyphs):
+        if not i or _breaks_before(glyphs, i):
+            words.append([])
+        words[-1].append(glyph)
+    return [glyph for word in words if 2 * sum(map(held, word)) >= len(word) for glyph in word]
 
 
 def _new_line(before: Glyph, after: Glyph) -> bool:

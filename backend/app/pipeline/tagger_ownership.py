@@ -267,6 +267,7 @@ def _word_owners(
     before = sum(owner is None for owner in word_owner)
     if elements is not None and frame is not None:
         _recover_unowned_words(words, word_owner, targets, elements, frame, scanned, vertical_rules or [])
+        _give_stray_words_a_piece(words, word_owner, targets)
         _mark_owned_list_labels(words, word_owner, elements)
         for word, owner in zip(words, word_owner, strict=True):
             for glyph in word:
@@ -316,6 +317,30 @@ def _link_over(box: dict[str, float], links: list[ContentTarget]) -> ContentTarg
         if link.box["l"] <= x <= link.box["r"] and link.box["b"] <= y <= link.box["t"]
     ]
     return min(held, key=lambda link: _bbox_area(link.box), default=None)
+
+
+def _give_stray_words_a_piece(
+    words: list[list[MeasuredGlyph]], owners: list[ContentTarget | None], targets: list[ContentTarget]
+) -> None:
+    """Put a word that is in a cell but in none of the pieces its contents
+    were set out in, with the nearest: one on its line, if there is one."""
+    pieces: dict[tuple, list[ContentTarget]] = {}
+    for target in targets:
+        if target.item is not None:
+            pieces.setdefault((target.elem_idx, target.cell_key), []).append(target)
+    for index, (word, owner) in enumerate(zip(words, owners, strict=True)):
+        if owner is None or owner.item is not None:
+            continue
+        turn = word[0].turn
+        box = _upright(union_bbox(glyph.bbox for glyph in word), turn)
+
+        def away(piece: ContentTarget, box: dict[str, float] = box, turn: int = turn) -> tuple[float, float]:
+            other = _upright(piece.box, turn)
+            middle = (box["b"] + box["t"]) / 2
+            return max(other["b"] - middle, middle - other["t"], 0.0), _axis_gap(box, other, "l", "r")
+
+        if near := pieces.get((owner.elem_idx, owner.cell_key)):
+            owners[index] = dataclasses.replace(owner, item=min(near, key=away).item)
 
 
 def _number_parts(owners: dict[tuple, ContentTarget | None], elements: list[dict]) -> None:
@@ -779,13 +804,11 @@ def _recover_unowned_words(
         table = _owner_of(raw_box, tables, turn)
         if table is not None:
             rows: dict[int, list[ContentTarget]] = {}
-            pieces: list[ContentTarget] = []
             for target in targets:
-                if target.elem_idx != table.elem_idx or target.cell_key is None or target.passage is not None:
-                    continue
-                if target.item is not None:
-                    pieces.append(target)
-                else:
+                if (
+                    target.elem_idx == table.elem_idx and target.cell_key is not None
+                    and target.passage is None and target.item is None
+                ):
                     rows.setdefault(target.cell_key[0], []).append(target)
             if rows:
                 row = min(
@@ -802,7 +825,7 @@ def _recover_unowned_words(
                         ),
                     ),
                 )
-                holding = min(
+                owners[index] = min(
                     row,
                     key=lambda cell: (
                         -max(
@@ -818,14 +841,6 @@ def _recover_unowned_words(
                         ),
                     ),
                 )
-                nearest = min(
-                    (piece for piece in pieces if piece.cell_key == holding.cell_key),
-                    key=lambda piece: tuple(
-                        _axis_gap(box, _upright(piece.box, turn), *sides) for sides in (("b", "t"), ("l", "r"))
-                    ),
-                    default=holding,
-                )
-                owners[index] = dataclasses.replace(holding, item=nearest.item)
                 continue
 
         labels = []

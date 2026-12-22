@@ -1294,6 +1294,28 @@ async def test_the_pieces_of_a_cell_are_read_as_written_whatever_the_file_draws_
     assert "<p>Notes on it Quiz due by noon</p> <p>Essay due by noon</p>" in plan.reading(0), plan.reading(0)
 
 
+async def test_words_past_the_edge_of_a_cell_are_read_where_they_are_written(tmp_path: Path) -> None:
+    """The box the layout step gave the cell stops in the middle of the last word
+    of its first line, and before nearly all of the last word of its second."""
+    lines = [("Come to class every week", 580), ("and hand in all of your work", 560), ("Ask for help", 540)]
+    path = _pdf(tmp_path / "edge.pdf", [[(TITLE, 24, 700), ("Week 1", 12, 580)]], shapes=_beside(*lines))
+    said = " ".join(text for text, _ in lines)
+    table = {
+        "type": "table", "text": "", "page": 0, "bbox": {"l": 70.0, "b": 530.0, "r": 400.0, "t": 594.0}, "num_rows": 1, "num_cols": 2,
+        "cells": [
+            {"row": 0, "col": 0, "text": "Week 1", "bbox": {"l": 70.0, "b": 530.0, "r": 180.0, "t": 594.0}},
+            {"row": 0, "col": 1, "text": said, "bbox": {"l": 190.0, "b": 530.0, "r": 326.0, "t": 594.0}},
+        ],
+    }
+    plan = await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), table]))
+    [table_id] = [eid for eid, elem in plan.page_elements(0) if elem["type"] == "table"]
+    html = "<p>Come to class every week and hand in all of your work</p><p>Ask for help</p>"
+    done = await plan.handle_write_cells(table_id, [{"row": 0, "col": 1, "html": html}])
+    assert done["ok"], done
+    await plan.handle_compile_and_verify()
+    assert "<p>Come to class every week and hand in all of your work</p> <p>Ask for help</p></td>" in plan.reading(0), plan.reading(0)
+
+
 async def _compared(tmp_path: Path) -> tuple[RemediationPlan, int]:
     """A page with a table whose marks are shapes, and the table's id."""
     names, notes = [("Draft", 600), ("Final", 570)], [("Needs work", 600), ("Ready", 570)]
@@ -2904,6 +2926,26 @@ async def test_a_page_that_begins_inside_a_list_is_made_with_the_page_before(tmp
     assert plan.handle_update_elements([{"id": boats, "type": "paragraph"}])["ok"]
     await plan.read_back()
     in_part = [plan.reading(0), plan.reading(1)]
+    await plan.handle_compile_and_verify()
+    assert in_part == [plan.reading(0), plan.reading(1)]
+
+
+async def test_a_list_that_begins_a_page_is_still_parted_from_the_last_when_the_page_changes(tmp_path: Path) -> None:
+    path = _pdf(
+        tmp_path / "lists.pdf", [[("Boats", 12, 600), ("Sail", 12, 560)], [("Motor", 12, 600), ("Docks", 12, 560)]]
+    )
+    logo = {"type": "figure", "text": "", "page": 1, "bbox": {"l": 70.0, "b": 700.0, "r": 120.0, "t": 740.0}, "figure_index": 0}
+    items = [_element("list_item", text, y, page=page) for text, y, page in (("Boats", 600, 0), ("Sail", 560, 0), ("Motor", 600, 1), ("Docks", 560, 1))]
+    plan = await _compiled(path, _structure([*items[:2], logo, *items[2:]], pages=2))
+    [motor, docks] = [e["_id"] for e in plan.elements if e["text"] in {"Motor", "Docks"}]
+    assert plan.handle_update_elements([{"id": motor, "begins_list": True}])["ok"]
+    await plan.read_back()
+    assert plan.reading(1).startswith(f"{NEW_LIST}\n\n- Motor"), plan.reading(1)
+
+    assert plan.handle_update_elements([{"id": docks, "type": "paragraph"}])["ok"]
+    await plan.read_back()
+    in_part = [plan.reading(0), plan.reading(1)]
+    assert in_part[1].startswith(f"{NEW_LIST}\n\n- Motor")
     await plan.handle_compile_and_verify()
     assert in_part == [plan.reading(0), plan.reading(1)]
 

@@ -75,6 +75,7 @@ from app.services.table_writing import (
     parse_table,
     pieces_of,
     place_words,
+    words_held,
 )
 from app.services.table_writing import squeezed as _squeezed
 from app.services.thread_work import to_thread
@@ -582,21 +583,25 @@ def _set_boxes(elem: dict[str, Any], boxes: list[dict[str, float]]) -> None:
         elem["extra_bboxes"] = boxes[1:]
 
 
-def _read_with(pages: set[int], elements: list[dict[str, Any]]) -> set[int]:
+def _read_with(
+    pages: set[int], elements: list[dict[str, Any]], alts: list[dict[str, Any]]
+) -> set[int]:
     """The pages beside these that are read differently when these change: one
-    with a table, which may no longer run on from or to them, and one that
-    begins inside a list, which is set in as far as the list it goes on."""
+    with a table, which may no longer run on from or to them, and either side
+    of a break where the later page begins with a list, which goes on the list
+    before it or parts from it."""
     tables, begins = set(), {}
+    described = {alt["figure_index"] for alt in alts if not alt["decorative"]}
     for elem in elements:
         page = int(elem.get("page", 0))
         tables |= {page} if elem.get("type") == "table" else set()
-        if elem.get("type") != "artifact":
+        if elem.get("figure_index") in described if elem.get("type") == "figure" else elem.get("type") != "artifact":
             begins.setdefault(page, elem.get("type") == "list_item" or elem.get("list_level") is not None)
     return {
         near
         for page in pages
         for near in (page - 1, page + 1)
-        if near in tables or (near == page + 1 and begins.get(near))
+        if near in tables or begins.get(max(near, page))
     }
 
 
@@ -2618,18 +2623,26 @@ class RemediationPlan:
         ]
         closer = [box for box in others if _area(box) < around]
         only_drawn = cell.get("drawn") or []
-        drawn = [
-            g
-            for g in glyphs
-            if not any(_holds(piece["bbox"], g) for piece in only_drawn)
-            and (
-                not any(_holds(box, g) for box in closer)
-                if any(_holds(box, g) for box in own)
-                # Words can stick out of a box that was drawn around them.
-                else any(_holds(box, g, 3.0) for box in own) and not any(_holds(box, g) for box in others)
-            )
-        ]
-        beyond = [g for g in drawn if not any(_holds(box, g) for box in own)]
+
+        def held(g: Glyph) -> bool:
+            if any(_holds(piece["bbox"], g) for piece in only_drawn):
+                return False
+            if any(_holds(box, g) for box in own):
+                return not any(_holds(box, g) for box in closer)
+            # Words can stick out of a box that was drawn around them.
+            return any(_holds(box, g, 3.0) for box in own) and not any(_holds(box, g) for box in others)
+
+        sticks_out = False
+        # Boxes are rounded, so a letter can be a hair outside one made for it.
+        while beyond := [g for g in words_held(glyphs, held) if not any(_holds(box, g, 0.01) for box in own)]:
+            sticks_out = True
+            for g in beyond:
+                at = min(
+                    range(len(own)),
+                    key=lambda i: max(own[i]["l"] - g.x, g.x - own[i]["r"], own[i]["b"] - g.y, g.y - own[i]["t"]),
+                )
+                own[at] = own[at] | _around([(b["l"], b["b"], b["r"], b["t"]) for b in (own[at], g.box)])
+        drawn = words_held(glyphs, held)
         for number, piece in enumerate(only_drawn):
             drawn += letters_of(piece["text"], piece["bbox"], number)
         found = place_words(table, drawn, all_its_own=True)
@@ -2647,17 +2660,13 @@ class RemediationPlan:
                 if words
             ]
             return (
-                f"Nothing was changed in {where}. {' '.join(unlike)} Write all it holds. If these are only "
-                "characters the file garbles, send the same again."
+                f"Nothing was changed in {where}. {' '.join(unlike)} Write all it holds. Words that are in the "
+                "wrong cell take write_table. If these are only characters the file garbles, send the same again."
             )
         # Another page's fixer may have changed the table while words were found.
         if not any(e is elem for e in self.elements) or not any(c is cell for c in elem["cells"]):
             return f"Element {elem_id} was changed meanwhile."
-        for g in beyond:
-            at = next(i for i, box in enumerate(own) if _holds(box, g, 3.0))
-            sides = [(b["l"], b["b"], b["r"], b["t"]) for b in (own[at], g.box)]
-            own[at] = own[at] | _around(sides)
-        if beyond:
+        if sticks_out:
             _set_boxes(cell, own)
         if pieces := pieces_of(table.cells[0]):
             cell["items"] = [piece | {"page": page} for piece in pieces]
@@ -2710,13 +2719,12 @@ class RemediationPlan:
             for box in _boxes_of(owner)
             if _area(box) < around
         ]
-        drawn = [
-            g
-            for g in glyphs
-            if any(_holds(box, g, 3.0) for box in boxes)
+        drawn = words_held(
+            glyphs,
+            lambda g: any(_holds(box, g, 3.0) for box in boxes)
             and not any(_holds(box, g) for _, box in others)
-            and not any(_holds(piece["bbox"], g) for piece in only_drawn)
-        ]
+            and not any(_holds(piece["bbox"], g) for piece in only_drawn),
+        )
         for number, piece in enumerate(only_drawn):
             drawn += letters_of(piece["text"], piece["bbox"], number)
         if not drawn:
@@ -3755,7 +3763,7 @@ class RemediationPlan:
                     for page, (key, was) in enumerate(zip(keys, self._page_keys, strict=True))
                     if key != was
                 }
-                only |= _read_with(only, structure["elements"])
+                only |= _read_with(only, structure["elements"], alts)
             if only == set():
                 self._read_revision = revision
                 self.bookmarks = self._bookmarks_now()
