@@ -21,6 +21,7 @@ from typing import Any
 from scipy.optimize import linear_sum_assignment
 
 from app.pipeline.element_text import beside_leaders
+from app.pipeline.tagger_layout_tables import MARKER
 
 Box = dict[str, float]
 # The last two are how pdfium gives a hyphen at the end of a line.
@@ -833,12 +834,28 @@ def letters_of(words: str, box: Box, number: int) -> list[Glyph]:
     ]
 
 
+def _marks_of_lists(cell: Cell) -> dict[int, str]:
+    """The first bullet, or number, printed at an item of each list, by the
+    list's number in the cell. Whether a list is numbered is what `<ol>` says."""
+    marks: dict[int, str] = dict.fromkeys(cell.ordered, "1.")
+    found = set()
+    for (number, place), _ in sorted(cell.listed.items()):
+        lists = [n for role, n in place if role == "L"]
+        mark = MARKER.match(cell.said[number, place]) if lists else None
+        if mark and lists[-1] not in found and mark[1][0].isalnum() == (lists[-1] in cell.ordered):
+            found.add(lists[-1])
+            marks[lists[-1]] = mark[1]
+    return marks
+
+
 def pieces_of(cell: Cell) -> list[dict[str, Any]]:
     """The pieces of a cell that holds several, each with where it is in the
     cell and a box for each of its lines. One that is a heading is made like a
     heading of the page, with its level and words. The first is marked when it
-    is the rest of one that began on the page before."""
+    is the rest of one that began on the page before. The first of each list has
+    the mark printed at its items."""
     pieces = []
+    marks = _marks_of_lists(cell)
     for (number, place), lines in sorted(cell.listed.items()):
         piece: dict[str, Any] = {
             "path": [[role, n] for role, n in place], "boxes": [_around(line) for line in lines],
@@ -847,6 +864,8 @@ def pieces_of(cell: Cell) -> list[dict[str, Any]]:
             piece |= {"type": "heading", "level": int(role[1:]), "text": cell.said[number, place]}
         if cell.goes_on and number == 0:
             piece["goes_on"] = True
+        if found := {n: marks.pop(n) for role, n in place if role == "L" and n in marks}:
+            piece["list_marks"] = [[n, mark] for n, mark in found.items()]
         pieces.append(piece)
     return pieces
 

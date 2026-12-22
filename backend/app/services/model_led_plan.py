@@ -95,8 +95,6 @@ from app.services.unspoken_text import (
 logger = logging.getLogger(__name__)
 
 MAX_MAP_ITEMS = 400
-# Marks an element made of one line the layout step missed (see missed_lines).
-MISSED_LINE = "missed_line"
 # The row or column that means all of them.
 EVERY = -1
 # Pages shown together, small: the most in one picture, how they are laid out,
@@ -1411,6 +1409,12 @@ class RemediationPlan:
         self.lines_behind_pictures: dict[int, dict[str, UnspokenLine]] = {}
         # Text the fixer decided stays silent, and why: (page, line) -> reason.
         self.kept_silent: dict[tuple[int, str], str] = {}
+        # What the layout step guessed, until someone who looks at the page has
+        # been asked: elements that are each one line it missed, with nothing to
+        # say what they belong with, and those it joined from pieces that stand
+        # apart, such as two columns, or two labels side by side.
+        self.missed_lines: set[int] = set()
+        self.joined_pieces: set[int] = set()
         # The letters of every word the file has on each page (see _only_here).
         self._page_letters: list[str] = []
         # Silent lines given an element since the last compile.
@@ -1978,6 +1982,8 @@ class RemediationPlan:
                         page, [self.frames()[page].to_user_space(box) for box in _boxes_of(elem)]
                     )
                     elem["text"] = own.strip() or elem.get("text")
+                if elem.get("extra_bboxes") and elem.get("type") not in {"table", "figure", "artifact"}:
+                    self.joined_pieces.add(elem["_id"])
             for page, plan in plans.items():
                 current = dict(self.page_elements(page))
                 ordered: list[dict[str, Any]] = []
@@ -1991,8 +1997,8 @@ class RemediationPlan:
                             "bbox": self.frames()[page].to_docling(
                                 {side: round(float(entry[side]), 2) for side in "lbrt"}
                             ),
-                            MISSED_LINE: True,
                         }
+                        self.missed_lines.add(elem["_id"])
                         ordered.append(elem)
                     elif entry in current:
                         ordered.append(current.pop(entry))
@@ -2228,10 +2234,14 @@ class RemediationPlan:
                 before = before if self._is_hidden(other) else other
         return before
 
-    def missed_lines(self, page: int) -> list[int]:
-        """The elements that are each one line the layout step missed. Nothing
-        has said what they belong with, so whoever looks at the page must."""
-        return [eid for eid, elem in self.page_elements(page) if elem.get(MISSED_LINE)]
+    def layout_guesses(self, page: int) -> tuple[list[int], list[int]]:
+        """The lines a page's layout missed and the pieces it joined, by
+        element, to ask about once."""
+        ids = [eid for eid, _ in self.page_elements(page)]
+        missed, joined = ([i for i in ids if i in guessed] for guessed in (self.missed_lines, self.joined_pieces))
+        self.missed_lines.difference_update(missed)
+        self.joined_pieces.difference_update(joined)
+        return missed, joined
 
     def serialize_page_elements(self, page: int) -> list[dict[str, Any]]:
         items = []
@@ -4098,7 +4108,6 @@ class RemediationPlan:
         page = next(iter(pages))
         keep_id, drop_ids = ids[0], set(ids[1:])
         merged = id_map[keep_id]
-        merged.pop(MISSED_LINE, None)
         for elem in targets[1:]:
             self._join_overleaf(merged, elem)
         _join_spoken(merged, targets)
@@ -4125,7 +4134,6 @@ class RemediationPlan:
         for e in clean_structure.get("elements", []):
             eid = e.pop("_id")
             e.pop("silent_because", None)
-            e.pop(MISSED_LINE, None)
             if with_ids:
                 e["plan_id"] = eid
             fig_idx = e.get("figure_index")

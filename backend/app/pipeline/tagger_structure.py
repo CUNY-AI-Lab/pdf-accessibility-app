@@ -1296,6 +1296,9 @@ class StructTreeBuilder:
             if role == "LI":
                 inside.append(("LBody", (cell.objgen, "LBody", number), {}))
         self._put_mcid_inside(owner, mcid, inside, {(cell.objgen, "Table", t["number"]): t for t in tables})
+        for number, mark in piece.get("list_marks") or []:
+            if (made := self._inside.get((cell.objgen, "L", number))) is not None:
+                _set_list_numbering_attr(made, mark)
         heading = self._inside.get((cell.objgen, *path[-1]))
         if piece.get("type") == "heading" and heading is not None:
             self._heading_entries[heading.objgen] = {

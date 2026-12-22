@@ -112,6 +112,11 @@ MISSED_LINES = (
     "belong together: {ids}. Join those that are one paragraph or one item, with each other or "
     "with what they go on from."
 )
+JOINED_PIECES = (
+    "The layout step joined pieces that stand apart on the page into each of these elements: {ids}. "
+    "Keep those in which one text goes on, as from one column into the next. Split those whose "
+    "pieces are separate things, such as two labels side by side."
+)
 
 Place = int | None  # a zero-based page, or None for the document as a whole
 
@@ -674,13 +679,15 @@ class Fixers:
     async def _page_brief(self, page: int) -> list[dict[str, Any]]:
         plan = self.plan
         elements, boxed = await plan.page_view(page)
+        missed, joined = plan.layout_guesses(page)
         return [
             _text(f"Page {page + 1}{', the last one' if page == plan.page_count - 1 else ''}, as it looks:"),
             _image(await plan.clean_image(page)),
             _text(f"Page {page + 1}, with its elements:"),
             boxed,
             _text(self._page_now(page, elements)),
-            *([_text(MISSED_LINES.format(ids=_json(missed)))] if (missed := plan.missed_lines(page)) else []),
+            *([_text(MISSED_LINES.format(ids=_json(missed)))] if missed else []),
+            *([_text(JOINED_PIECES.format(ids=_json(joined)))] if joined else []),
         ]
 
     def _page_now(self, page: int, elements: list[dict[str, Any]]) -> str:

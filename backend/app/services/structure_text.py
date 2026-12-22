@@ -66,15 +66,26 @@ TABLE_HTML = {
 }
 
 
-def _cell_spans(node: pikepdf.Dictionary) -> str:
+def _attributes_of(node: pikepdf.Dictionary, kind: str) -> list[pikepdf.Dictionary]:
     attributes = node.get("/A")
     owners = attributes if isinstance(attributes, pikepdf.Array) else [attributes]
+    return [owner for owner in owners if isinstance(owner, pikepdf.Dictionary) and owner.get("/O") == kind]
+
+
+def _is_numbered(node: pikepdf.Dictionary) -> bool:
+    """Whether a list has numbers or letters, not bullets (ISO 32000-1, 14.8.5.5)."""
+    return any(
+        str(owner.get("/ListNumbering")) in {"/Decimal", "/UpperRoman", "/LowerRoman", "/UpperAlpha", "/LowerAlpha"}
+        for owner in _attributes_of(node, "/List")
+    )
+
+
+def _cell_spans(node: pikepdf.Dictionary) -> str:
     spans = ""
-    for owner in owners:
-        if isinstance(owner, pikepdf.Dictionary) and owner.get("/O") == "/Table":
-            for key, name in (("/RowSpan", "rowspan"), ("/ColSpan", "colspan")):
-                if pdf_integer(owner.get(key)) > 1:
-                    spans += f' {name}="{int(owner[key])}"'
+    for owner in _attributes_of(node, "/Table"):
+        for key, name in (("/RowSpan", "rowspan"), ("/ColSpan", "colspan")):
+            if pdf_integer(owner.get(key)) > 1:
+                spans += f' {name}="{int(owner[key])}"'
     return spans
 
 
@@ -241,7 +252,7 @@ _MARKED = "\ue001"
 # heading or list item: the number of that page.
 _TURN = re.compile("\ue002(\\d+)\ue002")
 _OPEN_OR_CLOSED = re.compile(r"<(/?)(link|lang)\b[^>]*>")
-_OPEN_OR_CLOSED_IN_CELL = re.compile(r"<(/?)(link|lang|ul|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td)\b[^>]*>")
+_OPEN_OR_CLOSED_IN_CELL = re.compile(r"<(/?)(link|lang|ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td)\b[^>]*>")
 # A row of a table inside a cell of which nothing is said before the page turns.
 _ROW_NOT_BEGUN = re.compile(rf"(<tr\b[^>]*>(?:\s*<(?!/?t(?:r|able)\b)[^>]*>)*)\s*({_TURN.pattern})")
 CONTINUES = "<continues on a later page>"
@@ -276,7 +287,7 @@ def _by_page(
         )
         words = marks.sub("", piece).strip()
         parts.append((number, f"{opened}{piece}{closed}" if words or len(pieces) == 1 else ""))
-        goes_on = re.sub(r"<(table|tr|ul|li|p|h[1-6])>", r"<\1 continued>", "".join(open_here))
+        goes_on = re.sub(r"<(table|tr|ul|ol|li|p|h[1-6])>", r"<\1 continued>", "".join(open_here))
         opened = goes_on + "".join(inside[len(open_here) :])
     return parts
 
@@ -615,7 +626,7 @@ def _screen_reader_text(
                     emit(f"\n\n{_MARKED}{'#' * HEADING_LEVELS[role]} {text}\n\n", page if page is not None else first_page(node), out)
                 return
             if in_cell[0] and role in {"L", "LI"}:
-                tag = "ul" if role == "L" else "li"
+                tag = "li" if role == "LI" else "ol" if _is_numbered(node) else "ul"
                 where = page if page is not None else first_page(node)
                 emit(f" <{tag}>", where, out)
                 # As in a list outside a table, the item's bullet is the mark.

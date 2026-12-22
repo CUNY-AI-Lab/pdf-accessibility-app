@@ -99,10 +99,10 @@ and <continued from an earlier page>, or <table continued>, begins the rest, whi
 straight after that part; a table
 row cut by a page break is one row, shown on each page with that page's part of its cells, after
 the first as <tr continued>, where a cell with nothing more to say is empty, and one that was
-cut inside a list begins with <ul continued>, inside an item of it with <li continued> as well,
-and inside a paragraph with <p continued>;
-<ul> and <li> mark a list in a cell, with bullets or with numbers, which are spoken where they
-are printed, <h1> to <h6> a heading there, <table> a table printed
+cut inside a list begins with <ul continued> or <ol continued>, inside an item of it with
+<li continued> as well, and inside a paragraph with <p continued>;
+<ul> marks a list in a cell, <ol> one with numbers or letters, which are spoken as they are
+printed, and <li> each item, <h1> to <h6> a heading there, <table> a table printed
 inside it, and <p> each of its paragraphs when it has several;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
 lang="es" a table, row or cell, as being in that language. The words come from the file itself.
@@ -272,7 +272,7 @@ def spoken_for_review(text: str) -> str:
 # The marks the screen reader text (structure_text.py) adds of its own: the
 # tags of tables, of lists in cells, of links and of languages, those where
 # text runs over a page, and the marks that begin heading and list lines.
-_BLOCK_MARK = re.compile(r"\s*</?(?:ul|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued|new|list)\b[^>]*>\s*")
+_BLOCK_MARK = re.compile(r"\s*</?(?:ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued|new|list)\b[^>]*>\s*")
 _INLINE_MARK = re.compile(r"</?link>|<lang [^>]*>|</lang>")
 _LINE_MARK = re.compile(r"^[ \t]*(?:(?:#{1,6}|-) |\\(?=(?:#{1,6}|-) ))", re.MULTILINE)
 

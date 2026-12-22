@@ -312,6 +312,42 @@ async def test_a_line_under_a_cells_box_can_be_changed_where_it_is_heard(tmp_pat
     assert "misspellings" in asked["error"] and changed["ok"], changed
 
 
+@pytest.mark.parametrize(
+    ("kind", "items", "numbering"),
+    [
+        ("ol", ["1. Write your response", "2. Answer one other student"], "/Decimal"),
+        ("ol", ["b. Write your response", "c. Answer one other student"], "/LowerAlpha"),
+        ("ul", ["J. Smith, editor", "A. Jones, printer"], None),
+    ],
+)
+async def test_a_list_in_a_cell_is_numbered_when_it_is_written_so(
+    tmp_path: Path, kind: str, items: list[str], numbering: str | None
+) -> None:
+    """Every list in a cell was read as one with bullets, so a reader kept
+    reporting numbered ones that a fixer had set right."""
+    import pikepdf
+
+    path = _draw(tmp_path / "t.pdf", [[("Week", 72), ("Assignment", 172)], [("13", 72), (items[0], 172)], [(items[1], 172)]])
+    table = _grid([["Week", "Assignment"], ["13", " ".join(items)]])
+    table["bbox"] |= {"b": 654.0, "r": 400.0}
+    table["cells"][3]["bbox"] |= {"b": 654.0, "r": 400.0}
+    plan = await _compiled(path, _structure([table]))
+    html = f"<{kind}><li>{items[0]}</li><li>{items[1]}</li></{kind}>"
+    written = await plan.handle_write_cells(0, [{"row": 1, "col": 1, "html": html}])
+    assert written["ok"], written
+    await plan.read_back()
+    assert f"<{kind}><li>{items[0]}</li> <li>{items[1]}</li></{kind}>" in plan.reading(0)
+
+    structure, descriptions, _ = plan.export_clean_plan()
+    tagged = tmp_path / "tagged.pdf"
+    await tag_pdf(
+        input_path=path, output_path=tagged, structure_json=structure, alt_texts=descriptions, original_filename="t.pdf",
+    )
+    with pikepdf.open(tagged) as pdf:
+        [found] = [node for node in pdf.objects if isinstance(node, pikepdf.Dictionary) and node.get("/S") == "/L"]
+        assert (str(found.A.ListNumbering) if "/A" in found else None) == numbering
+
+
 async def test_a_line_in_no_part_of_a_cell_is_read_as_it_is_printed(tmp_path: Path) -> None:
     """Its end is nearer to a longer line above than to the short one before it."""
     path, table = _box_that_stops_short(tmp_path)

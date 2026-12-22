@@ -604,17 +604,29 @@ async def test_a_line_the_layout_step_missed_is_an_element_of_its_own(tmp_path: 
     assert "# LISTS" in plan.reading(0).splitlines()
 
 
-async def test_a_fixer_is_told_which_elements_are_single_lines_the_layout_step_missed(tmp_path: Path) -> None:
+async def test_a_fixer_is_asked_once_about_what_the_layout_step_guessed(tmp_path: Path) -> None:
+    """It missed two lines, and took two labels side by side for one paragraph."""
     lines = ["The student must enroll in all remaining", "coursework credits this semester."]
-    path = _pdf(tmp_path / "form.pdf", [[(BODY, 12, 600), (lines[0], 12, 500), (lines[1], 12, 486)]])
-    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
-    shown = plan.serialize_page_elements(0)
-    assert plan.missed_lines(0) == [e["id"] for e in shown[1:]]
+    labels = ("Student Signature", "Date")
+    path = _pdf(
+        tmp_path / "form.pdf",
+        [[(BODY, 12, 600), (lines[0], 12, 500), (lines[1], 12, 486), (labels[0], 12, 300)]],
+        shapes=f"BT /F1 12 Tf 400 300 Td ({labels[1]}) Tj ET\n",
+    )
+    signed = _element("paragraph", " ".join(labels), 300)
+    signed["bbox"]["r"] = 200.0
+    signed["extra_bboxes"] = [signed["bbox"] | {"l": 398.0, "r": 440.0}]
+    fixer = Model("fixer", lambda _: _call(("finish", {"summary": "Nothing to do."})))
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600), signed]))
+    shown = {e["text"]: e["id"] for e in plan.serialize_page_elements(0)}
 
-    assert plan.handle_merge_elements([e["id"] for e in shown[1:]])["ok"]
-    assert not plan.missed_lines(0)
-    await plan.read_back()
-    assert " ".join(lines) in plan.reading(0)
+    team = Fixers(plan, fixer, Reviewers(plan, [], "low"), "", "low")  # type: ignore[arg-type]
+    asked, again = [[part.get("text", "") for part in await team._page_brief(0)] for _ in range(2)]
+    [missed] = [text for text in asked if text.startswith("The layout step missed")]
+    assert all(str(shown[line]) in missed for line in lines) and str(shown[BODY]) not in missed.split()
+    [joined] = [text for text in asked if text.startswith("The layout step joined")]
+    assert str(shown[" ".join(labels)]) in joined
+    assert not [text for text in again if text.startswith("The layout step")]
 
 
 async def test_one_split_makes_as_many_parts_as_it_is_given(tmp_path: Path) -> None:
