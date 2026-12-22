@@ -1232,6 +1232,47 @@ async def test_a_table_header_can_head_its_section_as_well(tmp_path: Path) -> No
     assert [part["type"] for part in apart["elements"]] == ["heading", "paragraph", "table"]
 
 
+async def test_one_cell_can_be_set_out_without_writing_the_table_again(tmp_path: Path) -> None:
+    lines = [("Sample 1", 600), ("Come on time.", 580), ("Bring:", 560), ("a pen", 540), ("a notebook", 520)]
+    beside = _beside(*lines, ("Ask for help.", 480))
+    path = _pdf(tmp_path / "cell.pdf", [[(TITLE, 24, 700), ("Attendance", 12, 600), ("Support", 12, 480)]], shapes=beside)
+    said = " ".join(text for text, _ in lines)
+    tall = {"l": 70.0, "b": 516.0, "r": 500.0, "t": 612.0}
+    rows = [_element("paragraph", f"Attendance {said}", 600, bbox=tall), _element("paragraph", "Support Ask for help.", 480)]
+    plan = await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), *rows]))
+    html = (
+        f'<table><tr><th scope="row">Attendance</th><td>{said}</td></tr>'
+        '<tr><th scope="row">Support</th><td>Ask for help.</td></tr></table>'
+    )
+    made = await plan.handle_write_table([1, 2], html)
+    assert made["ok"] and not made.get("left_out"), made
+    await plan.read_back()
+    before = plan.reading(0)
+
+    async def write(cell: str) -> dict[str, Any]:
+        args = {"id": made["id"], "cells": [{"row": 0, "col": 1, "html": cell}]}
+        return (await run_tool(plan, "update_cells", args, pages=[0]))[0]
+
+    # Other words, some of its words, or more than one cell: nothing changes.
+    whole = "<h2>Sample 1</h2><p>Come on time.</p><p>Bring:</p><ul><li>a pen</li><li>a notebook</li></ul>"
+    for wrong, about in (
+        ("<p>Entirely different words are here.</p>", "Come on time."),
+        ("<h2>Sample 1</h2><p>Come on time.</p><p>Bring:</p>", "notebook"),
+        ("<td>Sample 1</td><td>Come on time.</td>", "write_table"),
+    ):
+        refused = await write(wrong)
+        assert not refused["ok"] and about in refused["error"], refused
+    await plan.read_back()
+    assert plan.reading(0) == before
+
+    assert (await write(whole))["ok"]
+    checked = await plan.handle_compile_and_verify()
+    for part in ("<h2>Sample 1</h2>", "<p>Come on time.</p>", "<li>a pen</li> <li>a notebook</li>", "<th>Support</th><td>Ask for help.</td>"):
+        assert part in plan.reading(0), plan.reading(0)
+    assert [heading["text"] for heading in plan.outline()] == [TITLE, "Sample 1"]
+    assert not checked["verapdf"]["failed_rules"] and checked["visual_fidelity"]["zero_diff"]
+
+
 async def _compared(tmp_path: Path) -> tuple[RemediationPlan, int]:
     """A page with a table whose marks are shapes, and the table's id."""
     names, notes = [("Draft", 600), ("Final", 570)], [("Needs work", 600), ("Ready", 570)]
@@ -1908,8 +1949,12 @@ async def test_what_the_fixer_cannot_fix_goes_to_a_person_if_it_is_a_problem(tmp
 
 
 @pytest.mark.parametrize("solved", [True, False])
-async def test_what_needs_two_pages_changed_goes_to_a_fixer_who_can_change_both(tmp_path: Path, solved: bool) -> None:
-    """A page's own fixer keeps to it while others work on the rest."""
+@pytest.mark.parametrize("says_so", [True, False])
+async def test_what_needs_two_pages_changed_goes_to_a_fixer_who_can_change_both(
+    tmp_path: Path, solved: bool, says_so: bool
+) -> None:
+    """A page's own fixer keeps to it while others work on the rest. It may
+    say that it can't do it alone, or only try and fail."""
     path = _pdf(tmp_path / "both.pdf", [[(BODY, 12, 600)], [(NOTICE, 12, 600)], [("Closing words.", 12, 600)]])
     texts = (BODY, NOTICE, "Closing words.")
     structure = _structure([_element("paragraph", text, 600, page=n) for n, text in enumerate(texts)], pages=3)
@@ -1924,17 +1969,20 @@ async def test_what_needs_two_pages_changed_goes_to_a_fixer_who_can_change_both(
     def fixer(text: str) -> dict[str, Any]:
         if "Problems to fix" not in text:
             return _say("Nothing more to do.")
-        if "Your job is pages [0, 1]." in text and "The notice has to change." in text:
+        if "Your job is pages [0, 1]." in text and ("The notice has to change." if says_so else "It stays a paragraph.") in text:
             calls.append("both")
             if solved:
                 edits = [{"id": 0, "type": "heading", "level": 1}, {"id": 1, "type": "heading", "level": 2}]
                 return _call(("update_elements", {"edits": edits}), ("finish", {"summary": "done"}))
         else:
-            calls.append("one")
-        return _call(("cannot_fix", {"problem_id": "P1", "reason": "The notice has to change."}))
+            calls.append("one" if "Your job is page 0." in text else "both")
+        if says_so:
+            return _call(("cannot_fix", {"problem_id": "P1", "reason": "The notice has to change."}))
+        return _call(("finish", {"summary": "It stays a paragraph."}))
 
     result = await _run(path, structure, Model("fixer", fixer), [Model("a", reads)])
-    assert calls == ["one", "both"]
+    assert calls.index("both") == (1 if says_so else calls.count("one"))
+    assert not solved or calls.count("both") == 1
     assert result.audit["review"] == ("passed" if solved else "unresolved")
     assert [p["quote"] for p in result.audit["unresolved"]] == ([] if solved else [BODY])
     assert [e["type"] for e in result.structure_json["elements"]][:2] == ["heading" if solved else "paragraph"] * 2

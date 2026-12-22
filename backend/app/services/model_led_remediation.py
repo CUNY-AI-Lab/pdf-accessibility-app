@@ -1078,7 +1078,8 @@ class _Work:
         self.reviewers = reviewers
         self.fixers = fixers
         self.sections = sections
-        self.stuck: set[Section] = set()
+        # Sections that stopped improving, and what was tried on each.
+        self.stuck: dict[Section, list[str]] = {}
         # The most times any section went back to a fixer.
         self.rounds = 0
         # Problems a fixer of several pages has had, whatever came of it.
@@ -1149,7 +1150,7 @@ class _Work:
                 for page, snapshot in best.pages.items():
                     plan.restore_page(page, snapshot)
                 await self._read(section, first_reader_only)
-                self.stuck.add(section)
+                self.stuck[section] = attempts
                 return
             rounds += 1
             self.rounds = max(self.rounds, rounds)
@@ -1159,15 +1160,16 @@ class _Work:
 
 
     async def finish_left(self) -> None:
-        """Give what a page's fixer couldn't fix to one that can change the
-        pages on either side too. Fixers keep to their own pages only because
-        others are at work on the rest, so this waits until they are done."""
+        """Give what a page's fixer couldn't fix, or didn't in all its tries,
+        to one that can change the pages on either side too. Fixers keep to
+        their own pages only because others are at work on the rest, so this
+        waits until they are done."""
         waiting = sorted(
             {
-                left.problem.page
-                for left in self.reviewers.left
-                if left.problem.page is not None
-                and not any(same_problem(left.problem, had) for had in self.had_together)
+                problem.page
+                for problem in [*(left.problem for left in self.reviewers.left), *self._unsolved()]
+                if problem.page is not None
+                and not any(same_problem(problem, had) for had in self.had_together)
             }
         )
         while waiting and self.plan.page_count > 1:
@@ -1178,22 +1180,33 @@ class _Work:
             waiting = [page for page in waiting if page not in together]
             await asyncio.gather(*(self._finish_around(page) for page in together))
 
+    def _unsolved(self, page: Place = None) -> list[Problem]:
+        """What is still wrong on pages that stopped improving, or on this one."""
+        pages = [s for s in self.stuck if len(s) == 1 and s[0] is not None and page in (None, s[0])]
+        return [problem for section in pages for problem in _listed(self.reviewers.problems(section))]
+
     async def _finish_around(self, page: int) -> None:
         reviewers = self.reviewers
         taken = await reviewers.take_back(page)
-        if not taken:
+        unsolved = self._unsolved(page)
+        problems = [*(left.problem for left in taken), *unsolved]
+        if not problems:
             return
-        problems = [left.problem for left in taken]
         self.had_together += problems
         for number, problem in enumerate(problems, 1):
             problem.id = f"P{number}"
         section: Section = tuple(p for p in (page - 1, page, page + 1) if 0 <= p < self.plan.page_count)
         said = [f"A fixer who could change only page {page} said of {left.problem.id}: {left.reason}" for left in taken]
+        if unsolved:
+            said += [f"A fixer who could change only page {page}: {tried}" for tried in self.stuck[(page,)]]
         run = await self.fixers.fix(section, problems, said)
         await self.settle(section)
-        for problem in await reviewers.still_wrong(problems):
-            why = next(left.reason for left in taken if left.problem is problem)
+        # What the file's own checks find, they show by themselves.
+        for problem in await reviewers.still_wrong([p for p in problems if CHECKS not in p.models]):
+            why = next((left.reason for left in taken if left.problem is problem), "Several tries did not put it right.")
             reviewers.leave(problem, run.summary or why)
+        if not reviewers.problems((page,)):
+            self.stuck.pop((page,), None)
 
 
 def _listed(found: dict[Place, list[Problem]]) -> list[Problem]:

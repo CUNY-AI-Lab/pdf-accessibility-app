@@ -38,10 +38,12 @@ There is no limit on turns or rounds. Work ends only when it has stopped helping
 
 - A fixer that keeps making the same call from the same state is ended.
 - A page with a problem that has had three rounds without getting better is put back to its best
-  version. What is still wrong is named for a person.
-- A fixer that says a problem is real but beyond its tools or its page is done with it. Once every
-  page is finished, a fixer who can change that page and the ones on either side has a try. Fixers
-  keep to one page only because others are at work on the rest. Then it is named for a person.
+  version.
+- A fixer that says a problem is real but beyond its tools or its page is done with it.
+
+Once every page is finished, what is left on a page in either of those ways goes to a fixer who can
+change that page and the ones on either side. Fixers keep to one page only because others are at
+work on the rest. What is still wrong after that is named for a person.
 
 A reviewer can be wrong. A problem that outlives a fix gets a fresh look, from a reviewer that is
 only asked whether it is real. A fixer can also dispute a problem, which asks for the same look.
