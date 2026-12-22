@@ -76,7 +76,9 @@ with a close-up and the file's own letters, because a model reads past an author
   A list inside a cell is written with `<ul>` and `<li>`, and becomes a real list in that cell,
   as does a list inside its items. A heading in a cell is written with `<h1>` to `<h6>`,
   separate paragraphs with `<p>`, and a table printed inside the cell with a `<table>` of its
-  own. A list or table in a cell that a page break cuts is one list or table in the file. Words
+  own. A list or table in a cell that a page break cuts is one list or table in the file.
+  `update_cells` takes one cell, or several, written the same way. Cells written in one call share
+  their words, so a word in the wrong cell moves when both are written. Words
   of the old table that the new one doesn't have become elements of their own. Words the file has no text for, such as a check mark
   drawn as a shape or a row a scan's text recognition missed, are first made an element with
   `add_drawn_element` and then written in their cell like any others.
@@ -105,6 +107,10 @@ with a close-up and the file's own letters, because a model reads past an author
   begins, so they can tell a new paragraph from the rest of one.
 - **In two columns.** Text with several boxes is read in the order of its boxes, whatever order the
   file draws them in. Elements that are joined are read in the order given.
+- **Where letters stand.** A word belongs to the element whose box holds the middle of its letters.
+  Letters are placed on the line they are written on, not by how deep the font says its deepest
+  symbol goes. Word's old heading font, Cambria, says two and a half letters, and its headings were
+  read two lines too low.
 - **Drawn twice.** Text drawn again over itself to look bold is tagged once, and the second copy is
   left out of what is read.
 - **Replaced words.** Words spoken in place of some of an element's own stay with those letters when
