@@ -321,12 +321,15 @@ def _screen_reader_text(
         row_page: list[int | None] = [None]
         table_page: list[int | None] = [None]
         table_language = [""]
+        # The pages each block being read has spoken on so far, innermost last.
+        spoken_on: list[set[int]] = [set()]
 
         def emit(text: str, page: int | None, out: list[str]) -> None:
             out.append(text)
             if out is blocks and page is not None:
                 page_blocks[page].append(text)
                 last_page[0] = page
+                spoken_on[-1].add(page)
 
         def first_page(node) -> int | None:
             if isinstance(node, pikepdf.Array):
@@ -583,11 +586,18 @@ def _screen_reader_text(
             kids = node.get("/K")
             is_list = markdown and role == "L"
             lists_around[0] += is_list
+            spoken_on.append(set())
             if kids is not None:
                 walk(kids, page, out)
+            pages = spoken_on.pop()
+            spoken_on[-1] |= pages
             lists_around[0] -= is_list
             if role in BLOCK_ROLES:
-                emit("\n\n" if markdown else "\n", page if page is not None else last_page[0], out)
+                end, where = "\n\n" if markdown else "\n", page if page is not None else last_page[0]
+                emit(end, where, out)
+                # A block that runs over pages ends what was said on each.
+                for other in pages - {where}:
+                    page_blocks[other].append(end)
                 reader.last_read = None
 
         def collect_replaced(node, page) -> None:

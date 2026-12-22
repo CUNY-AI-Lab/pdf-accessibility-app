@@ -130,6 +130,12 @@ def _owner_of(
         area = _bbox_area(target_box)
         if share < 0.5:
             continue
+        # A passage's box is drawn around its own words, line by line. A large
+        # first letter's hangs over the line below, whose words are not its.
+        if target.passage is not None and not (
+            box["b"] <= (target_box["b"] + target_box["t"]) / 2 <= box["t"]
+        ):
+            continue
         if target.passage is not None or target.item is not None:
             inside.append((area, target))
             continue

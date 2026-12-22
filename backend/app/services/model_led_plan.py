@@ -818,11 +818,19 @@ def _word_places_sync(
     return places
 
 
+def _at_one_height(one: CharBox, other: CharBox) -> bool:
+    """Whether each holds the middle of the other's height."""
+    return all(
+        a[1] <= (b[1] + b[3]) / 2 <= a[3] for a, b in ((one, other), (other, one))
+    )
+
+
 def _line_boxes(chars: list[CharBox]) -> list[dict[str, float]]:
-    """A box around each line of these characters."""
+    """A box around each line of these characters. A large first letter drawn
+    over several lines is on none of them, and has its own."""
     lines: list[list[CharBox]] = []
     for box in chars:
-        if lines and lines[-1][-1][1] <= 0.5 * (box[1] + box[3]) <= lines[-1][-1][3]:
+        if lines and _at_one_height(lines[-1][-1], box):
             lines[-1].append(box)
         else:
             lines.append([box])

@@ -761,6 +761,15 @@ async def test_replacing_words_on_one_page_leaves_the_rest_of_the_paragraph(tmp_
     assert checked["visual_fidelity"]["zero_diff"]
 
 
+async def test_what_follows_a_paragraph_that_runs_over_a_page_is_read_apart_from_it(tmp_path: Path) -> None:
+    path, structure, first, rest = _over_two_pages(tmp_path)
+    plan = await _compiled(path, structure)
+    plan.handle_reorder_page(0, [1, 0])
+    await plan.read_back()
+    assert f"{first}\n\n{BODY}" in plan.reading(0)
+    assert f"{rest}\n\n{NOTICE}" in plan.reading(1)
+
+
 async def test_part_of_a_paragraph_can_be_split_off_or_made_something_else(tmp_path: Path) -> None:
     path, structure, first, rest = _over_two_pages(tmp_path)
     plan = await _compiled(path, structure)
@@ -1103,6 +1112,29 @@ def _link_over(path: Path, words: str) -> list[float]:
     """A link box around these words where the page draws them."""
     [chars] = model_led_plan._word_matches_sync(path, 0, [{"l": 0, "b": 0, "r": 612, "t": 792}], words)
     return [min(c[0] for c in chars), min(c[1] for c in chars), max(c[2] for c in chars), max(c[3] for c in chars)]
+
+
+@pytest.mark.parametrize("change", ["other words", "another language"])
+async def test_a_large_first_letter_takes_no_words_from_the_line_below_it(tmp_path: Path, change: str) -> None:
+    """The letter is drawn over three lines, and its font's box hangs into the fourth."""
+    lines = [("To one who asked twice for a", 104, 686), ("place by the water, the town", 104, 674),
+             ("said no, and then said yes to a", 104, 662), ("home outside the harbor walls.", 72, 650)]
+    drawn = "BT /F1 48 Tf 72 662 Td (T) Tj ET\n" + "".join(
+        f"BT /F1 12 Tf {x} {y} Td ({text}) Tj ET\n" for text, x, y in lines
+    )
+    path = _pdf(tmp_path / "letter.pdf", [[]], shapes=drawn)
+    box = {"l": 70.0, "b": 646.0, "r": 400.0, "t": 700.0}
+    text = " ".join(["T", *(text for text, _, _ in lines)])
+    plan = await _compiled(path, _structure([{"type": "paragraph", "text": text, "page": 0, "bbox": box}]))
+    if change == "other words":
+        assert (await plan.handle_replace_words(0, "TTo", "To"))["ok"]
+    else:
+        assert (await plan.handle_mark_language(0, "TTo", "da"))["ok"]
+    checked = await plan.handle_compile_and_verify()
+    begins = "To one who" if change == "other words" else "<lang da>T To</lang> one who"
+    assert plan.reading(0).strip().startswith(begins)
+    assert "the town said no" in plan.reading(0) and "yes to a home outside" in plan.reading(0)
+    assert checked["visual_fidelity"]["zero_diff"] and checked["verapdf"]["compliant"]
 
 
 async def test_some_words_are_replaced_and_the_links_keep_their_own(tmp_path: Path) -> None:
