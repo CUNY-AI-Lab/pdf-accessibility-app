@@ -602,16 +602,16 @@ def place_words(table: Table, drawn: list[Glyph], *, all_its_own: bool = False) 
         by_word[words[at]][1].append(s)
 
     def agreeing(i: int, s: int) -> int:
-        """How many of the two words on either side are the same."""
+        """How many of the words on either side are the same, as far as they are."""
         _, at, words = slots[s]
         same = 0
         for way in (-1, 1):
-            for step in (way, 2 * way):
-                if not (0 <= at + step < len(words) and 0 <= i + step < len(places)):
-                    break
-                if places[i + step].word != words[at + step]:
-                    break
+            step = way
+            while (
+                0 <= at + step < len(words) and 0 <= i + step < len(places) and places[i + step].word == words[at + step]
+            ):
                 same += 1
+                step += way
         return same
 
     beside = {

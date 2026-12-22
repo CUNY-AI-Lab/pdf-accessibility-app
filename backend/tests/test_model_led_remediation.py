@@ -1778,6 +1778,22 @@ async def test_a_hidden_link_does_not_keep_a_number_that_another_link_is_given(t
     assert 'speaks the page\'s own words "harbor."' in plan.annotation_note(0)
 
 
+async def test_a_link_on_a_blank_that_goes_nowhere_is_not_heard(tmp_path: Path) -> None:
+    """A file can lose the destinations of its links. One on the space before
+    another has nothing to say either; one with words keeps them."""
+    path = _pdf(tmp_path / "lost.pdf", [[(BODY, 12, 600)]])
+    left, bottom, right, top = _link_over(path, "harbor")
+    _add_links(path, ([left - 3, bottom, left, top], ""), ([left, bottom, right, top], ""))
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        for link in pdf.pages[0].Annots:
+            del link["/A"]
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    assert plan.reading(0).count("<link>") == 1 and "<link>harbor.</link>" in plan.reading(0)
+    assert plan.last_verify and plan.last_verify["ok"], plan.last_verify
+    assert not plan.found_by_checks()
+
+
 async def test_a_wrapped_address_is_one_link_with_its_hyphen(tmp_path: Path) -> None:
     """Some software gives the second line of a wrapped link a box of no size."""
     path = _pdf(tmp_path / "wrapped.pdf", [[]])

@@ -25,6 +25,7 @@ from app.pipeline.tagger_link_labels import (
     _best_annotation_source_element,
     _infer_link_contents,
     _infer_widget_accessible_name,
+    _is_generated_label,
 )
 from app.pipeline.tagger_ownership import _best_bbox_match
 from app.pipeline.tagger_semantics import _element_accessible_text
@@ -177,11 +178,17 @@ def _build_docling_parse_page_widgets(
 WHOLE_LINK_SHARE = 0.6
 
 
-def _hide_if_unseen(annotation: pikepdf.Object) -> bool:
-    """Hide a link with no size. Some software writes one for the second line
-    of a wrapped address: nobody can see or click it, so nobody should hear it."""
+def _hide_if_unseen(annotation: pikepdf.Object, has_words: bool) -> bool:
+    """Hide a link that is nothing to anyone, so that nobody hears it. Some
+    software writes one with no size for the second line of a wrapped address,
+    or one on the space before a link. The first can't be seen or clicked, and
+    the second does nothing when it has no destination either."""
     rect = annotation.get("/Rect")
-    if not isinstance(rect, pikepdf.Array) or len(rect) < 4 or _rect_array_to_bbox(rect):
+    sizeless = isinstance(rect, pikepdf.Array) and len(rect) >= 4 and not _rect_array_to_bbox(rect)
+    empty = not (has_words or any(key in annotation for key in ("/A", "/Dest", "/AA"))) and _is_generated_label(
+        pdf_text(annotation.get("/Contents")).strip(), "", False
+    )
+    if not (sizeless or empty):
         return False
     annotation["/F"] = int(annotation.get("/F", 0)) | 2
     return True
@@ -228,7 +235,7 @@ def _tag_link_annotations(
         except Exception:
             continue
         has_link_annotation = True
-        if _hide_if_unseen(annotation):
+        if _hide_if_unseen(annotation, annotation.objgen in (link_words or {})):
             continue
         _normalize_annotation_rect(annotation)
         current_contents = pdf_text(annotation.get("/Contents")).strip()

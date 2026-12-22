@@ -254,6 +254,7 @@ from app.pipeline.tagger_ownership import UNOWNED_MARGIN_BAND as UNOWNED_MARGIN_
 from app.pipeline.tagger_ownership import WORD_MARGIN as WORD_MARGIN
 from app.pipeline.tagger_ownership import _axis_gap as _axis_gap
 from app.pipeline.tagger_ownership import _best_bbox_match as _best_bbox_match
+from app.pipeline.tagger_ownership import _beyond_cells
 from app.pipeline.tagger_ownership import _column_overlap as _column_overlap
 from app.pipeline.tagger_ownership import _content_targets as _content_targets
 from app.pipeline.tagger_ownership import _fallback_reading_order as _fallback_reading_order
@@ -370,6 +371,9 @@ class TaggingResult:
     page_plans: dict[int, list[int | dict[str, float]]] = field(default_factory=dict)
     # Its tables' header cells, by the same id: each one's row, column and flags.
     table_headers: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    # Letters tagged as a table cell's that its boxes do not hold, by the
+    # table's id: the cell's row and column, and each letter's box (in user space).
+    beyond_cells: dict[int, list[tuple[int, int, dict[str, float]]]] = field(default_factory=dict)
     # The headings tagged, in order, as bookmarks use them.
     headings: list[dict[str, Any]] = field(default_factory=list)
     # The pages that were tagged, zero-based.
@@ -743,6 +747,7 @@ async def tag_pdf(
             unowned_words_by_page = []
             page_plans: dict[int, list[int | dict[str, float]]] = {}
             table_headers: dict[int, list[dict[str, Any]]] = {}
+            beyond_cells: dict[int, list[tuple[int, int, dict[str, float]]]] = {}
             text_in_figures: dict[int, list[dict[str, float]]] = {}
             text_behind_figures: dict[int, list[dict[str, float]]] = {}
             page_owners = {}
@@ -851,6 +856,9 @@ async def tag_pdf(
                         decided=bool(structure_json.get("plan_decided")),
                     )
                 )
+                for elem_idx, letters in _beyond_cells(owners).items():
+                    if "plan_id" in page_elems[elem_idx]:
+                        beyond_cells[page_elems[elem_idx]["plan_id"]] = letters
                 page_plans[page_index] = [
                     elem["plan_id"] if "plan_id" in elem else elem["bbox"]
                     for elem in page_elems
@@ -1192,6 +1200,7 @@ async def tag_pdf(
             reading_order_diagnostics=reading_order_diagnostics,
             page_plans=page_plans,
             table_headers=table_headers,
+            beyond_cells=beyond_cells,
             text_in_figures=text_in_figures,
             text_behind_figures=text_behind_figures,
             headings=_named(builder.headings),

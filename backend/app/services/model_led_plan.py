@@ -801,6 +801,8 @@ def _span_cell(
     )
     if boxes := [box for c in with_text or inside for box in _boxes_of(c)]:
         whole["bbox"] = _around([(b["l"], b["b"], b["r"], b["t"]) for b in boxes])
+    if beyond := [box for c in with_text or inside for box in c.get("beyond") or []]:
+        whole["beyond"] = beyond
     table["cells"] = sorted(
         [*outside, whole], key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0)))
     )
@@ -1892,6 +1894,17 @@ class RemediationPlan:
             if len(waiting) < len(chosen):
                 table["table_llm_decisions"] = waiting
 
+    def _adopt_beyond_cells(self, found: dict[int, list[tuple[int, int, dict[str, float]]]]) -> None:
+        """Know which words outside a cell's boxes are spoken as its, or they
+        could be heard in it but not changed there."""
+        by_id = self._by_id()
+        for eid, letters in found.items():
+            frame = self.frames()[int(by_id[eid].get("page", 0))]
+            at = {(int(c.get("row", 0)), int(c.get("col", 0))): c for c in by_id[eid].get("cells") or []}
+            for row, col, box in letters:
+                if cell := at.get((row, col)):
+                    cell.setdefault("beyond", []).append(frame.to_docling(box))
+
     def adopt_page_plans(self, plans: dict[int, list[int | dict[str, float]]]) -> None:
         """Start from the tagger's own draft: its reading order, and a paragraph
         for each line of text the layout step missed. From here the plan's order
@@ -2895,7 +2908,7 @@ class RemediationPlan:
         boxes = dict(zip(map(id, filled), cell_boxes(filled), strict=True))
         for cell, made in zip(cells, together.cells, strict=True):
             cell.pop("bbox", None)
-            for key in ("items", "tables", "actual_text"):
+            for key in ("items", "tables", "actual_text", "beyond"):
                 cell.pop(key, None)
             _set_boxes(cell, boxes.get(id(made), []))
             cell["text"] = made.spoken
@@ -2920,10 +2933,13 @@ class RemediationPlan:
         ]
         closer = [box for box in others if _area(box) < around]
         only_drawn = cell.get("drawn") or []
+        beyond_it = cell.get("beyond") or []
 
         def held(g: Glyph) -> bool:
             if any(_holds(piece["bbox"], g) for piece in only_drawn):
                 return False
+            if any(_holds(box, g) for box in beyond_it):
+                return True
             if any(_holds(box, g) for box in own):
                 return not any(_holds(box, g) for box in closer)
             # Words can stick out of a box that was drawn around them.
@@ -2986,6 +3002,7 @@ class RemediationPlan:
             return f"Element {elem_id} was changed meanwhile."
         if roomier:
             _set_boxes(cell, roomier)
+            cell.pop("beyond", None)
         if pieces := pieces_of(table.cells[0]):
             cell["items"] = [piece | {"page": page} for piece in pieces]
             cell["tables"] = table.cells[0].tables
@@ -3275,7 +3292,7 @@ class RemediationPlan:
             _word_boxes_sync,
             self.input_pdf,
             page,
-            [frame.to_user_space(box) for box in _boxes_of(owner) or _boxes_of(elem)],
+            [frame.to_user_space(box) for box in [*(_boxes_of(owner) or _boxes_of(elem)), *(owner.get("beyond") or [])]],
             words,
         )
         if not boxes:
@@ -3338,7 +3355,7 @@ class RemediationPlan:
             _word_places_sync,
             self.input_pdf,
             page,
-            [frame.to_user_space(box) for box in _boxes_of(owner) or _boxes_of(elem)],
+            [frame.to_user_space(box) for box in [*(_boxes_of(owner) or _boxes_of(elem)), *(owner.get("beyond") or [])]],
             words,
         )
         if not found and owner is not elem and _squeezed(words) in _squeezed(
@@ -4125,6 +4142,7 @@ class RemediationPlan:
                 structure, alts, _ = self.export_clean_plan(with_ids=True)
                 draft = await tag()
                 self._adopt_table_headers(draft.table_headers)
+                self._adopt_beyond_cells(draft.beyond_cells)
                 self._same_picture = await to_thread(
                     _same_pictures_sync, self.input_pdf, [e for e in self.elements if e.get("type") == "figure"]
                 )

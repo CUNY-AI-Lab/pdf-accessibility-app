@@ -391,6 +391,22 @@ def _give_stray_words_a_piece(
             owners[index] = dataclasses.replace(owner, item=min(near, key=away).item)
 
 
+def _beyond_cells(
+    owners: dict[tuple, ContentTarget | None]
+) -> dict[int, list[tuple[int, int, dict[str, float]]]]:
+    """Each table's letters that are a cell's though none of its boxes holds
+    them, by the table's place among the elements: the cell's row and column,
+    and the letter's box."""
+    beyond: dict[int, list[tuple[int, int, dict[str, float]]]] = {}
+    for key, owner in owners.items():
+        if owner is None or owner.cell_key is None or owner.cell is None or not key[0].strip():
+            continue
+        letter = dict(zip("lbrt", key[-4:], strict=True))
+        if not any(_owner_of(letter, [ContentTarget(0, box=box)]) for box in _element_boxes(owner.cell)):
+            beyond.setdefault(owner.elem_idx, []).append((*owner.cell_key, letter))
+    return beyond
+
+
 def _number_parts(owners: dict[tuple, ContentTarget | None], elements: list[dict]) -> None:
     """An element's boxes, or a cell's, are listed in reading order: a paragraph
     that runs on in the next column has a box in each. Where the file draws
@@ -431,10 +447,11 @@ def _number_parts(owners: dict[tuple, ContentTarget | None], elements: list[dict
                 number, _ = min(
                     own,
                     key=lambda line: (
+                        # Up or down first, or the end of a long line goes with
+                        # a longer one further away.
                         -shares[line[0]],
-                        math.hypot(
-                            max(line[1]["l"] - x, x - line[1]["r"], 0.0), max(line[1]["b"] - y, y - line[1]["t"], 0.0)
-                        ),
+                        max(line[1]["b"] - y, y - line[1]["t"], 0.0),
+                        max(line[1]["l"] - x, x - line[1]["r"], 0.0),
                     ),
                 )
             parts[key] = at = (piece, number)

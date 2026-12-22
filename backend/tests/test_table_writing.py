@@ -279,6 +279,48 @@ async def test_a_word_in_the_boxes_of_two_cells_goes_to_the_one_it_is_written_in
     assert ">Anyone is guilty</td><td>A felony</td>" in plan.reading(0)
 
 
+LATE = "Rule 6: Late work policy for every course"
+
+
+def _box_that_stops_short(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
+    """A cell whose last line is under its box, though in the table's."""
+    lines = [
+        [("Topic", 72), ("What to say", 172)],
+        [("Grades", 72), ("* Post them every week and give everyone time to ask", 172)],
+        [("about them", 172)],
+        [(f"* {LATE}", 172)],
+    ]
+    table = _grid([["Topic", "What to say"], ["Grades", "* Post them every week and give everyone time to ask about them"]])
+    table["bbox"] |= {"b": 632.0, "r": 520.0}
+    table["cells"][1]["bbox"]["r"] = 520.0
+    table["cells"][3]["bbox"] |= {"b": 654.0, "r": 520.0}
+    return _draw(tmp_path / "t.pdf", lines), table
+
+
+async def test_a_line_under_a_cells_box_can_be_changed_where_it_is_heard(tmp_path: Path) -> None:
+    path, table = _box_that_stops_short(tmp_path)
+    plan = await _compiled(path, _structure([table]))
+    assert f"about them * {LATE}</td>" in plan.reading(0)
+
+    asks = "Post them every week and give everyone time to ask about them"
+    html = f"<ul><li>{asks}</li><li>{LATE}</li></ul>"
+    written = await plan.handle_write_cells(0, [{"row": 1, "col": 1, "html": html}])
+    assert written["ok"], written
+    await plan.read_back()
+    assert f"<ul><li>* {asks}</li> <li>* {LATE}</li></ul>" in plan.reading(0)
+    asked, changed = [await plan.handle_replace_words(0, "Late work", "Overdue work", row=1, col=1) for _ in range(2)]
+    assert "misspellings" in asked["error"] and changed["ok"], changed
+
+
+async def test_a_line_in_no_part_of_a_cell_is_read_as_it_is_printed(tmp_path: Path) -> None:
+    """Its end is nearer to a longer line above than to the short one before it."""
+    path, table = _box_that_stops_short(tmp_path)
+    boxes = [{"l": 172.0, "b": 676.0, "r": 470.0, "t": 692.0}, {"l": 172.0, "b": 656.0, "r": 232.0, "t": 672.0}]
+    table["cells"][3]["items"] = [{"path": [["L", 0], ["LI", 1]], "boxes": boxes, "page": 0}]
+    plan = await _compiled(path, _structure([table]))
+    assert LATE in plan.reading(0)
+
+
 async def test_rows_that_share_a_cell_are_taken_apart_together(tmp_path: Path) -> None:
     table = _grid(FEES)
     table["cells"][0]["row_span"] = 2

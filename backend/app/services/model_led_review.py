@@ -101,7 +101,8 @@ row cut by a page break is one row, shown on each page with that page's part of 
 the first as <tr continued>, where a cell with nothing more to say is empty, and one that was
 cut inside a list begins with <ul continued>, inside an item of it with <li continued> as well,
 and inside a paragraph with <p continued>;
-<ul> and <li> mark a list in a cell, <h1> to <h6> a heading there, <table> a table printed
+<ul> and <li> mark a list in a cell, with bullets or with numbers, which are spoken where they
+are printed, <h1> to <h6> a heading there, <table> a table printed
 inside it, and <p> each of its paragraphs when it has several;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
 lang="es" a table, row or cell, as being in that language. The words come from the file itself.
