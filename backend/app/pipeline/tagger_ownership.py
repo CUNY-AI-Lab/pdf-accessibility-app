@@ -471,6 +471,18 @@ def _is_visible(text: str) -> bool:
     return any(not char.isspace() and unicodedata.category(char) not in {"Cf", "Cc"} for char in text)
 
 
+def _leave_words_partly_in_a_link(owners: dict[tuple, ContentTarget | None]) -> None:
+    """Words spoken in place of a passage are one Span, which is in a link or
+    not. A passage that is partly in one reads as it is printed."""
+    links: dict[tuple, set[tuple[int, int] | None]] = {}
+    for owner in owners.values():
+        if owner is not None and owner.passage and owner.passage[2]:
+            links.setdefault((owner.elem_idx, owner.cell_key, owner.passage), set()).add(owner.link_key)
+    for key, owner in owners.items():
+        if owner is not None and len(links.get((owner.elem_idx, owner.cell_key, owner.passage), ())) > 1:
+            owners[key] = dataclasses.replace(owner, passage=None)
+
+
 def _give_links_their_words(
     measured: dict[int, MeasuredTextOp],
     owners: dict[tuple, ContentTarget | None],
@@ -592,6 +604,7 @@ def _give_links_their_words(
             following and following.link_key == last.link_key
         ):
             give(space, whole_link[last.link_key])
+    _leave_words_partly_in_a_link(owners)
     said: dict[tuple[int, int], dict[int, str]] = {}
     for key, text in texts.items():
         together = said.setdefault(whole_link[key].link_key, {})

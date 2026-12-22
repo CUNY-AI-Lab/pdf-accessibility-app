@@ -37,7 +37,14 @@ from app.services.model_led_review import (
     without_marks,
 )
 from app.services.model_led_tools import ToolError, run_tool
-from app.services.structure_text import CONTINUED, CONTINUES, LIST_CONTINUED, NEW_LIST, _by_page
+from app.services.structure_text import (
+    CONTINUED,
+    CONTINUES,
+    LIST_CONTINUED,
+    NEW_LIST,
+    _by_page,
+    screen_reader_page_markdown,
+)
 
 TITLE, BODY, NOTICE = (
     "Harbor Survey Report",
@@ -557,6 +564,69 @@ async def test_a_word_broken_at_a_line_end_keeps_its_hyphen_until_told_otherwise
     await plan.read_back()
     assert plan.reading(0) == "Bring a Student-created guide for evaluation."
     assert not plan.unfinished([0])
+
+
+async def _whole(*words: str) -> list[str]:
+    return list(words)
+
+
+async def test_a_word_the_line_end_breaks_is_whole_wherever_it_is_heard(tmp_path: Path) -> None:
+    """In a heading and its bookmark, a paragraph and a cell. One that has a hyphen of its own keeps it."""
+    path = _pdf(tmp_path / "whole.pdf", [[
+        ("A Student-", 24, 700), ("Created Evalu-", 24, 672), ("ation", 24, 644),
+        ("Bring a well-", 12, 600), ("known, evalu-", 12, 586), ("ation, please.", 12, 572),
+        ("An evalu-", 12, 500), ("ation", 12, 486),
+    ]])
+    title = _element("heading", "A Student-Created Evaluation", 644, size=24, level=1)
+    title["bbox"]["t"] = 724.0
+    paragraph = _element("paragraph", "Bring a well-known, evaluation, please.", 572)
+    paragraph["bbox"]["t"] = 612.0
+    box = {"l": 70.0, "b": 482.0, "r": 300.0, "t": 512.0}
+    table = {"type": "table", "page": 0, "bbox": box, "num_rows": 1, "num_cols": 1,
+             "cells": [{"row": 0, "col": 0, "text": "An evaluation", "bbox": box}]}
+    plan = RemediationPlan(path, _structure([title, paragraph, table]), path.name, _settings())
+    made = await plan.handle_compile_and_verify(adopt=True, whole_words=_whole("Evalu-/ation", "evalu-/ation"))
+    assert made["ok"], made
+    heard = without_marks(plan.reading(0))
+    assert "A Student-Created Evaluation" in heard
+    assert "Bring a well-known, evaluation, please." in heard
+    assert "An evaluation" in heard
+    assert [b["title"] for b in plan.bookmarks] == ["A Student-Created Evaluation"]
+
+    # Words are found as they are heard, over a hyphen that stays too.
+    await _replace(plan, 1, "well-known, evaluation", "famous test")
+    assert "Bring a famous test, please." in without_marks(plan.reading(0))
+    assert not plan.unfinished([0])
+
+
+async def test_a_broken_word_partly_in_a_link_is_said_once(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "t.pdf", [[("See the evalu-", 12, 600), ("ation here.", 12, 586)]])
+    _add_links(path, (_link_over(path, "evalu"), "https://example/"))
+    paragraph = _element("paragraph", "See the evaluation here.", 586)
+    paragraph["bbox"]["t"] = 612.0
+    plan = RemediationPlan(path, _structure([paragraph]), path.name, _settings())
+    await plan.handle_compile_and_verify(adopt=True, whole_words=_whole("evalu-/ation"))
+    assert plan.reading(0).split() == "See the <link>evalu-</link>ation here.".split()
+
+
+@pytest.mark.parametrize(
+    "answer, heard",
+    [
+        ('{"words": ["evaluation", "student-created"]}', "A student-created evaluation"),
+        # One it says nothing about, and an answer that can't be read.
+        ('{"words": ["student-created"]}', "A student-created evalu-ation"),
+        ("I am not sure.", "A student-created evalu-ation"),
+    ],
+)
+async def test_the_model_says_which_broken_words_are_whole(tmp_path: Path, answer: str, heard: str) -> None:
+    path = _pdf(tmp_path / "t.pdf", [[("A student-", 12, 600), ("created evalu-", 12, 586), ("ation", 12, 572)]])
+    paragraph = _element("paragraph", "A student-created evaluation", 572)
+    paragraph["bbox"]["t"] = 612.0
+    fixer = Model("fixer", lambda text: _say(answer if "evalu-/ation" in text else "Nothing more to do."))
+    result = await _run(path, _structure([paragraph]), fixer, [Model("reader", lambda text: _found())])
+    out = tmp_path / "out.pdf"
+    await tag_pdf(path, out, result.structure_json, result.alt_texts)
+    assert screen_reader_page_markdown(out)[0][0].strip() == heard
 
 
 async def test_a_heading_broken_at_a_line_end_and_its_bookmark_say_the_same(tmp_path: Path) -> None:

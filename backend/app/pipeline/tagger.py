@@ -639,7 +639,9 @@ async def tag_pdf(
 
         with (
             PdfiumText(
-                input_path, line_end_hyphens=bool(structure_json.get("plan_decided"))
+                input_path,
+                line_end_hyphens=bool(structure_json.get("plan_decided")),
+                whole_words=structure_json.get("whole_words") or [],
             ) as pdfium_text,
             PdfGlyphReader(input_path, source.glyphs) as glyph_reader,
             pikepdf.open(str(input_path)) as pdf,

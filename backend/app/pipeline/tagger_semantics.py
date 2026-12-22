@@ -91,7 +91,7 @@ def _attach_glyph_text(
                 text = readable(pdfium_text.in_boxes(page_index, boxes))
                 if (text and as_spoken) or accounts_for(text, str(elem.get("text") or "")):
                     elem["glyph_text"] = text
-                _speak_accented_words(elem, pdfium_text.accented_words(page_index, boxes))
+                _speak_as_read(elem, pdfium_text.respelled_words(page_index, boxes))
                 if elem.get("passages"):
                     elem["glyph_text"] = readable(
                         pdfium_text.in_boxes(page_index, boxes, elem["passages"])
@@ -112,7 +112,9 @@ def _attach_glyph_text(
                         text = readable(pdfium_text.in_boxes(page_index, [box]))
                         if accounts_for(text, str(cell.get("text") or "")):
                             cell["glyph_text"] = text
-                        _speak_accented_words(cell, pdfium_text.accented_words(page_index, [box]))
+                        _speak_as_read(
+                            cell, pdfium_text.respelled_words(page_index, [box, *(cell.get("extra_bboxes") or [])])
+                        )
                         for piece in cell.get("items") or []:
                             if cell.get("passages") and piece.get("type") == "heading":
                                 piece["text"] = readable(
@@ -120,21 +122,22 @@ def _attach_glyph_text(
                                 )
 
 
-def _speak_accented_words(owner: dict, words: list[tuple[str, Box]]) -> None:
-    """Have an element, or a table cell, speak each of these words with its
-    accents on their letters, where it has not been given words of its own."""
+def _speak_as_read(owner: dict, words: list[tuple[str, list[Box]]]) -> None:
+    """Have an element, or a table cell, speak each of these words as it reads
+    (see PdfiumText.respelled_words), where it has not been given words of its
+    own."""
     given = list(owner.get("passages") or [])
-    for spoken, box in words:
-        middle = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+    for spoken, lines in words:
+        middles = [((box[0] + box[2]) / 2, (box[1] + box[3]) / 2) for box in lines]
         about = [
             passage
             for passage in given
-            if any(b["l"] <= middle[0] <= b["r"] and b["b"] <= middle[1] <= b["t"] for b in passage["boxes"])
+            if any(b["l"] <= x <= b["r"] and b["b"] <= y <= b["t"] for b in passage["boxes"] for x, y in middles)
         ]
         if any(passage.get("spoken") or passage.get("silent") for passage in about):
             continue
         lang = next((passage["lang"] for passage in about if passage.get("lang")), "")
-        boxes = [dict(zip("lbrt", box, strict=True))]
+        boxes = [dict(zip("lbrt", box, strict=True)) for box in lines]
         owner.setdefault("passages", []).append({"spoken": spoken, "lang": lang, "boxes": boxes})
 
 

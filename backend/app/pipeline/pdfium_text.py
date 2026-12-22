@@ -19,9 +19,10 @@ import math
 import re
 import tempfile
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from contextlib import closing
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,8 @@ from app.services.pdf_objects import pdf_named_resource
 
 # pdfium's code for a hyphen that breaks a word at a line end.
 LINE_END_HYPHEN = "\x02"
+# Where the line ends in a word that is broken there (see PdfiumText.broken_words).
+BREAK = "/"
 _ADDRESS = re.compile(r"://|www\.|@", re.IGNORECASE)
 
 
@@ -50,7 +53,8 @@ class PageText:
     # The characters the file draws a space before that pdfium leaves out.
     spaced: set[int] = field(default_factory=set)
     # What a character reads as, where it is not itself: a letter and the
-    # accent drawn over it, which are one letter.
+    # accent drawn over it, which are one letter, and a hyphen that is only
+    # there because the line ends.
     reads_as: dict[int, str] = field(default_factory=dict)
     # The character indices of each marked-content sequence, in pdfium's order.
     marked: dict[tuple[StreamKey, int], list[int]] = field(
@@ -88,8 +92,10 @@ class PageText:
             elif self.generated[index]:
                 if previous is None or self.chars[previous] != LINE_END_HYPHEN:
                     parts.append(" ")
+            elif index in self.reads_as:
+                parts.append(self.reads_as[index])
             elif self.chars[index] != LINE_END_HYPHEN:
-                parts.append(self.reads_as.get(index, self.chars[index]))
+                parts.append(self.chars[index])
             elif self.line_end_hyphens or self._in_address(index):
                 # A web or email address is only ever broken at its own hyphen.
                 parts.append("-")
@@ -149,10 +155,15 @@ class Word:
 class PdfiumText:
     """The words pdfium extracts inside boxes on a document's pages."""
 
-    def __init__(self, pdf_path: Path, *, line_end_hyphens: bool = False) -> None:
+    def __init__(
+        self, pdf_path: Path, *, line_end_hyphens: bool = False, whole_words: Iterable[str] = ()
+    ) -> None:
+        """``whole_words`` are those of the ``broken_words`` whose hyphen is
+        only there because the line ends."""
         self._handle = inspection_pdfium(pdf_path)
         self.document = self._handle.__enter__()
         self.line_end_hyphens = line_end_hyphens
+        self.whole_words = frozenset(whole_words)
         self.pages: dict[int, tuple[PageText, list[Word]]] = {}
 
     def __enter__(self) -> PdfiumText:
@@ -169,10 +180,7 @@ class PdfiumText:
         Indices share the character frame of ``read_page_text``. Filtering
         happens before word assembly, including line-end hyphen joining.
         """
-        if page_index not in self.pages:
-            with closing(self.document[page_index]) as page:
-                self.pages[page_index] = _page_words(page)
-        page, words = self.pages[page_index]
+        page, words = self._page(page_index)
         result: list[tuple[str, Box]] = []
         previous_end: int | None = None
         for index, word in enumerate(words):
@@ -230,10 +238,7 @@ class PdfiumText:
         """Whole-word indices outside the visible page, and Artifact words
         at least 60% inside a tagged Figure's bounds. Partial visible words
         and non-Artifact text remain eligible under these rules."""
-        if page_index not in self.pages:
-            with closing(self.document[page_index]) as page:
-                self.pages[page_index] = _page_words(page)
-        page, words = self.pages[page_index]
+        page, words = self._page(page_index)
         with PDFIUM_LOCK, closing(self.document[page_index]) as native_page:
             visible = native_page.get_bbox()
             artifacts = _artifact_indices(native_page) if figure_boxes else set()
@@ -286,18 +291,48 @@ class PdfiumText:
                         result[ref].append(bounds)
             return result
 
-    def accented_words(self, page_index: int, boxes: list[dict[str, float]]) -> list[tuple[str, Box]]:
-        """The words inside these boxes with a letter whose accent is drawn as
-        a character of its own, which a screen reader would hear beside the
-        letter: how each word reads, and its box."""
-        self.in_boxes(page_index, [])
+    def _page(self, page_index: int) -> tuple[PageText, list[Word]]:
+        """A page's characters and words, with the hyphens of ``whole_words``
+        reading as nothing."""
+        if page_index not in self.pages:
+            with closing(self.document[page_index]) as page:
+                self.pages[page_index] = _page_words(page)
+            page, words = self.pages[page_index]
+            if self.whole_words:
+                for parts in _over_line_ends(page, words):
+                    if _as_broken(page, parts) in self.whole_words:
+                        page.reads_as |= {part.end - 1: "" for part in parts[:-1]}
         page, words = self.pages[page_index]
-        areas = [(box["l"], box["b"], box["r"], box["t"]) for box in boxes]
+        page.line_end_hyphens = self.line_end_hyphens
+        return page, words
+
+    def broken_words(self, page_index: int) -> list[str]:
+        """The words a page breaks at the end of a line with a hyphen, without
+        the punctuation around them: BREAK is where the line ends. A web or
+        email address is only ever broken at its own hyphen."""
+        page, words = self._page(page_index)
         return [
-            (page.text(list(range(word.start, word.end))), word.box)
+            _as_broken(page, parts)
+            for parts in _over_line_ends(page, words)
+            if not any(page._in_address(part.end - 1) for part in parts[:-1])
+        ]
+
+    def respelled_words(self, page_index: int, boxes: list[dict[str, float]]) -> list[tuple[str, list[Box]]]:
+        """The words inside these boxes that read otherwise than as their
+        characters, which a screen reader would hear: a letter whose accent is
+        drawn as a character of its own, or a hyphen that is only there because
+        the line ends. How each word reads, and its box on each line."""
+        page, words = self._page(page_index)
+        areas = [(box["l"], box["b"], box["r"], box["t"]) for box in boxes]
+        broken = {parts[0].start: parts for parts in _over_line_ends(page, words)}
+        rest = {part.start for parts in broken.values() for part in parts[1:]}
+        return [
+            (page.text([i for part in parts for i in range(part.start, part.end)]), [part.box for part in parts])
             for word in words
-            if any(word.start <= index < word.end for index in page.reads_as)
-            and any(_share_inside(word.box, area) >= 0.5 for area in areas)
+            if word.start not in rest
+            for parts in [broken.get(word.start, [word])]
+            if any(part.start <= index < part.end for index in page.reads_as for part in parts)
+            and all(any(_share_inside(part.box, area) >= 0.5 for area in areas) for part in parts)
         ]
 
     def in_boxes(
@@ -311,11 +346,7 @@ class PdfiumText:
         still holds the word, while one that grazes the next line does not
         take its words. Words in the boxes of one of the ``passages`` read as
         what is spoken in their place."""
-        if page_index not in self.pages:
-            with closing(self.document[page_index]) as page:
-                self.pages[page_index] = _page_words(page)
-        page, words = self.pages[page_index]
-        page.line_end_hyphens = self.line_end_hyphens
+        page, words = self._page(page_index)
         instead: dict[int, str] = {}
         for passage in passages or []:
             if not (passage.get("spoken") or passage.get("silent")):
@@ -339,6 +370,29 @@ class PdfiumText:
             ]
             texts.append(page.text(indices, instead=instead))
         return " ".join(" ".join(texts).split())
+
+
+def _over_line_ends(page: PageText, words: list[Word]) -> list[list[Word]]:
+    """The parts of each word that goes on over the end of a line."""
+    broken: list[list[Word]] = []
+    for before, after in pairwise(words):
+        if page.chars[before.end - 1] == LINE_END_HYPHEN:
+            if broken and broken[-1][-1] is before:
+                broken[-1].append(after)
+            else:
+                broken.append([before, after])
+    return broken
+
+
+def _as_broken(page: PageText, parts: list[Word]) -> str:
+    """A broken word as the page has it, without the punctuation around it."""
+    characters = (
+        "-" + BREAK if page.chars[index] == LINE_END_HYPHEN else page.chars[index]
+        for part in parts
+        for index in range(part.start, part.end)
+    )
+    text = "".join(characters).encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return re.sub(r"^\W+|\W+$", "", text)
 
 
 def _middle_inside(word: Box, box: dict[str, float]) -> bool:

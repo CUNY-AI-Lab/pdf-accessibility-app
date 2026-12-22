@@ -20,10 +20,12 @@ import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from itertools import batched
 from typing import Any
 
 import httpx
 
+from app.pipeline.pdfium_text import BREAK
 from app.services.llm_client import LlmClient, ModelAccessRefused, StillThinking
 from app.services.unspoken_text import line_key
 
@@ -441,6 +443,49 @@ async def review_with(
             return problems
     logger.warning("Reviewer %s gave no readable answer", client.model)
     return None
+
+
+WHOLE_WORDS_PROMPT = f"""\
+A document breaks each of these words at the end of a line, with a hyphen there. "{BREAK}" marks
+where the line ends.
+
+Write every one of them, in the same order, as it would be printed in the middle of a line.
+Without the hyphen when it is there only because the line ends: "evalu-{BREAK}ation" is
+"evaluation". With it when it belongs there, as in a compound, a name, a code, a range or a web
+address: "well-{BREAK}known" is "well-known". Change nothing else, not even a misspelling.
+
+Reply with only a JSON object: {{"words": ["evaluation", "well-known"]}}"""
+
+# How many words one request asks about, so that a long document's are asked about side by side.
+WORDS_AT_ONCE = 100
+
+
+async def whole_words(client: LlmClient, broken: list[str], *, effort: str) -> list[str]:
+    """Those of a document's broken words (see PdfiumText.broken_words) whose
+    hyphen is only there because the line ends, which the file does not say.
+    A word there is no readable answer about keeps its hyphen."""
+
+    async def ask_about(words: list[str]) -> list[str]:
+        for _ in range(READ_ATTEMPTS):
+            try:
+                content = [{"type": "text", "text": "\n".join(words)}]
+                parsed = read_json(await ask(client, WHOLE_WORDS_PROMPT, content, effort=effort))
+            except (ModelAccessRefused, asyncio.CancelledError):
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("%s did not say which words are whole: %r", client.model, exc)
+                break
+            if parsed is not None and isinstance(parsed.get("words"), list):
+                return [str(word) for word in parsed["words"]]
+        return []
+
+    answers = await asyncio.gather(*(ask_about(list(words)) for words in batched(broken, WORDS_AT_ONCE)))
+    written = {word for answer in answers for word in answer}
+    return [
+        word
+        for word in broken
+        if word.replace(f"-{BREAK}", "") in written and word.replace(BREAK, "") not in written
+    ]
 
 
 @dataclass(frozen=True)

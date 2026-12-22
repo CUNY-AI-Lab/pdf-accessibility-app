@@ -57,6 +57,7 @@ from app.services.model_led_review import (
     review_with,
     same_problem,
     same_words,
+    whole_words,
 )
 from app.services.model_led_tools import (
     CANNOT_FIX_TOOL,
@@ -67,6 +68,7 @@ from app.services.model_led_tools import (
     pages_from_one,
     run_tool,
 )
+from app.services.unspoken_text import broken_words
 
 logger = logging.getLogger(__name__)
 
@@ -995,6 +997,11 @@ def _reviewer_models(settings: Settings) -> list[str]:
     return [name for name in names if name]
 
 
+async def _whole_words(input_pdf: Path, client: LlmClient, effort: str) -> list[str]:
+    broken = await asyncio.to_thread(broken_words, input_pdf)
+    return await whole_words(client, broken, effort=effort) if broken else []
+
+
 async def remediate_with_harness(
     input_pdf: Path,
     structure_json: dict[str, Any],
@@ -1022,7 +1029,7 @@ async def remediate_with_harness(
         existing_alt_texts=existing_alt_texts,
     )
     opened: list[LlmClient] = []
-    working: list[asyncio.Task[None]] = []
+    working: list[asyncio.Task[Any]] = []
 
     def connect(model: str) -> LlmClient:
         client = make_llm_client_with_overrides(
@@ -1061,7 +1068,9 @@ async def remediate_with_harness(
     work = _Work(plan, reviewers, fixers, [*sections, whole])
     try:
         tell("draft", "Making a first draft")
-        await plan.handle_compile_and_verify(adopt=True)
+        words = asyncio.create_task(_whole_words(input_pdf, fixer_client, settings.llm_harness_review_effort))
+        working.append(words)
+        await plan.handle_compile_and_verify(adopt=True, whole_words=words)
 
         done = 0
         read_once = {section: asyncio.Event() for section in sections}

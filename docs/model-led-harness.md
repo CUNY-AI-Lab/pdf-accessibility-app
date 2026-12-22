@@ -119,8 +119,10 @@ with a close-up and the file's own letters, because a model reads past an author
   left out of what is read.
 - **Replaced words.** Words spoken in place of some of an element's own stay with those letters when
   the element is split, joined or written into a table.
-- **Hyphens at a line end.** Nothing in a file says whether such a hyphen is the word's own, so the
-  model reads it as it is there: "student-created", "evalu-ation".
+- **Hyphens at a line end.** A tagged PDF has to say which hyphens are only there because the line
+  ends (ISO 32000-1, 14.8.2.2.3), and most files don't. While the draft is made, the model is given
+  every such word once and writes it as it would be in the middle of a line: "student-created",
+  "evaluation". Those without the hyphen are spoken whole. A word it leaves out keeps the hyphen.
 - **Accents.** An accent drawn as a character of its own is read with the letter it sits over.
   Only that word is respelled, so the rest of the text can still be changed.
 - **Links.** Links to the same place with nothing between their words are one link, as when a link

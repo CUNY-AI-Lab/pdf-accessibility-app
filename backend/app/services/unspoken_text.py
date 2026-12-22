@@ -83,6 +83,17 @@ def words_by_page(pdf_path: Path) -> list[str]:
     return found
 
 
+def broken_words(pdf_path: Path) -> list[str]:
+    """Every word the file breaks at the end of a line with a hyphen, once each
+    (see PdfiumText.broken_words)."""
+    found: dict[str, None] = {}
+    with PdfiumText(pdf_path) as raw:
+        for number in range(len(raw.document)):
+            found |= dict.fromkeys(raw.broken_words(number))
+            raw.pages.pop(number, None)
+    return list(found)
+
+
 def unspoken_lines(
     pdf_path: Path,
     in_figures: list[set[int]],

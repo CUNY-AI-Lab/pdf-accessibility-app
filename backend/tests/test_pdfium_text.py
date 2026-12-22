@@ -12,14 +12,18 @@ from tests.pdf_fixtures import helvetica
 WHOLE_PAGE = {"l": 0, "b": 0, "r": 400, "t": 300}
 
 
-def _page_text(tmp_path: Path, content: bytes, box: dict[str, float] = WHOLE_PAGE) -> str:
+def _page(tmp_path: Path, content: bytes) -> Path:
     path = tmp_path / "page.pdf"
     pdf = pikepdf.new()
     page = pdf.add_blank_page(page_size=(400, 300))
     page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=helvetica(pdf)))
     page.Contents = pdf.make_stream(content)
     pdf.save(path)
-    with PdfiumText(path) as pdfium_text:
+    return path
+
+
+def _page_text(tmp_path: Path, content: bytes, box: dict[str, float] = WHOLE_PAGE) -> str:
+    with PdfiumText(_page(tmp_path, content)) as pdfium_text:
         return pdfium_text.in_boxes(0, [box])
 
 
@@ -82,3 +86,11 @@ def test_box_holds_its_half_of_a_word_hyphenated_at_a_line_end(tmp_path):
     content = b"BT /F1 12 Tf 20 250 Td (evalu-) Tj 0 -14 Td (ated next) Tj ET"
     box = {"l": 15, "b": 248, "r": 200, "t": 262}
     assert _page_text(tmp_path, content, box) == "evalu"
+
+
+def test_broken_words_are_those_a_line_end_may_have_broken(tmp_path):
+    """Without the punctuation around them. An address is broken only at a hyphen of its own."""
+    lines = [rb"\(evalu-", rb"ation\), well-", b"known, www.a-", b"b.edu"]
+    content = b"\n".join(b"BT /F1 12 Tf 20 %d Td (%s) Tj ET" % (250 - 14 * n, line) for n, line in enumerate(lines))
+    with PdfiumText(_page(tmp_path, content)) as pdfium_text:
+        assert pdfium_text.broken_words(0) == ["evalu-/ation", "well-/known"]

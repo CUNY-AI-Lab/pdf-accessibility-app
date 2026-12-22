@@ -21,7 +21,7 @@ import tempfile
 import unicodedata
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Awaitable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from html import unescape
@@ -45,7 +45,7 @@ from app.pipeline.fidelity import (
 )
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import is_in_passage
-from app.pipeline.pdfium_text import PdfiumText, dropped_spaces, letter_point
+from app.pipeline.pdfium_text import LINE_END_HYPHEN, PdfiumText, dropped_spaces, letter_point
 from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import SourceReading, TaggingResult, annotation_rect, tag_pdf
 from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
@@ -902,14 +902,18 @@ def _characters_in_sync(
 def _characters(input_pdf: Path, page_index: int) -> list[tuple[str, CharBox]]:
     """Every character of a page and its box in user space, in the order the
     text runs."""
-    return [(char, box) for char, box, _ in _drawn_characters(input_pdf, page_index)]
+    return [(_shown(char), box) for char, box, _ in _drawn_characters(input_pdf, page_index)]
+
+
+def _shown(text: str) -> str:
+    return text.replace(LINE_END_HYPHEN, "-")
 
 
 def _drawn_characters(
     input_pdf: Path, page_index: int
 ) -> list[tuple[str, CharBox, dict[str, float]]]:
-    """These, and the point each is drawn at, as a box of no size. PDFium has
-    a code of its own for a hyphen that ends a line."""
+    """These, and the point each is drawn at, as a box of no size. A hyphen
+    that ends a line is LINE_END_HYPHEN."""
     with PDFIUM_LOCK:
         doc = pdfium.PdfDocument(str(input_pdf))
         try:
@@ -925,7 +929,7 @@ def _drawn_characters(
             ]
         finally:
             doc.close()
-    return [("-" if char in {"\x02", "\ufffe"} else char, box, at) for char, box, at in drawn]
+    return [(LINE_END_HYPHEN if char in {"\x02", "\ufffe"} else char, box, at) for char, box, at in drawn]
 
 
 def _glyphs_sync(input_pdf: Path, page_index: int, frame: PageFrame) -> list[Glyph]:
@@ -940,7 +944,7 @@ def _glyphs_sync(input_pdf: Path, page_index: int, frame: PageFrame) -> list[Gly
             continue
         box = frame.to_docling({"l": left, "b": bottom, "r": right, "t": top})
         point = frame.to_docling(at)
-        glyphs.append(Glyph(text, box, spaced, at=(point["l"], point["b"])))
+        glyphs.append(Glyph(_shown(text), box, spaced, at=(point["l"], point["b"])))
         spaced = False
     return glyphs
 
@@ -1121,7 +1125,8 @@ def _word_places_sync(
     input_pdf: Path, page_index: int, boxes: list[dict[str, float]], words: str
 ) -> list[WordPlace]:
     """Each place these words stand inside the boxes, in the order the page's
-    text runs: as words of their own if they are there, else within others."""
+    text runs: as words of their own if they are there, else within others. A
+    word broken at the end of a line may be given with its hyphen or without."""
     drawn = _drawn_characters(input_pdf, page_index)
     # Each squeezed letter with its character's box and number, and whether a word starts there.
     letters: list[tuple[str, CharBox, bool, int]] = []
@@ -1140,9 +1145,12 @@ def _word_places_sync(
         starts = previous is None or _word_break(_as_box(previous), _as_box(box))
         letters += [(letter, box, starts and at == 0, number) for at, letter in enumerate(squeezed)]
         previous = box
-    text, wanted = "".join(letter for letter, *_ in letters), _squeezed(words)
+    text = "".join(LINE_END_HYPHEN if drawn[number][0] == LINE_END_HYPHEN else letter for letter, *_, number in letters)
+    wanted = f"{LINE_END_HYPHEN}?".join(
+        f"[-{LINE_END_HYPHEN}]" if letter == "-" else re.escape(letter) for letter in _squeezed(words)
+    )
     places = []
-    for match in re.finditer(re.escape(wanted), text) if wanted else ():
+    for match in re.finditer(wanted, text) if wanted else ():
         start, end = match.start(), match.end()
         while start and not letters[start][2]:
             start -= 1
@@ -1150,13 +1158,13 @@ def _word_places_sync(
             end += 1
         held = letters[start:end]
         first, last = held[0][3], held[-1][3]
-        around = "".join(char for char, *_ in drawn[max(first - 30, 0) : last + 30])
+        around = _shown("".join(char for char, *_ in drawn[max(first - 30, 0) : last + 30]))
         places.append(
             WordPlace(
                 chars=list(dict.fromkeys(box for _, box, _, _ in held)),
                 drawn_at=_drawn_at(drawn, {number for *_, number in held}),
-                before="".join(char for char, *_ in drawn[first : letters[match.start()][3]]).strip(),
-                after="".join(char for char, *_ in drawn[letters[match.end() - 1][3] + 1 : last + 1]).strip(),
+                before=_shown("".join(char for char, *_ in drawn[first : letters[match.start()][3]])).strip(),
+                after=_shown("".join(char for char, *_ in drawn[letters[match.end() - 1][3] + 1 : last + 1])).strip(),
                 around=" ".join(around.split()),
             )
         )
@@ -4181,17 +4189,23 @@ class RemediationPlan:
             if self._read_revision < wanted:
                 await self._make(check=False)
 
-    async def handle_compile_and_verify(self, *, adopt: bool = False) -> dict[str, Any]:
+    async def handle_compile_and_verify(
+        self, *, adopt: bool = False, whole_words: Awaitable[list[str]] | None = None
+    ) -> dict[str, Any]:
         """Make the real file, read it back, and check it: the PDF/UA rules,
-        and that its pages still look the same."""
+        and that its pages still look the same. The first time, ``adopt`` what
+        the file already says of itself, and the ``whole_words`` among those it
+        breaks at the end of a line."""
         async with self._making:
             if adopt:
                 await to_thread(self._adopt_author_tags)
-            await self._make(check=True, adopt=adopt)
+            await self._make(check=True, adopt=adopt, whole_words=whole_words)
         assert self.last_verify is not None
         return self.last_verify
 
-    async def _make(self, *, check: bool, adopt: bool = False) -> None:
+    async def _make(
+        self, *, check: bool, adopt: bool = False, whole_words: Awaitable[list[str]] | None = None
+    ) -> None:
         with tempfile.TemporaryDirectory(prefix="model-led-verify-") as tmpdir:
             out_pdf = Path(tmpdir) / "compiled.pdf"
             if not self._page_letters:
@@ -4217,6 +4231,8 @@ class RemediationPlan:
                     _same_pictures_sync, self.input_pdf, [e for e in self.elements if e.get("type") == "figure"]
                 )
                 await to_thread(self.adopt_page_plans, draft.page_plans)
+                if whole_words is not None:
+                    self.structure["whole_words"] = await whole_words
             # Others may go on editing while this is made.
             revision, claimed = self.revision, set(self._claimed)
             share_header_columns(
