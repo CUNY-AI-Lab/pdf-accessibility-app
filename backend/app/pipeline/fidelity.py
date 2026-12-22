@@ -2418,7 +2418,16 @@ def _check_table_readability(tagging_metrics: dict[str, Any], out: _FidelityColl
     )
 
 
+def _reviewed(inputs: _FidelityInputs) -> bool:
+    """Whether models compared every page with what is spoken for it."""
+    audit = inputs.structure_json.get("model_led_harness_audit")
+    return isinstance(audit, dict) and audit.get("review") not in {None, "off"}
+
+
 def _check_table_headers(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
+    if _reviewed(inputs):
+        # Whether a table is printed with headers was judged from its picture.
+        return
     try:
         missing = _output_tables_without_headers(inputs.output_pdf)
     except Exception as exc:
@@ -3135,9 +3144,9 @@ def _check_font_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollector) 
 def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     """Hold a document whose model-led review (model_led_remediation) did not
     end with every page passing."""
-    audit = inputs.structure_json.get("model_led_harness_audit")
-    if not isinstance(audit, dict) or audit.get("review") in {None, "off"}:
+    if not _reviewed(inputs):
         return
+    audit = inputs.structure_json["model_led_harness_audit"]
     unresolved = audit.get("unresolved") or []
     unreviewed = audit.get("unreviewed_pages") or []
     for number, problem in enumerate(unresolved):

@@ -33,7 +33,7 @@ import pikepdf
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import MeasuredGlyph, union_bbox
 from app.pipeline.tagger_ownership import _content_targets, _owner_of
-from app.services.table_decisions import has_headers, header_selection, table_action
+from app.services.table_decisions import has_headers, header_selection, is_decided, table_action
 
 # Blocks that can go on a list item, inside its body, after its first words:
 # its later paragraphs, or a picture or formula it holds.
@@ -100,10 +100,11 @@ def _cells(table: dict) -> list[dict]:
 
 
 def _row(cells: list[dict], row: int) -> list[tuple[int, int, str]]:
+    """A row's cells that hold words. A blank one may or may not be listed."""
     return sorted(
-        (c.get("col", 0), c.get("col_span", 1), _text(c.get("text")))
+        (c.get("col", 0), c.get("col_span", 1), text)
         for c in cells
-        if c.get("row", 0) == row
+        if c.get("row", 0) == row and (text := _text(c.get("text")))
     )
 
 
@@ -286,7 +287,7 @@ def _mark_table_continuation(root: dict, table: dict, elements: list[dict]) -> b
         kept = [c for c in cells if c.get("row", 0) >= repeated]
         if (
             not kept
-            or not all(isinstance(c.get("bbox"), dict) for c in cells)
+            or not all(isinstance(c.get("bbox"), dict) for c in cells if _text(c.get("text")))
             or any(c.get("row", 0) + c.get("row_span", 1) > repeated for c in repeat)
         ):
             return False
@@ -298,7 +299,7 @@ def _mark_table_continuation(root: dict, table: dict, elements: list[dict]) -> b
                 "artifact_type": "pagination",
                 "text": " ".join(_text(c.get("text")) for c in repeat),
                 "page": table.get("page"),
-                "bbox": union_bbox(c["bbox"] for c in repeat),
+                "bbox": union_bbox(c["bbox"] for c in repeat if c.get("bbox")),
                 "reading_order": table.get("reading_order"),
                 "_docling_order": table.get("_docling_order"),
                 "_repeats_header": True,
@@ -317,6 +318,7 @@ def _plan_external_table_headers(elements: list[dict], glyphs: list[MeasuredGlyp
         and t.get("bbox")
         and not t.get("_table_readability")
         and not t.get("_layout_table")
+        and not is_decided(t)
         and not any(c.get(f) for c in t.get("cells", []) for f in HEADER_FLAGS)
     ]
     if not any(

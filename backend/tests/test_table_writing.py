@@ -116,6 +116,116 @@ async def test_cells_drawn_with_no_gap_between_them_are_told_apart(tmp_path: Pat
     assert "<td>Evidence</td><td>Data collection</td>" in plan.reading(0)
 
 
+def _grid(words: list[list[str]], **more: Any) -> dict[str, Any]:
+    """A table as a layout step gives it, which leaves blank cells out."""
+    rows, columns = len(words), max(map(len, words))
+    bottom = 696.0 - 20 * (rows - 1)
+    return _element("table", "", 700) | {
+        "bbox": {"l": 70.0, "b": bottom, "r": 70.0 + 100 * columns, "t": 712.0},
+        "num_rows": rows,
+        "num_cols": columns,
+        "cells": [
+            {
+                "row": r, "col": c, "text": text,
+                "bbox": {"l": 70.0 + 100 * c, "b": 696.0 - 20 * r, "r": 165.0 + 100 * c, "t": 712.0 - 20 * r},
+            }
+            for r, row in enumerate(words)
+            for c, text in enumerate(row)
+            if text
+        ],
+    } | more
+
+
+def _draw_grid(path: Path, words: list[list[str]]) -> Path:
+    return _draw(path, [[(text, 72 + 100 * c) for c, text in enumerate(row) if text] for row in words])
+
+
+HOURS = [["Room", "Opens", ""], ["Library", "9:30", "daily"], ["Lab", "10:45", "weekdays"], ["Studio", "12:15", ""]]
+
+
+async def test_a_table_has_the_headers_the_model_gave_it_or_none(tmp_path: Path) -> None:
+    """The draft guesses at headers. From there on the model decides."""
+    grades = [["MIDTERM", "FINAL"], ["98", "87"], ["76", "65"], ["54", "43"]]
+    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", grades), _structure([_grid(grades)]))
+    assert "<tr><th>MIDTERM</th><th>FINAL</th></tr>" in plan.reading(0)
+
+    # The guess is part of the plan, so other changes leave it.
+    assert plan.handle_update_table(0, header_cols=1)["ok"]
+    await plan.read_back()
+    assert "<tr><th>MIDTERM</th><th>FINAL</th></tr>" in plan.reading(0)
+    assert "<tr><th>98</th><td>87</td></tr>" in plan.reading(0)
+
+    assert plan.handle_update_table(0, header_rows=0, header_cols=0)["ok"]
+    await plan.handle_compile_and_verify()
+    assert "<tr><td>MIDTERM</td><td>FINAL</td></tr>" in plan.reading(0) and "<th" not in plan.reading(0)
+
+
+async def test_what_the_draft_took_for_a_list_can_be_said_to_be_a_table(tmp_path: Path) -> None:
+    words = [["1. Read the chapter"], ["2. Write a reply"], ["3. Post it"]]
+    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", words), _structure([_grid(words)]))
+    assert "<table>" not in plan.reading(0)
+    assert plan.handle_update_table(0, is_layout_table=False)["ok"]
+    await plan.read_back()
+    assert "<table>" in plan.reading(0) and "<td>2. Write a reply</td>" in plan.reading(0)
+
+
+@pytest.mark.parametrize("how", ["update_table", "update_cells", "write_table"])
+async def test_a_blank_cell_can_be_a_header(tmp_path: Path, how: str) -> None:
+    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", HOURS), _structure([_grid(HOURS)]))
+    if how == "update_table":
+        done = plan.handle_update_table(0, header_rows=1)
+    elif how == "update_cells":
+        done = plan.handle_update_cells(0, [{"row": 0, "col": -1, "header": "column"}])
+    else:
+        written = "".join(
+            "<tr>" + "".join(f"<{tag}>{text}</{tag}>" for text in row) + "</tr>"
+            for tag, row in zip(["th", "td", "td", "td"], HOURS, strict=True)
+        )
+        done = await plan.handle_write_table([0], f"<table>{written}</table>")
+    assert done["ok"], done
+    checked = await plan.handle_compile_and_verify()
+    assert "<tr><th>Room</th><th>Opens</th><th></th></tr>" in plan.reading(0)
+    assert "<tr><td>Studio</td><td>12:15</td><td></td></tr>" in plan.reading(0)
+    assert not checked["verapdf"]["failed_rules"]
+
+
+FEES = [["Fee", "Full"], ["In state", "9.50"], ["Out of state", ""], ["Tuition", "12.75"], ["Service", "3.25"]]
+
+
+async def test_rows_of_a_table_can_be_made_ordinary_elements(tmp_path: Path) -> None:
+    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", FEES), _structure([_grid(FEES)]))
+    refused = await plan.handle_split_element(0, [{"starts_with": "Fee"}, {"starts_with": "Out"}])
+    assert not refused["ok"] and "take_apart_table" in refused["error"]
+    assert not plan.handle_take_apart_table(0, [9])["ok"]
+
+    done = plan.handle_take_apart_table(0, [2])
+    assert [e["type"] for e in done["elements"]] == ["table", "paragraph", "table"]
+    first, words, last = (e["id"] for e in done["elements"])
+    assert first == 0 and [e.get("rows") for e in done["elements"]] == [2, None, 2]
+    assert plan.handle_update_elements([{"id": words, "type": "heading", "level": 1}])["ok"]
+    await plan.handle_compile_and_verify()
+    spoken = plan.reading(0)
+    assert spoken.count("<table>") == 2 and "# Out of state" in spoken
+    assert spoken.index("9.50") < spoken.index("Out of state") < spoken.index("Tuition")
+    assert not plan.undecided_lines(0)
+
+    # All of what is left, too.
+    done = plan.handle_take_apart_table(last, None)
+    assert [e["text"] for e in done["elements"]] == ["Tuition", "12.75", "Service", "3.25"]
+    await plan.read_back()
+    assert plan.reading(0).count("<table>") == 1 and not plan.undecided_lines(0)
+
+
+async def test_rows_that_share_a_cell_are_taken_apart_together(tmp_path: Path) -> None:
+    table = _grid(FEES)
+    table["cells"][0]["row_span"] = 2
+    table["cells"] = [c for c in table["cells"] if c["text"] != "In state"]
+    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", FEES), _structure([table]))
+    refused = plan.handle_take_apart_table(0, [1])
+    assert not refused["ok"] and "[0, 1]" in refused["error"]
+    assert plan.handle_take_apart_table(0, [0, 1])["ok"]
+
+
 async def test_what_was_taken_for_one_table_can_be_written_as_two(tmp_path: Path) -> None:
     plan = await _compiled(_draw(tmp_path / "t.pdf", SCHEDULE), _structure([_joined_grid()]))
     rows = WRITTEN.removeprefix("<table>").removesuffix("</table>").split("</tr>")

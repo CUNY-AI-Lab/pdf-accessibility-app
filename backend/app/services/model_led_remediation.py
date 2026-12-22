@@ -43,6 +43,7 @@ from app.services.model_led_plan import CHECKS, RemediationPlan
 from app.services.model_led_review import (
     ACCESSIBILITY_RULES,
     ANSWER_SECONDS,
+    DOCUMENT_KINDS,
     DOCUMENT_REVIEW_PROMPT,
     PAGE_REVIEW_PROMPT,
     SPOKEN_FORM,
@@ -100,6 +101,8 @@ COMPLETE_IN_ONE_TURN = {
     DISPUTE_TOOL["function"]["name"],
     CANNOT_FIX_TOOL["function"]["name"],
 }
+
+SAME_BOOKMARKS = "One for every heading, in the same order, at its level and going to its page."
 
 Place = int | None  # a zero-based page, or None for the document as a whole
 
@@ -223,7 +226,7 @@ class Reviewers:
         self.confirmed: list[Problem] = []
         self.settled: list[Problem] = []
         # Problems a fixer said are real but can't be fixed, and why: a person
-        # checks them, so they are not given to a fixer or a judge again.
+        # checks them, so they are not given to a fixer again.
         self.left: list[tuple[Problem, str]] = []
         # Every problem a fixer has been given.
         self.worked_on: list[Problem] = []
@@ -336,7 +339,12 @@ class Reviewers:
         here = [
             f'- "{was.quote}": {was.problem} It asked for: {was.fix or "a correction"}'
             for was in self.worked_on
-            if (was.page is None if place is None else was.where == place) and not self.closed(was)
+            if (
+                was.page is None
+                if place is None
+                else was.where == place and was.kind not in DOCUMENT_KINDS
+            )
+            and not self.closed(was)
         ]
         if not here:
             return []
@@ -363,7 +371,7 @@ class Reviewers:
         outline = "\n".join(
             f"{'#' * h['level']} {h['text']} (page {h['page'] + 1})" for h in plan.outline()
         )
-        bookmarks = "\n".join(
+        bookmarks = SAME_BOOKMARKS if plan.bookmarks_are_the_headings() else "\n".join(
             f"{'  ' * (b['level'] - 1)}- {b['title']}"
             + (f" (page {b['page'] + 1})" if b["page"] is not None else " (goes nowhere)")
             for b in plan.bookmarks
@@ -614,7 +622,8 @@ class Fixers:
         return "\n\n".join(
             [
                 f"The document, as it is now:\n{_json(self.plan.handle_get_document_map())}",
-                f"Bookmarks:\n{_json(self.plan.bookmarks)}",
+                "Bookmarks:\n"
+                + (SAME_BOOKMARKS if self.plan.bookmarks_are_the_headings() else _json(self.plan.bookmarks)),
                 *self.reviewers.decided(None),
             ]
         )
@@ -842,7 +851,11 @@ class Fixers:
                 problem = disputable.get(str(args.get("problem_id")))
                 if problem is None:
                     raise ToolError("That is not a reviewer's problem on your list.")
-                self.reviewers.leave(problem, str(args.get("reason") or ""))
+                reason = str(args.get("reason") or "")
+                real, why = await self.reviewers.second_opinion(problem, reason)
+                if not real:
+                    return {"ok": True, "still_a_problem": False, "why": why}, []
+                self.reviewers.leave(problem, reason)
                 return {"ok": True, "left_for_a_person": problem.id}, []
             return await run_tool(self.plan, name, args, pages=scope)
         except ToolError as exc:

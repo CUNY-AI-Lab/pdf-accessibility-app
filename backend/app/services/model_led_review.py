@@ -74,8 +74,9 @@ Rules for what a screen reader should speak:
   has none. A blank line to write on is not called a field when the file has no field there."""
 
 SPOKEN_FORM = """\
-In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " marks a list item and
-its bullet, set in by two spaces for each list around its own; <table> marks a table, and <table continued> one that began on the page before;
+In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " means "list item", set
+in by two spaces for each list around its own: it stands for a printed bullet, and a printed
+number or letter follows it; <table> marks a table, and <table continued> one that began on the page before;
 <ul> and <li> mark a list in a cell;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
 lang="es" a table, row or cell, as being in that language. The words come from the file itself.
@@ -119,6 +120,10 @@ PROBLEM_KINDS = (
     "other",
 )
 
+# What only a reading of the whole document can tell.
+DOCUMENT_KINDS = {"title", "bookmarks"}
+PAGE_KINDS = [kind for kind in PROBLEM_KINDS if kind not in DOCUMENT_KINDS]
+
 PAGE_REVIEW_PROMPT = f"""\
 You check pages of a PDF for a blind reader. For each page you get a picture of it and the
 exact words a screen reader speaks for it, in order.
@@ -137,7 +142,7 @@ Not problems:
 {LEVELS_ELSEWHERE}
 
 Reply with only JSON:
-{{"problems": [{{"page": 3, "kind": "{'" | "'.join(PROBLEM_KINDS)}", "quote": "the exact words on
+{{"problems": [{{"page": 3, "kind": "{'" | "'.join(PAGE_KINDS)}", "quote": "the exact words on
 the page it concerns", "problem": "what a listener gets wrong", "fix": "what should be spoken
 instead"}}]}}
 An empty list means every page passes."""

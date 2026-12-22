@@ -166,6 +166,14 @@ PAGE_TOOLS = [
         "html",
     ),
     _tool(
+        "take_apart_table",
+        "Turn a table, or only the `rows` you list, back into ordinary elements in its place: a "
+        "paragraph for each cell with words in it, to be given the type it should have or split. "
+        "Rows above and below stay tables. Rows count from 0.",
+        {"id": INTEGER, "rows": _list(PAGE)},
+        "id",
+    ),
+    _tool(
         "mark_language",
         "Mark words inside an element that are in another language than the rest of it. `words` is "
         "exactly as the page has them. For a table, give the cell's row and column. When a whole "
@@ -275,8 +283,8 @@ DISPUTE_TOOL = _tool(
 CANNOT_FIX_TOOL = _tool(
     "cannot_fix",
     "Say that a reported problem is real but these tools can't fix it, and why, in words the person "
-    "checking it can follow. A person is shown the problem and your reason, and the document is "
-    "marked as needing that check.",
+    "checking it can follow. If someone who has seen neither side agrees that it is real, a person "
+    "is shown the problem and your reason, and the document is marked as needing that check.",
     {"problem_id": TEXT, "reason": TEXT},
     "problem_id",
     "reason",
@@ -450,6 +458,8 @@ def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[s
             )
         case "update_cells":
             return plan.handle_update_cells(int(args["id"]), list(args["cells"]))
+        case "take_apart_table":
+            return plan.handle_take_apart_table(int(args["id"]), args.get("rows"))
         case "add_element":
             return plan.handle_speak_text(
                 list(args["line_ids"]), str(args["type"]), args.get("level"), args.get("after_id")

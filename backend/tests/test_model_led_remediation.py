@@ -679,7 +679,7 @@ async def test_single_cells_can_be_changed(tmp_path: Path) -> None:
             {"row": 2, "col": 1, "col_span": 2},
         ],
     )
-    assert [c["text"] for c in changed["changed"]] == ["Day", "Topic", "martes", "NO CLASS"]
+    assert [c["text"] for c in changed["changed"]] == ["Day", "Topic", "", "martes", "NO CLASS"]
     await plan.read_back()
     spoken = plan.reading(0)
     assert "<th>Day</th>" in spoken and "<th>Topic</th>" in spoken
@@ -1208,6 +1208,20 @@ def test_any_page_that_looks_different_is_found_however_late(tmp_path: Path) -> 
         assert checked == {"zero_diff": not seen, "diff_pages": seen}, name
 
 
+def test_a_color_rounded_the_other_way_is_not_a_difference(tmp_path: Path) -> None:
+    def shaded(name: str, gray: str) -> Path:
+        path = _pdf(tmp_path / name, [[(BODY, 12, 600)]])
+        with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+            page = pdf.pages[0]
+            page.contents_add(pdf.make_stream(f"{gray} g 72 200 90 40 re f".encode()))
+            pdf.save(path)
+        return path
+
+    source = shaded("source.pdf", "0.4980")
+    assert model_led_plan._check_visual_fidelity_sync(source, shaded("rounded.pdf", "0.5020"))["zero_diff"]
+    assert not model_led_plan._check_visual_fidelity_sync(source, shaded("lighter.pdf", "0.5150"))["zero_diff"]
+
+
 async def test_a_page_that_looks_different_goes_to_a_person(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = _pdf(tmp_path / "looks.pdf", [[(BODY, 12, 600)]])
     monkeypatch.setattr(
@@ -1269,7 +1283,8 @@ async def test_a_later_reader_is_told_what_was_changed_and_why(tmp_path: Path) -
     assert all("It heads a part" in text and "Make it a heading" in text for text in after)
 
 
-async def test_a_problem_the_fixer_cannot_fix_goes_to_a_person_without_a_judge(tmp_path: Path) -> None:
+@pytest.mark.parametrize("real", [True, False])
+async def test_what_the_fixer_cannot_fix_goes_to_a_person_if_it_is_a_problem(tmp_path: Path, real: bool) -> None:
     path = _pdf(tmp_path / "left.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
     structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])
     problem = {"page": 1, "kind": "other", "quote": NOTICE, "problem": "Read in the wrong place"}
@@ -1282,13 +1297,55 @@ async def test_a_problem_the_fixer_cannot_fix_goes_to_a_person_without_a_judge(t
             return _call(("cannot_fix", {"problem_id": "P1", "reason": "No tool moves it."}))
         return _say("Nothing more to do.")
 
-    judge = Model("j", lambda text: _say('{"real": false, "why": "No."}'))
+    judge = Model("j", lambda text: _say(json.dumps({"real": real, "why": "I looked."})))
     result = await _run(path, structure, Model("fixer", fixer), [reviewer, reviewer], judge)
 
-    assert result.audit["review"] == "unresolved"
-    [unresolved] = result.audit["unresolved"]
-    assert (unresolved["quote"], unresolved["cannot_fix"]) == (NOTICE, "No tool moves it.")
-    assert not judge.sent and len(left) == 1
+    assert "No tool moves it." in judge.sent[0] and len(judge.sent) == len(left) == 1
+    assert result.audit["review"] == ("unresolved" if real else "passed")
+    assert [(p["quote"], p["cannot_fix"]) for p in result.audit["unresolved"]] == (
+        [(NOTICE, "No tool moves it.")] if real else []
+    )
+
+
+async def test_a_page_is_not_read_for_what_only_the_whole_document_shows(tmp_path: Path) -> None:
+    """A report about the bookmarks names a page. Its reader has not seen the
+    bookmarks, and can only repeat what it is told of them."""
+    path = _pdf(tmp_path / "marks.pdf", [[(TITLE, 20, 700), (BODY, 12, 600)], [(NOTICE, 12, 600)]])
+    structure = _structure(
+        [_element("heading", TITLE, 700, level=1), _element("paragraph", BODY, 600), _element("paragraph", NOTICE, 600, page=1)]
+    )
+    wrong = {"page": 1, "kind": "bookmarks", "quote": TITLE, "problem": "It is named badly", "fix": "Name it Boats"}
+
+    def reader(text: str) -> dict[str, Any]:
+        return _found(wrong) if _is_document_review(text) and "Name it Boats" not in text else _found()
+
+    fixer = Model(
+        "fixer",
+        lambda text: _call(
+            ("update_elements", {"edits": [{"id": 1, "actual_text": f"{BODY} Seen."}]}),
+            ("set_bookmark_plan", {"entries": [{"title": "Boats", "page": 0, "level": 1}]}),
+        )
+        if "It is named badly" in text
+        else _say("Done."),
+    )
+    first, second = Model("a", reader), Model("b", reader)
+    await _run(path, structure, fixer, [first, second])
+    sent = [*first.sent, *second.sent]
+    pages = [text for text in sent if "Page 1, as a" in text and not _is_document_review(text)]
+    assert any("Seen." in text for text in pages)
+    assert not any("It is named badly" in text for text in pages)
+    assert any("It is named badly" in text for text in sent if _is_document_review(text))
+
+
+async def test_bookmarks_that_are_the_headings_are_not_listed_beside_them(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "marks.pdf", [[(TITLE, 20, 700), (BODY, 12, 600)]])
+    plan = await _compiled(
+        path, _structure([_element("heading", TITLE, 700, level=1), _element("heading", BODY, 600, level=2)])
+    )
+    assert plan.bookmarks_are_the_headings()
+    assert plan.handle_set_bookmark_plan([{"title": "Boats", "page": 0, "level": 1}])["ok"]
+    await plan.read_back()
+    assert not plan.bookmarks_are_the_headings()
 
 
 async def test_the_document_reviewer_sees_every_page_however_many_there_are(

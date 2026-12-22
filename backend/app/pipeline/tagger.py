@@ -296,6 +296,7 @@ from app.pipeline.tagger_structure import group_lists_in_order
 from app.pipeline.tagger_table_intelligence import _apply_model_table_headers, _model_table_layout
 from app.pipeline.tagger_table_readability import _mark_unreadable_tables
 from app.pipeline.tagger_table_structure import (
+    HEADER_FLAGS,
     _continued_table,
     _finish_table_structure,
     _mark_table_continuation,
@@ -359,6 +360,8 @@ class TaggingResult:
     # order used, as that id, or as the box (in user space) of a paragraph
     # added for text no element held.
     page_plans: dict[int, list[int | dict[str, float]]] = field(default_factory=dict)
+    # Its tables' header cells, by the same id: each one's row, column and flags.
+    table_headers: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     # The headings tagged, in order, as bookmarks use them.
     headings: list[dict[str, Any]] = field(default_factory=list)
     # The pages that were tagged, zero-based.
@@ -727,6 +730,7 @@ async def tag_pdf(
             reading_order_diagnostics = []
             unowned_words_by_page = []
             page_plans: dict[int, list[int | dict[str, float]]] = {}
+            table_headers: dict[int, list[dict[str, Any]]] = {}
             text_in_figures: dict[int, list[dict[str, float]]] = {}
             page_owners = {}
             glyphs_by_page = {}
@@ -784,11 +788,22 @@ async def tag_pdf(
                 _plan_external_table_headers(
                     page_elems, [g for op in eligible_ops for g in op.glyphs]
                 )
-                _infer_table_headers(
-                    page_elems,
-                    [g for op in eligible_ops for g in op.glyphs],
-                    page,
-                )
+                # A decided plan says which headers each table has, if any.
+                if not structure_json.get("plan_decided"):
+                    _infer_table_headers(
+                        page_elems,
+                        [g for op in eligible_ops for g in op.glyphs],
+                        page,
+                    )
+                table_headers |= {
+                    elem["plan_id"]: [
+                        {key: cell.get(key) for key in ("row", "col", *HEADER_FLAGS)}
+                        for cell in elem.get("cells") or []
+                        if any(cell.get(flag) for flag in HEADER_FLAGS)
+                    ]
+                    for elem in page_elems
+                    if elem.get("type") == "table" and "plan_id" in elem
+                }
                 if continued:
                     _mark_table_continuation(*continued, page_elems)
                 diagnostic = {"page": page_index, "before": 0, "after": 0}
@@ -1160,6 +1175,7 @@ async def tag_pdf(
             title_set=title_set,
             reading_order_diagnostics=reading_order_diagnostics,
             page_plans=page_plans,
+            table_headers=table_headers,
             text_in_figures=text_in_figures,
             headings=_named(builder.headings),
             pages_tagged=chosen,

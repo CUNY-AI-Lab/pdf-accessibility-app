@@ -847,6 +847,27 @@ async def test_a_header_row_printed_again_where_a_table_goes_on_is_not_missing(t
     assert "No." in plan.silent_note(1) and "header row" in plan.silent_note(1)
 
 
+@pytest.mark.parametrize("decided", [(0,), (0, 1)])
+async def test_a_header_with_a_blank_cell_printed_again_is_still_a_repeat(tmp_path, decided):
+    from app.config import get_settings
+    from app.services.model_led_plan import RemediationPlan
+
+    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
+    top = [*STEPS[0][:-1], ""]
+    source, structure = await two_pages(tmp_path, [top, *STEPS[1:]], [top, *MORE], decisions)
+    for elem in structure["elements"]:
+        # The layout step leaves a blank cell out. A fixer's table has it.
+        elem["cells"] = [cell for cell in elem.get("cells", []) if cell["text"]]
+    plan = RemediationPlan(source, structure, source.name, get_settings())
+    await plan.handle_compile_and_verify(adopt=True)
+    for page in decided:
+        [table] = [eid for eid, e in plan.page_elements(page) if e["type"] == "table"]
+        assert plan.handle_update_table(table, header_rows=1)["ok"]
+    await plan.read_back()
+    assert plan.reading(1).startswith("<table continued>") and "<th" not in plan.reading(1)
+    assert "header row" in plan.silent_note(1)
+
+
 async def test_a_fixer_says_whether_a_table_goes_on_from_the_page_before(tmp_path):
     from app.config import get_settings
     from app.services.model_led_plan import RemediationPlan

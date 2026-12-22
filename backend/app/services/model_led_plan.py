@@ -254,7 +254,8 @@ def _looks_different(before: pdfium.PdfDocument, after: pdfium.PdfDocument, page
     """Whether a page is drawn differently. Tagging splits runs of text, and a
     letter then rounded the other way, by far less than anyone could see, can
     fall across an edge of the pixel grid. That depends on the grid, so what
-    is different at one size only is not a difference in the page."""
+    is different at one size only is not a difference in the page. Nor is a
+    color one step apart, the least a pixel can be, which rounding gives."""
     found: Image.Image | None = None
     for scale in (2.0, 2.7):
         drawn, now = (
@@ -263,7 +264,9 @@ def _looks_different(before: pdfium.PdfDocument, after: pdfium.PdfDocument, page
         if drawn.size != now.size:
             return True
         red, green, blue = ImageChops.difference(drawn, now).split()
-        apart = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(lambda v: v and 255)
+        apart = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(
+            lambda v: 255 if v > 1 else 0
+        )
         if apart.getbbox() is None:
             return False
         if found is not None:
@@ -562,6 +565,28 @@ def _cell_is_at(cell: dict[str, Any], row: int | None, col: int | None) -> bool:
     return (row is None or top <= row < top + int(cell.get("row_span") or 1)) and (
         col is None or left <= col < left + int(cell.get("col_span") or 1)
     )
+
+
+def _fill_grid(table: dict[str, Any]) -> None:
+    """Give a table a cell, with nothing in it, for each place in its rows and
+    columns that has none. The layout step leaves blank ones out."""
+    cells = table.get("cells") or []
+    held = {
+        (row, col)
+        for cell in cells
+        for row in range(int(cell.get("row", 0)), int(cell.get("row", 0)) + int(cell.get("row_span") or 1))
+        for col in range(int(cell.get("col", 0)), int(cell.get("col", 0)) + int(cell.get("col_span") or 1))
+    }
+    blank = [
+        {"row": row, "col": col, "row_span": 1, "col_span": 1, "text": ""}
+        for row in range(int(table.get("num_rows") or 0))
+        for col in range(int(table.get("num_cols") or 0))
+        if (row, col) not in held
+    ]
+    if cells and blank:
+        table["cells"] = sorted(
+            [*cells, *blank], key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0)))
+        )
 
 
 def _span_cell(
@@ -1322,6 +1347,17 @@ class RemediationPlan:
             for match in re.finditer(r"^(#{1,6}) (.+)$", spoken_for_review(reading), re.MULTILINE)
         ]
 
+    def bookmarks_are_the_headings(self) -> bool:
+        headings = _as_bookmarks([h | {"page_index": h["page"]} for h in self.outline()])
+
+        def listed(entries: list[dict[str, Any]]) -> list[tuple[str, int | None, int]]:
+            return [
+                (" ".join(spoken_for_review(str(b["title"])).split()), b["page"], b["level"])
+                for b in entries
+            ]
+
+        return listed(headings) == listed(self.bookmarks)
+
     def _levels_the_file_changes(self) -> dict[int, str]:
         """The headings that come out at another level than the plan gives them,
         by id, and why. The standard has no heading before the first level 1,
@@ -1352,6 +1388,16 @@ class RemediationPlan:
             text = elem.get("author_alt") or elem.get("author_actual_text")
             if elem.get("type") == "figure" and text and not _is_weak_figure_alt_text(text):
                 self.figure_overrides[elem["_id"]] = {"text": text, "decorative": False}
+
+    def _adopt_table_headers(self, found: dict[int, list[dict[str, Any]]]) -> None:
+        """Start from the headers the tagger's own draft gave each table. From
+        here a table has the headers the plan says, or none."""
+        by_id = self._by_id()
+        for eid, headers in found.items():
+            at = {(int(c.get("row", 0)), int(c.get("col", 0))): c for c in by_id[eid].get("cells") or []}
+            for header in headers:
+                if cell := at.get((header["row"], header["col"])):
+                    cell |= header
 
     def adopt_page_plans(self, plans: dict[int, list[int | dict[str, float]]]) -> None:
         """Start from the tagger's own draft: its reading order, and a paragraph
@@ -1818,6 +1864,9 @@ class RemediationPlan:
         if continues is not None:
             elem["continues"] = continues
         updated = 0
+        if not (header_rows is header_cols is is_layout_table is None):
+            elem["table_decided"] = True
+            _fill_grid(elem)
         for cell in elem.get("cells") or []:
             if header_rows is not None or header_cols is not None or is_layout_table:
                 cell.pop("author_header", None)
@@ -1875,6 +1924,8 @@ class RemediationPlan:
         elem = self._by_id().get(elem_id)
         if not elem or elem.get("type") != "table" or not elem.get("cells"):
             return {"ok": False, "error": f"Element {elem_id} is not a table with cells"}
+        as_it_was = elem["cells"]
+        _fill_grid(elem)
         changed: list[dict[str, Any]] = []
         errors: list[str] = []
         for ed in edits:
@@ -1898,6 +1949,7 @@ class RemediationPlan:
                 )
             for cell in hit:
                 if header := ed.get("header"):
+                    elem["table_decided"] = True
                     for key in ("author_header", "author_scope"):
                         cell.pop(key, None)
                     cell["column_header"] = header in {"column", "both"}
@@ -1923,9 +1975,9 @@ class RemediationPlan:
                 if cell not in changed:
                     changed.append(cell)
         if changed:
-            self.edits_count += 1
-            self.edited_pages.add(int(elem.get("page", 0)))
-            self.revision += 1
+            self._touched(int(elem.get("page", 0)))
+        else:
+            elem["cells"] = as_it_was
         result: dict[str, Any] = {
             "ok": not errors,
             "changed": [
@@ -2010,8 +2062,10 @@ class RemediationPlan:
         }
         marked = any(cell.header for cell in table.cells)
         filled = [cell for cell in table.cells if cell.lines]
+        boxes = {(c.row, c.col): own for c, own in zip(filled, cell_boxes(filled), strict=True)}
         cells: list[dict[str, Any]] = []
-        for cell, own in zip(filled, cell_boxes(filled)):
+        for cell in table.cells:
+            own = boxes.get((cell.row, cell.col), [])
             same = before.get(_squeezed(cell.spoken), {})
             made: dict[str, Any] = {
                 key: same[key] for key in ("lang", "passages", "actual_text") if same.get(key)
@@ -2033,7 +2087,7 @@ class RemediationPlan:
         written: list[dict[str, Any]] = []
         for start, end in zip(table.starts, [*table.starts[1:], table.num_rows], strict=True):
             own_cells = [c | {"row": c["row"] - start} for c in cells if start <= c["row"] < end]
-            if not own_cells:
+            if not any(_boxes_of(c) for c in own_cells):
                 continue
             keep = ("page", "_docling_order", "lang")
             if not written:
@@ -2542,6 +2596,79 @@ class RemediationPlan:
         self.revision += 1
         return {"ok": True, "count": len(cleaned)}
 
+    def handle_take_apart_table(self, elem_id: int, rows: list[int] | None) -> dict[str, Any]:
+        """Make a table's cells, or those of some rows, elements of their own."""
+        place = next((i for i, e in enumerate(self.elements) if e["_id"] == elem_id), None)
+        table = {} if place is None else self.elements[place]
+        if place is None or table.get("type") != "table" or not table.get("cells"):
+            return {"ok": False, "error": f"Element {elem_id} is not a table with cells"}
+        count = int(table.get("num_rows") or 0)
+        taken = set(rows or range(count))
+        if unknown := sorted(taken - set(range(count))):
+            return {"ok": False, "error": f"No rows {unknown}: this table has rows 0 to {count - 1}."}
+        cells = sorted(table["cells"], key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0))))
+
+        def rows_of(cell: dict[str, Any]) -> set[int]:
+            top = int(cell.get("row", 0))
+            return set(range(top, min(count, top + int(cell.get("row_span") or 1))))
+
+        if cut := next((c for c in cells if rows_of(c) & taken and rows_of(c) - taken), None):
+            return {
+                "ok": False,
+                "error": f"The cell at row {cut.get('row', 0)}, column {cut.get('col', 0)} is in rows "
+                f"{sorted(rows_of(cut))}: give all of them or none.",
+            }
+
+        shared = {key: table[key] for key in ("page", "_docling_order", "lang") if key in table}
+        made: list[dict[str, Any]] = []
+        kept = 0
+        start = 0
+        while start < count:
+            end = start + 1
+            while end < count and (end in taken) == (start in taken):
+                end += 1
+            here = [c for c in cells if start <= int(c.get("row", 0)) < end and _boxes_of(c)]
+            if start in taken:
+                for cell in here:
+                    own = ("lang", "passages", "actual_text")
+                    elem = shared | {key: cell[key] for key in own if cell.get(key)}
+                    elem |= {"_id": self._new_id(), "type": "paragraph", "text": str(cell.get("text") or "")}
+                    _set_boxes(elem, _boxes_of(cell))
+                    made.append(elem)
+            elif here:
+                # What is said of the whole table goes with its first part.
+                part = shared | {"_id": self._new_id()} if kept else dict(table)
+                part.pop("extra_bboxes", None)
+                if made:
+                    part.pop("continues", None)
+                made.append(
+                    part
+                    | {
+                        "type": "table",
+                        "bbox": _around([(b["l"], b["b"], b["r"], b["t"]) for c in here for b in _boxes_of(c)]),
+                        "num_rows": end - start,
+                        "num_cols": table.get("num_cols"),
+                        "cells": [
+                            c | {"row": int(c.get("row", 0)) - start}
+                            for c in cells
+                            if start <= int(c.get("row", 0)) < end
+                        ],
+                        "table_decided": True,
+                    }
+                )
+                kept += 1
+            start = end
+        self.elements[place : place + 1] = made
+        self._touched(int(table.get("page", 0)))
+        return {
+            "ok": True,
+            "elements": [
+                {"id": e["_id"], "type": e["type"]}
+                | ({"rows": e["num_rows"]} if e["type"] == "table" else {"text": e["text"][:80]})
+                for e in made
+            ],
+        }
+
     async def handle_split_element(self, elem_id: int, parts: list[dict[str, Any]]) -> dict[str, Any]:
         """Split an element into parts in reading order, each starting at its
         ``starts_with``, each of its own type and level."""
@@ -2557,6 +2684,12 @@ class RemediationPlan:
         elem = next((e for e in self.elements if e["_id"] == elem_id), None)
         if elem is None:
             return {"ok": False, "error": f"Unknown element id {elem_id}"}
+        if elem.get("type") == "table":
+            return {
+                "ok": False,
+                "error": "A table's words are in its cells. take_apart_table makes its cells, or those "
+                "of some rows, elements of their own; write_table can make several tables of it.",
+            }
         text, at = str(elem.get("text") or ""), 0
         for needle in needles:
             found = _found_after(text, needle.strip(), at)
@@ -2765,6 +2898,7 @@ class RemediationPlan:
             if adopt:
                 structure, alts, _ = self.export_clean_plan(with_ids=True)
                 draft = await tag()
+                self._adopt_table_headers(draft.table_headers)
                 await to_thread(self.adopt_page_plans, draft.page_plans)
             # Others may go on editing while this is made.
             revision, claimed = self.revision, set(self._claimed)

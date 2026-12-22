@@ -7,6 +7,8 @@ tables, rubrics and continuation records can have all three.
 import re
 from collections import defaultdict
 
+from app.services.table_decisions import is_decided
+
 BULLET = r"[•●◦▪■♦◆\-*+]"
 MARKER = re.compile(rf"^\s*({BULLET}|\d+[.)]|\d+(?:\.\d+)+\.?|[A-Za-z][.)])(?=\s|[A-Za-z])")
 LEADER = re.compile(r"(?:\.\s*){3,}\s*(?:\d+|[ivxlcdm]+)\s*$", re.I)
@@ -24,7 +26,7 @@ def _layout_table_plan(
     rubrics/definitions are never unzipped.
     """
     cells = [c for c in table.get("cells", []) if isinstance(c, dict)]
-    if table.get("cells_written") or any(
+    if is_decided(table) or any(
         c.get(f) for c in cells for f in ("is_header", "column_header", "row_header")
     ):
         return None
