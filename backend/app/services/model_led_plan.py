@@ -2609,21 +2609,27 @@ class RemediationPlan:
         page = int(elem.get("page", 0))
         glyphs = await to_thread(_glyphs_sync, self.input_pdf, page, self.frames()[page])
         around = max(map(_area, own))
-        closer = [
+        others = [
             box
             for _, e in self.page_elements(page)
             for owner in (e, *(e.get("cells") or []))
             if owner is not cell and owner is not elem and e.get("type") not in {"figure", "artifact"}
             for box in _boxes_of(owner)
-            if _area(box) < around
         ]
+        closer = [box for box in others if _area(box) < around]
         only_drawn = cell.get("drawn") or []
         drawn = [
             g
             for g in glyphs
-            if any(_holds(box, g) for box in own)
-            and not any(_holds(box, g) for box in (*closer, *(piece["bbox"] for piece in only_drawn)))
+            if not any(_holds(piece["bbox"], g) for piece in only_drawn)
+            and (
+                not any(_holds(box, g) for box in closer)
+                if any(_holds(box, g) for box in own)
+                # Words can stick out of a box that was drawn around them.
+                else any(_holds(box, g, 3.0) for box in own) and not any(_holds(box, g) for box in others)
+            )
         ]
+        beyond = [g for g in drawn if not any(_holds(box, g) for box in own)]
         for number, piece in enumerate(only_drawn):
             drawn += letters_of(piece["text"], piece["bbox"], number)
         found = place_words(table, drawn, all_its_own=True)
@@ -2647,6 +2653,12 @@ class RemediationPlan:
         # Another page's fixer may have changed the table while words were found.
         if not any(e is elem for e in self.elements) or not any(c is cell for c in elem["cells"]):
             return f"Element {elem_id} was changed meanwhile."
+        for g in beyond:
+            at = next(i for i, box in enumerate(own) if _holds(box, g, 3.0))
+            sides = [(b["l"], b["b"], b["r"], b["t"]) for b in (own[at], g.box)]
+            own[at] = own[at] | _around(sides)
+        if beyond:
+            _set_boxes(cell, own)
         if pieces := pieces_of(table.cells[0]):
             cell["items"] = [piece | {"page": page} for piece in pieces]
             # Words spoken as one piece could not be a list.

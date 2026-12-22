@@ -344,23 +344,23 @@ def _number_parts(owners: dict[tuple, ContentTarget | None], elements: list[dict
         if len(boxes) < 2:
             continue
         parts: dict[tuple, tuple[int, int]] = {}
-        order = []
+        order: list[tuple[int, int]] = []
         for key, owner in held:
-            x, y = (owner.box["l"] + owner.box["r"]) / 2, (owner.box["b"] + owner.box["t"]) / 2
-            at = next(
-                ((piece, number) for piece, number, box in boxes if box == owner.box),
-                None,
-            ) or next(
-                (
-                    (piece, number) for piece, number, box in boxes
-                    if box["l"] <= x <= box["r"] and box["b"] <= y <= box["t"]
-                ),
-                order[-1] if order else (0, 0),
-            )
-            parts[key] = at
+            # A piece's words have the whole cell's box, so go by their own.
+            piece = owner.item[0] if owner.item else 0
+            own = [(number, box) for of, number, box in boxes if of == piece]
+            glyph = dict(zip("lbrt", key[-4:], strict=True))
+            shares = {number: _bbox_intersection(glyph, box) for number, box in own}
+            number = next((number for number, box in own if box == owner.box), None)
+            if number is None:
+                number = max(shares, key=shares.__getitem__)
+                if not shares[number] and order and order[-1][0] == piece:
+                    number = order[-1][1]
+            parts[key] = at = (piece, number)
             if key[0].strip():
                 order.append(at)
-        if order != sorted(order):
+        # A space can be drawn before the words of the piece it is in.
+        if items == {False} or order != sorted(order):
             for key, owner in held:
                 owners[key] = dataclasses.replace(owner, part=parts[key])
 
@@ -779,8 +779,13 @@ def _recover_unowned_words(
         table = _owner_of(raw_box, tables, turn)
         if table is not None:
             rows: dict[int, list[ContentTarget]] = {}
+            pieces: list[ContentTarget] = []
             for target in targets:
-                if target.elem_idx == table.elem_idx and target.cell_key is not None:
+                if target.elem_idx != table.elem_idx or target.cell_key is None or target.passage is not None:
+                    continue
+                if target.item is not None:
+                    pieces.append(target)
+                else:
                     rows.setdefault(target.cell_key[0], []).append(target)
             if rows:
                 row = min(
@@ -797,7 +802,7 @@ def _recover_unowned_words(
                         ),
                     ),
                 )
-                owners[index] = min(
+                holding = min(
                     row,
                     key=lambda cell: (
                         -max(
@@ -813,6 +818,14 @@ def _recover_unowned_words(
                         ),
                     ),
                 )
+                nearest = min(
+                    (piece for piece in pieces if piece.cell_key == holding.cell_key),
+                    key=lambda piece: tuple(
+                        _axis_gap(box, _upright(piece.box, turn), *sides) for sides in (("b", "t"), ("l", "r"))
+                    ),
+                    default=holding,
+                )
+                owners[index] = dataclasses.replace(holding, item=nearest.item)
                 continue
 
         labels = []

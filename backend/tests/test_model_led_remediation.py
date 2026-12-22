@@ -1273,6 +1273,27 @@ async def test_one_cell_can_be_set_out_without_writing_the_table_again(tmp_path:
     assert not checked["verapdf"]["failed_rules"] and checked["visual_fidelity"]["zero_diff"]
 
 
+async def test_the_pieces_of_a_cell_are_read_as_written_whatever_the_file_draws_first(tmp_path: Path) -> None:
+    """The last line is below the box the layout step gave the cell, and its
+    words are also in the first paragraph."""
+    lines = [("Essay due", 520), ("by noon", 500), ("Notes on it", 580), ("Quiz due by noon", 560)]
+    path = _pdf(tmp_path / "order.pdf", [[(TITLE, 24, 700), ("Week 1", 12, 580)]], shapes=_beside(*lines))
+    said = "Notes on it Quiz due by noon Essay due by noon"
+    table = {
+        "type": "table", "text": "", "page": 0, "bbox": {"l": 70.0, "b": 490.0, "r": 500.0, "t": 594.0}, "num_rows": 1, "num_cols": 2,
+        "cells": [
+            {"row": 0, "col": 0, "text": "Week 1", "bbox": {"l": 70.0, "b": 516.0, "r": 180.0, "t": 594.0}},
+            {"row": 0, "col": 1, "text": said, "bbox": {"l": 190.0, "b": 516.0, "r": 500.0, "t": 594.0}},
+        ],
+    }
+    plan = await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), table]))
+    [table_id] = [eid for eid, elem in plan.page_elements(0) if elem["type"] == "table"]
+    html = "<p>Notes on it Quiz due by noon</p><p>Essay due by noon</p>"
+    assert (await plan.handle_write_cells(table_id, [{"row": 0, "col": 1, "html": html}]))["ok"]
+    await plan.handle_compile_and_verify()
+    assert "<p>Notes on it Quiz due by noon</p> <p>Essay due by noon</p>" in plan.reading(0), plan.reading(0)
+
+
 async def _compared(tmp_path: Path) -> tuple[RemediationPlan, int]:
     """A page with a table whose marks are shapes, and the table's id."""
     names, notes = [("Draft", 600), ("Final", 570)], [("Needs work", 600), ("Ready", 570)]
