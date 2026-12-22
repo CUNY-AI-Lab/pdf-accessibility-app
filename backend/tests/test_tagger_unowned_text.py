@@ -301,6 +301,19 @@ async def test_scan_picture_fallback_requires_eighty_percent_page_coverage(
 
 
 @pytest.mark.asyncio
+async def test_a_table_that_begins_at_the_edge_of_the_page_keeps_its_first_line(tmp_path):
+    """The layout step's box for the cell stops short of its first line."""
+    source, output = tmp_path / "edge.pdf", tmp_path / "tagged.pdf"
+    boxes = _page(source, [(30, 280, "Week 2"), (30, 268, "Read a chapter"), (300, 280, "Page 7")])
+    table = _element(
+        {"l": 20, "b": 260, "r": 200, "t": 292}, "table", num_rows=1, num_cols=1,
+        cells=[{"row": 0, "col": 0, "bbox": boxes[1]}],
+    )
+    await _tag(source, output, [table])
+    assert _heard(output) == "Week 2 Read a chapter"
+
+
+@pytest.mark.asyncio
 async def test_already_owned_text_in_margin_band_keeps_its_owner(tmp_path):
     source, output = tmp_path / "owned.pdf", tmp_path / "tagged.pdf"
     boxes = _page(source, [(30, 290, "Owned heading"), (230, 290, "Running head")])

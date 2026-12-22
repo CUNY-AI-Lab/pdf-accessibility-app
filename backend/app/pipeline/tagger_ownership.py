@@ -771,6 +771,12 @@ def _recover_unowned_words(
     """
     if all(owner is not None for owner in owners):
         return
+    tables = [
+        ContentTarget(i, box=region)
+        for i, elem in enumerate(elements)
+        if elem.get("type") == "table"
+        for region in _element_boxes(elem)
+    ]
     boxes = [union_bbox(g.bbox for g in word) for word in words]
     original = list(owners)
     line_boxes, line_of = {}, {}
@@ -791,7 +797,8 @@ def _recover_unowned_words(
         displayed = _upright(raw_box, page_turn)
         middle = (displayed["b"] + displayed["t"]) / 2
         band = UNOWNED_MARGIN_BAND * (displayed_page["t"] - displayed_page["b"])
-        if not displayed_page["b"] + band < middle < displayed_page["t"] - band:
+        table = _owner_of(raw_box, tables, turn)
+        if table is None and not displayed_page["b"] + band < middle < displayed_page["t"] - band:
             continue
         # Explicit pagination regions remain hidden, even when a word only
         # grazes their box and so missed the primary half-width rule.
@@ -804,12 +811,6 @@ def _recover_unowned_words(
         ):
             continue
 
-        tables = [
-            ContentTarget(i, box=region)
-            for i, elem in enumerate(elements)
-            if elem.get("type") == "table"
-            for region in _element_boxes(elem)
-        ]
         # Unowned single strokes near table geometry are usually OCR's
         # reading of a rule. Keep exactly owned letters and body words.
         if "".join(g.text for g in word) in {"|", "l", "I", "!"}:
@@ -826,7 +827,6 @@ def _recover_unowned_words(
             )
             if near_table or near_rule:
                 continue
-        table = _owner_of(raw_box, tables, turn)
         if table is not None:
             rows: dict[int, list[ContentTarget]] = {}
             for target in targets:
