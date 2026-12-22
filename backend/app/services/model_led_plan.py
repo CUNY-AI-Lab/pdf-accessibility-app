@@ -53,6 +53,7 @@ from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, place_by_posit
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy, headings_in
 from app.pipeline.tagger_ownership import _word_break
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
+from app.pipeline.tagger_structure import group_lists_in_order
 from app.pipeline.tagger_table_structure import (
     GO_IN_LIST_ITEMS,
     share_header_columns,
@@ -1319,6 +1320,7 @@ class RemediationPlan:
             elem["level"] = 2
         if new_type != "list_item":
             elem.pop("list_level", None)
+            elem.pop("begins_list", None)
         else:
             elem.setdefault("list_level", 1)
         if new_type != "artifact":
@@ -2009,14 +2011,32 @@ class RemediationPlan:
             return None
         return next((e for _, e in self.page_elements(page + 1) if e.get("type") == "table"), None)
 
+    def _begin_lists(self, page: int) -> set[int]:
+        """The items on a page that a list begins with, as the tagger will have it."""
+        around = [dict(e) for near in (page - 1, page) for _, e in self.page_elements(near)]
+        silent = {
+            e["figure_index"]
+            for e in around
+            if e.get("type") == "figure" and self.figure_overrides.get(e["_id"], {}).get("decorative")
+        }
+        group_lists_in_order(around, silent)
+        return {
+            e["_id"]
+            for e in around
+            if int(e.get("page", 0)) == page and e.get("type") == "list_item" and e.get("begins_list")
+        }
+
     def serialize_page_elements(self, page: int) -> list[dict[str, Any]]:
         items = []
         same_on_pages = self._same_on_pages(page)
+        begin_lists = self._begin_lists(page)
         for eid, elem in self.page_elements(page):
             ov = self.figure_overrides.get(eid, {})
             entry: dict[str, Any] = {"id": eid, "type": elem.get("type")}
             if level := elem.get("level") or elem.get("list_level"):
                 entry["level"] = level
+            if eid in begin_lists:
+                entry["begins_list"] = True
             entry["text"] = str(elem.get("text") or "")[:400]
             if isinstance(elem.get("bbox"), dict):
                 entry["box"] = self._box_shown(page, elem["bbox"])
@@ -2177,6 +2197,7 @@ class RemediationPlan:
         applied = 0
         errors = []
         joined: list[dict[str, Any]] = []
+        go_on: list[dict[str, Any]] = []
         for ed in edits:
             eid = ed.get("id")
             if eid not in id_map:
@@ -2200,6 +2221,13 @@ class RemediationPlan:
                     errors.append(f"element {eid} can have no level")
                     continue
                 applied += 1
+            if ed.get("begins_list") is not None:
+                if elem.get("type") != "list_item":
+                    errors.append(f"element {eid} is not a list item, so no list can begin with it")
+                else:
+                    elem["begins_list"] = bool(ed["begins_list"])
+                    go_on += [] if ed["begins_list"] else [elem]
+                    applied += 1
             failed = False
             for key, join in (
                 ("continued_from_page_before", self._join_to_page_before),
@@ -2276,6 +2304,13 @@ class RemediationPlan:
                 else:
                     elem.pop("lang", None)
                 applied += 1
+        # Judged last, as another of these edits may have changed what is before it.
+        for elem in go_on:
+            if elem["_id"] in self._begin_lists(int(elem.get("page", 0))):
+                errors.append(
+                    f"a list still begins with element {elem['_id']}: what is read just before it is in no "
+                    f"list of level {elem.get('list_level')} that it could go on in"
+                )
         if applied:
             self.edits_count += applied
             self.revision += 1
@@ -3468,6 +3503,7 @@ class RemediationPlan:
             if number:
                 new["_id"] = self._new_id()
                 new.pop("figure_index", None)
+                new.pop("begins_list", None)
                 if new.get("continued_ref"):
                     # The first part belongs to the page before, the rest to the next.
                     new["starts_here"] = True

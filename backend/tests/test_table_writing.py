@@ -579,7 +579,6 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
         assert len(table.K) == 3
         assert {mcr.Pg.objgen for mcr in table.K[1].K[1].K} == {page.obj.objgen for page in pdf.pages}
 
-
     # So is one whose cell goes on with a list: its items are read where they are printed.
     html = (
         "<table><tr><td></td><td><ul><li>sign in</li><li>at the desk</li></ul></td></tr>"
@@ -590,6 +589,22 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
     await plan.read_back()
     assert "sign in" not in plan.reading(0) and f"Bring a card, and {CONTINUES}" in plan.reading(0)
     assert f"<td>{CONTINUED} <ul><li>sign in</li> <li>at the desk</li></ul></td>" in plan.reading(1)
+    # When the cell ends in a list on the first page too, the two are one list.
+    html = (
+        '<table><tr><th>Day</th><th>Rules</th></tr><tr><th scope="row">Monday</th>'
+        "<td><ul><li>Bring a card, and</li></ul></td></tr></table>"
+    )
+    assert (await plan.handle_write_table([0], html))["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert re.search(rf"<ul><li>Bring a card, and</li>\s*</ul> {CONTINUES}", plan.reading(0))
+    assert f"<td>{CONTINUED} <ul><li>sign in</li> <li>at the desk</li></ul></td>" in plan.reading(1)
+    assert not checked["verapdf"]["failed_rules"]
+    await tag_pdf(path, made, plan.export_clean_plan()[0], [], language="en")
+    with pikepdf.open(made) as pdf:
+        [document] = pdf.Root.StructTreeRoot.K
+        [table] = [node for node in document.K if node.S == "/Table"]
+        [rules] = [kid for kid in table.K[1].K[1].K if kid.get("/S") == "/L"]
+        assert len(rules.K) == 3 and all(item.P.objgen == rules.objgen for item in rules.K)
 
 
 def _table_over_two_pages(tmp_path: Path, headed: tuple[bool, bool]) -> tuple[Path, dict[str, Any]]:

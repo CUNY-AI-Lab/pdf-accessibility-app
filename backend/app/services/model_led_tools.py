@@ -53,7 +53,9 @@ PAGE_TOOLS = [
         "Change what elements are. `type`: `artifact` is silent; `reason` then says why a listener "
         "loses nothing, for a reviewer. `level`: how deep a heading or a "
         "list item is (1 in a main list, 2 in a list inside one of its items), or for a paragraph, "
-        "figure or formula, the level of the list item it belongs inside. `alt_text`, `decorative`: "
+        "figure or formula, the level of the list item it belongs inside. `begins_list`: whether a new "
+        "list begins with a list item, or it goes on in the list of the item before it, on this page "
+        "or the one before. `alt_text`, `decorative`: "
         "for figures. `text_in_description`: a figure's description already says the text inside "
         "it, its `text_inside`, which is otherwise spoken after the description. `lang`: a BCP-47 "
         "code, for an element in another language. `continued_from_page_before`: whether text is the "
@@ -70,6 +72,7 @@ PAGE_TOOLS = [
                         "type": TYPE,
                         "reason": TEXT,
                         "level": LEVEL,
+                        "begins_list": FLAG,
                         "alt_text": TEXT,
                         "decorative": FLAG,
                         "text_in_description": FLAG,

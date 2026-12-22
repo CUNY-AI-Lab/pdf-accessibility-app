@@ -78,6 +78,11 @@ with a close-up and the file's own letters, because a model reads past an author
 - **Lists.** A list is whatever list items follow one another in the decided order. A heading or
   picture between two items ends one list and starts another.
   An item's level says how deep its list is, so a list can sit inside another.
+  A list goes on over a page break when nothing is read between its items. The layout step groups
+  items a page at a time, and in 42 sample documents with items on both sides of a break, about 36
+  were one list. Two of its groups on the same page stay two lists. A fixer can say otherwise for
+  either (`begins_list`), and a reading shows `<new list>` where a second list begins straight after
+  the first, as a screen reader would announce it.
 - **Over a page.** A table or text can be said to continue from the page before or on the next one,
   and is then one table or paragraph over both pages. A page break belongs to both of its pages, so
   the fixer of either can say so, or that it isn't so, and what is said last counts. The two

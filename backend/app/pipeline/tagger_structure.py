@@ -37,6 +37,10 @@ def _source_key(source_element: dict[str, Any]) -> Any:
     return source_element.get("continued_ref") or id(source_element)
 
 
+def _is_list(node: pikepdf.Object) -> bool:
+    return isinstance(node, pikepdf.Dictionary) and node.get("/S") == "/L"
+
+
 def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> None:
     """Make each list, and each table of contents, the entries that follow one
     another in ``elements``, which are in the order decided for them. The
@@ -44,8 +48,12 @@ def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> 
     sides of a heading would be read whole, before or after it.
 
     An entry's ``list_level`` says how deep its list is, 1 being outermost. A
-    list deeper than the entry before it is inside that entry's list. Entries
-    without one go by the layout step's groups. A paragraph, picture or formula
+    list deeper than the entry before it is inside that entry's list. Its
+    ``begins_list`` says whether a new list begins with it rather than going on,
+    and is set here to what was done. Without one, two of the layout step's
+    groups on a page are two lists; over a page break they are one, because the
+    layout step takes each page by itself. Entries without a level go by those
+    groups alone. A paragraph, picture or formula
     with a ``list_level`` goes on the last item of the open list that deep,
     which stays open, and is marked ``in_list_item_of`` that list."""
     count = 0
@@ -53,6 +61,8 @@ def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> 
     # it is, the layout step's group and the one it is given here.
     lists: list[tuple[int, Any, str]] = []
     contents: tuple[Any, str] | None = None
+    # The page each list's layout group is on.
+    pages: dict[str, Any] = {}
     for elem in elements:
         kind = elem.get("type")
         if kind == "artifact" or (
@@ -81,17 +91,26 @@ def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> 
             continue
         group, around = elem.get("list_group_ref"), elem.get("parent_list_group_ref")
         if (level := elem.get("list_level")) is not None:
-            open_before = len(lists)
+            open_before, page = len(lists), elem.get("page")
             while lists and lists[-1][0] > level:
                 lists.pop()
-            if len(lists) == open_before == 1 and lists[0][0] == level and group is not None:
-                if lists[0][1] is None:
-                    lists = [(level, group, lists[0][2])]
-                elif group != lists[0][1]:
-                    lists = []  # two lists, one after the other
-            if not lists or lists[-1][0] < level:
+            if lists and lists[-1][0] == level:
+                _, earlier, name = lists[-1]
+                other = group is not None and group != earlier
+                begins = False if elem.get("continuation") else elem.get("begins_list")
+                if begins is None:
+                    begins = other and earlier is not None and page == pages[name] and (
+                        len(lists) == open_before == 1
+                    )
+                if begins:
+                    lists.pop()
+                elif other and (earlier is None or page != pages[name]):
+                    lists[-1], pages[name] = (level, group, name), page
+            elem["begins_list"] = not lists or lists[-1][0] < level
+            if elem["begins_list"]:
                 count += 1
                 lists.append((level, group, f"list-{count}"))
+                pages[lists[-1][2]] = page
             elem["list_group_ref"] = lists[-1][2]
             elem["parent_list_group_ref"] = lists[-2][2] if len(lists) > 1 else None
             continue
@@ -900,7 +919,13 @@ class StructTreeBuilder:
             into.K.append(self._cell_content(cell, into, ("/ActualText", "/Lang")))
             return
         self._give_content(cell, into)
-        into.K.extend(list(cell.K))
+        rest = list(cell.K)
+        if len(into.K) and _is_list(into.K[-1]) and _is_list(rest[0]):
+            # A list the page break cut, as it did the cell.
+            for item in rest.pop(0).K:
+                item["/P"] = into.K[-1]
+                into.K[-1].K.append(item)
+        into.K.extend(rest)
 
     def _cell_content(
         self, cell: pikepdf.Object, parent: pikepdf.Object, attributes: tuple[str, ...]

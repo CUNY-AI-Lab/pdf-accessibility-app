@@ -82,7 +82,8 @@ Rules for what a screen reader should speak:
 SPOKEN_FORM = """\
 In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " means "list item", set
 in by two spaces for each list around its own: it stands for a printed bullet, and a printed
-number or letter follows it; \\- or \\# begins a line where a dash or # is only printed; an
+number or letter follows it; <new list> between two list items means that a second list begins,
+and not that the first goes on; \\- or \\# begins a line where a dash or # is only printed; an
 empty line is where a paragraph, or anything else, ends; <table> marks a table, and
 <table continued> one that began on the page before; where a paragraph, list item or table runs
 over pages, <continues on a later page> ends its part on one and <continued from an earlier
@@ -255,7 +256,7 @@ def spoken_for_review(text: str) -> str:
 # The marks the screen reader text (structure_text.py) adds of its own: the
 # tags of tables, of lists in cells, of links and of languages, those where
 # text runs over a page, and the marks that begin heading and list lines.
-_BLOCK_MARK = re.compile(r"\s*</?(?:ul|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued)\b[^>]*>\s*")
+_BLOCK_MARK = re.compile(r"\s*</?(?:ul|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued|new)\b[^>]*>\s*")
 _INLINE_MARK = re.compile(r"</?link>|<lang [^>]*>|</lang>")
 _LINE_MARK = re.compile(r"^[ \t]*(?:(?:#{1,6}|-) |\\(?=(?:#{1,6}|-) ))", re.MULTILINE)
 

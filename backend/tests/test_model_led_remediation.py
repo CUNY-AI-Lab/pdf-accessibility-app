@@ -33,7 +33,7 @@ from app.services.model_led_review import (
     without_marks,
 )
 from app.services.model_led_tools import ToolError, run_tool
-from app.services.structure_text import CONTINUED, CONTINUES, _by_page
+from app.services.structure_text import CONTINUED, CONTINUES, NEW_LIST, _by_page
 from app.services.unspoken_text import UnspokenLine
 
 TITLE, BODY, NOTICE = (
@@ -2729,6 +2729,51 @@ async def test_a_paragraph_inside_a_list_item_keeps_the_list_open(
         assert (item.S, inner.S) == ("/LI", "/L")
         body = item.K[0] if isinstance(item.K, pikepdf.Array) else item.K
         assert [kid.get("/S") for kid in body.K if isinstance(kid, pikepdf.Dictionary) and "/S" in kid] == ["/P"]
+
+
+async def test_a_list_goes_on_over_a_page_and_the_fixer_says_where_another_begins(tmp_path: Path) -> None:
+    """The layout step groups items a page at a time."""
+    pages = [[("Boats", "a"), ("Sails", "b")], [("Docks", "c"), ("Piers", "c")]]
+    path = _pdf(
+        tmp_path / "lists.pdf",
+        [[(text, 12, 600 - 40 * place) for place, (text, _) in enumerate(texts)] for texts in pages],
+    )
+    structure = _structure(
+        [
+            _element("list_item", text, 600 - 40 * place, page=page, list_group_ref=group)
+            for page, texts in enumerate(pages)
+            for place, (text, group) in enumerate(texts)
+        ],
+        pages=2,
+    )
+    plan = await _compiled(path, structure)
+
+    async def lists() -> list[int]:
+        """How many items each list in the finished file has."""
+        await plan.read_back()
+        made = tmp_path / "made.pdf"
+        await tag_pdf(path, made, plan.export_clean_plan()[0], [], language="en")
+        with pikepdf.open(made) as pdf:
+            [document] = pdf.Root.StructTreeRoot.K
+            return [len(node.K) for node in document.K if node.S == "/L"]
+
+    def begin() -> list[int]:
+        return [e["id"] for page in (0, 1) for e in plan.serialize_page_elements(page) if e.get("begins_list")]
+
+    # Two groups on one page are two lists; the second goes on over the page.
+    assert await lists() == [1, 3] and begin() == [0, 1]
+    assert plan.reading(0) == f"- Boats\n\n{NEW_LIST}\n\n- Sails" and plan.reading(1) == "- Docks\n\n- Piers"
+
+    edits = [{"id": 1, "begins_list": False}, {"id": 2, "begins_list": True}]
+    assert plan.handle_update_elements(edits)["ok"]
+    assert await lists() == [2, 2] and begin() == [0, 2]
+    assert plan.reading(0) == "- Boats\n\n- Sails" and plan.reading(1) == f"{NEW_LIST}\n\n- Docks\n\n- Piers"
+
+    # Nothing can go on in a list when what is before it is not in one.
+    assert plan.handle_update_elements([{"id": 2, "type": "paragraph"}])["ok"]
+    refused = plan.handle_update_elements([{"id": 3, "begins_list": False}])
+    assert not refused["ok"] and "element 3" in refused["errors"][0]
+    assert not plan.handle_update_elements([{"id": 2, "begins_list": True}])["ok"]
 
 
 async def test_a_page_that_begins_inside_a_list_is_made_with_the_page_before(tmp_path: Path) -> None:

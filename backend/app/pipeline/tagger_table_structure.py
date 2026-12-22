@@ -289,8 +289,7 @@ def pages_made_together(
     for number, elements in pages.items():
         if tables_in_line(pages.get(number - 1, []), elements, (frames[number - 1], frames[number])):
             parts[number].extend((number - 1, number))
-        begins = next((elem for elem in elements if elem.get("type") != "artifact"), {})
-        if number and _begins_inside_a_list(begins):
+        if number and _in_a_list(elements) and _in_a_list(reversed(pages.get(number - 1, []))):
             parts[("list", number)].extend((number - 1, number))
         for ref in {elem["continued_ref"] for elem in elements if elem.get("continued_ref")}:
             parts[("text", ref)].append(number)
@@ -306,15 +305,13 @@ def pages_made_together(
     return together
 
 
-def _begins_inside_a_list(begins: dict) -> bool:
-    """Whether a page's first block goes on in a list from the page before:
-    an entry of a list inside another, or a block that belongs to an entry
-    (see group_lists_in_order). A level the fixer gave says so even when the
-    list references are those of an earlier make."""
-    level = begins.get("list_level")
-    if begins.get("type") == "list_item":
-        return bool(begins.get("parent_list_group_ref")) or (isinstance(level, int) and level > 1)
-    return begins.get("type") in GO_IN_LIST_ITEMS and level is not None
+def _in_a_list(elements: Iterable[dict]) -> bool:
+    """Whether the first of these that is spoken is an entry of a list, or a
+    block that belongs to one (see group_lists_in_order)."""
+    first = next((elem for elem in elements if elem.get("type") != "artifact"), {})
+    return first.get("type") == "list_item" or (
+        first.get("type") in GO_IN_LIST_ITEMS and first.get("list_level") is not None
+    )
 
 
 def _continued_table(

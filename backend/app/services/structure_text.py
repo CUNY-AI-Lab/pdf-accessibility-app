@@ -244,6 +244,7 @@ _OPEN_OR_CLOSED = re.compile(r"<(/?)(link|lang)\b[^>]*>")
 _OPEN_OR_CLOSED_IN_CELL = re.compile(r"<(/?)(link|lang|ul|li|p|h[1-6])\b[^>]*>")
 CONTINUES = "<continues on a later page>"
 CONTINUED = "<continued from an earlier page>"
+NEW_LIST = "<new list>"
 _PRINTED_MARK = re.compile(rf"^([ \t]*{_ITEM_SET_IN}?)(?=(?:#{{1,6}}|-) )", re.MULTILINE)
 
 
@@ -302,9 +303,10 @@ def screen_reader_page_markdown(
     A word broken at a line end keeps its hyphen, which may be its own.
     Where a table or text runs over, CONTINUES ends its part on one page; on the
     next a table opens with ``<table continued>``, a row that was cut with
-    ``<tr continued>``, and text begins with CONTINUED. A bullet is the ``-`` alone. ``<link>`` holds a link's words, or its
-    label when it has none, and ``<lang es>`` what is marked as another language
-    than the document's.
+    ``<tr continued>``, and text begins with CONTINUED. A bullet is the ``-``
+    alone, and NEW_LIST parts a list from one straight before it. ``<link>``
+    holds a link's words, or its label when it has none, and ``<lang es>`` what
+    is marked as another language than the document's.
 
     Then, for each page, its characters inside Figures and Formulas and its
     marked characters (see screen_reader_coverage_text). With ``only_pages``,
@@ -379,7 +381,12 @@ def _screen_reader_text(
         # on, innermost last.
         block_page: list[int | None] = []
 
+        # Whether the last thing read was a list, to its end.
+        after_list = [False]
+
         def emit(text: str, page: int | None, out: list[str]) -> None:
+            if text.strip():
+                after_list[0] = False
             if out is not blocks or page is None:
                 out.append(text)
                 return
@@ -706,6 +713,8 @@ def _screen_reader_text(
                 return
             kids = node.get("/K")
             is_list = markdown and role == "L"
+            if is_list and figure_descriptions and after_list[0]:
+                emit(f"\n\n{NEW_LIST}\n\n", page if page is not None else first_page(node), out)
             lists_around[0] += is_list
             spoken_on.append(set())
             if kids is not None:
@@ -713,6 +722,7 @@ def _screen_reader_text(
             pages = spoken_on.pop()
             spoken_on[-1] |= pages
             lists_around[0] -= is_list
+            after_list[0] = after_list[0] or is_list
             if role in BLOCK_ROLES:
                 where = page if page is not None else last_page[0]
                 emit(block_end, where, out)
