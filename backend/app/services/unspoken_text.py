@@ -73,6 +73,16 @@ def _lines(words: list[tuple[str, Box]]) -> list[tuple[str, Box]]:
     return [(" ".join(parts), box) for parts, box in lines]
 
 
+def words_by_page(pdf_path: Path) -> list[str]:
+    """Every word the file has on each page, spoken or not."""
+    found = []
+    with PdfiumText(pdf_path) as raw:
+        for number in range(len(raw.document)):
+            found.append(" ".join(text for text, _ in raw.words(number)))
+            raw.pages.pop(number, None)
+    return found
+
+
 def unspoken_lines(
     pdf_path: Path,
     in_figures: list[set[int]],

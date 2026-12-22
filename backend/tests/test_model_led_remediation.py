@@ -237,6 +237,27 @@ async def test_hidden_text_is_reported_until_it_is_spoken(tmp_path: Path) -> Non
     assert plan.reading(0).index(BODY) < plan.reading(0).index(NOTICE)
 
 
+async def test_whoever_silences_a_line_as_repeated_is_told_when_it_is_not(tmp_path: Path) -> None:
+    """A layout step calls a letterhead a page header in a one-page file too."""
+    why = "It is a running header, repeated on every page."
+    notice = (NOTICE, 12, 740)
+    once, twice = (
+        _pdf(tmp_path / f"{len(more)}.pdf", [[notice, (BODY, 12, 600)], [*more, (TITLE, 12, 600)]])
+        for more in ([], [(f"{NOTICE} 2", 12, 740)])
+    )
+    for path, alone in ((once, True), (twice, False)):
+        header = _element("artifact", NOTICE, 740, artifact_type="page_header")
+        plan = await _compiled(
+            path, _structure([header, _element("paragraph", BODY, 600), _element("paragraph", TITLE, 600, page=1)], pages=2)
+        )
+        [found] = [line for line in plan.undecided_note(0) if line["text"] == NOTICE]
+        assert bool(found.get("printed_on_no_other_page")) == alone
+        done = plan.handle_keep_silent([found["line_id"]], why)
+        assert done.get("printed_on_no_other_page", []) == ([NOTICE] if alone else [])
+        [noted] = [note for note in plan.silent_note(0).splitlines() if NOTICE in note]
+        assert why in noted and ("on no other page" in noted) == alone
+
+
 async def test_text_kept_silent_needs_a_reason_that_reviewers_see(tmp_path: Path) -> None:
     plan = await _compiled(*_report(tmp_path))
     [line] = plan.undecided_lines()

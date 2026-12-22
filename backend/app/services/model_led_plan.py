@@ -89,6 +89,7 @@ from app.services.unspoken_text import (
     line_key,
     unspoken_lines,
     with_running_lines,
+    words_by_page,
 )
 
 logger = logging.getLogger(__name__)
@@ -1403,6 +1404,8 @@ class RemediationPlan:
         self.lines_behind_pictures: dict[int, dict[str, UnspokenLine]] = {}
         # Text the fixer decided stays silent, and why: (page, line) -> reason.
         self.kept_silent: dict[tuple[int, str], str] = {}
+        # The letters of every word the file has on each page (see _only_here).
+        self._page_letters: list[str] = []
         # Silent lines given an element since the last compile.
         self._claimed: set[str] = set()
         # Pictures that are real text in a plain box: the text is spoken, and
@@ -1637,6 +1640,14 @@ class RemediationPlan:
         given = self.kept_silent.get((line.page, line_key(line.text)))
         return given or str((self._hidden_over(line) or {}).get("silent_because") or "")
 
+    def _only_here(self, line: UnspokenLine) -> bool:
+        """Whether the file has a line's words on no other page, so that it is
+        no running header or footer, whatever a layout step or a model took it for."""
+        letters = _letters(line.text)
+        return bool(letters) and not any(
+            letters in there for page, there in enumerate(self._page_letters) if page != line.page
+        )
+
     def line(self, line_id: str) -> UnspokenLine | None:
         """A line of the page that has no element of its own."""
         pictures = (*self.lines_in_pictures.values(), *self.lines_behind_pictures.values())
@@ -1682,7 +1693,8 @@ class RemediationPlan:
                 if reason
                 else "nobody has decided this should be silent"
             )
-            notes.append(f'- "{line.text}" ({why})')
+            alone = "; printed on no other page" if line.kind == "unexplained" and self._only_here(line) else ""
+            notes.append(f'- "{line.text}" ({why}{alone})')
         notes += [
             f"- {unsaid}"
             for _, elem in self.page_elements(page)
@@ -3718,7 +3730,8 @@ class RemediationPlan:
             self.kept_silent[(line.page, line_key(line.text))] = reason.strip()
             self.edited_pages.add(line.page)
         self.edits_count += 1
-        return {"ok": True, "silent": len(lines)}
+        alone = [line.text for line in lines if self._only_here(line)]
+        return {"ok": True, "silent": len(lines)} | ({"printed_on_no_other_page": alone} if alone else {})
 
     def _part_of_page(self, page: int, box: list[float]) -> dict[str, float] | str:
         """The part of a page a model gave as [left, top, right, bottom] from
@@ -4157,6 +4170,8 @@ class RemediationPlan:
     async def _make(self, *, check: bool, adopt: bool = False) -> None:
         with tempfile.TemporaryDirectory(prefix="model-led-verify-") as tmpdir:
             out_pdf = Path(tmpdir) / "compiled.pdf"
+            if not self._page_letters:
+                self._page_letters = [_letters(words) for words in await to_thread(words_by_page, self.input_pdf)]
 
             async def tag(only_pages: set[int] | None = None) -> TaggingResult:
                 return await tag_pdf(
@@ -4389,6 +4404,7 @@ class RemediationPlan:
                     "text": line.text,
                     "hidden_by_element": holder["_id"] if holder else None,
                 }
+                | ({"printed_on_no_other_page": True} if self._only_here(line) else {})
             )
         return notes
 
