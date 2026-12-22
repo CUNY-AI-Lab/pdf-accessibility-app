@@ -290,7 +290,7 @@ def _tidied(text: str) -> str:
     or a list item's later paragraph."""
     text = re.sub(r"\n\s*\n+", "\n\n", text)
     text = re.sub(
-        rf"^((?: {{2}})+)(?=- |{_ITEM_SET_IN})|[ \t]+", lambda blanks: blanks[1] or " ", text, flags=re.MULTILINE
+        rf"^((?: {{2}})+)(?=- |{CONTENTS_ENTRY}|{_ITEM_SET_IN})|[ \t]+", lambda blanks: blanks[1] or " ", text, flags=re.MULTILINE
     )
     text = re.sub(rf"^((?: {{2}})*){_ITEM_SET_IN} ?", r"\1  ", text, flags=re.MULTILINE)
     # A page can begin inside a list.
@@ -441,6 +441,7 @@ def _screen_reader_text(
 
         # How many lists the text being read is inside.
         lists_around = [0]
+        contents_around = [0]
         block_end = "\n\n" if markdown else "\n"
         # Whether it is inside a table cell, where a list is written as HTML.
         in_cell = [False]
@@ -652,7 +653,7 @@ def _screen_reader_text(
             if markdown and figure_descriptions and role == "TOCI":
                 where = page if page is not None else first_page(node)
                 if text := inline(node, page):
-                    emit(f"\n\n{CONTENTS_ENTRY} {text}\n\n", where, out)
+                    emit(f"\n{'  ' * max(0, contents_around[0] - 1)}{CONTENTS_ENTRY} {text}\n\n", where, out)
                 reader.last_read = None
                 return
             if in_cell[0] and role in TABLE_HTML:
@@ -746,12 +747,14 @@ def _screen_reader_text(
             if is_list and not lists_around[0]:
                 list_page[0] = None
             lists_around[0] += is_list
+            contents_around[0] += role == "TOC"
             spoken_on.append(set())
             if kids is not None:
                 walk(kids, page, out)
             pages = spoken_on.pop()
             spoken_on[-1] |= pages
             lists_around[0] -= is_list
+            contents_around[0] -= role == "TOC"
             after_list[0] = after_list[0] or is_list
             if role in BLOCK_ROLES:
                 where = page if page is not None else last_page[0]

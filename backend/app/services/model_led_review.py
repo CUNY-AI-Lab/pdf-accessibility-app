@@ -57,9 +57,10 @@ Rules for what a screen reader should speak:
   "Example 3.") is not, and neither are authors, dates, subtitles, pull quotes and captions.
 - Visual lists are lists: one list item per bullet or number, with its marker. Items set in
   under another item are a list inside it, one level deeper.
-- A table of contents is a list of its entries, each with its page number, and not a table, even
-  where the numbers stand in a column. On every page it goes on over, it is the same list. The
-  row of dots between an entry and its number is decoration.
+- A table of contents is a series of contents entries, each with its page number. It is not a
+  table, even where the numbers stand in a column, nor an ordinary list, and goes on as the same
+  one over pages. An entry set in under another is a level deeper. The row of dots between an
+  entry and its number is decoration.
 - A data table has its header row and header column marked. A grid used only for layout is not
   a table. Cells stay in their own row and column. A table made of real text is a table, even in
   the middle of a poster or picture: a description can't be read cell by cell.
@@ -88,9 +89,9 @@ In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " means 
 in by two spaces for each list around its own: it stands for a printed bullet, and a printed
 number or letter follows it; <new list> between two list items means that a second list begins,
 and not that the first goes on; <list continued> means that the list of an earlier page goes on
-here, as one list with it; <contents entry> begins each entry of a table of contents; \\- or \\#
-begins a line where a dash or # is only printed; an empty line is where a paragraph, or anything
-else, ends; <table> marks a table, and
+here, as one list with it; <contents entry> begins each entry of a table of contents, set in
+like a list item; \\- or \\# begins a line where a dash or # is only printed; an empty line is
+where a paragraph, or anything else, ends; <table> marks a table, and
 <table continued> one that began on the page before; where a paragraph, list item or table runs
 over pages, <continues on a later page> ends its part on one and <continued from an earlier
 page>, or <table continued>, begins the rest, which is heard straight after that part; a table

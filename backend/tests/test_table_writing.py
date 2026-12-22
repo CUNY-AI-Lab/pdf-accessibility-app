@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from app.pipeline.tagger import tag_pdf
-from app.services.structure_text import CONTINUED, CONTINUES
+from app.services.structure_text import CONTENTS_ENTRY, CONTINUED, CONTINUES
 from app.services.table_writing import Glyph, cell_boxes, parse_table, place_words
 from tests.test_model_led_remediation import BODY, _compiled, _element, _pdf, _structure
 
@@ -908,3 +908,20 @@ async def test_the_rows_of_a_contents_table_can_be_made_its_entries(tmp_path: Pa
     assert "<contents entry> Wait... what is due? 12" in spoken
     assert "Signed ." in spoken
     assert not plan.undecided_lines(0) and not checked["verapdf"]["failed_rules"]
+
+
+async def test_a_contents_entry_set_in_under_another_is_in_a_contents_inside_it(tmp_path: Path) -> None:
+    """As the PDF Association's guide has them (4.1.4.1, example A), and in reading
+    order even where the file draws the inner entries first."""
+    titles = ["Policies 2", "Attendance 3", "Late work 4", "Resources 9", "Library 10"]
+    elements = [_element("toc_item", title, 700 - 20 * i) | {"toc_group_ref": "toc-0"} for i, title in enumerate(titles)]
+    drawn = [(titles[i], 12, 700 - 20 * i) for i in (1, 2, 4, 0, 3)]
+    plan = await _compiled(_pdf(tmp_path / "t.pdf", [drawn]), _structure(elements))
+    assert plan.reading(0) == "\n\n".join(f"{CONTENTS_ENTRY} {title}" for title in titles)
+    inner = [{"id": i, "level": 2} for i in (1, 2, 4)]
+    assert plan.handle_update_elements(inner)["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert plan.reading(0) == "\n\n".join(
+        f"{'  ' if i in (1, 2, 4) else ''}{CONTENTS_ENTRY} {title}" for i, title in enumerate(titles)
+    )
+    assert not checked["verapdf"]["failed_rules"]

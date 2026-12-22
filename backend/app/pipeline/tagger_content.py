@@ -298,6 +298,7 @@ def _allocate_new_mcid(
             page_index,
             page_ref,
             elem.get("toc_group_ref"),
+            inside=elem.get("toc_inside") or (),
             stream_owner=stream_owner,
         )
     else:

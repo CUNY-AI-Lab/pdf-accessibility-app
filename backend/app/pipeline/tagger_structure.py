@@ -1,7 +1,7 @@
 """Build structure elements, MCIDs, annotations and the ParentTree."""
 
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -69,12 +69,17 @@ def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> 
     layout step takes each page by itself. Entries without a level go by those
     groups alone. A paragraph, picture or formula
     with a ``list_level`` goes on the last item of the open list that deep,
-    which stays open, and is marked ``in_list_item_of`` that list."""
+    which stays open, and is marked ``in_list_item_of`` that list.
+
+    The entries of a table of contents have levels too: ``toc_inside`` names
+    the contents inside the whole one that an entry is in, outermost first."""
     count = 0
     # The lists open at this point, outermost first, or the contents: how deep
     # it is, the layout step's group and the one it is given here.
     lists: list[tuple[int, Any, str]] = []
     contents: tuple[Any, str] | None = None
+    # How deep the contents open at this point are, and what the inner ones are called.
+    inside: list[tuple[int, str]] = []
     # The page each list's layout group is on.
     pages: dict[str, Any] = {}
     for elem in elements:
@@ -89,8 +94,18 @@ def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> 
                 group is not None and contents[0] is not None and group != contents[0]
             ):
                 count += 1
-                contents = (group, f"contents-{count}")
+                contents, inside = (group, f"contents-{count}"), []
             elem["toc_group_ref"] = contents[1]
+            if kind == "toc_item":
+                level = elem.get("list_level") or 1
+                while len(inside) > 1 and inside[-1][0] > level:
+                    inside.pop()
+                if not inside or inside[-1][0] > level:
+                    inside = [(level, contents[1])]
+                elif inside[-1][0] < level:
+                    count += 1
+                    inside.append((level, f"contents-{count}"))
+                elem["toc_inside"] = [name for _, name in inside[1:]]
             continue
         contents = None
         elem.pop("in_list_item_of", None)
@@ -304,7 +319,7 @@ class StructTreeBuilder:
         if self.reading_order is not None:
             self._reading_order_of[child.objgen] = self.reading_order
         parent_k = parent.get("/K")
-        if child.get("/S") in ("/LI", "/TOCI") or child.get("/S") == parent.get("/S") == "/L":
+        if child.get("/S") in ("/LI", "/TOCI") or child.get("/S") == parent.get("/S") in ("/L", "/TOC"):
             before = len(parent_k) if isinstance(parent_k, pikepdf.Array) else 0
             self._added_to.setdefault(parent.objgen, (parent, before))
         if isinstance(parent_k, pikepdf.Array):
@@ -323,20 +338,22 @@ class StructTreeBuilder:
         """
         self._put_parts_in_order()
         self._put_lists_inside()
-        for parent, before in self._added_to.values():
-            entries = list(parent.K)
-            parent.K = pikepdf.Array(entries[:before] + sorted(
-                entries[before:], key=lambda kid: self._reading_order_of.get(kid.objgen, -1)
-            ))
-        kids = self.doc_elem.get("/K")
-        if not isinstance(kids, pikepdf.Array):
-            return
+
         def position(kid):
             if (added := self._added_to.get(kid.objgen)) is None:
                 return self._reading_order_of.get(kid.objgen)
             positions = [position(entry) for entry in list(added[0].K)[added[1]:]]
             return min((value for value in positions if value is not None), default=None)
 
+        for parent, before in self._added_to.values():
+            entries = list(parent.K)
+            places = [-1 if (place := position(kid)) is None else place for kid in entries[before:]]
+            parent.K = pikepdf.Array(entries[:before] + [
+                kid for _, _, kid in sorted(zip(places, range(len(places)), entries[before:], strict=True))
+            ])
+        kids = self.doc_elem.get("/K")
+        if not isinstance(kids, pikepdf.Array):
+            return
         page_kids = [kids[i] for i in range(start, len(kids))]
         keys: list[float] = []
         for kid in page_kids:
@@ -629,17 +646,21 @@ class StructTreeBuilder:
             stream_owner=stream_owner,
         )
 
-    def _get_or_create_toc(self, toc_group_ref: str | None) -> pikepdf.Object:
+    def _get_or_create_toc(
+        self, toc_group_ref: str | None, parent: pikepdf.Object | None = None
+    ) -> pikepdf.Object:
+        """The contents of that name, begun in the document or in ``parent``."""
         if toc_group_ref and toc_group_ref in self._toc_cache:
             return self._toc_cache[toc_group_ref]
 
+        parent = self.doc_elem if parent is None else parent
         toc_elem = self.pdf.make_indirect(pikepdf.Dictionary({
             "/Type": pikepdf.Name("/StructElem"),
             "/S": pikepdf.Name("/TOC"),
-            "/P": self.doc_elem,
+            "/P": parent,
             "/K": pikepdf.Array([]),
         }))
-        self._append_child(self.doc_elem, toc_elem)
+        self._append_child(parent, toc_elem)
         self._struct_elems_created += 1
         if toc_group_ref:
             self._toc_cache[toc_group_ref] = toc_elem
@@ -679,9 +700,12 @@ class StructTreeBuilder:
         page_ref: pikepdf.Object,
         toc_group_ref: str | None,
         *,
+        inside: Iterable[str] = (),
         stream_owner: pikepdf.Object | None = None,
     ) -> int:
         toc_elem = self._get_or_create_toc(toc_group_ref)
+        for name in inside:
+            toc_elem = self._get_or_create_toc(name, toc_elem)
         owner = stream_owner or page_ref
         mcid = self._alloc_mcid(owner)
         toci_elem = self.pdf.make_indirect(pikepdf.Dictionary({

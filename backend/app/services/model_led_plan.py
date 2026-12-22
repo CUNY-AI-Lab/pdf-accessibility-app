@@ -131,6 +131,8 @@ VALID_TYPES = frozenset(
     }
 )
 
+HAVE_LIST_LEVELS = frozenset({"list_item", "toc_item"})
+
 ROLE_COLORS: dict[str, tuple[int, int, int]] = {
     "heading": (210, 40, 40),
     "paragraph": (30, 100, 210),
@@ -1354,8 +1356,9 @@ class RemediationPlan:
         elif not elem.get("level"):
             elem["level"] = 2
         if new_type != "list_item":
-            elem.pop("list_level", None)
             elem.pop("begins_list", None)
+        if new_type not in HAVE_LIST_LEVELS:
+            elem.pop("list_level", None)
         else:
             elem.setdefault("list_level", 1)
         if new_type != "artifact":
@@ -1364,14 +1367,14 @@ class RemediationPlan:
             self._number_figure(elem)
 
     def _set_level(self, elem: dict[str, Any], level: int | None) -> bool:
-        """Set how deep a heading or a list item is, or which list item a
-        paragraph, picture or formula belongs inside. Others have no level."""
+        """Set how deep a heading, a list item or a contents entry is, or which list
+        item a paragraph, picture or formula belongs inside. Others have no level."""
         if not isinstance(level, int) or not 1 <= level <= 6:
             return False
         if elem.get("type") == "heading":
             elem["level"] = level
             elem.pop("author_heading_level", None)
-        elif elem.get("type") == "list_item" or elem.get("type") in GO_IN_LIST_ITEMS:
+        elif elem.get("type") in HAVE_LIST_LEVELS or elem.get("type") in GO_IN_LIST_ITEMS:
             elem["list_level"] = level
         else:
             return False

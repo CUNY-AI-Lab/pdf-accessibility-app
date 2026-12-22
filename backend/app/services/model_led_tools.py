@@ -51,7 +51,8 @@ PAGE_TOOLS = [
     _tool(
         "update_elements",
         "Change what elements are. `type`: `artifact` is silent; `reason` then says why a listener "
-        "loses nothing, for a reviewer. `level`: how deep a heading or a "
+        "loses nothing, for a reviewer; `toc_item` is an entry of a table of contents, spoken without "
+        "the row of dots before its page number. `level`: how deep a heading, a contents entry or a "
         "list item is (1 in a main list, 2 in a list inside one of its items), or for a paragraph, "
         "figure or formula, the level of the list item it belongs inside. `begins_list`: whether a new "
         "list begins with a list item, or it goes on in the list of the item before it, on this page "
