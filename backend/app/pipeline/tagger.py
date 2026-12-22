@@ -246,6 +246,7 @@ from app.pipeline.tagger_normalization import (
 )
 from app.pipeline.tagger_normalization import _set_document_title as _set_document_title
 from app.pipeline.tagger_normalization import _set_pdfua_identification as _set_pdfua_identification
+from app.pipeline.tagger_normalization import headings_in
 from app.pipeline.tagger_ownership import LIST_LABEL_MAX_LINE_HEIGHTS as LIST_LABEL_MAX_LINE_HEIGHTS
 from app.pipeline.tagger_ownership import SCAN_PICTURE_MIN_PAGE_SHARE as SCAN_PICTURE_MIN_PAGE_SHARE
 from app.pipeline.tagger_ownership import UNOWNED_MARGIN_BAND as UNOWNED_MARGIN_BAND
@@ -1087,12 +1088,10 @@ async def tag_pdf(
             for elem in elements:
                 if elem.get("_repeats_header") and isinstance(elem.get("bbox"), dict):
                     headers_repeated.setdefault(int(elem["page"]), []).append(dict(elem["bbox"]))
-            builder.finalize([
+            builder.finalize(headings_in(
                 elem for elem in elements
-                if elem.get("page", 0) not in chosen
-                and elem.get("type") == "heading"
-                and not elem.get("continuation")
-            ])
+                if elem.get("page", 0) not in chosen and not elem.get("continuation")
+            ))
 
             for elem in elements:
                 node = builder.source_element_struct(elem) if "plan_id" in elem else None

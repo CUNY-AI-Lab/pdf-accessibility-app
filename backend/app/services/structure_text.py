@@ -241,7 +241,7 @@ _MARKED = "\ue001"
 # heading or list item: the number of that page.
 _TURN = re.compile("\ue002(\\d+)\ue002")
 _OPEN_OR_CLOSED = re.compile(r"<(/?)(link|lang)\b[^>]*>")
-_OPEN_OR_CLOSED_IN_CELL = re.compile(r"<(/?)(link|lang|ul|li|p)\b[^>]*>")
+_OPEN_OR_CLOSED_IN_CELL = re.compile(r"<(/?)(link|lang|ul|li|p|h[1-6])\b[^>]*>")
 CONTINUES = "<continues on a later page>"
 CONTINUED = "<continued from an earlier page>"
 _PRINTED_MARK = re.compile(rf"^([ \t]*{_ITEM_SET_IN}?)(?=(?:#{{1,6}}|-) )", re.MULTILINE)
@@ -566,6 +566,10 @@ def _screen_reader_text(
                 return
             if exclude_figure_interiors and role in {"Figure", "Formula"}:
                 collect_replaced(node.get("/K"), page)
+            if in_cell[0] and role in HEADING_LEVELS:
+                tag = f"h{HEADING_LEVELS[role]}"
+                emit(f" <{tag}>{inline(node, page)}</{tag}>", page if page is not None else first_page(node), out)
+                return
             if markdown and role in HEADING_LEVELS:
                 text = inline(node, page)
                 if text:

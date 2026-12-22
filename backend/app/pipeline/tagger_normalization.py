@@ -3,6 +3,7 @@
 import logging
 import mimetypes
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -33,13 +34,27 @@ def _resolve_document_language(structure_json: dict[str, Any], explicit_language
     return explicit or "en"
 
 
+def headings_in(elements: Iterable[dict]) -> list[dict]:
+    """The headings among these elements and in the cells of tables, in order."""
+    headings: list[dict] = []
+    for elem in elements:
+        if elem.get("type") == "heading":
+            headings.append(elem)
+        elif elem.get("type") == "table":
+            cells = sorted(elem.get("cells") or [], key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0))))
+            headings += [
+                piece for cell in cells for piece in cell.get("items") or [] if piece.get("type") == "heading"
+            ]
+    return headings
+
+
 def _normalize_heading_hierarchy(elements: list[dict]) -> None:
     """Close skipped heading levels while keeping the nesting: each heading
     ends the open sections at its level or deeper and goes one below the
     section still open, so the outline starts at H1, an H4 right after an H2
     becomes an H3, and headings at one level stay siblings (H1, H2, H5, H5
     become H1, H2, H3, H3, not a staircase)."""
-    headings = [el for el in elements if el.get("type") == "heading"]
+    headings = headings_in(elements)
     if not headings:
         return
 

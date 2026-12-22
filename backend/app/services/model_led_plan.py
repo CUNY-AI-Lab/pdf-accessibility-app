@@ -24,6 +24,7 @@ from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
+from html import unescape
 from itertools import accumulate, groupby, pairwise
 from pathlib import Path
 from typing import Any, cast
@@ -49,7 +50,7 @@ from app.pipeline.tagger import SourceReading, TaggingResult, annotation_rect, t
 from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
 from app.pipeline.tagger_bookmarks import _bookmark_plan_entries
 from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, place_by_position
-from app.pipeline.tagger_normalization import _normalize_heading_hierarchy
+from app.pipeline.tagger_normalization import _normalize_heading_hierarchy, headings_in
 from app.pipeline.tagger_ownership import _word_break
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.tagger_table_structure import GO_IN_LIST_ITEMS, text_after_last_table
@@ -63,8 +64,8 @@ from app.services.table_decisions import has_headers, header_selection, table_ac
 from app.services.table_writing import (
     Glyph,
     cell_boxes,
-    item_boxes,
     parse_table,
+    pieces_of,
     place_words,
 )
 from app.services.table_writing import squeezed as _squeezed
@@ -88,6 +89,8 @@ TOGETHER_WIDTH, TOGETHER_HEIGHT = 420, 600
 MAX_PAGES_ACROSS = 40
 # Who found a problem the file itself shows, beside the reviewing models.
 CHECKS = "check"
+# A heading in a page's reading: a line of its own, or one in a table cell.
+_HEADING = re.compile(r"^(#{1,6}) (.+)$|<h([1-6])>(.*?)</h\3>", re.MULTILINE)
 
 CELL_HEADERS = ("column_header", "row_header", "is_header", "author_header", "author_scope")
 
@@ -581,6 +584,12 @@ UNHEARD = (
 )
 
 
+UNSAID = (
+    "replace_words could not change it there. Give the whole element its words with actual_text, or "
+    "take this back by replacing the words with themselves."
+)
+
+
 def _some(words: list[str]) -> str:
     listed = " ".join(words[:60])
     return f"{listed} (and {len(words) - 60} more)" if len(words) > 60 else listed
@@ -903,23 +912,25 @@ def _word_places_sync(
     return places
 
 
-def _at_one_height(one: CharBox, other: CharBox) -> bool:
-    """Whether each holds the middle of the other's height."""
-    return all(
-        a[1] <= (b[1] + b[3]) / 2 <= a[3] for a, b in ((one, other), (other, one))
-    )
-
-
 def _line_boxes(chars: list[CharBox]) -> list[dict[str, float]]:
     """A box around each line of these characters. A large first letter drawn
-    over several lines is on none of them, and has its own."""
-    lines: list[list[CharBox]] = []
-    for box in chars:
-        if lines and _at_one_height(lines[-1][-1], box):
-            lines[-1].append(box)
-        else:
-            lines.append([box])
-    return [_around(line) for line in lines]
+    over several lines is on none of them, and has its own. Text runs across
+    the page or up or down it, whichever way makes fewer lines of it."""
+
+    def lines(low: int, high: int) -> list[list[CharBox]]:
+        found: list[list[CharBox]] = []
+        for box in chars:
+            # Each holds the middle of the other.
+            if found and all(
+                a[low] <= (b[low] + b[high]) / 2 <= a[high]
+                for a, b in ((found[-1][-1], box), (box, found[-1][-1]))
+            ):
+                found[-1].append(box)
+            else:
+                found.append([box])
+        return found
+
+    return [_around(line) for line in min(lines(1, 3), lines(0, 2), key=len)]
 
 
 def _found_after(text: str, needle: str, at: int) -> int | None:
@@ -1028,7 +1039,10 @@ def _page_keys(
     structure: dict[str, Any], alts: list[dict[str, Any]], page_count: int
 ) -> list[str]:
     """For each page, the same as long as the plan has it read the same."""
-    elements = [dict(elem) for elem in structure.get("elements", [])]
+    elements = [
+        elem | {"cells": copy.deepcopy(elem["cells"])} if elem.get("cells") else dict(elem)
+        for elem in structure.get("elements", [])
+    ]
     # The level a heading is given depends on the headings before it.
     _normalize_heading_hierarchy([e for e in elements if not e.get("continuation")])
     described = {alt["figure_index"]: alt for alt in alts}
@@ -1130,6 +1144,8 @@ class RemediationPlan:
         # Elements the last file made has no tag for, so that the words given
         # them are never heard.
         self._untagged: set[int] = set()
+        # The replaced words of each element that the last file does not speak.
+        self._unsaid: dict[int, list[dict[str, str]]] = {}
         # Line -> id, so a line keeps its id however often the file is remade.
         self._line_ids: dict[tuple[object, ...], str] = {}
         self._images: dict[tuple[int, int], str] = {}
@@ -1465,9 +1481,13 @@ class RemediationPlan:
     def outline(self) -> list[dict[str, Any]]:
         """The compiled file's headings, in the order spoken (zero-based pages)."""
         return [
-            {"page": page, "level": len(match[1]), "text": without_marks(match[2]).strip()}
+            {
+                "page": page,
+                "level": len(match[1]) if match[1] else int(match[3]),
+                "text": without_marks(match[2] or unescape(match[4])).strip(),
+            }
             for page, reading in enumerate(self.readings)
-            for match in re.finditer(r"^(#{1,6}) (.+)$", spoken_for_review(reading), re.MULTILINE)
+            for match in _HEADING.finditer(spoken_for_review(reading))
         ]
 
     def bookmarks_are_the_headings(self) -> bool:
@@ -1485,10 +1505,10 @@ class RemediationPlan:
         """The headings that come out at another level than the plan gives them,
         by id, and why. The standard has no heading before the first level 1,
         and no skipped levels."""
-        headings = [
+        headings = headings_in(
             e for e in sorted(self.elements, key=lambda e: int(e.get("page", 0)))
-            if e.get("type") == "heading" and not e.get("continuation") and not self._is_hidden(e)
-        ]
+            if not e.get("continuation") and not self._is_hidden(e)
+        )
         written = [dict(e) for e in headings]
         _normalize_heading_hierarchy(written)
         above = {1: "no level 1 heading is read before it"}
@@ -1496,7 +1516,7 @@ class RemediationPlan:
             planned["_id"]: f"{out['level']}, because "
             + above.get(out["level"], f"the heading it comes under is level {out['level'] - 1}")
             for planned, out in zip(headings, written, strict=True)
-            if planned.get("level") != out["level"]
+            if "_id" in planned and planned.get("level") != out["level"]
         }
 
     def _adopt_author_tags(self) -> None:
@@ -2311,9 +2331,9 @@ class RemediationPlan:
             }
             made |= {"row": cell.row, "col": cell.col, "row_span": cell.row_span, "col_span": cell.col_span}
             made["text"] = cell.spoken
-            if listed := item_boxes(cell):
+            if pieces := pieces_of(cell):
                 # Words spoken as one piece could not be a list.
-                made["items"] = listed
+                made["items"] = [piece | {"page": kept["page"]} for piece in pieces]
                 made.pop("actual_text", None)
             if marked:
                 made["column_header"] = cell.header == "column"
@@ -2401,6 +2421,8 @@ class RemediationPlan:
         elem = self._by_id().get(elem_id)
         if not elem or elem.get("type") in {"figure", "artifact"}:
             return {"ok": False, "error": f"Element {elem_id} holds no text that is spoken"}
+        if elem["type"] == "formula":
+            return {"ok": False, "error": "A formula is spoken as one piece. Give all its words with actual_text."}
         owner = elem
         if elem.get("type") == "table" and elem.get("cells"):
             hit = [c for c in elem["cells"] if row is not None and col is not None and _cell_is_at(c, row, col)]
@@ -2458,6 +2480,8 @@ class RemediationPlan:
         elem = self._by_id().get(elem_id)
         if not elem or elem.get("type") in {"figure", "artifact"}:
             return {"ok": False, "error": f"Element {elem_id} holds no text that is spoken"}
+        if elem["type"] == "formula":
+            return {"ok": False, "error": "A formula is spoken as one piece. Give all its words with actual_text."}
         owner = elem
         if elem.get("type") == "table" and elem.get("cells"):
             hit = [c for c in elem["cells"] if row is not None and col is not None and _cell_is_at(c, row, col)]
@@ -2618,6 +2642,28 @@ class RemediationPlan:
             and self._given_words(elem)
         ]
 
+    def _replaced_but_unsaid(self, elem: dict[str, Any], held: str | None) -> list[dict[str, str]]:
+        """The replaced words of this element that the file does not say in
+        their place: in the element, or on its page where it is not read alone."""
+        heard = _squeezed(without_marks(self.readings[int(elem.get("page", 0))] if held is None else held))
+        return [
+            replaced
+            for owner in (elem, *(elem.get("cells") or []))
+            for replaced in _replaced_words(owner)
+            if _squeezed(replaced["spoken"]) not in heard
+        ]
+
+    def _unsaid_on(self, page: int) -> list[tuple[int, dict[str, str]]]:
+        """Each replacement on this page that is not heard, and its element."""
+        now = {eid: elem for eid, elem in self.page_elements(page) if not self._is_hidden(elem)}
+        return [
+            (eid, replaced)
+            for eid, unsaid in self._unsaid.items()
+            if eid in now
+            for replaced in unsaid
+            if any(replaced in _replaced_words(owner) for owner in (now[eid], *(now[eid].get("cells") or [])))
+        ]
+
     def _given_words(self, elem: dict[str, Any]) -> str:
         """What the plan says an element should be heard as, in place of what
         it holds."""
@@ -2638,6 +2684,10 @@ class RemediationPlan:
                 for eid in self._undescribed(page)
             ]
             left += [f"Element {eid} is never heard: {UNHEARD}" for eid in self._unheard(page)]
+            left += [
+                f'Element {eid} does not say "{replaced["spoken"]}" for "{replaced["words"]}": {UNSAID}'
+                for eid, replaced in self._unsaid_on(page)
+            ]
         return left
 
     def _insert(self, page: int, elem: dict[str, Any], after_id: int | None) -> None:
@@ -3198,6 +3248,12 @@ class RemediationPlan:
             if eid in made_from and not elem.get("continued_ref")
             and int(elem.get("page", 0)) in made and eid not in read_back.held
         }
+        self._unsaid = {eid: words for eid, words in self._unsaid.items() if eid in elsewhere} | {
+            eid: unsaid
+            for eid, elem in self._by_id().items()
+            if eid not in elsewhere and made_from.get(eid) == _held_by(elem)
+            and (unsaid := self._replaced_but_unsaid(elem, read_back.held.get(eid)))
+        }
         self._read_revision = revision
         for page in made:
             self._headings[page] = [h for h in tagged.headings if h["page_index"] == page]
@@ -3384,6 +3440,18 @@ class RemediationPlan:
             )
             for page in range(self.page_count)
             for eid in self._unheard(page)
+        ]
+        problems += [
+            Problem(
+                page=page,
+                kind="missing_text",
+                quote=replaced["words"],
+                problem=f'Element {eid} was to say "{replaced["spoken"]}" for this, and the file does not.',
+                fix=UNSAID,
+                models={CHECKS},
+            )
+            for page in range(self.page_count)
+            for eid, replaced in self._unsaid_on(page)
         ]
         problems += [
             Problem(

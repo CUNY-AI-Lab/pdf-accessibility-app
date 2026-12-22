@@ -146,7 +146,8 @@ async def test_list_items_follow_structure_order_when_drawn_in_reverse(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_type3_font_with_nonstandard_units_reaches_its_cell(tmp_path):
+@pytest.mark.parametrize("described", [False, True])
+async def test_type3_font_with_nonstandard_units_reaches_its_cell(tmp_path, described):
     source, tagged = tmp_path / "source.pdf", tmp_path / "tagged.pdf"
     pdf = pikepdf.new()
     page = pdf.add_blank_page(page_size=(612, 792))
@@ -158,10 +159,15 @@ async def test_type3_font_with_nonstandard_units_reaches_its_cell(tmp_path):
         Encoding=pikepdf.Dictionary(Type=pikepdf.Name.Encoding, Differences=[65, pikepdf.Name.A]),
         CharProcs=pikepdf.Dictionary(A=glyph), Resources=pikepdf.Dictionary(),
     ))
+    if described:
+        # A descriptor need not repeat the font's box.
+        font.FontDescriptor = pikepdf.Dictionary(
+            Type=pikepdf.Name.FontDescriptor, FontName=pikepdf.Name.Drawn, Flags=4, ItalicAngle=0,
+        )
     page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
     page.Contents = pdf.make_stream(b"BT /F1 0.3 Tf 72 500 Td (A) Tj ET")
     pdf.save(source)
-    box = {"l": 71, "b": 500, "r": 79, "t": 509}
+    box = {"l": 71, "b": 501, "r": 79, "t": 509}
     await tag_pdf(source, tagged, {"elements": [{
         "type": "table", "page": 0, "num_rows": 1, "num_cols": 1, "bbox": box,
         "cells": [{"row": 0, "col": 0, "text": "A", "bbox": box}],

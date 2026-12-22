@@ -85,7 +85,8 @@ empty line is where a paragraph, or anything else, ends; <table> marks a table, 
 over pages, <continues on a later page> ends its part on one and <continued from an earlier
 page>, or <table continued>, begins the rest, which is heard straight after that part; a table
 row cut by a page break is one row, shown on each page with that page's part of its cells;
-<ul> and <li> mark a list in a cell, and <p> each of its paragraphs when it has several;
+<ul> and <li> mark a list in a cell, <h1> to <h6> a heading there, and <p> each of its
+paragraphs when it has several;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
 lang="es" a table, row or cell, as being in that language. The words come from the file itself.
 Except on a scanned page, its letters and digits are what the author typed, whatever small print
@@ -247,7 +248,7 @@ def spoken_for_review(text: str) -> str:
 # The marks the screen reader text (structure_text.py) adds of its own: the
 # tags of tables, of lists in cells, of links and of languages, those where
 # text runs over a page, and the marks that begin heading and list lines.
-_BLOCK_MARK = re.compile(r"\s*</?(?:ul|li|p|table|thead|tbody|tfoot|tr|th|td|continues|continued)\b[^>]*>\s*")
+_BLOCK_MARK = re.compile(r"\s*</?(?:ul|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued)\b[^>]*>\s*")
 _INLINE_MARK = re.compile(r"</?link>|<lang [^>]*>|</lang>")
 _LINE_MARK = re.compile(r"^[ \t]*(?:(?:#{1,6}|-) |\\(?=(?:#{1,6}|-) ))", re.MULTILINE)
 

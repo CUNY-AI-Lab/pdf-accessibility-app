@@ -1184,21 +1184,24 @@ class StructTreeBuilder:
             self._replaced_by_span[span.objgen] = whole
 
     def put_mcid_in_cell_item(
-        self, owner: pikepdf.Object, mcid: int, item: tuple[int | None, int]
+        self, owner: pikepdf.Object, mcid: int, path: Sequence[tuple[str, int]], piece: dict[str, Any],
     ) -> None:
-        """Move a just-allocated text fragment of a table cell into an item of
-        a list in that cell, or into a paragraph of its own there."""
+        """Move a just-allocated text fragment of a table cell into the lists,
+        items, headings and paragraphs that its piece of the cell is in."""
         cell = self._struct_elem_for_mcid(owner, mcid)
-        if cell is None:
+        if cell is None or not path:
             return
-        if item[0] is None:
-            self._put_mcid_inside(owner, mcid, [("P", (cell.objgen, "paragraph", item), {})])
-            return
-        self._put_mcid_inside(
-            owner, mcid,
-            [("L", (cell.objgen, "list", item[0]), {}), ("LI", (cell.objgen, "item", item), {}),
-             ("LBody", (cell.objgen, "body", item), {})],
-        )
+        inside = []
+        for role, number in path:
+            inside.append((role, (cell.objgen, role, number), {}))
+            if role == "LI":
+                inside.append(("LBody", (cell.objgen, "LBody", number), {}))
+        self._put_mcid_inside(owner, mcid, inside)
+        heading = self._inside.get((cell.objgen, *path[-1]))
+        if piece.get("type") == "heading" and heading is not None:
+            self._heading_entries[heading.objgen] = {
+                "level": piece["level"], "text": piece["text"], "page_index": piece["page"],
+            }
 
     def _put_mcid_in_span(
         self, owner: pikepdf.Object, mcid: int, key: Any, attributes: dict[str, str]

@@ -28,7 +28,7 @@ import math
 from collections import defaultdict
 from collections.abc import Iterable
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
 
@@ -41,7 +41,7 @@ from pdfminer.pdffont import PDFSimpleFont, PDFType3Font
 from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
 from pdfminer.pdfpage import PDFPage
 from pdfminer.pdfparser import PDFParser
-from pdfminer.pdftypes import PDFStream, stream_value
+from pdfminer.pdftypes import PDFStream, dict_value, stream_value
 from pdfminer.psparser import literal_name
 from pdfminer.utils import apply_matrix_pt, decode_text
 
@@ -71,6 +71,8 @@ class MeasuredGlyph:
     turn: int = 0
     font_name: str = ""
     font_size: float = 0.0
+    # Whether its string was drawn here before (see _mark_repeats).
+    again: bool = False
 
 
 def code_spans(font, string: bytes) -> list[tuple[int, int]]:
@@ -335,11 +337,43 @@ class _Interpreter(PDFPageInterpreter):
         self.device.end_page(page)
 
 
+class _Fonts(PDFResourceManager):
+    def get_font(self, objid, spec):
+        """A Type 3 font's box is its own; its descriptor, where pdfminer looks
+        for it, may have none, and its glyphs would then have no height."""
+        if spec and literal_name(spec.get("Subtype")) == "Type3" and "FontDescriptor" in spec and "FontBBox" in spec:
+            descriptor = {**dict_value(spec["FontDescriptor"]), "FontBBox": spec["FontBBox"]}
+            spec = {**spec, "FontDescriptor": descriptor}
+        return super().get_font(objid, spec)
+
+
 class _UnlabeledDocument(PDFDocument):
     """Page labels are never needed here, and pdfminer fails on some."""
 
     def get_page_labels(self):
         raise PDFNoPageLabels
+
+
+def _mark_repeats(page: PageGlyphs) -> None:
+    """Mark each string drawn again over itself, as is done to make text look
+    bold: the same characters in the same font and size, moved by less than a
+    third of a character. It is one text, as PDFium (IsSameTextObject) and
+    PDFBox (suppressDuplicateOverlappingText) also take it."""
+    drawn: dict[tuple, list[list[MeasuredGlyph]]] = defaultdict(list)
+    for op in (op for ops in page.ops.values() for op in ops):
+        if not any(glyph.text.strip() for glyph in op.glyphs):
+            continue
+        before = drawn[tuple((g.text, g.font_name, round(g.font_size, 2)) for g in op.glyphs)]
+        near = min(
+            sum(g.bbox[end] - g.bbox[start] for g in op.glyphs) for start, end in ("lr", "bt")
+        ) / len(op.glyphs) / 3
+        if any(
+            all(abs(g.bbox[side] - was.bbox[side]) < near for g, was in zip(op.glyphs, glyphs) for side in "lb")
+            for glyphs in before
+        ):
+            op.glyphs = [replace(glyph, again=True) for glyph in op.glyphs]
+        else:
+            before.append(op.glyphs)
 
 
 class PdfGlyphReader:
@@ -351,7 +385,7 @@ class PdfGlyphReader:
         self._path = pdf_path
         self._read: dict[int, PageGlyphs] = {} if read is None else read
         self._resources = ExitStack()
-        self._manager = PDFResourceManager()
+        self._manager = _Fonts()
 
     @cached_property
     def _pages(self) -> list[PDFPage]:
@@ -384,4 +418,5 @@ class PdfGlyphReader:
         except Exception as exc:  # noqa: BLE001 - one bad page must not stop the rest
             logger.warning("Could not read glyphs on page %s: %s", index + 1, exc)
             return PageGlyphs()
+        _mark_repeats(device.page)
         return device.page

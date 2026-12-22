@@ -689,6 +689,8 @@ def _mark_drawings(
 
 _ARTIFACT_MARK: Literal["artifact"] = "artifact"
 _PASSTHROUGH_MARK: Literal["passthrough"] = "passthrough"
+# A string drawn again over itself, which stands for no text of its own.
+_AGAIN_MARK: Literal["again"] = "again"
 
 
 @dataclass
@@ -696,7 +698,7 @@ class PreparedContent:
     instructions: list
     regions: list[ContentRegion]
     text_runs: list[TextShowRun]
-    marks: dict[int, ContentTarget | int | Literal["artifact", "passthrough"]]
+    marks: dict[int, ContentTarget | int | Literal["artifact", "again", "passthrough"]]
     passthrough: list[ContentRegion]
 
 
@@ -752,7 +754,7 @@ def _prepare_content_stream(
     if measured is not None:
         _apply_measured_geometry(regions, text_runs, measured)
 
-    mark_by_idx: dict[int, ContentTarget | int | Literal["artifact", "passthrough"]] = {}
+    mark_by_idx: dict[int, ContentTarget | int | Literal["artifact", "again", "passthrough"]] = {}
     for run in text_runs:
         op = measured.get(run.instruction_idx) if measured is not None else None
         owner = (
@@ -762,6 +764,8 @@ def _prepare_content_stream(
         )
         for idx in range(run.segment_start_idx, run.segment_end_idx):
             mark_by_idx[idx] = owner if owner is not None else _ARTIFACT_MARK
+        if op is not None and op.glyphs and op.glyphs[0].again:
+            mark_by_idx |= dict.fromkeys(range(run.segment_start_idx, run.segment_end_idx), _AGAIN_MARK)
     for region in regions:
         if region.kind == "image":
             figure = _figure_of(region, elements, content_owner, page)
@@ -999,7 +1003,7 @@ def _rewrite_content_stream(
         _mark_drawings(prepared, elements, content_owner, pictures.drawn, initial_ctm)
 
     new_instructions: list = []
-    active: ContentTarget | int | Literal["artifact"] | None = None
+    active: ContentTarget | int | Literal["artifact", "again"] | None = None
     pending_path: list = []
     has_deferred = False
 
@@ -1009,12 +1013,16 @@ def _rewrite_content_stream(
             new_instructions.append(_make_emc())
             active = None
 
-    def open_mark(mark: ContentTarget | int | Literal["artifact"]) -> None:
+    def open_mark(mark: ContentTarget | int | Literal["artifact", "again"]) -> None:
         """Open the marked content for a mark, or an artifact if no
         structure element can hold it."""
         nonlocal active, has_deferred
         if mark == _ARTIFACT_MARK:
             new_instructions.append(_make_bmc_artifact())
+            active = mark
+            return
+        if mark == _AGAIN_MARK:
+            new_instructions.append(_make_bdc_again())
             active = mark
             return
         elem_idx = mark if isinstance(mark, int) else mark.elem_idx
@@ -1043,7 +1051,10 @@ def _rewrite_content_stream(
                 if cell is not None and mark.part is not None:
                     builder.note_part(stream_owner or page_ref, cell[1], mark.part)
                 if cell is not None and mark.item is not None:
-                    builder.put_mcid_in_cell_item(stream_owner or page_ref, cell[1], mark.item)
+                    number, path = mark.item
+                    builder.put_mcid_in_cell_item(
+                        stream_owner or page_ref, cell[1], path, mark.cell["items"][number]
+                    )
             else:
                 allocated = _allocate_fragment_mcid(
                     builder,
@@ -1145,6 +1156,17 @@ def _rewrite_content_stream(
         return set()
 
     return tagged
+
+
+def _make_bdc_again() -> pikepdf.ContentStreamInstruction:
+    """Begins a string drawn again over itself. An artifact's letters are still
+    text to PDFium, which Chrome reads with: it matches the two strings, and
+    where the first is cut for its tags it can keep letters of the second in
+    their place. Text replaced by a line break alone it leaves out."""
+    return pikepdf.ContentStreamInstruction(
+        [pikepdf.Name("/Artifact"), pikepdf.Dictionary(ActualText=pikepdf.String("\n"))],
+        pikepdf.Operator("BDC"),
+    )
 
 
 def _make_bmc_artifact(

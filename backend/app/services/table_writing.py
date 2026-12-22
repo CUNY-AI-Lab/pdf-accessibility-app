@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import unicodedata
 from collections import defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from itertools import zip_longest
@@ -26,13 +27,15 @@ MAX_SPAN = 200
 # falls inside a word of the page, is worth when choosing between places.
 NEIGHBOR = 3.0
 ROUNDS = 8
-# Where an item of a list begins in a cell's text as written, where the list
-# ends, and where a paragraph begins and ends. Unicode keeps these for a
-# program's own use.
-_ITEM, _LIST_END, _PARAGRAPH, _PARAGRAPH_END = "\ufdd0", "\ufdd1", "\ufdd2", "\ufdd3"
-# A piece of a cell that holds several: which of the cell's lists it is an item
-# of, or None for a paragraph, and its number among the cell's pieces.
-Item = tuple[int | None, int]
+# In a cell's text as written, this and a number is where the words after it
+# are. Unicode keeps the character for a program's own use.
+_HERE = "\ufdd0"
+# Where in a cell words are: the lists (L), items (LI), headings (H1 to H6) and
+# paragraphs (P) around them, outermost first, each with its number in the cell.
+Place = tuple[tuple[str, int], ...]
+# A run of a cell's words that are in one place, and its number in the cell.
+Piece = tuple[int, Place]
+_HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 
 
 def squeezed(text: str) -> str:
@@ -66,13 +69,14 @@ class Cell:
     col_span: int
     text: str
     header: str | None = None
-    # The list item or paragraph each word of the text is in, if any.
-    items: list[Item | None] = field(default_factory=list)
+    # The piece of the cell each word of the text is in, when it has several.
+    items: list[Piece | None] = field(default_factory=list)
     # What the page has for it: the characters, line by line, and as text.
     lines: list[list[Glyph]] = field(default_factory=list)
     spoken: str = ""
-    # The same characters, line by line, for each of those pieces.
-    listed: dict[Item, list[list[Glyph]]] = field(default_factory=dict)
+    # The same characters for each of those pieces, line by line and as text.
+    listed: dict[Piece, list[list[Glyph]]] = field(default_factory=dict)
+    said: dict[Piece, str] = field(default_factory=dict)
 
     @property
     def glyphs(self) -> list[Glyph]:
@@ -105,7 +109,36 @@ class _Reader(HTMLParser):
         self.rows: list[list[dict[str, Any]]] = []
         self.cell: dict[str, Any] | None = None
         self.starts: list[int] = []
-        self.lists = 0
+        # What the text being read is inside, in its cell.
+        self.inside: list[tuple[str, int]] = []
+        self.last_item: dict[int, int] = {}
+        self.made = 0
+
+    def _open(self, role: str) -> None:
+        # Only a list or an item of one can hold others.
+        if self.inside and self.inside[-1][0] not in {"L", "LI"}:
+            self.inside.pop()
+        if role != "LI" and self.inside and self.inside[-1][0] == "L":
+            # What is straight inside a list goes in the item before it.
+            self.inside.append(("LI", self.last_item.setdefault(self.inside[-1][1], self.made)))
+            self.made += 1
+        if role == "LI":
+            self.last_item[self.inside[-1][1]] = self.made
+        self.inside.append((role, self.made))
+        self.made += 1
+
+    def _close(self, roles: Collection[str]) -> bool:
+        """End the innermost of these, and whatever is still open in it."""
+        for at in reversed(range(len(self.inside))):
+            if self.inside[at][0] in roles:
+                del self.inside[at:]
+                return True
+        return False
+
+    def _here(self) -> None:
+        if self.cell is not None:
+            self.cell["text"] += f" {_HERE}{len(self.cell['places'])} "
+            self.cell["places"].append(tuple(self.inside))
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "table":
@@ -130,53 +163,77 @@ class _Reader(HTMLParser):
                 "rows": span("rowspan"),
                 "cols": span("colspan"),
                 "text": "",
+                "places": [],
             }
             self.rows[-1].append(self.cell)
-            self.lists = 0
-        elif self.cell is not None and tag in {"ul", "ol"}:
-            self.lists += 1
-        elif self.cell is not None and tag == "li" and self.lists:
-            self.cell["text"] += f" {_ITEM} "
-        elif self.cell is not None and tag in {"p", "div"} and not self.lists:
-            self.cell["text"] += f" {_PARAGRAPH} "
-        elif self.cell is not None and tag in {"br", "p", "li", "div"}:
+            self.inside, self.last_item, self.made = [], {}, 0
+        elif self.cell is None:
+            return
+        elif tag in {"ul", "ol"}:
+            self._open("L")
+        elif tag == "li" and (lists := [at for at, (role, _) in enumerate(self.inside) if role == "L"]):
+            del self.inside[lists[-1] + 1 :]
+            self._open("LI")
+        elif tag in {"p", "div"}:
+            self._open("P")
+        elif tag in _HEADINGS:
+            self._open(tag.upper())
+        elif tag in {"br", "li"}:
             self.cell["text"] += " "
+            return
+        else:
+            return
+        self._here()
 
     def handle_endtag(self, tag: str) -> None:
+        roles: Collection[str] = ()
         if tag in {"td", "th", "tr", "table"}:
             self.cell = None
-        elif self.cell is not None and tag in {"ul", "ol"} and self.lists:
-            self.lists -= 1
-            if not self.lists:
-                self.cell["text"] += f" {_LIST_END} "
-        elif self.cell is not None and tag in {"p", "div"} and not self.lists:
-            self.cell["text"] += f" {_PARAGRAPH_END} "
+        elif tag in {"ul", "ol"}:
+            roles = {"L"}
+        elif tag == "li":
+            roles = {"LI"}
+        elif tag in {"p", "div"}:
+            roles = {"P"}
+        elif tag in _HEADINGS:
+            roles = {tag.upper()}
+        if self.cell is not None and self._close(roles):
+            self._here()
 
     def handle_data(self, data: str) -> None:
         if self.cell is not None:
             self.cell["text"] += data
 
 
-def _words_and_items(text: str) -> tuple[list[str], list[Item | None]]:
-    """A cell's words as written, and the list item or paragraph each is in."""
+def _words_and_pieces(text: str, places: list[Place]) -> tuple[list[str], list[Piece | None]]:
+    """A cell's words as written, and the piece of it each is in."""
     words: list[str] = []
-    items: list[Item | None] = []
-    item: Item | None = None
-    lists = pieces = 0
+    where: list[Place] = []
+    here: Place = ()
     for word in text.split():
-        if word in {_ITEM, _PARAGRAPH}:
-            item = (lists if word == _ITEM else None, pieces)
-            pieces += 1
-        elif word in {_LIST_END, _PARAGRAPH_END}:
-            lists += word == _LIST_END
-            item = None
+        if word.startswith(_HERE):
+            here = places[int(word[1:])]
+            here = here[:-1] if here and here[-1][0] == "L" else here
         else:
             words.append(word)
-            items.append(item)
-    if len(set(items)) == 1 and items[0] and items[0][0] is None:
-        # One paragraph is the cell itself.
+            where.append(here)
+    # What each cell, list or item holds. One paragraph is the whole of it.
+    held: dict[Place, set[tuple[str, int] | None]] = defaultdict(set)
+    for place in where:
+        for at in range(len(place) + 1):
+            held[place[:at]].add(place[at] if at < len(place) else None)
+    where = [
+        place[:-1] if place and place[-1][0] == "P" and len(held[place[:-1]]) == 1 else place
+        for place in where
+    ]
+    if not any(where):
         return words, [None] * len(words)
-    return words, items
+    pieces: list[Piece | None] = []
+    number = 0
+    for at, place in enumerate(where):
+        number += at > 0 and place != where[at - 1]
+        pieces.append((number, place))
+    return words, pieces
 
 
 def parse_table(html: str) -> Table:
@@ -195,7 +252,9 @@ def parse_table(html: str) -> Table:
     cells: list[Cell] = []
     taken: set[tuple[int, int]] = set()
     for r, row in enumerate(rows):
-        all_headers = all(c["th"] or not c["text"].strip() for c in row) and any(c["th"] for c in row)
+        for made in row:
+            made["words"], made["pieces"] = _words_and_pieces(made["text"], made["places"])
+        all_headers = all(c["th"] or not c["words"] for c in row) and any(c["th"] for c in row)
         col = 0
         for made in row:
             while (r, col) in taken:
@@ -209,8 +268,9 @@ def parse_table(html: str) -> Table:
                     not made["scope"].startswith("col") and not all_headers
                 )
                 header = "row" if by_row else "column"
-            words, items = _words_and_items(made["text"])
-            cells.append(Cell(r, col, row_span, made["cols"], " ".join(words), header, items))
+            cells.append(
+                Cell(r, col, row_span, made["cols"], " ".join(made["words"]), header, made["pieces"])
+            )
             col += made["cols"]
     return Table(cells, len(rows), 1 + max(col for _, col in taken), starts)
 
@@ -393,7 +453,7 @@ def place_words(table: Table, drawn: list[Glyph]) -> Found:
     # Each word written: its cell, its place there, and the cell's words.
     slots: list[tuple[Cell, int, list[str]]] = []
     as_written: list[str] = []
-    slot_items: list[Item | None] = []
+    slot_items: list[Piece | None] = []
     for cell in table.cells:
         own = []
         for word, item in zip_longest(cell.text.split(), cell.items):
@@ -457,7 +517,7 @@ def place_words(table: Table, drawn: list[Glyph]) -> Found:
             break
 
     owner: list[Cell | None] = [None] * len(glyphs)
-    within: dict[int, Item | None] = {}
+    within: dict[int, Piece | None] = {}
     for i, s in chosen.items():
         for g in range(places[i].start, places[i].end):
             owner[g] = slots[s][0]
@@ -481,9 +541,13 @@ def place_words(table: Table, drawn: list[Glyph]) -> Found:
         cell.spoken += drawn[i].text
         if (item := within.get(i)) is not None:
             listed = cell.listed.setdefault(item, [])
-            if apart or within.get(i - 1) != item or _new_line(glyphs[i - 1], glyphs[i]):
+            begins = apart or within.get(i - 1) != item
+            if begins or _new_line(glyphs[i - 1], glyphs[i]):
                 listed.append([])
             listed[-1].append(drawn[i])
+            said = cell.said.get(item, "")
+            space = " " if said and (begins or _breaks_before(glyphs, i)) else ""
+            cell.said[item] = f"{said}{space}{drawn[i].text}"
     for cell, word in missing:
         # A word broken over two lines may be there with another hyphen.
         if _bare(word) not in _bare(cell.spoken):
@@ -541,7 +605,7 @@ def _place_the_rest(
 
 
 def _list_the_rest(
-    glyphs: list[Glyph], owner: list[Cell | None], within: dict[int, Item | None]
+    glyphs: list[Glyph], owner: list[Cell | None], within: dict[int, Piece | None]
 ) -> None:
     """Put what a cell has but nobody wrote in its pieces. An item's bullet is
     before its first word on the line; anything else goes with what it follows."""
@@ -563,13 +627,20 @@ def _around(glyphs: list[Glyph]) -> Box:
     }
 
 
-def item_boxes(cell: Cell) -> list[dict[str, Any]]:
-    """The items of a cell's lists and its paragraphs, whose list is None, each
-    with a box for each of its lines."""
-    return [
-        {"list": number, "boxes": [_around(line) for line in lines]}
-        for (number, _), lines in sorted(cell.listed.items(), key=lambda piece: piece[0][1])
-    ]
+def pieces_of(cell: Cell) -> list[dict[str, Any]]:
+    """The pieces of a cell that holds several, each with where it is in the
+    cell and a box for each of its lines. One that is a heading is made like a
+    heading of the page, with its level and words."""
+    pieces = []
+    for (number, place), lines in sorted(cell.listed.items()):
+        piece: dict[str, Any] = {
+            "path": [[role, n] for role, n in place], "boxes": [_around(line) for line in lines],
+        }
+        if place and (role := place[-1][0]) != "LI":
+            if role != "P":
+                piece |= {"type": "heading", "level": int(role[1:]), "text": cell.said[number, place]}
+        pieces.append(piece)
+    return pieces
 
 
 def cell_boxes(cells: list[Cell]) -> list[list[Box]]:

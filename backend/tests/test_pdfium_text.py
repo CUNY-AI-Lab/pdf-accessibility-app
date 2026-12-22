@@ -37,6 +37,11 @@ def _page_text(tmp_path: Path, content: bytes, box: dict[str, float] = WHOLE_PAG
         ),
         # A word hyphenated at a line end.
         (b"BT /F1 12 Tf 20 250 Td (evalu-) Tj 0 -14 Td (ated) Tj ET", "evaluated"),
+        # An accent of its own, over the letter after it (as TeX draws them),
+        # over the one before it, or over none.
+        (b"BT /F1 12 Tf 20 250 Td [(M) -111.5 (\xa8) 444.5 (obius)] TJ ET", "Möbius"),
+        (b"BT /F1 12 Tf 20 250 Td [(cafe) 444.5 (\xb4) -111.5 ( noir)] TJ ET", "café noir"),
+        (b"BT /F1 12 Tf 20 250 Td (Don\xb4t) Tj ET", "Don´t"),
         # Curly quotes (WinAnsi 0x93, 0x94).
         (b"BT /F1 12 Tf 20 250 Td (\x93aircraft\x94) Tj ET", "“aircraft”"),
     ],

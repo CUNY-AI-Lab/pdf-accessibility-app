@@ -9,7 +9,7 @@ import pikepdf
 
 from app.pipeline.element_text import accounts_for, readable
 from app.pipeline.page_frame import PageFrame
-from app.pipeline.pdfium_text import PdfiumText
+from app.pipeline.pdfium_text import Box, PdfiumText
 from app.pipeline.tagger_geometry import (
     LINK_TEXT_ELEMENT_TYPES,
     WEAK_FIGURE_ALT_RE,
@@ -80,15 +80,10 @@ def _attach_glyph_text(pages_elements: dict[int, list[dict]], pdfium_text: Pdfiu
         for elem in elements:
             boxes = [elem.get("bbox"), *elem.get("extra_bboxes", [])]
             if elem.get("type") in GLYPH_TEXT_ELEMENT_TYPES and isinstance(boxes[0], dict):
-                raw = pdfium_text.in_boxes(page_index, boxes)
-                text = readable(raw)
+                text = readable(pdfium_text.in_boxes(page_index, boxes))
                 if accounts_for(text, str(elem.get("text") or "")):
                     elem["glyph_text"] = text
-                    if text != unicodedata.normalize("NFC", raw):
-                        # The glyphs read differently (an accent drawn as its
-                        # own glyph after the letter): the readable text is
-                        # a correction.
-                        elem["resolved_text"] = elem.get("resolved_text") or text
+                _speak_accented_words(elem, pdfium_text.accented_words(page_index, boxes))
             elif (
                 elem.get("type") == "formula"
                 and isinstance(boxes[0], dict)
@@ -105,6 +100,25 @@ def _attach_glyph_text(pages_elements: dict[int, list[dict]], pdfium_text: Pdfiu
                         text = readable(pdfium_text.in_boxes(page_index, [box]))
                         if accounts_for(text, str(cell.get("text") or "")):
                             cell["glyph_text"] = text
+                        _speak_accented_words(cell, pdfium_text.accented_words(page_index, [box]))
+
+
+def _speak_accented_words(owner: dict, words: list[tuple[str, Box]]) -> None:
+    """Have an element, or a table cell, speak each of these words with its
+    accents on their letters, where it has not been given words of its own."""
+    given = list(owner.get("passages") or [])
+    for spoken, box in words:
+        middle = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+        about = [
+            passage
+            for passage in given
+            if any(b["l"] <= middle[0] <= b["r"] and b["b"] <= middle[1] <= b["t"] for b in passage["boxes"])
+        ]
+        if any(passage.get("spoken") or passage.get("silent") for passage in about):
+            continue
+        lang = next((passage["lang"] for passage in about if passage.get("lang")), "")
+        boxes = [dict(zip("lbrt", box, strict=True))]
+        owner.setdefault("passages", []).append({"spoken": spoken, "lang": lang, "boxes": boxes})
 
 
 def _element_actual_text(elem: dict) -> str | None:

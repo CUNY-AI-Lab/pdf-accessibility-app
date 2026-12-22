@@ -62,7 +62,7 @@ def _content_targets(elements: list[dict]) -> list[ContentTarget]:
                     )
                     targets += _passage_targets(idx, cell, key)
                     targets += [
-                        ContentTarget(idx, key, part, cell, item=(item["list"], number))
+                        ContentTarget(idx, key, part, cell, item=(number, _path_in_cell(item)))
                         for number, item in enumerate(cell.get("items") or [])
                         for part in item["boxes"]
                     ]
@@ -74,6 +74,13 @@ def _content_targets(elements: list[dict]) -> list[ContentTarget]:
             targets += _passage_targets(idx, elem)
             targets.extend(ContentTarget(idx, None, box) for box in _element_boxes(elem))
     return targets
+
+
+def _path_in_cell(piece: dict) -> tuple[tuple[str, int], ...]:
+    """The elements around a piece of a cell, a heading at its level now."""
+    return tuple(
+        (f"H{piece['level']}" if role.startswith("H") else role, number) for role, number in piece["path"]
+    )
 
 
 def _passage_targets(
@@ -190,7 +197,8 @@ def _measured_words(
 ) -> tuple[list[list[MeasuredGlyph]], list[tuple[MeasuredGlyph, int]]]:
     """The words content is owned by (see _word_owners): glyphs in drawing
     order, broken at white space and by _word_break, and each space glyph
-    with the index of the word before it. ``written`` are the cells of tables
+    with the index of the word before it. A string drawn again over itself
+    has none, so nobody owns it. ``written`` are the cells of tables
     written out word by word: where two of them meet a word ends, though the
     page may draw "Evidence" and, in the next cell, "Data" with no gap."""
     words: list[list[MeasuredGlyph]] = []
@@ -201,6 +209,8 @@ def _measured_words(
         if stream_starts and idx in stream_starts:
             previous = None
         for glyph in measured[idx].glyphs:
+            if glyph.again:
+                continue
             last, cell = cell, _owner_of(glyph.bbox, written, glyph.turn) if written else None
             if not glyph.text.strip():
                 spaces.append((glyph, len(words) - 1))

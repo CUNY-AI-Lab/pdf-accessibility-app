@@ -29,6 +29,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
 from app.pdfium_guard import PDFIUM_LOCK
+from app.pipeline.element_text import SPACING_ACCENTS, accented
 from app.pipeline.page_glyphs import StreamKey
 from app.services.pdf_inspection import inspection_pdf, inspection_pdfium
 from app.services.pdf_objects import pdf_named_resource
@@ -45,6 +46,9 @@ class PageText:
     generated: list[bool] = field(default_factory=list)
     # The marked content with /ActualText covering each character, or None.
     actual: list[int | None] = field(default_factory=list)
+    # What a character reads as, where it is not itself: a letter and the
+    # accent drawn over it, which are one letter.
+    reads_as: dict[int, str] = field(default_factory=dict)
     # The character indices of each marked-content sequence, in pdfium's order.
     marked: dict[tuple[StreamKey, int], list[int]] = field(
         default_factory=lambda: defaultdict(list)
@@ -72,7 +76,7 @@ class PageText:
                 if previous is None or self.chars[previous] != LINE_END_HYPHEN:
                     parts.append(" ")
             elif self.chars[index] != LINE_END_HYPHEN:
-                parts.append(self.chars[index])
+                parts.append(self.reads_as.get(index, self.chars[index]))
             elif self._in_address(index):
                 # A web or email address is only ever broken at its own hyphen.
                 parts.append("-")
@@ -264,6 +268,20 @@ class PdfiumText:
                         result[ref].append(bounds)
             return result
 
+    def accented_words(self, page_index: int, boxes: list[dict[str, float]]) -> list[tuple[str, Box]]:
+        """The words inside these boxes with a letter whose accent is drawn as
+        a character of its own, which a screen reader would hear beside the
+        letter: how each word reads, and its box."""
+        self.in_boxes(page_index, [])
+        page, words = self.pages[page_index]
+        areas = [(box["l"], box["b"], box["r"], box["t"]) for box in boxes]
+        return [
+            (page.text(list(range(word.start, word.end))), word.box)
+            for word in words
+            if any(word.start <= index < word.end for index in page.reads_as)
+            and any(_share_inside(word.box, area) >= 0.5 for area in areas)
+        ]
+
     def in_boxes(self, page_index: int, boxes: list[dict[str, float]]) -> str:
         """The text of the words inside these boxes (left, bottom, right, top
         in PDF user space), box after box. A word is inside a box that holds
@@ -333,7 +351,26 @@ def _textpage_words(textpage: pdfium.PdfTextPage) -> tuple[PageText, list[Word]]
             )
         else:
             words.append(Word(index, index + 1, box))
+    result.reads_as = _accented_letters(textpage, result.chars)
     return result, words
+
+
+def _accented_letters(textpage: pdfium.PdfTextPage, chars: list[str]) -> dict[int, str]:
+    """What each letter with an accent drawn over it reads as, and its accent
+    as nothing. The accent is a character of its own, before or after its
+    letter; it is over the one whose box holds its middle, as PDFBox merges
+    diacritics. One over neither, as in "Don´t", stands for itself."""
+    found: dict[int, str] = {}
+    for index in (i for i, char in enumerate(chars) if char in SPACING_ACCENTS):
+        left, bottom, right, top = textpage.get_charbox(index, loose=True)
+        for other in (index - 1, index + 1):
+            if not 0 <= other < len(chars) or not (letter := accented(chars[other], chars[index])):
+                continue
+            box = textpage.get_charbox(other, loose=True)
+            if box[0] <= (left + right) / 2 <= box[2] and box[1] <= (bottom + top) / 2 <= box[3]:
+                found |= {other: letter, index: ""}
+                break
+    return found
 
 
 def read_page_text(pdf_path: Path, only_pages: Collection[int] | None = None) -> list[PageText]:

@@ -17,6 +17,8 @@ import pikepdf
 import pytest
 
 from app.config import Settings
+from app.pipeline.page_glyphs import PdfGlyphReader
+from app.pipeline.tagger import tag_pdf
 from app.pipeline.validator import ValidationResult
 from app.services import llm_client, model_led_plan, model_led_remediation
 from app.services.figure_state import FigureStatus
@@ -2858,3 +2860,84 @@ async def test_shared_model_rpm_pacer_spaces_requests_across_jobs() -> None:
     elapsed = asyncio.get_running_loop().time() - t0
     assert elapsed >= 0.04
     reset_model_pacers()
+
+
+async def test_text_drawn_again_over_itself_is_tagged_once(tmp_path: Path) -> None:
+    """Some programs draw a line twice, a hair apart, to make it look bold."""
+    path = tmp_path / "t.pdf"
+    _pdf(path, [[]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        line = "BT /F1 12 Tf {} 700 Td (City University) Tj ET\n"
+        pdf.pages[0].Contents = pdf.make_stream((line.format(72) + line.format(72.3) + line.format(300)).encode())
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", "City University City University", 700)]))
+    structure, descriptions, _ = plan.export_clean_plan()
+    tagged = tmp_path / "tagged.pdf"
+    await tag_pdf(
+        input_path=path, output_path=tagged, structure_json=structure,
+        alt_texts=descriptions, original_filename="t.pdf",
+    )
+    with PdfGlyphReader(tagged) as glyphs:
+        read = glyphs.page(0)
+    in_tags = "".join(glyph.text for held in read.marked.values() for glyph in held)
+    assert in_tags.split() == ["City", "UniversityCity", "University"]
+
+    if not (await plan.handle_replace_words(0, "University", "College", occurrence=1))["ok"]:
+        assert (await plan.handle_replace_words(0, "University", "College", occurrence=1))["ok"]
+    await plan.read_back()
+    assert plan.reading(0).split() == ["City", "College", "City", "University"]
+
+
+async def _replace(plan: RemediationPlan, element: int, words: str, spoken: str) -> None:
+    """Sent again where it is questioned."""
+    if not (await plan.handle_replace_words(element, words, spoken))["ok"]:
+        assert (await plan.handle_replace_words(element, words, spoken))["ok"]
+    await plan.read_back()
+
+
+async def test_an_accent_drawn_apart_is_heard_on_its_letter_and_nothing_else_changes(tmp_path: Path) -> None:
+    path = tmp_path / "t.pdf"
+    _pdf(path, [[]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Contents = pdf.make_stream(
+            b"BT /F1 12 Tf 72 700 Td [(The M) -111.5 (\xa8) 444.5 (obius band. Don\xb4t cut it.)] TJ ET"
+        )
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", "The M¨obius band. Don´t cut it.", 700)]))
+    assert plan.reading(0).strip() == "The Möbius band. Don´t cut it."
+
+    await _replace(plan, 0, "band", "strip")
+    assert plan.reading(0).strip() == "The Möbius strip. Don´t cut it."
+
+
+async def test_words_in_text_that_runs_up_the_page_can_be_replaced(tmp_path: Path) -> None:
+    path = tmp_path / "t.pdf"
+    _pdf(path, [[]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Contents = pdf.make_stream(b"BT /F1 12 Tf 0 1 -1 0 300 200 Tm (A quiet surprise) Tj ET")
+        pdf.save(path)
+    element = {**_element("paragraph", "A quiet surprise", 200), "bbox": {"l": 285.0, "b": 195.0, "r": 305.0, "t": 300.0}}
+    plan = await _compiled(path, _structure([element]))
+    await _replace(plan, 0, "quiet", "loud")
+    assert plan.reading(0).strip() == "A loud surprise"
+
+
+async def test_replaced_words_the_file_does_not_say_are_reported(tmp_path: Path) -> None:
+    """The second box covers the first element's line too, whose words stay its."""
+    path = _pdf(tmp_path / "t.pdf", [[("Alpha report", 12, 700), ("Beta report", 12, 680)]])
+    both = {**_element("paragraph", "Beta report", 680), "bbox": {"l": 70.0, "b": 676.0, "r": 500.0, "t": 714.0}}
+    plan = await _compiled(path, _structure([_element("paragraph", "Alpha report", 700), both]))
+    await _replace(plan, 1, "Alpha", "Omega")
+    assert "Omega" not in plan.reading(0)
+    assert [problem.quote for problem in plan.found_by_checks()] == ["Alpha"]
+    assert any("Omega" in left for left in plan.unfinished([0]))
+
+    await _replace(plan, 1, "Alpha", "Alpha")
+    assert not plan.found_by_checks() and not plan.unfinished([0])
+
+
+async def test_a_formula_is_given_all_its_words_at_once(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "t.pdf", [[("x = y2", 12, 700)]])
+    plan = await _compiled(path, _structure([_element("formula", "x = y2", 700)]))
+    refused = await plan.handle_replace_words(0, "y2", "y squared")
+    assert not refused["ok"] and "actual_text" in refused["error"]

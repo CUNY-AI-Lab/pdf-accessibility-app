@@ -6,19 +6,17 @@ one piece wherever its glyphs fall in the content stream. Docling's text for
 the element straightens curly quotes and runs words together where the PDF
 spaces them by position, so the tagger prefers the text pdfium extracts from
 the element's own glyphs (see pdfium_text) when it accounts for Docling's.
-Either text gets ligatures read as letters and TeX's separate accent glyphs
-put on their letters, which pdfium does not do for the accents.
+Either text gets ligatures read as letters.
 """
 
 from __future__ import annotations
 
-import re
 import unicodedata
 
 from rapidfuzz.distance import Levenshtein
 
-# Accents some PDFs (TeX's especially) draw as separate glyphs after the
-# letter, and the combining marks they stand for.
+# Accents some PDFs (TeX's especially) draw as glyphs of their own, over the
+# letter before or after, and the combining marks they stand for.
 SPACING_ACCENTS = {
     "´": "́",  # acute
     "`": "̀",
@@ -28,8 +26,13 @@ SPACING_ACCENTS = {
     "¸": "̧",  # cedilla
     "˚": "̊",  # ring above
     "ˇ": "̌",  # caron
+    "¯": "\u0304",  # macron
+    "˘": "\u0306",  # breve
+    "˙": "\u0307",  # dot above
+    "˝": "\u030b",  # double acute
 }
-SPACING_ACCENT_AFTER_LETTER = re.compile("([^\\W\\d_])([" + "".join(SPACING_ACCENTS) + "])")
+# Letters TeX draws without their dot, to put an accent there.
+DOTLESS = {"ı": "i", "ȷ": "j"}
 # Presentation-form ligatures (ﬀ ﬁ ﬂ ﬃ ﬄ ﬅ ﬆ) read as their letters.
 LIGATURES = {chr(code): unicodedata.normalize("NFKC", chr(code)) for code in range(0xFB00, 0xFB07)}
 # Letters-only comparison tolerates this much difference before the glyph
@@ -39,13 +42,16 @@ MAX_DIFFERENCE_FLOOR = 2
 
 
 def readable(text: str) -> str:
-    """Ligatures as their letters and spacing accents as combining marks."""
+    """Ligatures as their letters."""
     for ligature, letters in LIGATURES.items():
         text = text.replace(ligature, letters)
-    text = SPACING_ACCENT_AFTER_LETTER.sub(
-        lambda match: match.group(1) + SPACING_ACCENTS[match.group(2)], text
-    )
     return unicodedata.normalize("NFC", text)
+
+
+def accented(letter: str, accent: str) -> str | None:
+    """The letter with this accent on it, if there is such a letter."""
+    composed = unicodedata.normalize("NFC", DOTLESS.get(letter, letter) + SPACING_ACCENTS[accent])
+    return composed if letter.isalpha() and len(composed) == 1 else None
 
 
 def accounts_for(glyph_text: str, reference: str) -> bool:
@@ -61,5 +67,7 @@ def accounts_for(glyph_text: str, reference: str) -> bool:
 
 def _letters(text: str) -> str:
     return "".join(
-        char for char in unicodedata.normalize("NFKD", readable(text).casefold()) if char.isalnum()
+        char
+        for char in unicodedata.normalize("NFKD", readable(text).casefold())
+        if char.isalnum() and char not in SPACING_ACCENTS
     )

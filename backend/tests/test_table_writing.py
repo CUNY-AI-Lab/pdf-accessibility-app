@@ -420,7 +420,10 @@ def test_the_words_of_each_list_item_are_told_apart() -> None:
         "<table><tr><td>a<ul><li>b<ul><li>c</li></ul></li></ul>d<ol><li>e</li></ol></td><td><li>f</li></td></tr></table>"
     )
     assert table.cells[0].text == "a b c d e"
-    assert table.cells[0].items == [None, (0, 0), (0, 1), None, (1, 2)]
+    outer = (("L", 0), ("LI", 1))
+    assert table.cells[0].items == [
+        (0, ()), (1, outer), (2, (*outer, ("L", 2), ("LI", 3))), (3, ()), (4, (("L", 4), ("LI", 5)))
+    ]
     assert table.cells[1].items == [None]
 
 
@@ -428,7 +431,10 @@ def test_the_words_of_each_paragraph_in_a_cell_are_told_apart() -> None:
     table = parse_table(
         "<table><tr><td>a<p>b c</p><p>d<ul><li>e<p>f</p></li></ul></td><td><p>g h</p></td></tr></table>"
     )
-    assert table.cells[0].items == [None, (None, 0), (None, 0), (None, 1), (0, 2), (0, 2)]
+    item = (("L", 2), ("LI", 3))
+    assert table.cells[0].items == [
+        (0, ()), (1, (("P", 0),)), (1, (("P", 0),)), (2, (("P", 1),)), (3, item), (4, (*item, ("P", 4)))
+    ]
     # One paragraph is all the cell is.
     assert table.cells[1].items == [None, None]
 
@@ -446,6 +452,30 @@ async def test_the_paragraphs_of_a_cell_are_heard_apart(tmp_path: Path) -> None:
     spoken = " ".join(plan.reading(0).split())
     assert "<td><p>Concept map</p> <p>Case studies</p></td>" in spoken
     assert "<td>Lab visit</td>" in spoken
+    assert not checked["verapdf"]["failed_rules"]
+
+
+async def test_a_cell_keeps_its_headings_and_the_lists_inside_its_lists(tmp_path: Path) -> None:
+    words = [["Policy", "Late work"], ["", "Hand in:"], ["", "one draft"], ["", "one essay"], ["", "Ask early"], ["Grades", "On Fridays"]]
+    path = _draw(
+        tmp_path / "t.pdf", [[(text, 72 + 100 * c) for c, text in enumerate(row) if text] for row in words],
+        "BT /F1 20 Tf 72 740 Td (Syllabus) Tj ET\n",
+    )
+    title = _element("heading", "Syllabus", 740, size=20, level=1)
+    plan = await _compiled(path, _structure([title, _grid(words)]))
+    cell = (
+        "<td><h2>Late work</h2> <ul><li>Hand in: <ul><li>one draft</li> <li>one essay</li></ul></li> "
+        "<li>Ask early</li></ul></td>"
+    )
+    written = (
+        f'<table><tr><th scope="row">Policy</th>{cell}</tr>'
+        '<tr><th scope="row">Grades</th><td>On Fridays</td></tr></table>'
+    )
+    assert (await plan.handle_write_table([1], written))["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert cell in " ".join(plan.reading(0).split())
+    assert [(h["level"], h["text"]) for h in plan.outline()] == [(1, "Syllabus"), (2, "Late work")]
+    assert plan.bookmarks_are_the_headings()
     assert not checked["verapdf"]["failed_rules"]
 
 

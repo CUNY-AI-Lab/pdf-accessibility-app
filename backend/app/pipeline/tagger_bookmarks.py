@@ -14,6 +14,7 @@ from app.pipeline.tagger_geometry import (
     _normalize_title_like_text,
     _obj_key,
 )
+from app.pipeline.tagger_normalization import headings_in
 
 logger = logging.getLogger(__name__)
 TOC_TRAILING_PAGE_RE = re.compile(
@@ -79,9 +80,7 @@ def _docling_heading_bookmark_entries(
         return []
 
     entries: list[dict[str, Any]] = []
-    for order_index, element in enumerate(elements):
-        if not isinstance(element, dict) or element.get("type") != "heading":
-            continue
+    for order_index, element in enumerate(headings_in(elements)):
         if selected_only and not bool(element.get("bookmark_include")):
             continue
         text = _clean_bookmark_label(

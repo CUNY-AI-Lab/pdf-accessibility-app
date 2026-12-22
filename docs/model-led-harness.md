@@ -49,8 +49,8 @@ with a close-up and the file's own letters, because a model reads past an author
   instead of it.
 - **Leave a picture silent by accident.** A picture without text can't be turned into a table
   or a paragraph, which would drop its description. A picture without a description is a
-  problem until it has one or is marked decorative. So is a description that the finished
-  file never speaks.
+  problem until it has one or is marked decorative. So is a description, or any other words a
+  fixer gave, that the finished file never speaks, down to one replaced word.
 - **Approve by failing to answer.** A review that can't be read is asked for again and never
   counts as a pass.
 
@@ -60,8 +60,9 @@ with a close-up and the file's own letters, because a model reads past an author
   can write the table out as HTML, the way the page prints it. Each word is then found on the
   page, and the cells are made from the file's own text. The HTML only says which words share a
   cell. If the page has words the fixer left out, nothing changes and it is told which ones.
-  A list inside a cell is written with `<ul>` and `<li>`, and becomes a real list in that cell.
-  Separate paragraphs in a cell are written with `<p>`. Words of the old table that the new one
+  A list inside a cell is written with `<ul>` and `<li>`, and becomes a real list in that cell,
+  as does a list inside its items. A heading in a cell is written with `<h1>` to `<h6>`, and
+  separate paragraphs with `<p>`. Words of the old table that the new one
   doesn't have become elements of their own.
 - **Lists.** A list is whatever list items follow one another in the decided order. A heading or
   picture between two items ends one list and starts another.
@@ -72,6 +73,10 @@ with a close-up and the file's own letters, because a model reads past an author
   tagger's own rules for all this apply only when nobody has said.
 - **In two columns.** Text with several boxes is read in the order of its boxes, whatever order the
   file draws them in. Elements that are joined are read in the order given.
+- **Drawn twice.** Text drawn again over itself to look bold is tagged once, and the second copy is
+  left out of what is read.
+- **Accents.** An accent drawn as a character of its own is read with the letter it sits over.
+  Only that word is respelled, so the rest of the text can still be changed.
 - **Links.** Links to the same place with nothing between their words are one link, as when a link
   runs over a line. So is a link with no words beside one that has them.
 

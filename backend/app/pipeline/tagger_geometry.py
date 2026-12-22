@@ -420,7 +420,7 @@ def _element_boxes(item: dict[str, Any]) -> list[dict[str, float]]:
 class ContentTarget:
     """A box content can belong to: one of a text or artifact element's
     boxes, a table cell, or a link or a passage in another language nested
-    inside either, or an item of a list in a cell. Targets of the same element,
+    inside either, or a piece of a cell that has several. Targets of the same element,
     cell, item, link and passage are the same owner."""
 
     elem_idx: int
@@ -434,9 +434,9 @@ class ContentTarget:
     # its owner's (or ""), and the words spoken for it ("" for its own, None
     # for a passage that is silent).
     passage: tuple[int, str, str | None] | None = None
-    # Which of its cell's lists, or None for a paragraph, and which of all the
-    # items and paragraphs there.
-    item: tuple[int | None, int] | None = None
+    # Which of its cell's pieces, and the elements around that piece in the
+    # cell, outermost first, each a structure type and its number there.
+    item: tuple[int, tuple[tuple[str, int], ...]] | None = None
     # Where the box comes among its owner's, set where the file draws them in
     # another order (see _number_parts).
     part: tuple[int, int] | None = None
@@ -444,7 +444,7 @@ class ContentTarget:
 
 def _glyph_key(glyph: MeasuredGlyph) -> tuple:
     box = glyph.bbox
-    return (glyph.text, *(round(box[side], 2) for side in "lbrt"))
+    return (glyph.text, glyph.again, *(round(box[side], 2) for side in "lbrt"))
 
 
 def _as_positive_int(value: Any, default: int = 1) -> int:
