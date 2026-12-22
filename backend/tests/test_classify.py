@@ -245,3 +245,67 @@ async def test_classify_pdf_continues_without_language_after_probe_ocr_timeout(
     assert result.type == "scanned"
     assert result.pages_with_text == 0
     assert result.detected_language is None
+
+
+def _write_sideways_layer_pdf(path: Path, *, turn: int, rotate: int = 0, visible: str = "", **kw) -> None:
+    """A page image under an invisible text layer running ``turn`` quarter turns."""
+    _write_text_image_pdf(path, **kw)
+    a, b, c, d = [(1, 0, 0, 1), (0, 1, -1, 0), (-1, 0, 0, -1), (0, -1, 1, 0)][turn]
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[-1]
+        page.obj["/Contents"] = pdf.make_stream(
+            b"q 612 0 0 792 0 0 cm /Im0 Do Q\n"
+            + f"BT /F1 12 Tf 3 Tr {a} {b} {c} {d} 300 400 Tm (Recognized text) Tj ET\n".encode()
+            + f"BT /F1 12 Tf 0 Tr 72 40 Td ({visible}) Tj ET\n".encode()
+        )
+        page.obj["/Rotate"] = rotate
+        pdf.save(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "turn,rotate,visible,expected",
+    [
+        (3, 0, "", [0]),  # the layer runs down a page shown upright
+        (1, 0, "", [0]),
+        (0, 90, "", [0]),
+        (0, 0, "", []),  # the layer runs as the page is shown
+        (1, 90, "", []),
+        (3, 0, "Page 3 of 12", []),  # visible text is not an OCR layer's to replace
+    ],
+)
+async def test_classify_pdf_reads_again_a_scan_whose_ocr_layer_runs_sideways(
+    monkeypatch, tmp_path, turn, rotate, visible, expected
+):
+    pdf_path = tmp_path / "scan.pdf"
+    _write_sideways_layer_pdf(
+        pdf_path, turn=turn, rotate=rotate, visible=visible, producer="Report generator"
+    )
+    monkeypatch.setattr(classify, "_sample_pdf_language", AsyncMock(return_value=None))
+    monkeypatch.setattr(classify, "_probe_ocr_detect", AsyncMock(return_value=None))
+
+    result = await classify.classify_pdf(pdf_path)
+
+    assert result.ocr_pages == expected
+    assert result.force_ocr_pages == []
+    assert result.type == ("mixed" if expected else "digital")
+
+
+@pytest.mark.asyncio
+async def test_classify_pdf_rereads_only_the_sideways_page_of_an_ocr_scan(monkeypatch, tmp_path):
+    pdf_path = tmp_path / "paper-capture.pdf"
+    _write_sideways_layer_pdf(
+        pdf_path,
+        turn=3,
+        pages=3,
+        creator="ocrmypdf 14.4.0 / Tesseract OCR-PDF",
+        producer="Adobe Acrobat Paper Capture Plug-in",
+        render_mode=3,
+    )
+    monkeypatch.setattr(classify, "_sample_pdf_language", AsyncMock(return_value=None))
+    monkeypatch.setattr(classify, "_probe_ocr_detect", AsyncMock(return_value=None))
+
+    result = await classify.classify_pdf(pdf_path)
+
+    assert result.type == "mixed"
+    assert result.ocr_pages == [2]

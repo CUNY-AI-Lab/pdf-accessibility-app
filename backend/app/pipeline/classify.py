@@ -16,6 +16,7 @@ from pdfminer.layout import LTChar, LTContainer, LTImage
 
 from app.pipeline.fonts.ocr import unmapped_type3_pages
 from app.pipeline.language import detect_language
+from app.pipeline.page_orientation import ocr_layer_runs_sideways
 from app.pipeline.pdf_repair import pdfminer_readable
 from app.pipeline.subprocess_utils import communicate_with_timeout, subprocess_process_group_kwargs
 from app.services.pdf_preflight import (
@@ -234,6 +235,15 @@ def _image_text_pages(pdf_path: Path, candidates: list[int]) -> list[int]:
     return found
 
 
+def _sideways_ocr_layer_pages(pdf_path: Path, candidates: list[int]) -> list[int]:
+    """Of ``candidates`` (0-based), the scanned pages whose earlier OCR layer
+    runs sideways to the page as shown. --redo-ocr replaces that layer."""
+    if not candidates:
+        return []
+    with pdfium.PdfDocument(pdf_path) as document:
+        return [index for index in candidates if ocr_layer_runs_sideways(document[index])]
+
+
 def _has_invisible_text(page: pdfium.PdfPage) -> bool:
     return any(
         pdfium_c.FPDFPageObj_GetType(page_object.raw) == pdfium_c.FPDF_PAGEOBJ_TEXT
@@ -340,19 +350,18 @@ async def classify_pdf(pdf_path: Path) -> ClassificationResult:
                 for index in no_text_pages
                 if page_image_pixels_of(pdf.pages[index]) >= _IMAGE_TEXT_PAGE_MIN_PIXELS
             ]
-            image_text_pages = _image_text_pages(
-                pdf_path,
-                [
-                    index
-                    for index in text_pages
-                    if page_image_pixels_of(pdf.pages[index]) >= _IMAGE_TEXT_PAGE_MIN_PIXELS
-                ],
-            )
+            text_pages_with_images = [
+                index
+                for index in text_pages
+                if page_image_pixels_of(pdf.pages[index]) >= _IMAGE_TEXT_PAGE_MIN_PIXELS
+            ]
+            image_text_pages = _image_text_pages(pdf_path, text_pages_with_images)
+            sideways_layer_pages = _sideways_ocr_layer_pages(pdf_path, text_pages_with_images)
 
             if ratio < 0.1:
                 classification = "scanned"
                 confidence = 1 - ratio
-            elif not force_pages and _is_ocr_scan_with_text(
+            elif not force_pages and not sideways_layer_pages and _is_ocr_scan_with_text(
                 workload,
                 pages_with_text=pages_with_text,
                 total_pages=total,
@@ -362,7 +371,9 @@ async def classify_pdf(pdf_path: Path) -> ClassificationResult:
                     workload.image_heavy_pages / max(workload.page_count, 1) if workload else 0.0
                 )
                 confidence = min(1.0, max(0.75, (ratio + image_heavy_ratio) / 2))
-            elif ratio > 0.9 and not image_text_pages and not image_only_pages and not force_pages:
+            elif ratio > 0.9 and not (
+                image_text_pages or image_only_pages or force_pages or sideways_layer_pages
+            ):
                 classification = "digital"
                 confidence = ratio
             else:
@@ -378,8 +389,12 @@ async def classify_pdf(pdf_path: Path) -> ClassificationResult:
                 total_image_pixels=workload.total_image_pixels if workload else 0,
                 ocr_scan_like=bool(workload and workload.is_ocr_scan_like),
                 ocr_pages=(
-                    sorted(set(no_text_pages) | set(image_text_pages) | set(force_pages))
-                    if (classification == "mixed" and image_text_pages) or force_pages
+                    sorted(
+                        {*no_text_pages, *image_text_pages, *force_pages, *sideways_layer_pages}
+                    )
+                    if (classification == "mixed" and image_text_pages)
+                    or force_pages
+                    or sideways_layer_pages
                     else []
                 ),
                 force_ocr_pages=force_pages,

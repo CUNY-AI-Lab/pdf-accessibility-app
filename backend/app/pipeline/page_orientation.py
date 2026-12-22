@@ -61,11 +61,11 @@ INVISIBLE_MODES = {
 }
 
 
-def text_turns(page: pdfium.PdfPage) -> Counter[int]:
-    """How many of the page's visible glyphs run each number of quarter
-    turns counterclockwise, from each glyph's matrix in user space (as
-    MeasuredGlyph.turn). Spaces, characters pdfium inferred and invisible
-    text do not count."""
+def text_turns(page: pdfium.PdfPage, *, invisible: bool = False) -> Counter[int]:
+    """How many of the page's visible glyphs (or, with ``invisible``, of its
+    invisible ones) run each number of quarter turns counterclockwise, from
+    each glyph's matrix in user space (as MeasuredGlyph.turn). Spaces and
+    characters pdfium inferred do not count."""
     text_page = page.get_textpage()
     try:
         turns: Counter[int] = Counter()
@@ -77,7 +77,8 @@ def text_turns(page: pdfium.PdfPage) -> Counter[int]:
                 chr(code).isspace()
                 or pdfium_c.FPDFText_IsGenerated(text_page, index) == 1
                 or not text_object
-                or pdfium_c.FPDFTextObj_GetTextRenderMode(text_object) in INVISIBLE_MODES
+                or (pdfium_c.FPDFTextObj_GetTextRenderMode(text_object) in INVISIBLE_MODES)
+                != invisible
                 or not pdfium_c.FPDFText_GetMatrix(text_page, index, ctypes.byref(matrix))
             ):
                 continue
@@ -85,6 +86,22 @@ def text_turns(page: pdfium.PdfPage) -> Counter[int]:
         return turns
     finally:
         text_page.close()
+
+
+def ocr_layer_runs_sideways(page: pdfium.PdfPage) -> bool:
+    """Whether the page's only text is an invisible OCR layer, a strict
+    majority of which runs another way than the page is shown. An engine that
+    read the page sideways usually recognized symbols, not words, so the page
+    has to be read again."""
+    turns = text_turns(page, invisible=True)
+    if not turns:
+        return False
+    turn, count = turns.most_common(1)[0]
+    return (
+        count * 2 > turns.total()
+        and turn * 90 != PageFrame.of(page).rotation
+        and not text_turns(page)
+    )
 
 
 def sideways_pages(pdf_path: Path, only: Collection[int] | None = None) -> dict[int, SidewaysPage]:
