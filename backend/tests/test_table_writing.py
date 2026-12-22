@@ -942,7 +942,8 @@ async def test_a_table_in_a_cell_cut_by_a_page_break_is_one_table(tmp_path: Path
     heard = [re.sub(r"\s*(<[^>]*>)\s*", r"\1", plan.reading(page)) for page in (0, 1)]
     begun = "<table>" if own_header else "<table continued>"
     assert f"{CONTINUED}{begun}<tr><{cell}>Two</{cell}><{cell}>Docks</{cell}></tr></table></td>" in heard[1]
-    assert f"<td>One</td><td>Boats</td></tr></table>{CONTINUES}" in heard[0]
+    goes_on = "" if own_header else CONTINUES
+    assert f"<td>One</td><td>Boats</td></tr>{goes_on}</table>{CONTINUES}" in heard[0]
     made = tmp_path / "made.pdf"
     await tag_pdf(path, made, plan.export_clean_plan()[0], [], language="en")
     with pikepdf.open(made) as pdf:
