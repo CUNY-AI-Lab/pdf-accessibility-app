@@ -60,6 +60,8 @@ class Glyph:
     # Whether it is silent, or other words are spoken for it, so nobody has to write it.
     replaced: bool = False
     silent: bool = False
+    # The point it is drawn at (see page_glyphs.is_in_passage).
+    at: tuple[float, float] | None = None
 
     @property
     def x(self) -> float:

@@ -13,7 +13,7 @@ import regex
 
 from app.pipeline.element_text import beside_leaders, in_leaders
 from app.pipeline.page_frame import PageFrame
-from app.pipeline.page_glyphs import MeasuredGlyph, MeasuredTextOp, union_bbox
+from app.pipeline.page_glyphs import MeasuredGlyph, MeasuredTextOp, is_in_passage, union_bbox
 from app.pipeline.tagger_content_geometry import (
     _extract_form_invocations,
     _extract_text_show_runs,
@@ -97,6 +97,7 @@ def _passage_targets(
                 str(passage.get("lang") or ""),
                 None if passage.get("silent") else str(passage.get("spoken") or ""),
             ),
+            passage_drawn=passage,
         )
         for number, passage in enumerate(owner.get("passages") or [])
         for box in passage["boxes"]
@@ -117,7 +118,7 @@ def _upright(box: dict[str, float], turn: int) -> dict[str, float]:
 
 
 def _owner_of(
-    box: dict[str, float], targets: list[ContentTarget], turn: int = 0
+    box: dict[str, float], targets: list[ContentTarget], turn: int = 0, at: tuple[float, float] | None = None
 ) -> ContentTarget | None:
     """The target content belongs to: one whose box holds the middle of the
     content's height and at least half of its width, as element text takes
@@ -125,7 +126,8 @@ def _owner_of(
     run from the font's descent to its ascent, taller than the ink Docling
     draws its boxes around, so height is judged by the middle. Of several
     (nested boxes, such as line numbers inside a paragraph's box), the
-    smallest. Height and width are the text's own, for text that runs `turn` quarter turns from left to right."""
+    smallest. Height and width are the text's own, for text that runs `turn` quarter turns from left to right.
+    ``at`` is the point its first letter is drawn at (see is_in_passage)."""
     box = _upright(box, turn)
     middle = (box["b"] + box["t"]) / 2
     width = box["r"] - box["l"]
@@ -148,6 +150,7 @@ def _owner_of(
         # first letter's hangs over the line below, whose words are not its.
         if target.passage is not None and not (
             box["b"] <= (target_box["b"] + target_box["t"]) / 2 <= box["t"]
+            and is_in_passage(target.passage_drawn, at)
         ):
             continue
         if target.passage is not None or target.item is not None:
@@ -267,7 +270,7 @@ def _word_owners(
     owners: dict[tuple, ContentTarget | None] = {}
     word_owner: list[ContentTarget | None] = []
     for word in words:
-        owner = _owner_of(union_bbox(glyph.bbox for glyph in word), targets, word[0].turn)
+        owner = _owner_of(union_bbox(glyph.bbox for glyph in word), targets, word[0].turn, word[0].at)
         word_owner.append(owner)
         for glyph in word:
             owners[_glyph_key(glyph)] = owner

@@ -31,7 +31,7 @@ import pypdfium2.raw as pdfium_c
 
 from app.pdfium_guard import PDFIUM_LOCK
 from app.pipeline.element_text import SPACING_ACCENTS, accented
-from app.pipeline.page_glyphs import StreamKey
+from app.pipeline.page_glyphs import StreamKey, is_in_passage
 from app.services.pdf_inspection import inspection_pdf, inspection_pdfium
 from app.services.pdf_objects import pdf_named_resource
 
@@ -142,6 +142,8 @@ class Word:
     start: int
     end: int
     box: Box
+    # The point its first letter is drawn at.
+    at: tuple[float, float]
 
 
 class PdfiumText:
@@ -322,6 +324,7 @@ class PdfiumText:
                 index
                 for word in words
                 if any(_middle_inside(word.box, box) for box in passage["boxes"])
+                and is_in_passage(passage, word.at)
                 for index in range(word.start, word.end)
             ]
             instead |= dict.fromkeys(held, "") | {i: str(passage.get("spoken") or "") for i in held[:1]}
@@ -359,6 +362,13 @@ def _share_inside(word: Box, box: Box) -> float:
     return share
 
 
+def letter_point(textpage: pdfium.PdfTextPage, index: int) -> tuple[float, float]:
+    """The point a character is drawn at, where its baseline begins."""
+    x, y = ctypes.c_double(), ctypes.c_double()
+    pdfium_c.FPDFText_GetCharOrigin(textpage.raw, index, x, y)
+    return x.value, y.value
+
+
 def _page_words(page: pdfium.PdfPage) -> tuple[PageText, list[Word]]:
     # One lock hold per page: the guard would otherwise pass the lock
     # between threads on every character call.
@@ -391,7 +401,7 @@ def _textpage_words(textpage: pdfium.PdfTextPage) -> tuple[PageText, list[Word]]
                 max(word.box[3], box[3]),
             )
         else:
-            words.append(Word(index, index + 1, box))
+            words.append(Word(index, index + 1, box, letter_point(textpage, index)))
     result.reads_as = _accented_letters(textpage, result.chars)
     return result, words
 

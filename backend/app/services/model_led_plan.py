@@ -44,14 +44,15 @@ from app.pipeline.fidelity import (
     _output_figures,
 )
 from app.pipeline.page_frame import PageFrame
-from app.pipeline.pdfium_text import PdfiumText, dropped_spaces
+from app.pipeline.page_glyphs import is_in_passage
+from app.pipeline.pdfium_text import PdfiumText, dropped_spaces, letter_point
 from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import SourceReading, TaggingResult, annotation_rect, tag_pdf
 from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
 from app.pipeline.tagger_bookmarks import _bookmark_plan_entries
-from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, place_by_position
+from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, ContentTarget, place_by_position
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy, headings_in
-from app.pipeline.tagger_ownership import _page_vertical_rules, _word_break
+from app.pipeline.tagger_ownership import _owner_of, _page_vertical_rules, _word_break
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.tagger_structure import group_lists_in_order
 from app.pipeline.tagger_table_structure import (
@@ -676,7 +677,7 @@ def _mark_replaced(glyphs: list[Glyph], owners: Iterable[dict[str, Any]]) -> Non
     """Mark the letters that replace_words has silenced or given other words."""
     passages = [p for owner in owners for p in owner.get("passages") or [] if _is_replaced(p)]
     for glyph in glyphs:
-        held = [p for p in passages if any(_holds(box, glyph) for box in p["boxes"])]
+        held = [p for p in passages if is_in_passage(p, glyph.at) and any(_holds(box, glyph) for box in p["boxes"])]
         glyph.replaced, glyph.silent = bool(held), any(p.get("silent") for p in held)
 
 
@@ -887,7 +888,15 @@ def _characters_in_sync(
 
 def _characters(input_pdf: Path, page_index: int) -> list[tuple[str, CharBox]]:
     """Every character of a page and its box in user space, in the order the
-    text runs. PDFium has a code of its own for a hyphen that ends a line."""
+    text runs."""
+    return [(char, box) for char, box, _ in _drawn_characters(input_pdf, page_index)]
+
+
+def _drawn_characters(
+    input_pdf: Path, page_index: int
+) -> list[tuple[str, CharBox, dict[str, float]]]:
+    """These, and the point each is drawn at, as a box of no size. PDFium has
+    a code of its own for a hyphen that ends a line."""
     with PDFIUM_LOCK:
         doc = pdfium.PdfDocument(str(input_pdf))
         try:
@@ -897,26 +906,28 @@ def _characters(input_pdf: Path, page_index: int) -> list[tuple[str, CharBox]]:
                 shown
                 for i in range(page.count_chars())
                 for box in [page.get_charbox(i, loose=True)]
-                for shown in ([(" ", (box[0], box[1], box[0], box[3]))] if i in spaced else [])
-                + [(page.get_text_range(i, 1), box)]
+                for at in [_as_box(letter_point(page, i) * 2)]
+                for shown in ([(" ", (box[0], box[1], box[0], box[3]), at)] if i in spaced else [])
+                + [(page.get_text_range(i, 1), box, at)]
             ]
         finally:
             doc.close()
-    return [("-" if char in {"\x02", "\ufffe"} else char, box) for char, box in drawn]
+    return [("-" if char in {"\x02", "\ufffe"} else char, box, at) for char, box, at in drawn]
 
 
 def _glyphs_sync(input_pdf: Path, page_index: int, frame: PageFrame) -> list[Glyph]:
     """Every character drawn on a page, in the order the text runs, with its
     box in the plan's frame."""
-    drawn = _characters(input_pdf, page_index)
+    drawn = _drawn_characters(input_pdf, page_index)
     glyphs: list[Glyph] = []
     spaced = True
-    for text, (left, bottom, right, top) in drawn:
+    for text, (left, bottom, right, top), at in drawn:
         if not _squeezed(text):
             spaced = True
             continue
         box = frame.to_docling({"l": left, "b": bottom, "r": right, "t": top})
-        glyphs.append(Glyph(text, box, spaced))
+        point = frame.to_docling(at)
+        glyphs.append(Glyph(text, box, spaced, at=(point["l"], point["b"])))
         spaced = False
     return glyphs
 
@@ -1047,22 +1058,34 @@ def _join_spoken(merged: dict[str, Any], targets: list[dict[str, Any]]) -> None:
 CharBox = tuple[float, float, float, float]
 
 
-def _word_boxes_sync(
-    input_pdf: Path, page_index: int, boxes: list[dict[str, float]], words: str
-) -> list[dict[str, float]]:
-    """A box for each line of each place these words stand inside the boxes."""
-    return [
-        box
-        for chars in _word_matches_sync(input_pdf, page_index, boxes, words)
-        for box in _line_boxes(chars)
-    ]
+def _as_box(char: CharBox) -> dict[str, float]:
+    return dict(zip("lbrt", char, strict=True))
 
 
-def _word_matches_sync(
-    input_pdf: Path, page_index: int, boxes: list[dict[str, float]], words: str
-) -> list[list[CharBox]]:
-    """The characters of each place these words stand inside the boxes."""
-    return [place.chars for place in _word_places_sync(input_pdf, page_index, boxes, words)]
+def _drawn_at(
+    drawn: list[tuple[str, CharBox, dict[str, float]]], numbers: set[int]
+) -> dict[str, list[dict[str, float]]]:
+    """Where these of a page's characters are, for a passage of the plan: a
+    box around each stretch of them. Where the boxes also hold other words,
+    the points its own letters and theirs are drawn at (see is_in_passage)."""
+    boxes = _line_boxes([box for number, (_, box, _) in enumerate(drawn) if number in numbers])
+    around = [ContentTarget(0, box=box, passage=passage) for box in boxes for passage in (None, (0, "", None))]
+    others: list[dict[str, float]] = []
+    word: list[int] = []
+    for number, (char, box, _) in enumerate([*drawn, (" ", (0.0,) * 4, {})]):
+        ends = not _squeezed(char)
+        if word and (ends or _word_break(_as_box(drawn[word[-1]][1]), _as_box(box))):
+            held = _around([drawn[letter][1] for letter in word])
+            if numbers.isdisjoint(word) and any(
+                (owner := _owner_of(held, around, turn)) and owner.passage for turn in (0, 1)
+            ):
+                others += [drawn[letter][2] for letter in word]
+            word = []
+        if not ends:
+            word.append(number)
+    if not others:
+        return {"boxes": boxes}
+    return {"boxes": boxes, "letters": [drawn[number][2] for number in sorted(numbers)], "other_letters": others}
 
 
 @dataclass(frozen=True)
@@ -1077,6 +1100,8 @@ class WordPlace:
     after: str
     # The page's text around it.
     around: str
+    # Where it is, as a passage has it (see _drawn_at).
+    drawn_at: dict[str, list[dict[str, float]]]
 
 
 def _word_places_sync(
@@ -1084,11 +1109,11 @@ def _word_places_sync(
 ) -> list[WordPlace]:
     """Each place these words stand inside the boxes, in the order the page's
     text runs: as words of their own if they are there, else within others."""
-    drawn = _characters(input_pdf, page_index)
+    drawn = _drawn_characters(input_pdf, page_index)
     # Each squeezed letter with its character's box and number, and whether a word starts there.
     letters: list[tuple[str, CharBox, bool, int]] = []
     previous: CharBox | None = None
-    for number, (char, box) in enumerate(drawn):
+    for number, (char, box, _) in enumerate(drawn):
         if not (squeezed := _squeezed(char)):
             previous = None
             continue
@@ -1099,10 +1124,7 @@ def _word_places_sync(
         ):
             previous = box
             continue
-        starts = previous is None or _word_break(
-            {"l": previous[0], "b": previous[1], "r": previous[2], "t": previous[3]},
-            {"l": box[0], "b": box[1], "r": box[2], "t": box[3]},
-        )
+        starts = previous is None or _word_break(_as_box(previous), _as_box(box))
         letters += [(letter, box, starts and at == 0, number) for at, letter in enumerate(squeezed)]
         previous = box
     text, wanted = "".join(letter for letter, *_ in letters), _squeezed(words)
@@ -1115,37 +1137,39 @@ def _word_places_sync(
             end += 1
         held = letters[start:end]
         first, last = held[0][3], held[-1][3]
-        around = "".join(char for char, _ in drawn[max(first - 30, 0) : last + 30])
+        around = "".join(char for char, *_ in drawn[max(first - 30, 0) : last + 30])
         places.append(
             WordPlace(
                 chars=list(dict.fromkeys(box for _, box, _, _ in held)),
-                before="".join(char for char, _ in drawn[first : letters[match.start()][3]]).strip(),
-                after="".join(char for char, _ in drawn[letters[match.end() - 1][3] + 1 : last + 1]).strip(),
+                drawn_at=_drawn_at(drawn, {number for *_, number in held}),
+                before="".join(char for char, *_ in drawn[first : letters[match.start()][3]]).strip(),
+                after="".join(char for char, *_ in drawn[letters[match.end() - 1][3] + 1 : last + 1]).strip(),
                 around=" ".join(around.split()),
             )
         )
     return [place for place in places if not place.before and not place.after] or places
 
 
-def _line_boxes(chars: list[CharBox]) -> list[dict[str, float]]:
-    """A box around each line of these characters. A large first letter drawn
-    over several lines is on none of them, and has its own. Text runs across
-    the page or up or down it, whichever way makes fewer lines of it."""
+def _in_frame(drawn_at: dict[str, list[dict[str, float]]], frame: PageFrame) -> dict[str, list[dict[str, float]]]:
+    return {kind: [frame.to_docling(box) for box in boxes] for kind, boxes in drawn_at.items()}
 
-    def lines(low: int, high: int) -> list[list[CharBox]]:
+
+def _line_boxes(chars: list[CharBox]) -> list[dict[str, float]]:
+    """A box around each stretch of these characters that stands on one line
+    in one size, as a box around a tall letter and small ones has its middle
+    above or below the small ones. Text runs across the page or up or down it,
+    whichever way makes fewer stretches of it."""
+
+    def stretches(low: int, high: int) -> list[list[CharBox]]:
         found: list[list[CharBox]] = []
         for box in chars:
-            # Each holds the middle of the other.
-            if found and all(
-                a[low] <= (b[low] + b[high]) / 2 <= a[high]
-                for a, b in ((found[-1][-1], box), (box, found[-1][-1]))
-            ):
+            if found and all(math.isclose(found[-1][-1][side], box[side], abs_tol=0.5) for side in (low, high)):
                 found[-1].append(box)
             else:
                 found.append([box])
         return found
 
-    return [_around(line) for line in min(lines(1, 3), lines(0, 2), key=len)]
+    return [_around(stretch) for stretch in min(stretches(1, 3), stretches(0, 2), key=len)]
 
 
 def _found_after(text: str, needle: str, at: int) -> int | None:
@@ -3286,14 +3310,14 @@ class RemediationPlan:
             self._touched(page)
             return {"ok": True, "id": elem_id, "marked": _marked_words(owner)}
         frame = self.frames()[page]
-        boxes = await to_thread(
-            _word_boxes_sync,
+        found = await to_thread(
+            _word_places_sync,
             self.input_pdf,
             page,
             [frame.to_user_space(box) for box in [*(_boxes_of(owner) or _boxes_of(elem)), *(owner.get("beyond") or [])]],
             words,
         )
-        if not boxes:
+        if not found:
             return {"ok": False, "error": f'"{words[:80]}" is not in its text as the file has it.'}
         passages = [
             p
@@ -3301,9 +3325,7 @@ class RemediationPlan:
             if not (p.get("lang") and _squeezed(p["words"]) == _squeezed(words))
         ]
         if lang.strip():
-            passages.append(
-                {"lang": lang.strip(), "words": words, "boxes": [frame.to_docling(b) for b in boxes]}
-            )
+            passages += [{"lang": lang.strip(), "words": words} | _in_frame(place.drawn_at, frame) for place in found]
         owner["passages"] = passages
         self._touched(page)
         return {"ok": True, "id": elem_id, "marked": _marked_words(owner)}
@@ -3395,14 +3417,14 @@ class RemediationPlan:
         )
         if question := self._question(f'"{words[:80]}" in element {elem_id}', {"text": words}, spoken):
             return {"ok": False, "error": question}
-        boxes = [frame.to_docling(b) for b in _line_boxes(chars)]
+        drawn_at = _in_frame(place.drawn_at, frame)
         passages = [
             p
             for p in owner.get("passages") or []
-            if not (_is_replaced(p) and p["boxes"] == boxes)
+            if not (_is_replaced(p) and all(p.get(kind) == drawn_at.get(kind) for kind in ("boxes", "letters")))
         ]
         if spoken != words:
-            passages.append({"words": words, "spoken": spoken, "silent": not spoken, "boxes": boxes})
+            passages.append({"words": words, "spoken": spoken, "silent": not spoken} | drawn_at)
         owner["passages"] = passages
         self._touched(page)
         return {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}

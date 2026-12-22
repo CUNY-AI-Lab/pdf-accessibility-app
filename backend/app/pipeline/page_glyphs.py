@@ -31,6 +31,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
+from typing import Any
 
 import pikepdf
 from pdfminer.cmapdb import IdentityCMap, IdentityCMapByte
@@ -94,6 +95,8 @@ class MeasuredGlyph:
     font_size: float = 0.0
     # Whether its string was drawn here before (see _mark_repeats).
     again: bool = False
+    # The point it is drawn at, where its baseline begins.
+    at: tuple[float, float] | None = None
 
 
 def code_spans(font, string: bytes) -> list[tuple[int, int]]:
@@ -114,6 +117,21 @@ def code_spans(font, string: bytes) -> list[tuple[int, int]]:
                 start, seen = end, count
         return spans
     return [(i, i + width) for i in range(0, len(string) - width + 1, width)]
+
+
+def is_in_passage(passage: dict[str, Any], at: tuple[float, float] | None) -> bool:
+    """Whether a letter inside a passage's boxes is one of the passage's.
+    Where other words are drawn inside them too, over its own or between them,
+    the passage has the points its own ``letters`` are drawn at and those of
+    the ``other_letters``, and the letter is of the nearer. PDF readers
+    measure a letter's box each in its own way, but the point is the file's."""
+    if at is None or not (others := passage.get("other_letters")):
+        return True
+
+    def nearest(letters: list[dict[str, float]]) -> float:
+        return min(math.hypot(letter["l"] - at[0], letter["b"] - at[1]) for letter in letters)
+
+    return nearest(passage["letters"]) <= nearest(others)
 
 
 def union_bbox(boxes: Iterable[dict[str, float]]) -> dict[str, float] | None:
@@ -295,6 +313,7 @@ class _Recorder(PDFLayoutAnalyzer):
             element=element,
             code=code,
             turn=round(math.atan2(char.matrix[1], char.matrix[0]) / (math.pi / 2)) % 4,
+            at=apply_matrix_pt(matrix, (0, rise)),
         )
         self.op.glyphs.append(glyph)
         target = self._target()

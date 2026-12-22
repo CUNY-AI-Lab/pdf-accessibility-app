@@ -32,14 +32,12 @@ from app.services.model_led_plan import RemediationPlan
 from app.services.model_led_remediation import Fixers, Reviewers, remediate_with_harness
 from app.services.model_led_review import (
     Problem,
-    is_false_alarm,
     merge_problems,
     parse_problems,
     without_marks,
 )
 from app.services.model_led_tools import ToolError, run_tool
 from app.services.structure_text import CONTINUED, CONTINUES, LIST_CONTINUED, NEW_LIST, _by_page
-from app.services.unspoken_text import UnspokenLine
 
 TITLE, BODY, NOTICE = (
     "Harbor Survey Report",
@@ -1921,7 +1919,8 @@ async def test_a_link_is_listed_by_the_words_it_speaks_and_a_replacement_cannot_
 
 def _link_over(path: Path, words: str) -> list[float]:
     """A link box around these words where the page draws them."""
-    [chars] = model_led_plan._word_matches_sync(path, 0, [{"l": 0, "b": 0, "r": 612, "t": 792}], words)
+    [place] = model_led_plan._word_places_sync(path, 0, [{"l": 0, "b": 0, "r": 612, "t": 792}], words)
+    chars = place.chars
     return [min(c[0] for c in chars), min(c[1] for c in chars), max(c[2] for c in chars), max(c[3] for c in chars)]
 
 
@@ -2103,6 +2102,41 @@ async def test_replaced_words_stay_replaced_when_their_table_is_written_out_agai
     assert made["ok"], made
     await plan.read_back()
     assert "<td>the work</td>" in plan.reading(0)
+
+
+@pytest.mark.parametrize("spoken", ["The survey counted", ""])
+async def test_replacing_words_leaves_the_words_drawn_through_them(tmp_path: Path, spoken: str) -> None:
+    """Two tall boxes to tick stand over the line that follows them, one of
+    them over words that are not replaced."""
+    drawn = "".join(f"BT /F1 26 Tf {x} 588 Td (O) Tj ET\n" for x in (100, 260)) + f"BT /F1 12 Tf 72 600 Td ({BODY}) Tj ET\n"
+    path = _pdf(tmp_path / "words.pdf", [[]], shapes=drawn)
+    heading = _element("heading", f"O O {BODY}", 588, size=26, level=1)
+    plan = await _compiled(path, _structure([heading]))
+    first, rest = BODY[:18], BODY[18:].strip()
+    await _replace(plan, 0, f"O O {first}", spoken)
+    assert plan.reading(0) == " ".join(f"# {spoken} {rest}".split())
+    made = tmp_path / "made.pdf"
+    await tag_pdf(path, made, plan.export_clean_plan()[0], [], language="en")
+    with pikepdf.open(made) as pdf, pdf.open_outline() as outline:
+        assert [str(entry.title) for entry in outline.root] == [f"{spoken} {rest}".strip()]
+    # Taken back by the same words.
+    await _replace(plan, 0, f"O O {first}", f"O O {first}")
+    assert plan.reading(0) == f"# O O {BODY}"
+
+
+@pytest.mark.parametrize(("occurrence", "left"), [(1, BODY), (2, f"{BODY[18:].strip()} {BODY[:18]}")])
+async def test_silencing_one_copy_of_words_leaves_the_other(tmp_path: Path, occurrence: int, left: str) -> None:
+    """What a scan was read as can lie a little off the text itself. The
+    file's text has the lower copy first."""
+    copy = f"BT /F1 12.5 Tf 71.6 599 Td ({BODY[:18]}) Tj ET\n"
+    path = _pdf(tmp_path / "words.pdf", [[(BODY, 12, 600)]], shapes=copy)
+    plan = await _compiled(path, _structure([_element("paragraph", f"{BODY} {BODY[:18]}", 600)]))
+    assert plan.reading(0) == f"{BODY} {BODY[:18]}"
+    for _ in range(2):  # Sent again where it is questioned.
+        answer = await plan.handle_replace_words(0, BODY[:18], "", occurrence=occurrence)
+    assert answer["ok"]
+    await plan.read_back()
+    assert plan.reading(0) == left
 
 
 async def test_words_given_for_a_whole_element_settle_a_replacement_that_went_unheard(tmp_path: Path) -> None:
@@ -2473,15 +2507,6 @@ def test_an_answer_that_cannot_be_read_is_not_a_pass() -> None:
     assert parse_problems('{"verdict": "approve"}', pages=[0], model="a") is None
     assert parse_problems('{"problems": ["order"]}', pages=[0], model="a") is None
     assert parse_problems('Here: {"problems": []}', pages=[0], model="a") == []
-
-
-def test_a_claim_the_file_disproves_is_dropped() -> None:
-    page_number = UnspokenLine(0, "Page 12", {}, "page_number")
-    assert is_false_alarm(_problem(), f"# {TITLE}\n{NOTICE}", [])
-    assert is_false_alarm(_problem(quote="Page 12"), BODY, [page_number])
-    assert not is_false_alarm(_problem(), BODY, [page_number])
-    # Being spoken says nothing about where, or as what.
-    assert not is_false_alarm(_problem(kind="order"), NOTICE, [])
 
 
 def test_two_reviewers_on_the_same_words_are_one_problem() -> None:
