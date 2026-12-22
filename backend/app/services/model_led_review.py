@@ -49,7 +49,8 @@ Rules for what a screen reader should speak:
 - Every visible section heading is a heading, and nothing else is. The document's title is
   level 1 and its sections start at level 2. If the title is printed again after a cover page,
   it is a level 1 heading there too. An organization's name on a cover is not a heading. Headings that look alike and do the same job get
-  the same level. Levels never skip on the way down. A bold line on its own that names what
+  the same level. Levels never skip on the way down, so a section whose parent heading isn't in the
+  file is a level higher than others like it. A bold line on its own that names what
   follows is a heading. A heading's words are also its bookmark, so a word in it that is broken
   over two lines is spoken whole, with a hyphen only if it has one of its own. A bold label that runs into its own sentence ("Note:", "Proof.",
   "Example 3.") is not, and neither are authors, dates, subtitles, pull quotes and captions.
@@ -85,7 +86,8 @@ empty line is where a paragraph, or anything else, ends; <table> marks a table, 
 <table continued> one that began on the page before; where a paragraph, list item or table runs
 over pages, <continues on a later page> ends its part on one and <continued from an earlier
 page>, or <table continued>, begins the rest, which is heard straight after that part; a table
-row cut by a page break is one row, shown on each page with that page's part of its cells;
+row cut by a page break is one row, shown on each page with that page's part of its cells, after
+the first as <tr continued>, where a cell with nothing more to say is empty;
 <ul> and <li> mark a list in a cell, <h1> to <h6> a heading there, and <p> each of its
 paragraphs when it has several;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and

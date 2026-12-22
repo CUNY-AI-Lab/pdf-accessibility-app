@@ -301,7 +301,8 @@ def screen_reader_page_markdown(
     A dash or ``#`` printed at the start of a line has a backslash before it.
     A word broken at a line end keeps its hyphen, which may be its own.
     Where a table or text runs over, CONTINUES ends its part on one page; on the
-    next a table opens with ``<table continued>`` and text begins with CONTINUED. A bullet is the ``-`` alone. ``<link>`` holds a link's words, or its
+    next a table opens with ``<table continued>``, a row that was cut with
+    ``<tr continued>``, and text begins with CONTINUED. A bullet is the ``-`` alone. ``<link>`` holds a link's words, or its
     label when it has none, and ``<lang es>`` what is marked as another language
     than the document's.
 
@@ -660,7 +661,8 @@ def _screen_reader_text(
                         cut_row[0] = []
                         for number in on_pages:
                             turn_table(number, out)
-                            emit(f"\n<{tag}{spoken_in}>", number, out)
+                            rest = "" if number == on_pages[0] else " continued"
+                            emit(f"\n<{tag}{rest}{spoken_in}>", number, out)
                             for opened, closed, on in cut_cells:
                                 words = on.get(number, "").strip()
                                 if words and any(on.get(n) for n in on_pages if n < number):

@@ -566,8 +566,8 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
     assert plan.handle_update_table(1, row_continues=True)["ok"]
     checked = await plan.handle_compile_and_verify()
     assert f"<th>Monday</th><td>Bring a card, and {CONTINUES}</td></tr>" in plan.reading(0)
-    first, second = re.findall("<tr>.*</tr>", plan.reading(1))
-    assert first == f"<tr><th></th><td>{CONTINUED} sign in at the desk</td></tr>"
+    first, second = re.findall("<tr.*</tr>", plan.reading(1))
+    assert first == f"<tr continued><th></th><td>{CONTINUED} sign in at the desk</td></tr>"
     assert second == "<tr><th>Tuesday</th><td>Closed</td></tr>"
     assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
     # One row in the file, with one cell for the rule.
