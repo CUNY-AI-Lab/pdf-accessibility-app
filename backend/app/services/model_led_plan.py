@@ -2800,8 +2800,9 @@ class RemediationPlan:
         self, elem_id: int, written: list[dict[str, Any]]
     ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """When one of several cells written at once lacks a word that another
-        has and was written without, give each the words written in it. Returns
-        those cells, each with what it was before."""
+        has and was written without, or a word is in the boxes of two of them,
+        give each the words written in it. Returns those cells, each with what
+        it was before."""
         if (elem := self._by_id().get(elem_id)) is None:
             return []
         page = int(elem.get("page", 0))
@@ -2822,11 +2823,13 @@ class RemediationPlan:
         drawn: dict[int, Glyph] = {}
         lacking: set[str] = set()
         spare: set[str] = set()
+        in_two = False
         for ed, place, cell in zip(written, places, cells, strict=True):
             alone = parse_table(f"<table><tr><td>{ed['html']}</td></tr></table>")
             if len(alone.cells) != 1:
                 return []
             own, _ = self._letters_in(elem, cell, page, glyphs)
+            in_two = in_two or any(id(glyph) in drawn for glyph in own)
             drawn |= {id(glyph): glyph for glyph in own}
             [as_written] = alone.cells
             together.cells.append(
@@ -2836,7 +2839,7 @@ class RemediationPlan:
             words = as_written.text.split()
             lacking |= set(map(_squeezed, found.missing if own else words))
             spare |= set(map(_squeezed, [*found.kept, *found.unwritten] if words else _words_of(cell).split()))
-        if not lacking & spare:
+        if not in_two and not lacking & spare:
             return []
         elem["cells"] = with_blanks["cells"]
         place_words(together, [glyph for glyph in glyphs if id(glyph) in drawn], all_its_own=True)
@@ -3291,6 +3294,15 @@ class RemediationPlan:
             [frame.to_user_space(box) for box in _boxes_of(owner) or _boxes_of(elem)],
             words,
         )
+        if not found and owner is not elem and _squeezed(words) in _squeezed(
+            unescape(without_marks("".join(self.readings[page : page + 1])))
+        ):
+            return {
+                "ok": False,
+                "error": f'"{words[:80]}" is heard on this page, but is not printed in that cell as one run of words: '
+                "it, or a word of it, is another cell's. To move a word to the cell it is printed in, write "
+                "both cells in one update_cells call, each with the words printed in it.",
+            }
         if not found:
             return {"ok": False, "error": f'"{words[:80]}" is not in its text as the file has it.'}
         # As a word of its own, where it is one: "o" as a bullet, not every o.

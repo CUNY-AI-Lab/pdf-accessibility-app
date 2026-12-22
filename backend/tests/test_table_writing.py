@@ -251,6 +251,34 @@ async def test_rows_of_a_table_can_be_made_ordinary_elements(tmp_path: Path) -> 
     assert plan.reading(0).count("<table>") == 1 and not plan.undecided_lines(0)
 
 
+# The whole of the word, or half of it.
+@pytest.mark.parametrize("edge", [125.0, 133.0])
+async def test_a_word_in_the_boxes_of_two_cells_goes_to_the_one_it_is_written_in(
+    tmp_path: Path, edge: float
+) -> None:
+    """A layout model's box for a cell can take in a word at the edge of the
+    next, which is then spoken there."""
+    lines = [[("Act", 72), ("Penalty", 172)], [("Anyone", 72), ("is", 130), ("A felony", 172)], [("guilty", 72)]]
+    table = _grid([["Act", "Penalty"], ["Anyone is guilty", "A felony"]])
+    first, second = (cell["bbox"] for cell in table["cells"][2:])
+    table["bbox"]["b"] = first["b"] = 656.0
+    second["l"] = edge
+    plan = await _compiled(_draw(tmp_path / "t.pdf", lines), _structure([table]))
+    assert ">Anyone guilty</td><td>is A felony</td>" in plan.reading(0)
+
+    # These are heard one after another, but aren't printed so.
+    refused = await plan.handle_replace_words(0, "Anyone guilty", "Anyone is guilty", row=1, col=0)
+    assert not refused["ok"] and "update_cells" in refused["error"]
+    unheard = await plan.handle_replace_words(0, "Anyone was guilty", "Anyone is guilty", row=1, col=0)
+    assert not unheard["ok"] and "update_cells" not in unheard["error"]
+
+    cells = [{"row": 1, "col": 0, "html": "Anyone is guilty"}, {"row": 1, "col": 1, "html": "A felony"}]
+    written = await plan.handle_write_cells(0, cells)
+    assert written["ok"], written
+    await plan.read_back()
+    assert ">Anyone is guilty</td><td>A felony</td>" in plan.reading(0)
+
+
 async def test_rows_that_share_a_cell_are_taken_apart_together(tmp_path: Path) -> None:
     table = _grid(FEES)
     table["cells"][0]["row_span"] = 2
