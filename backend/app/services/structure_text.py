@@ -418,6 +418,7 @@ def _screen_reader_text(
 
         # How many lists the text being read is inside.
         lists_around = [0]
+        block_end = "\n\n" if markdown else "\n"
         # Whether it is inside a table cell, where a list is written as HTML.
         in_cell = [False]
 
@@ -688,7 +689,7 @@ def _screen_reader_text(
                 if role in BLOCK_ROLES:
                     emit(said(str(node.ActualText)), where, out)
                     reader.last_read = None
-                    emit("\n", where, out)
+                    emit(block_end, where, out)
                 else:
                     emit(reader.replaced(marked_refs(node, where), said(str(node.ActualText))), where, out)
                 return
@@ -713,11 +714,11 @@ def _screen_reader_text(
             spoken_on[-1] |= pages
             lists_around[0] -= is_list
             if role in BLOCK_ROLES:
-                end, where = "\n\n" if markdown else "\n", page if page is not None else last_page[0]
-                emit(end, where, out)
+                where = page if page is not None else last_page[0]
+                emit(block_end, where, out)
                 # A block that runs over pages ends what was said on each.
                 for other in pages - {where}:
-                    page_blocks[other].append(end)
+                    page_blocks[other].append(block_end)
                 reader.last_read = None
 
         def collect_replaced(node, page) -> None:
