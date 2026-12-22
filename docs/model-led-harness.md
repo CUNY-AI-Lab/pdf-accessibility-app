@@ -63,18 +63,25 @@ with a close-up and the file's own letters, because a model reads past an author
   A list inside a cell is written with `<ul>` and `<li>`, and becomes a real list in that cell,
   as does a list inside its items. A heading in a cell is written with `<h1>` to `<h6>`, and
   separate paragraphs with `<p>`. Words of the old table that the new one
-  doesn't have become elements of their own.
+  doesn't have become elements of their own. Words the file has no text for, such as a check mark
+  drawn as a shape or a row a scan's text recognition missed, are first made an element with
+  `add_drawn_element` and then written in their cell like any others.
 - **Lists.** A list is whatever list items follow one another in the decided order. A heading or
   picture between two items ends one list and starts another.
   An item's level says how deep its list is, so a list can sit inside another.
 - **Over a page.** A table or text can be said to continue from the page before, and is then one
   table or paragraph over both pages. A table row cut by the page break can be said to be one row
   too. A table goes on only from one that ends its page: text after it means it ended there. The
-  tagger's own rules for all this apply only when nobody has said.
+  tagger's own rules for all this apply only when nobody has said. Fixers and reviewers of a page
+  are shown how the page before it ends, so they can tell a new paragraph from the rest of one.
 - **In two columns.** Text with several boxes is read in the order of its boxes, whatever order the
   file draws them in. Elements that are joined are read in the order given.
 - **Drawn twice.** Text drawn again over itself to look bold is tagged once, and the second copy is
   left out of what is read.
+- **Replaced words.** Words spoken in place of some of an element's own stay with those letters when
+  the element is split, joined or written into a table.
+- **Hyphens at a line end.** Nothing in a file says whether such a hyphen is the word's own, so the
+  model reads it as it is there: "student-created", "evalu-ation".
 - **Accents.** An accent drawn as a character of its own is read with the letter it sits over.
   Only that word is respelled, so the rest of the text can still be changed.
 - **Links.** Links to the same place with nothing between their words are one link, as when a link

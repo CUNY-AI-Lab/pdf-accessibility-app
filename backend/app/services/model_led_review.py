@@ -50,7 +50,8 @@ Rules for what a screen reader should speak:
   level 1 and its sections start at level 2. If the title is printed again after a cover page,
   it is a level 1 heading there too. An organization's name on a cover is not a heading. Headings that look alike and do the same job get
   the same level. Levels never skip on the way down. A bold line on its own that names what
-  follows is a heading. A bold label that runs into its own sentence ("Note:", "Proof.",
+  follows is a heading. A heading's words are also its bookmark, so a word in it that is broken
+  over two lines is spoken whole, with a hyphen only if it has one of its own. A bold label that runs into its own sentence ("Note:", "Proof.",
   "Example 3.") is not, and neither are authors, dates, subtitles, pull quotes and captions.
 - Visual lists are lists: one list item per bullet or number, with its marker. Items set in
   under another item are a list inside it, one level deeper.
@@ -99,7 +100,7 @@ NOT_PROBLEMS = """\
 - a sidebar spoken before or after the text beside it, if it is whole
 - text or a table continued from an earlier page being heard before what is printed above it on
   this page, which keeps it whole
-- spacing, hyphens and single line breaks left over from text extraction
+- spacing, hyphens and single line breaks left over from text extraction, outside a heading
 - a picture's words being spoken as its description, when it is listed as holding no text, even
   when it shows a table
 - where a link can be clicked and where it goes: those are the author's. A link may cover only

@@ -23,6 +23,7 @@ from collections.abc import Collection
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import pikepdf
 import pypdfium2 as pdfium
@@ -57,13 +58,16 @@ class PageText:
     # Nothing in the file says whether it is the word's own ("student-created").
     line_end_hyphens: bool = False
 
-    def text(self, indices: list[int], actual_texts: list[str] | None = None) -> str:
+    def text(
+        self, indices: list[int], actual_texts: list[str] | None = None,
+        instead: dict[int, str] | None = None,
+    ) -> str:
         """The characters at ``indices`` as text: pdfium's inferred spaces
         and line breaks as word breaks, a space where the run skips other
         text, and a word broken at a line end joined again. With
         ``actual_texts``, the /ActualText of the marked content under which
         the characters lie, in order, each run of characters under one reads
-        as the next of them."""
+        as the next of them. A character in ``instead`` reads as it says."""
         replacements = iter(actual_texts or [])
         parts: list[str] = []
         for position, index in enumerate(indices):
@@ -72,7 +76,9 @@ class PageText:
                 if self.breaks_between(previous, index):
                     parts.append(" ")
             actual = self.actual[index] if actual_texts else None
-            if actual is not None:
+            if instead and index in instead:
+                parts.append(instead[index])
+            elif actual is not None:
                 if previous is None or self.actual[previous] != actual:
                     parts.append(next(replacements, ""))
             elif self.generated[index]:
@@ -135,9 +141,10 @@ class Word:
 class PdfiumText:
     """The words pdfium extracts inside boxes on a document's pages."""
 
-    def __init__(self, pdf_path: Path) -> None:
+    def __init__(self, pdf_path: Path, *, line_end_hyphens: bool = False) -> None:
         self._handle = inspection_pdfium(pdf_path)
         self.document = self._handle.__enter__()
+        self.line_end_hyphens = line_end_hyphens
         self.pages: dict[int, tuple[PageText, list[Word]]] = {}
 
     def __enter__(self) -> PdfiumText:
@@ -285,18 +292,33 @@ class PdfiumText:
             and any(_share_inside(word.box, area) >= 0.5 for area in areas)
         ]
 
-    def in_boxes(self, page_index: int, boxes: list[dict[str, float]]) -> str:
+    def in_boxes(
+        self, page_index: int, boxes: list[dict[str, float]], passages: list[dict[str, Any]] | None = None
+    ) -> str:
         """The text of the words inside these boxes (left, bottom, right, top
         in PDF user space), box after box. A word is inside a box that holds
         at least half of it, as Docling gives a word to the layout region
         holding the largest share of it: layout boxes are approximate, a
         scan's above all, and one that stops short of a word's last letters
         still holds the word, while one that grazes the next line does not
-        take its words."""
+        take its words. Words in the boxes of one of the ``passages`` read as
+        what is spoken in their place."""
         if page_index not in self.pages:
             with closing(self.document[page_index]) as page:
                 self.pages[page_index] = _page_words(page)
         page, words = self.pages[page_index]
+        page.line_end_hyphens = self.line_end_hyphens
+        instead: dict[int, str] = {}
+        for passage in passages or []:
+            if not (passage.get("spoken") or passage.get("silent")):
+                continue
+            held = [
+                index
+                for word in words
+                if any(_middle_inside(word.box, box) for box in passage["boxes"])
+                for index in range(word.start, word.end)
+            ]
+            instead |= dict.fromkeys(held, "") | {i: str(passage.get("spoken") or "") for i in held[:1]}
         texts = []
         for box in boxes:
             area = (box["l"], box["b"], box["r"], box["t"])
@@ -306,8 +328,15 @@ class PdfiumText:
                 if _share_inside(word.box, area) >= 0.5
                 for index in range(word.start, word.end)
             ]
-            texts.append(page.text(indices))
+            texts.append(page.text(indices, instead=instead))
         return " ".join(" ".join(texts).split())
+
+
+def _middle_inside(word: Box, box: dict[str, float]) -> bool:
+    return (
+        box["l"] <= (word[0] + word[2]) / 2 <= box["r"]
+        and box["b"] <= (word[1] + word[3]) / 2 <= box["t"]
+    )
 
 
 def _share_inside(word: Box, box: Box) -> float:

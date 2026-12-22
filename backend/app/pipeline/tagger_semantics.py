@@ -76,7 +76,8 @@ def _attach_glyph_text(pages_elements: dict[int, list[dict]], pdfium_text: Pdfiu
     text pdfium extracts inside its boxes accounts for the structure step's
     text: the PDF's own characters and word breaks, which
     _element_accessible_text (and a table cell's /ActualText) prefer to
-    Docling's text (see element_text). A formula keeps Docling's text; one
+    Docling's text (see element_text). Words spoken in place of some of them
+    are in it, as in a heading's bookmark. A formula keeps Docling's text; one
     left without any gets its glyphs' text."""
     for page_index, elements in pages_elements.items():
         for elem in elements:
@@ -86,6 +87,10 @@ def _attach_glyph_text(pages_elements: dict[int, list[dict]], pdfium_text: Pdfiu
                 if accounts_for(text, str(elem.get("text") or "")):
                     elem["glyph_text"] = text
                 _speak_accented_words(elem, pdfium_text.accented_words(page_index, boxes))
+                if elem.get("passages"):
+                    elem["glyph_text"] = readable(
+                        pdfium_text.in_boxes(page_index, boxes, elem["passages"])
+                    )
             elif (
                 elem.get("type") == "formula"
                 and isinstance(boxes[0], dict)
@@ -103,6 +108,11 @@ def _attach_glyph_text(pages_elements: dict[int, list[dict]], pdfium_text: Pdfiu
                         if accounts_for(text, str(cell.get("text") or "")):
                             cell["glyph_text"] = text
                         _speak_accented_words(cell, pdfium_text.accented_words(page_index, [box]))
+                        for piece in cell.get("items") or []:
+                            if cell.get("passages") and piece.get("type") == "heading":
+                                piece["text"] = readable(
+                                    pdfium_text.in_boxes(page_index, piece["boxes"], cell["passages"])
+                                )
 
 
 def _speak_accented_words(owner: dict, words: list[tuple[str, Box]]) -> None:

@@ -630,7 +630,9 @@ async def tag_pdf(
             logger.warning(f"docling-parse unavailable for {input_path.name}: {e}")
 
         with (
-            PdfiumText(input_path) as pdfium_text,
+            PdfiumText(
+                input_path, line_end_hyphens=bool(structure_json.get("plan_decided"))
+            ) as pdfium_text,
             PdfGlyphReader(input_path, source.glyphs) as glyph_reader,
             pikepdf.open(str(input_path)) as pdf,
         ):

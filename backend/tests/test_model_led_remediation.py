@@ -493,6 +493,19 @@ async def test_a_word_broken_at_a_line_end_keeps_its_hyphen_until_told_otherwise
     assert not plan.unfinished([0])
 
 
+async def test_a_heading_broken_at_a_line_end_and_its_bookmark_say_the_same(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "guide.pdf", [[("A Student-", 24, 700), ("Created Evalu-", 24, 672), ("ation", 24, 644), (BODY, 12, 600)]])
+    title = _element("heading", "A StudentCreated Evaluation", 644, size=24, level=1)
+    title["bbox"]["t"] = 724.0
+    plan = await _compiled(path, _structure([title, _element("paragraph", BODY, 600)]))
+    assert [b["title"] for b in plan.bookmarks] == ["A Student-Created Evalu-ation"]
+    assert plan.bookmarks_are_the_headings()
+    assert (await plan.handle_replace_words(0, "Evalu-ation", "Evaluation"))["ok"]
+    await plan.handle_compile_and_verify()
+    assert [b["title"] for b in plan.bookmarks] == ["A Student-Created Evaluation"]
+    assert plan.bookmarks_are_the_headings()
+
+
 async def test_a_split_gives_each_part_the_words_of_its_own_boxes(tmp_path: Path) -> None:
     """The layout step joined a caption to the column beside it."""
     caption, column = "A picture of an eye", "Scans are not new and doctors use them"
@@ -1181,6 +1194,12 @@ async def test_a_table_header_can_head_its_section_as_well(tmp_path: Path) -> No
     assert [heading["text"] for heading in plan.outline()] == [TITLE, "Policies"]
     assert "<th><h2>Policies</h2></th><th>Sample</th>" in plan.reading(0)
     assert not checked["verapdf"]["failed_rules"]
+
+    # Its bookmark says what the cell does.
+    assert (await plan.handle_replace_words(table, "Policies", "POLICIES", 0, 0))["ok"]
+    await plan.handle_compile_and_verify()
+    assert [bookmark["title"] for bookmark in plan.bookmarks] == [TITLE, "POLICIES"]
+    assert plan.bookmarks_are_the_headings()
 
     apart = plan.handle_take_apart_table(table, [0])
     assert [part["type"] for part in apart["elements"]] == ["heading", "paragraph", "table"]
