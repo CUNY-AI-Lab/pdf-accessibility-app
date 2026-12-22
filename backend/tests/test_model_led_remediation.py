@@ -420,9 +420,11 @@ async def test_text_in_a_picture_is_spoken_unless_the_description_covers_it(tmp_
     [shown] = [e for e in plan.serialize_page_elements(0) if e["id"] == 1]
     assert [line["text"] for line in shown["text_inside"]] == [label]
 
-    both = {"alt_text": f"Line chart of boats by month. {label}", "text_in_description": True}
-    assert "no_longer_heard" not in plan.handle_update_elements([{"id": 1} | both])
-    assert label not in plan.silent_note(0)
+    # It has them whatever punctuation is around them there.
+    for said in (label, f'It is labeled "{label}".'):
+        both = {"alt_text": f"Line chart of boats by month. {said}", "text_in_description": True}
+        assert "no_longer_heard" not in plan.handle_update_elements([{"id": 1} | both])
+        assert label not in plan.silent_note(0)
 
 
 async def test_a_table_taken_for_a_picture_can_be_written_as_a_table(tmp_path: Path) -> None:

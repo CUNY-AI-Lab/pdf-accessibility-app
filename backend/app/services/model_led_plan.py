@@ -161,6 +161,11 @@ def _letters(text: str) -> str:
     return re.sub(r"[^\w#]", "", line_key(text))
 
 
+def _word_key(word: str) -> str:
+    """A word whatever its case and the punctuation around it."""
+    return re.sub(r"[\W_]+", "", _squeezed(word))
+
+
 def _same_place(boxes: list[dict[str, float]], others: list[dict[str, float]]) -> bool:
     return any(_share_of(a, b) > 0 for a in boxes for b in others)
 
@@ -1661,21 +1666,22 @@ class RemediationPlan:
         that is heard in their place."""
         eid = elem["_id"]
         lines = self.lines_in_pictures.get(eid, {}) | self.lines_behind_pictures.get(eid, {})
-        words = [word for line in lines.values() for word in line.text.split() if _squeezed(word)]
         described = str(self.figure_overrides.get(eid, {}).get("text") or "")
-        said = Counter(_squeezed(word) for word in described.split())
+        said = Counter(_word_key(word) for word in described.split())
         unsaid = []
-        for word in words:
-            if said[_squeezed(word)] > 0:
-                said[_squeezed(word)] -= 1
+        for word in (word for line in lines.values() for word in line.text.split()):
+            if not (key := _word_key(word)):
+                continue
+            if said[key] > 0:
+                said[key] -= 1
             else:
                 unsaid.append(word)
         if not unsaid:
             return ""
         return (
-            f'{len(unsaid)} of the {len(words)} words the file has in the picture described as '
-            f'"{described[:60]}…" are not in its description, so nobody hears them. '
-            f"Among them: {_some(list(dict.fromkeys(unsaid)))}"
+            f'The description "{described[:60]}…" leaves out words that the file\'s own text has in that '
+            f"picture: {_some(list(dict.fromkeys(unsaid)))}. A machine may have read that text off the "
+            "picture, and wrongly. What the picture shows decides whether a listener misses any."
         )
 
     def silent_note(self, page: int) -> str:
