@@ -966,15 +966,16 @@ def _best_bbox_match(
     target_bbox: dict[str, float] | None,
     items: list[dict[str, Any]] | None,
     *,
-    margin: float = 6.0,
+    margin: float = 0.0,
 ) -> dict[str, Any] | None:
-    """Return the best bbox-overlap match for a target region."""
+    """The item the target region overlaps best, or, when it overlaps none,
+    the one it comes nearest to within ``margin``."""
     if not target_bbox or not items:
         return None
 
     expanded_bbox = _expand_bbox(target_bbox, margin)
     best_item: dict[str, Any] | None = None
-    best_score = 0.0
+    best_score = (0.0, 0.0)
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -988,7 +989,7 @@ def _best_bbox_match(
             )
             if overlap <= 0 and relaxed_overlap <= 0 and score < 0.5:
                 continue
-            if score > best_score:
+            if (score, relaxed_overlap) > best_score:
                 best_item = item
-                best_score = score
+                best_score = (score, relaxed_overlap)
     return best_item

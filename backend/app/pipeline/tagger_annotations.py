@@ -250,7 +250,10 @@ def _tag_link_annotations(
         # A second link to the same place with no words of its own, such as one
         # left on the space after the first, is the rest of that one.
         if annotation.objgen not in (link_words or {}):
-            twin = builder.speaking_link_like(annotation, parent_struct)
+            beside = parent_struct or _annotation_parent(
+                annotation, page_elements, builder, margin=6.0
+            )
+            twin = builder.speaking_link_like(annotation, beside)
             if twin is not None:
                 builder.rest_of_link[annotation.objgen] = twin
         with builder.at_reading_order(_link_order(annotation, page_elements or [])):
@@ -318,9 +321,9 @@ def _note_whole_links(
             builder.whole_links.add(links[0])
 
 
-def _annotation_parent(annotation, elements, builder):
+def _annotation_parent(annotation, elements, builder, margin: float = 0.0):
     source = _best_annotation_source_element(
-        annotation, elements, allowed_types=LINK_TEXT_ELEMENT_TYPES | {"table"},
+        annotation, elements, allowed_types=LINK_TEXT_ELEMENT_TYPES | {"table"}, margin=margin,
     )
     if source is None or source.get("type") != "table":
         return builder.source_element_struct(source)

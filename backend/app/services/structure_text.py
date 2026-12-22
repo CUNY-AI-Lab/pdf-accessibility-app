@@ -262,7 +262,11 @@ def _by_page(
                 inside.append(tag[0])
             elif inside:
                 inside.pop()
-        closed = "".join(f"</{re.split('[<> ]', tag)[1]}>" for tag in reversed(inside))
+        # One opened just before the page turns begins on the next.
+        open_here = list(inside)
+        while open_here and piece.rstrip().endswith(open_here[-1]):
+            piece = piece.rstrip().removesuffix(open_here.pop())
+        closed = "".join(f"</{re.split('[<> ]', tag)[1]}>" for tag in reversed(open_here))
         words = marks.sub("", piece).strip()
         parts.append((number, f"{opened}{piece}{closed}" if words or len(pieces) == 1 else ""))
     return parts
@@ -478,12 +482,16 @@ def _screen_reader_text(
             planned = isinstance(node, pikepdf.Dictionary) and PLAN_ID in node
             within.extend([int(node[PLAN_ID])] if planned else [])
             block = isinstance(node, pikepdf.Dictionary) and _standard_role(node, role_map) in BLOCK_ROLES
+            # A cell cut by a page break is divided by page, whatever it holds.
+            in_cut_cell = bool(cut_row[0] and in_cell[0])
             if block:
-                block_page.append(None)
+                block_page.append(block_page[-1] if in_cut_cell else None)
             # A list item's own words end before the blocks it holds.
             own_end = speak(node, page, out)
             if block:
-                block_page.pop()
+                ended_on = block_page.pop()
+                if in_cut_cell:
+                    block_page[-1] = ended_on
             if planned:
                 within.pop()
             if held is not None and planned:
@@ -583,7 +591,9 @@ def _screen_reader_text(
                 where = page if page is not None else first_page(node)
                 emit(f" <{tag}>", where, out)
                 # As in a list outside a table, the item's bullet is the mark.
-                text = re.sub(rf"^{_BULLET_MARK}", "", inline(node, page)) if tag == "li" else inline(node, page)
+                text = inline(node, page)
+                if tag == "li":
+                    text = re.sub(rf"^((?:{_TURN.pattern})?)\s*{_BULLET_MARK}?", r"\1", text)
                 emit(f"{text}</{tag}>", where, out)
                 return
             if in_cell[0] and role == "P" and _is_one_of_several(node):

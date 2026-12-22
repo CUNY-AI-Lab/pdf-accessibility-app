@@ -580,6 +580,18 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
         assert {mcr.Pg.objgen for mcr in table.K[1].K[1].K} == {page.obj.objgen for page in pdf.pages}
 
 
+    # So is one whose cell goes on with a list: its items are read where they are printed.
+    html = (
+        "<table><tr><td></td><td><ul><li>sign in</li><li>at the desk</li></ul></td></tr>"
+        '<tr><th scope="row">Tuesday</th><td>Closed</td></tr></table>'
+    )
+    assert (await plan.handle_write_table([1], html))["ok"]
+    assert plan.handle_update_table(1, continues=True, row_continues=True)["ok"]
+    await plan.read_back()
+    assert "sign in" not in plan.reading(0) and f"Bring a card, and {CONTINUES}" in plan.reading(0)
+    assert f"<td>{CONTINUED} <ul><li>sign in</li> <li>at the desk</li></ul></td>" in plan.reading(1)
+
+
 async def test_a_table_goes_on_only_from_one_that_ends_its_page(tmp_path: Path) -> None:
     """A fixer can say so before another finds that the page before has text
     after its last table. Its page is then read again."""

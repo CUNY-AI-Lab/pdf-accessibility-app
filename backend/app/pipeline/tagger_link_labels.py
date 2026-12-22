@@ -153,7 +153,7 @@ def _visible_link_contents_from_page_hyperlinks(
         annotation_bbox = _rect_array_to_bbox(annotation.get("/Rect"))
     except Exception:
         annotation_bbox = None
-    matched = _best_bbox_match(annotation_bbox, page_hyperlinks, margin=6.0)
+    matched = _best_bbox_match(annotation_bbox, page_hyperlinks)
     if not matched:
         return "", None
 
@@ -307,7 +307,7 @@ def _infer_widget_accessible_name(
         annotation_bbox = _rect_array_to_bbox(annotation.get("/Rect"))
     except Exception:
         annotation_bbox = None
-    matched = _best_bbox_match(annotation_bbox, page_widgets, margin=6.0)
+    matched = _best_bbox_match(annotation_bbox, page_widgets)
     if not matched:
         return ""
 
@@ -323,9 +323,10 @@ def _best_annotation_source_element(
     page_elements: list[dict[str, Any]] | None,
     *,
     allowed_types: frozenset[str],
-    margin: float = 6.0,
+    margin: float = 0.0,
 ) -> dict[str, Any] | None:
-    """Find the visible structure-json element that contains an annotation."""
+    """Find the visible structure-json element that contains an annotation,
+    or else the one nearest to it within ``margin``."""
     if not page_elements:
         return None
     try:
