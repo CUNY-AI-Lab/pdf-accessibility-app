@@ -1294,6 +1294,30 @@ async def test_the_pieces_of_a_cell_are_read_as_written_whatever_the_file_draws_
     assert "<p>Notes on it Quiz due by noon</p> <p>Essay due by noon</p>" in plan.reading(0), plan.reading(0)
 
 
+async def test_a_link_with_a_blank_after_it_stays_on_its_line_of_a_cell(tmp_path: Path) -> None:
+    lines = [("See the guide", 600), ("for students at", 580), ("example.org  ", 560), ("Ask for help", 540)]
+    path = _pdf(tmp_path / "blank.pdf", [[(TITLE, 24, 700), ("Week 1", 12, 600)]], shapes=_beside(*lines))
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Annots = pdf.make_indirect(pikepdf.Array([pikepdf.Dictionary(
+            Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Link, Rect=[198, 556, 290, 572], Border=[0, 0, 0],
+            A=pikepdf.Dictionary(S=pikepdf.Name.URI, URI="https://example.org"),
+        )]))
+        pdf.save(path)
+    table = {
+        "type": "table", "text": "", "page": 0, "bbox": {"l": 70.0, "b": 530.0, "r": 400.0, "t": 614.0}, "num_rows": 1, "num_cols": 2,
+        "cells": [
+            {"row": 0, "col": 0, "text": "Week 1", "bbox": {"l": 70.0, "b": 530.0, "r": 180.0, "t": 614.0}},
+            {"row": 0, "col": 1, "text": "See the guide for students at example.org Ask for help", "bbox": {"l": 190.0, "b": 530.0, "r": 400.0, "t": 614.0}},
+        ],
+    }
+    plan = await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), table]))
+    [table_id] = [eid for eid, elem in plan.page_elements(0) if elem["type"] == "table"]
+    html = "<p>See the guide for students at example.org</p><p>Ask for help</p>"
+    assert (await plan.handle_write_cells(table_id, [{"row": 0, "col": 1, "html": html}]))["ok"]
+    await plan.handle_compile_and_verify()
+    assert "<p>See the guide for students at <link>example.org</link></p>" in plan.reading(0), plan.reading(0)
+
+
 async def test_words_past_the_edge_of_a_cell_are_read_where_they_are_written(tmp_path: Path) -> None:
     """The box the layout step gave the cell stops in the middle of the last word
     of its first line, and before nearly all of the last word of its second."""

@@ -378,9 +378,17 @@ def _number_parts(owners: dict[tuple, ContentTarget | None], elements: list[dict
             shares = {number: _bbox_intersection(glyph, box) for number, box in own}
             number = next((number for number, box in own if box == owner.box), None)
             if number is None:
-                number = max(shares, key=shares.__getitem__)
-                if not shares[number] and order and order[-1][0] == piece:
-                    number = order[-1][1]
+                # A blank at the end of a line can be outside every box.
+                x, y = (glyph["l"] + glyph["r"]) / 2, (glyph["b"] + glyph["t"]) / 2
+                number, _ = min(
+                    own,
+                    key=lambda line: (
+                        -shares[line[0]],
+                        math.hypot(
+                            max(line[1]["l"] - x, x - line[1]["r"], 0.0), max(line[1]["b"] - y, y - line[1]["t"], 0.0)
+                        ),
+                    ),
+                )
             parts[key] = at = (piece, number)
             if key[0].strip():
                 order.append(at)
