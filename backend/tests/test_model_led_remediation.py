@@ -1778,12 +1778,22 @@ async def test_a_hidden_link_does_not_keep_a_number_that_another_link_is_given(t
     assert 'speaks the page\'s own words "harbor."' in plan.annotation_note(0)
 
 
-async def test_a_link_on_a_blank_that_goes_nowhere_is_not_heard(tmp_path: Path) -> None:
+@pytest.mark.parametrize("blank", [" ", "\u200b"])
+async def test_a_link_on_a_blank_that_goes_nowhere_is_not_heard(tmp_path: Path, blank: str) -> None:
     """A file can lose the destinations of its links. One on the space before
-    another has nothing to say either; one with words keeps them."""
-    path = _pdf(tmp_path / "lost.pdf", [[(BODY, 12, 600)]])
-    left, bottom, right, top = _link_over(path, "harbor")
-    _add_links(path, ([left - 3, bottom, left, top], ""), ([left, bottom, right, top], ""))
+    another has nothing to say either, and nor has one on a space of no width;
+    one with words keeps them."""
+    before, _, after = BODY.partition("harbor")
+    pieces = [(before.strip(), 72), ("~", 300), (f"harbor{after}", 306)]
+    drawn = "".join(f"BT /F1 12 Tf {x} 600 Td ({text}) Tj ET\n" for text, x in pieces)
+    path = _pdf(tmp_path / "lost.pdf", [[]], shapes=drawn)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Resources.Font.F1.ToUnicode = pdf.make_stream(
+            b"/CIDInit /ProcSet findresource begin begincmap 1 begincodespacerange <00> <FF> endcodespacerange "
+            b"2 beginbfrange <20> <7D> <0020> <7E> <7E> <%04X> endbfrange endcmap end" % ord(blank)
+        )
+        pdf.save(path)
+    _add_links(path, ([300, 596, 306, 612], ""), ([306, 596, 350, 612], ""))
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:
         for link in pdf.pages[0].Annots:
             del link["/A"]

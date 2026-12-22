@@ -3,6 +3,7 @@
 import dataclasses
 import math
 import re
+import unicodedata
 from collections import Counter
 from itertools import accumulate, pairwise
 from typing import Any
@@ -463,6 +464,10 @@ def _number_parts(owners: dict[tuple, ContentTarget | None], elements: list[dict
                 owners[key] = dataclasses.replace(owner, part=parts[key])
 
 
+def _is_visible(text: str) -> bool:
+    return any(not char.isspace() and unicodedata.category(char) not in {"Cf", "Cc"} for char in text)
+
+
 def _give_links_their_words(
     measured: dict[int, MeasuredTextOp],
     owners: dict[tuple, ContentTarget | None],
@@ -505,6 +510,9 @@ def _give_links_their_words(
             drawn_on += [(number, [g], held) for g, held in zip(word, over, strict=True)]
         else:
             drawn_on.append((number, word, link))
+    # A link on nothing but a blank, a zero-width space included, has no words.
+    seen = {link.link_key for _, glyphs, link in drawn_on if link and any(_is_visible(g.text) for g in glyphs)}
+    drawn_on = [(number, glyphs, link if link and link.link_key in seen else None) for number, glyphs, link in drawn_on]
     parts = [(number, glyphs, link) for number, glyphs, link in drawn_on if link]
 
     def place(glyph: MeasuredGlyph) -> tuple | None:
