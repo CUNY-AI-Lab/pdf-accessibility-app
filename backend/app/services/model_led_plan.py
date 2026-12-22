@@ -778,12 +778,65 @@ def _holds(box: dict[str, float], glyph: Glyph, room: float = 0.0) -> bool:
 
 def _replaced_words(owner: dict[str, Any]) -> list[dict[str, str]]:
     """The stretches of an element's or cell's text spoken as other words, or
-    not at all."""
+    not at all, unless words given for all of it say them now."""
+    if str(owner.get("actual_text") or "").strip():
+        return []
     return [
         {"words": p["words"], "spoken": p["spoken"]}
         for p in owner.get("passages") or []
-        if p.get("spoken") or p.get("silent")
+        if _is_replaced(p)
     ]
+
+
+def _marked_words(owner: dict[str, Any]) -> list[str]:
+    return [f'{p["lang"]}: {p["words"]}' for p in owner.get("passages") or [] if p.get("lang")]
+
+
+def _is_replaced(passage: dict[str, Any]) -> bool:
+    return bool(passage.get("spoken") or passage.get("silent"))
+
+
+def _meet(one: dict[str, float], other: dict[str, float]) -> bool:
+    """Whether two boxes hold some of the same letters: the middle of one is
+    in the other both ways, as the box of a line reaches a little into the
+    lines beside it."""
+    return all(
+        one[low] <= (other[low] + other[high]) / 2 <= one[high]
+        or other[low] <= (one[low] + one[high]) / 2 <= other[high]
+        for low, high in (("l", "r"), ("b", "t"))
+    )
+
+
+def _share_passages(passages: list[dict[str, Any]], parts: list[dict[str, Any]]) -> None:
+    """Replaced words, and words marked with a language, go with the letters
+    they are printed as when what held them is made into other elements or
+    cells. Replaced words are spoken as one piece, in the part that has most
+    of them; a language is marked in every part that has some of its words."""
+    shared: list[list[dict[str, Any]]] = [[] for _ in parts]
+    for passage in passages:
+        held = [
+            sum(
+                _share_of(line, own) * (line["r"] - line["l"]) * (line["t"] - line["b"])
+                for line in passage["boxes"]
+                for own in _boxes_of(part)
+                if _meet(line, own)
+            )
+            for part in parts
+        ]
+        if not any(held):
+            continue
+        if _is_replaced(passage):
+            shared[held.index(max(held))].append(passage)
+            continue
+        for part, own, size in zip(parts, shared, held, strict=True):
+            text, words = str(part.get("text") or ""), str(passage["words"])
+            same = SequenceMatcher(None, text, words, autojunk=False).find_longest_match()
+            if size and (stretch := text[same.a : same.a + same.size].strip()):
+                own.append(passage | {"words": stretch})
+    for part, own in zip(parts, shared, strict=True):
+        part.pop("passages", None)
+        if own:
+            part["passages"] = own
 
 
 def _join_spoken(merged: dict[str, Any], targets: list[dict[str, Any]]) -> None:
@@ -973,19 +1026,40 @@ def _places_in(text: str, shown: list[Shown]) -> list[int]:
 
 
 def _split_boxes_sync(
-    input_pdf: Path, page_index: int, boxes: list[dict[str, float]], texts: list[str]
+    input_pdf: Path,
+    page_index: int,
+    boxes: list[dict[str, float]],
+    texts: list[str],
+    whole: list[list[dict[str, float]]],
 ) -> list[list[dict[str, float]]]:
     """Share out an element's boxes, in user space, between the parts of its
     text. A line that holds the end of one and the start of the next is divided
-    where they meet."""
+    where they meet. The letters in each of the ``whole`` stretches, which are
+    spoken as one piece, all go to the part that has most of them; a part that
+    leaves with none has no boxes."""
     shown = _characters_in_sync(input_pdf, page_index, boxes)
     ends = list(accumulate(len(_squeezed(text)) for text in texts))
-    parts: list[list[Shown]] = [[] for _ in texts]
     places = _places_in("".join(map(_squeezed, texts)), shown)
-    for place, item in sorted(zip(places, shown, strict=True), key=lambda pair: pair[0]):
-        parts[min(bisect_right(ends, place), len(texts) - 1)].append(item)
-    if not all(parts):
+    ordered = sorted(zip(places, shown, strict=True), key=lambda pair: pair[0])
+    owners = [min(bisect_right(ends, place), len(texts) - 1) for place, _ in ordered]
+    if len(set(owners)) < len(texts):
         return _shared_by_length(boxes, [len(_squeezed(text)) for text in texts])
+    for stretch in whole:
+        held = [
+            n
+            for n, (_, (_, _, (left, bottom, right, top))) in enumerate(ordered)
+            if any(
+                line["l"] <= (left + right) / 2 <= line["r"] and line["b"] <= (bottom + top) / 2 <= line["t"]
+                for line in stretch
+            )
+        ]
+        if held:
+            [(most, _)] = Counter(owners[n] for n in held).most_common(1)
+            for n in held:
+                owners[n] = most
+    parts: list[list[Shown]] = [[] for _ in texts]
+    for owner, (_, item) in zip(owners, ordered, strict=True):
+        parts[owner].append(item)
 
     def on_line_of(item: Shown, start: Shown) -> bool:
         middle = 0.5 * (item[2][1] + item[2][3])
@@ -993,7 +1067,7 @@ def _split_boxes_sync(
 
     shared = []
     for number, part in enumerate(parts):
-        starts = [other[0] for other in parts[max(1, number) : number + 2]]
+        starts = [other[0] for other in parts[max(1, number) : number + 2] if other]
         groups: dict[tuple[int, int], list[tuple[float, float, float, float]]] = defaultdict(list)
         for item in part:
             line = next((n for n, start in enumerate(starts) if on_line_of(item, start)), -1)
@@ -1323,6 +1397,11 @@ class RemediationPlan:
 
     def reading(self, page: int) -> str:
         return spoken_for_review(self.readings[page]) if page < len(self.readings) else ""
+
+    def end_of_reading(self, page: int) -> str:
+        """The last few things spoken on a page, for what the next begins with."""
+        last = self.reading(page).split("\n\n")[-3:] if page >= 0 else []
+        return "\n\n".join(text if len(text) <= 300 else f"…{text[-300:]}" for text in last)
 
     def undecided_lines(self, page: int | None = None) -> dict[str, UnspokenLine]:
         """Text a listener never hears and nobody has accounted for."""
@@ -2327,7 +2406,7 @@ class RemediationPlan:
             own = boxes.get((cell.row, cell.col), [])
             same = before.get(_squeezed(cell.spoken), {})
             made: dict[str, Any] = {
-                key: same[key] for key in ("lang", "passages", "actual_text") if same.get(key)
+                key: same[key] for key in ("lang", "actual_text") if same.get(key)
             }
             made |= {"row": cell.row, "col": cell.col, "row_span": cell.row_span, "col_span": cell.col_span}
             made["text"] = cell.spoken
@@ -2343,6 +2422,16 @@ class RemediationPlan:
                 made |= {key: same[key] for key in CELL_HEADERS if key in same}
             _set_boxes(made, own)
             cells.append(made)
+        _share_passages(
+            [
+                passage
+                for member in members
+                for owner in (member, *(member.get("cells") or []))
+                if not str(owner.get("actual_text") or "").strip()
+                for passage in owner.get("passages") or []
+            ],
+            cells,
+        )
         written: list[dict[str, Any]] = []
         for start, end in zip(table.starts, [*table.starts[1:], table.num_rows], strict=True):
             own_cells = [c | {"row": c["row"] - start} for c in cells if start <= c["row"] < end]
@@ -2435,6 +2524,13 @@ class RemediationPlan:
                 "error": "Its words are replaced by actual_text, which is spoken as one piece.",
             }
         page = int(elem.get("page", 0))
+        marked = [
+            p for p in owner.get("passages") or [] if p.get("lang") and _squeezed(p["words"]) == _squeezed(words)
+        ]
+        if marked and not lang.strip():
+            owner["passages"] = [p for p in owner["passages"] if p not in marked]
+            self._touched(page)
+            return {"ok": True, "id": elem_id, "marked": _marked_words(owner)}
         frame = self.frames()[page]
         boxes = await to_thread(
             _word_boxes_sync,
@@ -2455,14 +2551,8 @@ class RemediationPlan:
                 {"lang": lang.strip(), "words": words, "boxes": [frame.to_docling(b) for b in boxes]}
             )
         owner["passages"] = passages
-        self.edits_count += 1
-        self.edited_pages.add(page)
-        self.revision += 1
-        return {
-            "ok": True,
-            "id": elem_id,
-            "marked": [f'{p["lang"]}: {p["words"]}' for p in passages if p.get("lang")],
-        }
+        self._touched(page)
+        return {"ok": True, "id": elem_id, "marked": _marked_words(owner)}
 
     async def handle_replace_words(
         self,
@@ -2495,6 +2585,15 @@ class RemediationPlan:
                 "first remove that by setting actual_text to an empty string.",
             }
         page = int(elem.get("page", 0))
+        taken_back = [
+            p
+            for p in owner.get("passages") or []
+            if _is_replaced(p) and _squeezed(p["words"]) == _squeezed(words) == _squeezed(spoken)
+        ]
+        if len(taken_back) == 1:
+            owner["passages"] = [p for p in owner["passages"] if p is not taken_back[0]]
+            self._touched(page)
+            return {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}
         frame = self.frames()[page]
         found = await to_thread(
             _word_places_sync,
@@ -2537,7 +2636,7 @@ class RemediationPlan:
         passages = [
             p
             for p in owner.get("passages") or []
-            if not ((p.get("spoken") or p.get("silent")) and p["boxes"] == boxes)
+            if not (_is_replaced(p) and p["boxes"] == boxes)
         ]
         if spoken != words:
             passages.append({"words": words, "spoken": spoken, "silent": not spoken, "boxes": boxes})
@@ -3043,9 +3142,23 @@ class RemediationPlan:
         shares: list[list[dict[str, float]]] = [[] for _ in texts]
         if boxes := _boxes_of(elem):
             frame = self.frames()[page]
+            replaced = [p for p in elem.get("passages") or [] if _is_replaced(p)]
             found_boxes = await to_thread(
-                _split_boxes_sync, self.input_pdf, page, [frame.to_user_space(box) for box in boxes], texts
+                _split_boxes_sync,
+                self.input_pdf,
+                page,
+                [frame.to_user_space(box) for box in boxes],
+                texts,
+                [[frame.to_user_space(line) for line in p["boxes"]] for p in replaced],
             )
+            if not all(found_boxes):
+                said = "; ".join(f'"{p["words"]}", spoken as "{p["spoken"]}"' for p in replaced)
+                return {
+                    "ok": False,
+                    "error": "Nothing was split, because these words are spoken as one piece and a part "
+                    f"would be left with none of its own: {said}. Split where they begin or end, or first "
+                    "take that back by replacing the words with themselves.",
+                }
             shares = [[frame.to_docling(box) for box in share] for share in found_boxes]
 
         # Another page's fixer may have edited the list while boxes were measured.
@@ -3065,6 +3178,7 @@ class RemediationPlan:
             self._set_type(new, str(part["type"]))
             self._set_level(new, part.get("level"))
             made.append(new)
+        _share_passages(elem.get("passages") or [], made)
         self.elements[pos : pos + 1] = made
         self._touched(page)
         result: dict[str, Any] = {

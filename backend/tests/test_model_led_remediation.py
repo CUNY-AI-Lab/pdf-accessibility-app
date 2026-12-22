@@ -287,7 +287,8 @@ async def test_a_page_is_read_knowing_what_is_a_heading_on_the_others(tmp_path: 
     )
     reviewers = Reviewers(plan, [cast(Any, Model("a", lambda text: _found()))], "low")
     told = json.dumps(await reviewers.page_content(1))
-    assert "Plan (page 1)" in told and BODY not in told
+    outline = told.partition("How page 1 ends")[0]
+    assert "Plan (page 1)" in outline and BODY not in outline
 
 
 async def test_words_given_to_an_element_are_heard_or_reported(tmp_path: Path) -> None:
@@ -1585,6 +1586,102 @@ async def test_words_made_silent_still_need_a_reason(tmp_path: Path) -> None:
     await plan.handle_compile_and_verify()
     assert "forty boats" not in plan.reading(0)
     assert [line.text for line in plan.undecided_lines(0).values()] == ["forty boats"]
+
+
+def _beside(*lines: tuple[str, int]) -> str:
+    """Text in a second column."""
+    return "".join(f"BT /F1 12 Tf 200 {y} Td ({text}) Tj ET\n" for text, y in lines)
+
+
+async def test_replaced_words_go_with_their_letters_when_a_table_comes_apart(tmp_path: Path) -> None:
+    """A bullet printed as a letter, replaced inside a cell whose two items
+    then become elements of their own and one again."""
+    first, second = "Write a short contract for the group.", "Students then review their shared notes."
+    beside = _beside((first, 600), (f"o {second}", 580))
+    path = _pdf(tmp_path / "steps.pdf", [[("Plan", 12, 600)]], shapes=beside)
+    cells = [
+        {"row": 0, "col": 0, "text": "Plan", "bbox": {"l": 70.0, "b": 596.0, "r": 110.0, "t": 612.0}},
+        {"row": 0, "col": 1, "text": f"{first} {second}", "bbox": {"l": 198.0, "b": 576.0, "r": 500.0, "t": 612.0}},
+    ]
+    table = {"type": "table", "page": 0, "num_rows": 1, "num_cols": 2, "cells": cells}
+    plan = await _compiled(path, _structure([table | {"bbox": {"l": 68.0, "b": 574.0, "r": 502.0, "t": 614.0}}]))
+    assert (await plan.handle_replace_words(0, "o Students", "Students", 0, 1))["ok"]
+    apart = plan.handle_take_apart_table(0, None)
+    steps = apart["elements"][1]["id"]
+    split = await plan.handle_split_element(
+        steps, [{"type": "list_item"}, {"starts_with": "Students", "type": "list_item"}]
+    )
+    assert split["ok"]
+    await plan.read_back()
+    assert plan.reading(0).split("\n\n")[1:] == [f"- {first}", f"- {second}"]
+    assert not plan.unfinished([0])
+
+    rejoined = plan.handle_merge_elements([part["id"] for part in split["parts"]], "paragraph")
+    await plan.read_back()
+    assert plan.reading(0).split("\n\n")[1:] == [f"{first} {second}"]
+    assert not plan.unfinished([0])
+    assert (await plan.handle_replace_words(rejoined["merged_id"], "o Students", "o Students"))["ok"]
+    await plan.read_back()
+    assert f"{first} o {second}" in plan.reading(0)
+
+
+async def test_replaced_words_stay_replaced_when_their_table_is_written_out_again(tmp_path: Path) -> None:
+    beside = _beside(("tbe work", 600), ("notes", 580))
+    path = _pdf(tmp_path / "words.pdf", [[("Plan", 12, 600), ("Review", 12, 580)]], shapes=beside)
+    rows = [_element("paragraph", text, y) for text, y in (("Plan tbe work", 600), ("Review notes", 580))]
+    plan = await _compiled(path, _structure(rows))
+    assert (await plan.handle_replace_words(0, "tbe", "the"))["ok"]
+    html = "<table><tr><td>Plan</td><td>tbe work</td></tr><tr><td>Review</td><td>notes</td></tr></table>"
+    made = await plan.handle_write_table([0, 1], html)
+    assert made["ok"], made
+    await plan.read_back()
+    assert "<td>the work</td>" in plan.reading(0)
+
+
+async def test_words_given_for_a_whole_element_settle_a_replacement_that_went_unheard(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "words.pdf", [[(BODY, 12, 600)]])
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    elem = plan.elements[0]
+    elem["passages"] = [{"words": "gone", "spoken": "elsewhere", "silent": False, "boxes": [_element("", "", 100)["bbox"]]}]
+    plan.handle_update_elements([{"id": 0, "type": "paragraph"}])
+    await plan.read_back()
+    assert plan.unfinished([0])
+    plan.handle_update_elements([{"id": 0, "actual_text": BODY}])
+    await plan.read_back()
+    assert not plan.unfinished([0])
+
+    plan.handle_update_elements([{"id": 0, "actual_text": ""}])
+    await plan.read_back()
+    assert plan.unfinished([0])
+    assert (await plan.handle_replace_words(0, "gone", "gone"))["ok"]
+    await plan.read_back()
+    assert not plan.unfinished([0])
+
+
+async def test_a_split_inside_words_spoken_as_one_piece_says_why_not(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "words.pdf", [[(BODY, 12, 600)]])
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    assert (await plan.handle_replace_words(0, BODY, f"{BODY} now"))["ok"]
+    parts = [{"type": "paragraph"}, {"starts_with": BODY.split()[-1], "type": "paragraph"}]
+    cut = await plan.handle_split_element(0, parts)
+    assert not cut["ok"] and BODY in cut["error"] and len(plan.elements) == 1
+    assert (await plan.handle_replace_words(0, BODY, BODY))["ok"]
+    assert (await plan.handle_split_element(0, parts))["ok"]
+
+
+async def test_a_language_is_marked_in_both_parts_of_words_that_are_split(tmp_path: Path) -> None:
+    text = "He wrote le temps perdu et le temps retrouve in the margin."
+    path = _pdf(tmp_path / "words.pdf", [[(text, 12, 600)]])
+    plan = await _compiled(path, _structure([_element("paragraph", text, 600)]))
+    assert (await plan.handle_mark_language(0, "le temps perdu et le temps retrouve", "fr"))["ok"]
+    split = await plan.handle_split_element(0, [{"type": "paragraph"}, {"starts_with": "et le temps", "type": "paragraph"}])
+    await plan.read_back()
+    assert plan.reading(0).count('<lang fr>') == 2
+    assert '<lang fr>et le temps retrouve</lang> in the margin.' in plan.reading(0)
+    [_, second] = [part["id"] for part in split["parts"]]
+    assert (await plan.handle_mark_language(second, "et le temps retrouve", ""))["ok"]
+    await plan.read_back()
+    assert plan.reading(0).count('<lang fr>') == 1
 
 
 async def test_replacing_words_must_name_one_place_of_whole_words_on_one_side_of_a_link(
@@ -2941,3 +3038,24 @@ async def test_a_formula_is_given_all_its_words_at_once(tmp_path: Path) -> None:
     plan = await _compiled(path, _structure([_element("formula", "x = y2", 700)]))
     refused = await plan.handle_replace_words(0, "y2", "y squared")
     assert not refused["ok"] and "actual_text" in refused["error"]
+
+
+async def test_whoever_works_on_a_page_is_told_how_the_page_before_ends(tmp_path: Path) -> None:
+    """Without that, nobody can tell that a sentence began there."""
+    path, structure, first, rest = _over_two_pages(tmp_path)
+    for element in structure["elements"]:
+        element.pop("continued_ref", None)
+        element.pop("continuation", None)
+
+    def join(text: str) -> dict[str, Any]:
+        begins_there = first in text and "Your job is page 1." in text and CONTINUED not in text
+        return _call(
+            *([("update_elements", {"edits": [{"id": 2, "continues": True}]})] if begins_there else []),
+            ("finish", {"summary": "done"}),
+        )
+
+    reader = _happy("a")
+    result = await _run(path, structure, Model("fixer", join), [reader])
+    apart, last = (e for e in result.structure_json["elements"] if e["text"] in (first, rest))
+    assert apart["continued_ref"] == last["continued_ref"]
+    assert any(f"{first} {CONTINUES}" in sent and f"{CONTINUED} {rest}" in sent for sent in reader.sent)

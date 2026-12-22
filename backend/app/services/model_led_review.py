@@ -43,8 +43,8 @@ Rules for what a screen reader should speak:
   A sidebar, callout or box is read whole, where it belongs or after the text it goes with. A
   caption sits beside its picture or table. A footnote comes right after the paragraph that
   cites it, or at the end of the page.
-- A paragraph is one piece, even where it runs around a picture or box or on into the next
-  column. Only the end of a page parts it. Lines that each say something of their own, such as
+- A paragraph is one piece, even where it runs around a picture or box, on into the next column
+  or over a page. So is a list item or a table that a page break cuts. Lines that each say something of their own, such as
   "Time: 9:00" above "Place: Room 5", are separate paragraphs, not one run together.
 - Every visible section heading is a heading, and nothing else is. The document's title is
   level 1 and its sections start at level 2. If the title is printed again after a cover page,

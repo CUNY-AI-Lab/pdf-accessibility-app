@@ -308,6 +308,8 @@ class Reviewers:
         notes = [
             f"The document's language: {plan.structure.get('language') or '(none)'}",
             f"The whole document's headings, for what is a heading elsewhere:\n{self.outline() or '(none)'}",
+            *([f"How page {page} ends, as it is spoken, for what goes on from it:\n{before}"]
+              if (before := plan.end_of_reading(page - 1)) else []),
             f"Page {page + 1}, as a screen reader speaks it:\n{plan.reading(page) or '(nothing)'}",
         ]
         if silent := plan.silent_note(page):
@@ -619,6 +621,8 @@ class Fixers:
         plan = self.plan
         notes = [
             f"Page {page}'s elements, in reading order:\n{_json(elements)}",
+            *([f"How page {page - 1} ends, as it is spoken, for what goes on from it:\n{before}"]
+              if (before := plan.end_of_reading(page - 1)) else []),
             f"Spoken now on page {page}:\n{plan.reading(page) or '(nothing)'}",
         ]
         if unspoken := plan.undecided_note(page):
