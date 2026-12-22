@@ -242,6 +242,8 @@ _MARKED = "\ue001"
 _TURN = re.compile("\ue002(\\d+)\ue002")
 _OPEN_OR_CLOSED = re.compile(r"<(/?)(link|lang)\b[^>]*>")
 _OPEN_OR_CLOSED_IN_CELL = re.compile(r"<(/?)(link|lang|ul|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td)\b[^>]*>")
+# A row of a table inside a cell of which nothing is said before the page turns.
+_ROW_NOT_BEGUN = re.compile(rf"(<tr\b[^>]*>(?:\s*<(?!/?t(?:r|able)\b)[^>]*>)*)\s*({_TURN.pattern})")
 CONTINUES = "<continues on a later page>"
 CONTINUED = "<continued from an earlier page>"
 NEW_LIST = "<new list>"
@@ -254,11 +256,11 @@ def _by_page(
 ) -> list[tuple[int, str]]:
     """What is said on each page of text that begins on ``page``. A link, a
     language or another of ``marks`` that runs over is closed on one page and
-    opened on the next."""
-    pieces = _TURN.split(text)
+    opened on the next. A row begins where its first words are."""
+    pieces = _TURN.split(_ROW_NOT_BEGUN.sub(r"\2\1", text))
     parts, inside = [], []
+    opened = ""
     for number, piece in zip([page, *map(int, pieces[1::2])], pieces[::2], strict=True):
-        opened = "".join(inside)
         for tag in marks.finditer(piece):
             if not tag[1]:
                 inside.append(tag[0])
@@ -271,6 +273,8 @@ def _by_page(
         closed = "".join(f"</{re.split('[<> ]', tag)[1]}>" for tag in reversed(open_here))
         words = marks.sub("", piece).strip()
         parts.append((number, f"{opened}{piece}{closed}" if words or len(pieces) == 1 else ""))
+        goes_on = re.sub(r"<(table|tr)>", r"<\1 continued>", "".join(open_here))
+        opened = goes_on + "".join(inside[len(open_here) :])
     return parts
 
 
