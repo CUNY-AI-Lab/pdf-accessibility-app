@@ -447,8 +447,9 @@ def _turned(glyphs: list[Glyph]) -> list[Glyph]:
     return turned
 
 
-def place_words(table: Table, drawn: list[Glyph]) -> Found:
-    """Give each cell the characters of the page that are its words."""
+def place_words(table: Table, drawn: list[Glyph], *, all_its_own: bool = False) -> Found:
+    """Give each cell the characters of the page that are its words. When all
+    of them are the table's own, none can be outside it."""
     found = Found()
     glyphs = _turned(drawn)
     as_drawn = {id(glyph): own for glyph, own in zip(glyphs, drawn, strict=True)}
@@ -528,7 +529,7 @@ def place_words(table: Table, drawn: list[Glyph]) -> Found:
     found.share = matched / written if written else 0.0
     used = set(chosen.values())
     missing = [(slots[s][0], word) for s, word in enumerate(as_written) if s not in used]
-    _place_the_rest(table, glyphs, owner, grid(), found)
+    _place_the_rest(table, glyphs, owner, grid(), found, all_its_own)
     found.outside = [[as_drawn[id(glyph)] for glyph in word] for word in found.outside]
     _list_the_rest(glyphs, owner, within)
     for i, cell in enumerate(owner):
@@ -562,7 +563,7 @@ def _bare(text: str) -> str:
 
 
 def _place_the_rest(
-    table: Table, glyphs: list[Glyph], owner: list[Cell | None], grid: _Grid, found: Found
+    table: Table, glyphs: list[Glyph], owner: list[Cell | None], grid: _Grid, found: Found, all_its_own: bool
 ) -> None:
     """Words of the page that nobody wrote. One between two words of a cell is
     that cell's, however it was spelled."""
@@ -595,7 +596,7 @@ def _place_the_rest(
         cell = joined or (before if before is after else None)
         word = "".join(g.text for g in part)
         if cell is None:
-            if not (edge["l"] <= x <= edge["r"] and edge["b"] <= y <= edge["t"]):
+            if not all_its_own and not (edge["l"] <= x <= edge["r"] and edge["b"] <= y <= edge["t"]):
                 found.outside.append(part)
                 start = end
                 continue

@@ -143,8 +143,10 @@ PAGE_TOOLS = [
         "cell in another language than the rest of the table, whose own `lang` is set with "
         "update_elements. `row_span` and `col_span` join the cells from there into one; 1 takes them "
         "apart again. `heading` makes the words of a cell a heading of that level as well, 0 for none. "
+        "`html` is everything one cell holds, written out as in write_table, to set which of its "
+        "words are lists, headings and paragraphs. "
         "`actual_text` is spoken instead of garbled characters, exactly as written: markup in it "
-        "is read out as characters, so a list in a cell is made with write_table. The result says "
+        "is read out as characters, so a list in a cell is made with `html`. The result says "
         "which cells changed.",
         {
             "id": INTEGER,
@@ -155,6 +157,7 @@ PAGE_TOOLS = [
                         "col": {"type": "integer", "minimum": EVERY},
                         "header": {"type": "string", "enum": ["none", "column", "row", "both"]},
                         "heading": {"type": "integer", "minimum": 0, "maximum": 6},
+                        "html": TEXT,
                         "lang": TEXT,
                         "actual_text": TEXT,
                         "row_span": {"type": "integer", "minimum": 1},
@@ -438,6 +441,8 @@ async def run_tool(
         return await plan.handle_split_element(int(args["id"]), list(args["parts"])), []
     if name == "write_table":
         return await plan.handle_write_table([int(i) for i in args["ids"]], str(args["html"])), []
+    if name == "update_cells":
+        return await plan.handle_write_cells(int(args["id"]), list(args["cells"])), []
     if name == "mark_language":
         return await plan.handle_mark_language(
             int(args["id"]), str(args["words"]), str(args["lang"]), args.get("row"), args.get("col")
@@ -484,8 +489,6 @@ def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[s
                 args.get("continues_on_next_page"),
                 args.get("row_continues_on_next_page"),
             )
-        case "update_cells":
-            return plan.handle_update_cells(int(args["id"]), list(args["cells"]))
         case "take_apart_table":
             return plan.handle_take_apart_table(int(args["id"]), args.get("rows"))
         case "add_element":

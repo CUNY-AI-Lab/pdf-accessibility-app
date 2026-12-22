@@ -679,7 +679,7 @@ def _head_cell(cell: dict[str, Any], level: int, page: int) -> str | None:
         ]
         return None
     if several:
-        return f"{where} holds several pieces. Say which of them is a heading with write_table."
+        return f"{where} holds several pieces. Say which of them is a heading with `html`."
     cell.pop("items", None)
     if not level:
         return None
@@ -2582,6 +2582,79 @@ class RemediationPlan:
         if errors:
             result["error"] = " ".join(errors)
         return result
+
+    async def handle_write_cells(self, elem_id: int, edits: list[dict[str, Any]]) -> dict[str, Any]:
+        """Change single cells, and set out what they hold as a model wrote it."""
+        others = [{k: v for k, v in ed.items() if k != "html"} for ed in edits if ed.keys() - {"row", "col", "html"}]
+        written = [ed for ed in edits if "html" in ed]
+        result = self.handle_update_cells(elem_id, others) if others or not written else {"ok": True, "changed": []}
+        for ed in written:
+            if error := await self._write_cell(elem_id, int(ed["row"]), int(ed["col"]), str(ed["html"])):
+                result |= {"ok": False, "error": " ".join(filter(None, (result.get("error"), error)))}
+            else:
+                result["changed"].append({"row": ed["row"], "col": ed["col"], "written": True})
+        return result
+
+    async def _write_cell(self, elem_id: int, row: int, col: int, html: str) -> str | None:
+        """Set out a cell's words in the lists, headings and paragraphs a model
+        wrote, or say why not. They stay the file's own, and the cell's."""
+        elem = self._by_id().get(elem_id) or {}
+        where = f"the cell at row {row}, column {col} of {elem_id}"
+        cell = next((c for c in elem.get("cells") or [] if (c.get("row", 0), c.get("col", 0)) == (row, col)), None)
+        if cell is None or not (own := _boxes_of(cell)):
+            return f"There are no words in {where}."
+        table = parse_table(f"<table><tr><td>{html}</td></tr></table>")
+        if len(table.cells) != 1:
+            return "`html` is what one cell holds, without <td> or <tr>. For more of the table, use write_table."
+        page = int(elem.get("page", 0))
+        glyphs = await to_thread(_glyphs_sync, self.input_pdf, page, self.frames()[page])
+        around = max(map(_area, own))
+        closer = [
+            box
+            for _, e in self.page_elements(page)
+            for owner in (e, *(e.get("cells") or []))
+            if owner is not cell and owner is not elem and e.get("type") not in {"figure", "artifact"}
+            for box in _boxes_of(owner)
+            if _area(box) < around
+        ]
+        only_drawn = cell.get("drawn") or []
+        drawn = [
+            g
+            for g in glyphs
+            if any(_holds(box, g) for box in own)
+            and not any(_holds(box, g) for box in (*closer, *(piece["bbox"] for piece in only_drawn)))
+        ]
+        for number, piece in enumerate(only_drawn):
+            drawn += letters_of(piece["text"], piece["bbox"], number)
+        found = place_words(table, drawn, all_its_own=True)
+        if found.share < 0.5:
+            return f"Nothing was changed: most of those words are not in {where}, which holds: {_words_of(cell)[:300]}"
+        question = (where, " ".join((*found.unwritten, "/", *found.missing)))
+        if (found.unwritten or found.missing) and question not in self._questioned:
+            self._questioned.add(question)
+            unlike = [
+                f"{said}: {_some(words)}."
+                for said, words in (
+                    ("It also holds words you did not write", found.unwritten),
+                    ("It does not hold", found.missing),
+                )
+                if words
+            ]
+            return (
+                f"Nothing was changed in {where}. {' '.join(unlike)} Write all it holds. If these are only "
+                "characters the file garbles, send the same again."
+            )
+        # Another page's fixer may have changed the table while words were found.
+        if not any(e is elem for e in self.elements) or not any(c is cell for c in elem["cells"]):
+            return f"Element {elem_id} was changed meanwhile."
+        if pieces := pieces_of(table.cells[0]):
+            cell["items"] = [piece | {"page": page} for piece in pieces]
+            # Words spoken as one piece could not be a list.
+            cell.pop("actual_text", None)
+        else:
+            cell.pop("items", None)
+        self._touched(page)
+        return None
 
     async def handle_write_table(self, ids: list[int], html: str) -> dict[str, Any]:
         """Make one table of elements, with its cells as a model wrote them
