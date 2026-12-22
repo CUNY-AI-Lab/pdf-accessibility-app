@@ -283,6 +283,19 @@ async def test_paragraphs_can_be_made_one_table_and_others_keep_their_words(tmp_
     assert "#" not in spoken and BODY in spoken
 
 
+def test_what_is_outside_a_table_in_a_cell_is_not_ended_from_inside_it() -> None:
+    [cell] = parse_table(
+        "<table><tr><td><ul><li>Dates <table><tr><td rowspan=2>May</td><td>1<li>2</li></ul></td></tr>"
+        "<tr><td></td></tr></table> are set</li><li>Rooms</li></ul></td></tr></table>"
+    ).cells
+    outer, within = ["L", "LI"], ["L", "LI", "Table", "TD"]
+    assert cell.text.split() == ["Dates", "May", "1", "2", "are", "set", "Rooms"]
+    assert [[role for role, _ in place] for _, place in filter(None, cell.items)] == [outer, *[within] * 3, *[outer] * 3]
+    [inner] = cell.tables
+    assert (inner["num_rows"], inner["num_cols"]) == (2, 2)
+    assert [(c["row"], c["col"], c["row_span"]) for c in inner["cells"]] == [(0, 0, 2), (0, 1, 1), (1, 1, 1)]
+
+
 def test_headers_and_spans_are_read_from_html() -> None:
     table = parse_table(
         "<table><tr><th rowspan=2>Year</th><th colspan='2'>M=0.2</th></tr><tr><th>Catch</th><th>SSB</th></tr>"
@@ -299,8 +312,7 @@ def test_headers_and_spans_are_read_from_html() -> None:
         (2, 2, 1, 1, "2,635", None),
         (3, 0, 1, 3, "Later", "column"),
     ]
-    nested = "<table><tr><td><table><tr><td>a</td></tr></table></td></tr></table>"
-    for wrong in ("Name, Score", "<table></table>", nested):
+    for wrong in ("Name, Score", "<table></table>"):
         with pytest.raises(ValueError):
             parse_table(wrong)
 
@@ -476,6 +488,31 @@ async def test_a_cell_keeps_its_headings_and_the_lists_inside_its_lists(tmp_path
     assert cell in " ".join(plan.reading(0).split())
     assert [(h["level"], h["text"]) for h in plan.outline()] == [(1, "Syllabus"), (2, "Late work")]
     assert plan.bookmarks_are_the_headings()
+    assert not checked["verapdf"]["failed_rules"]
+
+
+@pytest.mark.parametrize("how", ["the table", "the cell"])
+async def test_a_table_printed_inside_a_cell_is_a_table_there(tmp_path: Path, how: str) -> None:
+    words = [["Grading", "Sample:", ""], ["", "", "Points"], ["", "Essay", "40"], ["", "Bonus", ""], ["", "Total", "100"], ["Support", "Ask early", ""]]
+    path = _draw(tmp_path / "t.pdf", [[(text, 72 + 100 * c) for c, text in enumerate(row) if text] for row in words])
+    plan = await _compiled(path, _structure([_grid(words)]))
+    inner = (
+        '<p>Sample:</p> <table><tr><th></th> <th>Points</th></tr> <tr><th scope="row">Essay</th> <td>40</td></tr> '
+        '<tr><th scope="row">Bonus</th> <td></td></tr> <tr><th scope="row">Total</th> <td>100</td></tr></table>'
+    )
+    cell = inner if how == "the table" else "Sample: Points Essay 40 Bonus Total 100"
+    written = (
+        f'<table><tr><th scope="row">Grading</th><td>{cell}</td></tr>'
+        '<tr><th scope="row">Support</th><td>Ask early</td></tr></table>'
+    )
+    made = await plan.handle_write_table([0], written)
+    assert made["ok"], made
+    if how == "the cell":
+        assert (await plan.handle_write_cells(made["id"], [{"row": 0, "col": 1, "html": inner}]))["ok"]
+    checked = await plan.handle_compile_and_verify()
+    spoken = " ".join(plan.reading(0).split())
+    assert f"<th>Grading</th><td>{inner}</td>".replace(' scope="row"', "") in spoken
+    assert "<th>Support</th><td>Ask early</td>" in spoken
     assert not checked["verapdf"]["failed_rules"]
 
 

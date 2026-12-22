@@ -30,8 +30,9 @@ ROUNDS = 8
 # In a cell's text as written, this and a number is where the words after it
 # are. Unicode keeps the character for a program's own use.
 _HERE = "\ufdd0"
-# Where in a cell words are: the lists (L), items (LI), headings (H1 to H6) and
-# paragraphs (P) around them, outermost first, each with its number in the cell.
+# Where in a cell words are: the lists (L), items (LI), headings (H1 to H6),
+# paragraphs (P), and tables printed inside it (Table) with their cells (TD)
+# around them, outermost first, each with its number in the cell.
 Place = tuple[tuple[str, int], ...]
 # A run of a cell's words that are in one place, and its number in the cell.
 Piece = tuple[int, Place]
@@ -73,6 +74,9 @@ class Cell:
     header: str | None = None
     # The piece of the cell each word of the text is in, when it has several.
     items: list[Piece | None] = field(default_factory=list)
+    # The tables printed inside the cell, each as a table's own rows, columns
+    # and cells, with the numbers those have in the places above.
+    tables: list[dict[str, Any]] = field(default_factory=list)
     # What the page has for it: the characters, line by line, and as text.
     lines: list[list[Glyph]] = field(default_factory=list)
     spoken: str = ""
@@ -117,9 +121,11 @@ class _Reader(HTMLParser):
         self.made = 0
 
     def _open(self, role: str) -> None:
-        # Only a list or an item of one can hold others.
-        if self.inside and self.inside[-1][0] not in {"L", "LI"}:
+        # Only a list or an item of one, or a table's cell, can hold others.
+        if self.inside and self.inside[-1][0] not in {"L", "LI", "Table", "TD"}:
             self.inside.pop()
+        if role != "TD" and self.inside and self.inside[-1][0] == "Table":
+            return
         if role != "LI" and self.inside and self.inside[-1][0] == "L":
             # What is straight inside a list goes in the item before it.
             self.inside.append(("LI", self.last_item.setdefault(self.inside[-1][1], self.made)))
@@ -135,7 +141,15 @@ class _Reader(HTMLParser):
             if self.inside[at][0] in roles:
                 del self.inside[at:]
                 return True
+            # What is outside a table is not ended from inside it.
+            if self.inside[at][0] in {"Table", "TD"} and "Table" not in roles:
+                break
         return False
+
+    def _inner_rows(self) -> list[list[dict[str, Any]]] | None:
+        """The rows of the table inside the cell that is being read, if one is."""
+        number = next((n for role, n in reversed(self.inside) if role == "Table"), None)
+        return None if self.cell is None or number is None else self.cell["tables"][number]
 
     def _here(self) -> None:
         if self.cell is not None:
@@ -143,38 +157,52 @@ class _Reader(HTMLParser):
             self.cell["places"].append(tuple(self.inside))
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "table":
-            if self.cell is not None:
-                raise ValueError("A cell can't hold a table: write its words in the cell.")
+        inner = self._inner_rows()
+        if tag == "table" and self.cell is None:
             self.starts.append(len(self.rows))
+        elif tag == "table":
+            self._open("Table")
+            if self.inside[-1][0] == "Table":
+                self.cell["tables"].setdefault(self.inside[-1][1], [])
+        elif tag == "tr" and inner is not None:
+            self._close({"TD"})
+            inner.append([])
         elif tag == "tr":
             self.cell = None
             self.rows.append([])
         elif tag in {"td", "th"}:
-            if not self.rows:
-                self.rows.append([])
+            rows = self.rows if inner is None else inner
+            if not rows:
+                rows.append([])
             given = dict(attrs)
 
             def span(name: str) -> int:
                 value = (given.get(name) or "").strip()
                 return max(1, min(MAX_SPAN, int(value))) if value.isdigit() else 1
 
-            self.cell = {
+            made: dict[str, Any] = {
                 "th": tag == "th",
                 "scope": (given.get("scope") or "").lower(),
                 "rows": span("rowspan"),
                 "cols": span("colspan"),
-                "text": "",
-                "places": [],
             }
-            self.rows[-1].append(self.cell)
-            self.inside, self.last_item, self.made = [], {}, 0
+            rows[-1].append(made)
+            if inner is None:
+                self.cell = made | {"text": "", "places": [], "tables": {}}
+                rows[-1][-1] = self.cell
+                self.inside, self.last_item, self.made = [], {}, 0
+            else:
+                self._close({"TD"})
+                made["number"] = self.made
+                self._open("TD")
         elif self.cell is None:
             return
         elif tag in {"ul", "ol"}:
             self._open("L")
-        elif tag == "li" and (lists := [at for at, (role, _) in enumerate(self.inside) if role == "L"]):
-            del self.inside[lists[-1] + 1 :]
+        elif tag == "li" and (
+            open_lists := [at for at, (role, _) in enumerate(self.inside) if role in {"L", "TD"}]
+        ) and self.inside[open_lists[-1]][0] == "L":
+            del self.inside[open_lists[-1] + 1 :]
             self._open("LI")
         elif tag in {"p", "div"}:
             self._open("P")
@@ -189,7 +217,9 @@ class _Reader(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         roles: Collection[str] = ()
-        if tag in {"td", "th", "tr", "table"}:
+        if self._inner_rows() is not None and tag in {"td", "th", "tr", "table"}:
+            roles = {"Table"} if tag == "table" else {"TD"}
+        elif tag in {"td", "th", "tr", "table"}:
             self.cell = None
         elif tag in {"ul", "ol"}:
             roles = {"L"}
@@ -251,11 +281,51 @@ def parse_table(html: str) -> Table:
         rows += [row] if row else []
     if not rows:
         raise ValueError("There are no rows in that: write <table>, with <tr>, <th> and <td>.")
-    cells: list[Cell] = []
+    for made in (made for row in rows for made in row):
+        made["words"], made["pieces"] = _words_and_pieces(made["text"], made["places"])
+    laid_out, num_cols = _laid_out(rows, starts)
+    cells = [
+        Cell(
+            r, col, row_span, made["cols"], " ".join(made["words"]), header, made["pieces"],
+            _inner_tables(made),
+        )
+        for r, col, row_span, made, header in laid_out
+    ]
+    return Table(cells, len(rows), num_cols, starts)
+
+
+def _inner_tables(cell: dict[str, Any]) -> list[dict[str, Any]]:
+    """The tables written inside a cell, as a table of the page is kept."""
+    spoken = {place for piece in cell["pieces"] if piece is not None for place in piece[1]}
+    tables = []
+    for number, rows in cell["tables"].items():
+        if ("Table", number) not in spoken:
+            continue
+        for made in (made for row in rows for made in row):
+            made["words"] = ("TD", made["number"]) in spoken
+        rows = [row for row in rows if row]
+        laid_out, num_cols = _laid_out(rows, [0])
+        tables.append({
+            "number": number, "num_rows": len(rows), "num_cols": num_cols,
+            "cells": [
+                {
+                    "number": made["number"], "row": r, "col": col, "row_span": row_span, "col_span": made["cols"],
+                    "is_header": header is not None, "row_header": header == "row", "column_header": header == "column",
+                }
+                for r, col, row_span, made, header in laid_out
+            ],
+        })
+    return tables
+
+
+def _laid_out(
+    rows: list[list[dict[str, Any]]], starts: list[int]
+) -> tuple[list[tuple[int, int, int, dict[str, Any], str | None]], int]:
+    """Each cell with its row, column, rows spanned and what it is a header
+    of, and how many columns there are."""
+    laid_out = []
     taken: set[tuple[int, int]] = set()
     for r, row in enumerate(rows):
-        for made in row:
-            made["words"], made["pieces"] = _words_and_pieces(made["text"], made["places"])
         all_headers = all(c["th"] or not c["words"] for c in row) and any(c["th"] for c in row)
         col = 0
         for made in row:
@@ -270,11 +340,9 @@ def parse_table(html: str) -> Table:
                     not made["scope"].startswith("col") and not all_headers
                 )
                 header = "row" if by_row else "column"
-            cells.append(
-                Cell(r, col, row_span, made["cols"], " ".join(made["words"]), header, made["pieces"])
-            )
+            laid_out.append((r, col, row_span, made, header))
             col += made["cols"]
-    return Table(cells, len(rows), 1 + max(col for _, col in taken), starts)
+    return laid_out, 1 + max(col for _, col in taken)
 
 
 def _breaks_before(glyphs: list[Glyph], i: int) -> bool:
@@ -667,9 +735,8 @@ def pieces_of(cell: Cell) -> list[dict[str, Any]]:
         piece: dict[str, Any] = {
             "path": [[role, n] for role, n in place], "boxes": [_around(line) for line in lines],
         }
-        if place and (role := place[-1][0]) != "LI":
-            if role != "P":
-                piece |= {"type": "heading", "level": int(role[1:]), "text": cell.said[number, place]}
+        if place and (role := place[-1][0]).lower() in _HEADINGS:
+            piece |= {"type": "heading", "level": int(role[1:]), "text": cell.said[number, place]}
         pieces.append(piece)
     return pieces
 

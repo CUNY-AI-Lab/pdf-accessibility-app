@@ -1,7 +1,7 @@
 """Build structure elements, MCIDs, annotations and the ParentTree."""
 
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -684,8 +684,11 @@ class StructTreeBuilder:
     def _ensure_fragmented_table(
         self,
         table_data: dict,
+        parent: pikepdf.Object | None = None,
     ) -> dict[tuple[int, int], pikepdf.Object]:
-        """Create a Table/TR/TH/TD skeleton for fragmented OCR cell MCRs."""
+        """Create a Table/TR/TH/TD skeleton for fragmented OCR cell MCRs, in
+        the document or, for a table printed inside a cell, in ``parent``."""
+        parent = self.doc_elem if parent is None else parent
         table_key = id(table_data)
         cached = self._fragmented_table_cache.get(table_key)
         if cached is not None:
@@ -709,7 +712,7 @@ class StructTreeBuilder:
         table_elem_dict: dict = {
             "/Type": pikepdf.Name("/StructElem"),
             "/S": pikepdf.Name("/Table"),
-            "/P": self.doc_elem,
+            "/P": parent,
             "/K": pikepdf.Array([]),
         }
         if table_data.get("lang"):
@@ -721,7 +724,7 @@ class StructTreeBuilder:
                 "/Summary": pikepdf.String(table_summary),
             })
         table_elem = self.pdf.make_indirect(pikepdf.Dictionary(table_elem_dict))
-        self._append_child(self.doc_elem, table_elem)
+        self._append_child(parent, table_elem)
         self._struct_elems_created += 1
 
         rows: dict[int, list[dict]] = {}
@@ -1216,9 +1219,11 @@ class StructTreeBuilder:
 
     def put_mcid_in_cell_item(
         self, owner: pikepdf.Object, mcid: int, path: Sequence[tuple[str, int]], piece: dict[str, Any],
+        tables: Sequence[dict[str, Any]] = (),
     ) -> None:
         """Move a just-allocated text fragment of a table cell into the lists,
-        items, headings and paragraphs that its piece of the cell is in."""
+        items, headings and paragraphs that its piece of the cell is in, and
+        the cells of the ``tables`` inside it."""
         cell = self._struct_elem_for_mcid(owner, mcid)
         if cell is None or not path:
             return
@@ -1227,7 +1232,7 @@ class StructTreeBuilder:
             inside.append((role, (cell.objgen, role, number), {}))
             if role == "LI":
                 inside.append(("LBody", (cell.objgen, "LBody", number), {}))
-        self._put_mcid_inside(owner, mcid, inside)
+        self._put_mcid_inside(owner, mcid, inside, {(cell.objgen, "Table", t["number"]): t for t in tables})
         heading = self._inside.get((cell.objgen, *path[-1]))
         if piece.get("type") == "heading" and heading is not None:
             self._heading_entries[heading.objgen] = {
@@ -1243,11 +1248,13 @@ class StructTreeBuilder:
             self._put_mcid_inside(owner, mcid, [("Span", (parent.objgen, key), attributes)])
 
     def _put_mcid_inside(
-        self, owner: pikepdf.Object, mcid: int, path: list[tuple[str, Any, dict[str, str]]]
+        self, owner: pikepdf.Object, mcid: int, path: list[tuple[str, Any, dict[str, str]]],
+        tables: Mapping[Any, dict[str, Any]] | None = None,
     ) -> None:
         """Move a just-allocated text fragment into elements inside its parent,
         each in the one before, made at that fragment's position among the
-        parent's children when there is none yet for the key."""
+        parent's children when there is none yet for the key. One of the
+        ``tables`` is made with all its cells, those with no words among them."""
         parent = self._struct_elem_for_mcid(owner, mcid)
         if parent is None or "/ActualText" in parent:
             return
@@ -1257,6 +1264,11 @@ class StructTreeBuilder:
         mcr = kids.pop()
         parent["/K"] = pikepdf.Array(kids)
         for role, key, attributes in path:
+            if key not in self._inside and tables and key in tables:
+                cells = self._ensure_fragmented_table(tables[key], parent)
+                for cell in tables[key]["cells"]:
+                    self._inside[key[0], "TD", cell["number"]] = cells[cell["row"], cell["col"]]
+                self._inside[key] = next(iter(cells.values())).P.P
             if key not in self._inside:
                 made = self.pdf.make_indirect(pikepdf.Dictionary({
                     "/Type": pikepdf.Name.StructElem, "/S": pikepdf.Name(f"/{role}"),

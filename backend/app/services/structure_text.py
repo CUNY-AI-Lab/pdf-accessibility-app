@@ -241,7 +241,7 @@ _MARKED = "\ue001"
 # heading or list item: the number of that page.
 _TURN = re.compile("\ue002(\\d+)\ue002")
 _OPEN_OR_CLOSED = re.compile(r"<(/?)(link|lang)\b[^>]*>")
-_OPEN_OR_CLOSED_IN_CELL = re.compile(r"<(/?)(link|lang|ul|li|p|h[1-6])\b[^>]*>")
+_OPEN_OR_CLOSED_IN_CELL = re.compile(r"<(/?)(link|lang|ul|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td)\b[^>]*>")
 CONTINUES = "<continues on a later page>"
 CONTINUED = "<continued from an earlier page>"
 NEW_LIST = "<new list>"
@@ -644,6 +644,11 @@ def _screen_reader_text(
                         where = first_page(block) if isinstance(block, pikepdf.Dictionary) else None
                         emit(f"\n{set_in}{_ITEM_SET_IN}{words}\n\n", where if where is not None else page, out)
                 return own_end
+            if in_cell[0] and role in TABLE_HTML:
+                tag, where = TABLE_HTML[role], page if page is not None else first_page(node)
+                emit(f" <{tag}{_cell_spans(node) if tag in ('th', 'td') else ''}>", where, out)
+                emit(f"{inline(node, page)}</{tag}>", where, out)
+                return
             if markdown and role in TABLE_HTML:
                 tag = TABLE_HTML[role]
                 language = other_language(node) if figure_descriptions else None

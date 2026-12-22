@@ -1071,7 +1071,7 @@ def _rewrite_content_stream(
                 if cell is not None and mark.item is not None:
                     number, path = mark.item
                     builder.put_mcid_in_cell_item(
-                        stream_owner or page_ref, cell[1], path, mark.cell["items"][number]
+                        stream_owner or page_ref, cell[1], path, mark.cell["items"][number], mark.cell.get("tables") or []
                     )
             else:
                 allocated = _allocate_fragment_mcid(

@@ -91,8 +91,8 @@ over pages, <continues on a later page> ends its part on one and <continued from
 page>, or <table continued>, begins the rest, which is heard straight after that part; a table
 row cut by a page break is one row, shown on each page with that page's part of its cells, after
 the first as <tr continued>, where a cell with nothing more to say is empty;
-<ul> and <li> mark a list in a cell, <h1> to <h6> a heading there, and <p> each of its
-paragraphs when it has several;
+<ul> and <li> mark a list in a cell, <h1> to <h6> a heading there, <table> a table printed
+inside it, and <p> each of its paragraphs when it has several;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
 lang="es" a table, row or cell, as being in that language. The words come from the file itself.
 Except on a scanned page, its letters and digits are what the author typed, whatever small print

@@ -144,7 +144,7 @@ PAGE_TOOLS = [
         "update_elements. `row_span` and `col_span` join the cells from there into one; 1 takes them "
         "apart again. `heading` makes the words of a cell a heading of that level as well, 0 for none. "
         "`html` is everything one cell holds, written out as in write_table, to set which of its "
-        "words are lists, headings and paragraphs. "
+        "words are lists, headings, paragraphs and tables. "
         "`actual_text` is spoken instead of garbled characters, exactly as written: markup in it "
         "is read out as characters, so a list in a cell is made with `html`. The result says "
         "which cells changed.",
@@ -178,7 +178,7 @@ PAGE_TOOLS = [
         "are all the elements that hold its words, those add_drawn_element made of words that are "
         "only drawn among them. `html` is the whole table as this page prints "
         "it, or several <table>s if it is really more than one, with <table>, <tr>, <th>, <td>, colspan and rowspan; on a <th> that heads its row, put "
-        'scope="row". A cell can hold lists (<ul><li>, without their bullets), lists inside their items, headings (<h1> to <h6>), and a <p> for each paragraph when it has several. Copy every word into its cell and leave empty cells empty. What is spoken is '
+        'scope="row". A cell can hold lists (<ul><li>, without their bullets), lists inside their items, headings (<h1> to <h6>), a <p> for each paragraph when it has several, and a <table> printed inside it. Copy every word into its cell and leave empty cells empty. What is spoken is '
         "still the file's own text: your words only show which cell each belongs in.",
         {"ids": {**_list(INTEGER), "minItems": 1}, "html": TEXT},
         "ids",

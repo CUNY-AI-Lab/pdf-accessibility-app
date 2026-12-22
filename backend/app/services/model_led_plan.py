@@ -2670,6 +2670,7 @@ class RemediationPlan:
             _set_boxes(cell, own)
         if pieces := pieces_of(table.cells[0]):
             cell["items"] = [piece | {"page": page} for piece in pieces]
+            cell["tables"] = table.cells[0].tables
             # Words spoken as one piece could not be a list.
             cell.pop("actual_text", None)
         else:
@@ -2809,6 +2810,7 @@ class RemediationPlan:
             if pieces := pieces_of(cell):
                 # Words spoken as one piece could not be a list.
                 made["items"] = [piece | {"page": kept["page"]} for piece in pieces]
+                made["tables"] = cell.tables
                 made.pop("actual_text", None)
             if marked:
                 made["column_header"] = cell.header == "column"
