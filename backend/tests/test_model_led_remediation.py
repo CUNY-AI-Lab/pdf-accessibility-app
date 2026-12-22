@@ -643,6 +643,15 @@ async def test_a_heading_broken_at_a_line_end_and_its_bookmark_say_the_same(tmp_
     assert plan.bookmarks_are_the_headings()
 
 
+@pytest.mark.parametrize("mark, heard", [("\u2022 ", "- Official transcripts"), ("\u25a1 ", "- \u25a1 Official transcripts")])
+async def test_a_box_to_tick_is_heard_and_a_bullet_is_the_list_mark(tmp_path: Path, mark: str, heard: str) -> None:
+    path = _pdf(tmp_path / "t.pdf", [[("Official transcripts", 12, 600)]])
+    plan = await _compiled(path, _structure([_element("list_item", "Official transcripts", 600)]))
+    assert plan.handle_update_elements([{"id": 0, "actual_text": f"{mark}Official transcripts"}])["ok"]
+    await plan.read_back()
+    assert plan.reading(0).strip() == heard
+
+
 async def test_a_reason_alone_does_not_pass_for_silencing_text(tmp_path: Path) -> None:
     plan = await _compiled(*_report(tmp_path))
     why = {"reason": "A banner that repeats."}

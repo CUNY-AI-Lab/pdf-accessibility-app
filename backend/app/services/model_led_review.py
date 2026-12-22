@@ -90,7 +90,7 @@ Rules for what a screen reader should speak:
 SPOKEN_FORM = """\
 In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " means "list item", set
 in by two spaces for each list around its own: it stands for a printed bullet, and a printed
-number or letter follows it; <new list> between two list items means that a second list begins,
+number, letter or box to tick follows it; <new list> between two list items means that a second list begins,
 and not that the first goes on; <list continued> means that a list with items on an earlier
 page goes on here, and is not said of one that was only introduced there; <contents entry>
 begins each entry of a table of contents, set in like a list item; \\- or \\# begins a line

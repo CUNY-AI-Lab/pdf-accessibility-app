@@ -237,8 +237,8 @@ def screen_reader_text_with_pages(pdf_path: Path) -> tuple[str, list[str]]:
 # What a structure element made for an element of a plan is marked with, in a
 # file made only to be read back.
 PLAN_ID = "/PlanId"
-# A bullet, or a dash used as one.
-_BULLET_MARK = r"(?:[\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25a1\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?|[\u2013\u2014-] )"
+# A bullet, or a dash used as one. An empty box is not: it may be there to tick.
+_BULLET_MARK = r"(?:[\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?|[\u2013\u2014-] )"
 _BULLET = re.compile(rf"^((?: {{2}})*- ){_BULLET_MARK}", re.MULTILINE)
 
 
