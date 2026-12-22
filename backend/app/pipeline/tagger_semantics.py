@@ -71,20 +71,23 @@ def _items_in_user_space(items: list[dict], frame: PageFrame) -> list[dict]:
     ]
 
 
-def _attach_glyph_text(pages_elements: dict[int, list[dict]], pdfium_text: PdfiumText) -> None:
+def _attach_glyph_text(
+    pages_elements: dict[int, list[dict]], pdfium_text: PdfiumText, *, as_spoken: bool = False
+) -> None:
     """Give each text element, and each table cell, a ``glyph_text`` when the
     text pdfium extracts inside its boxes accounts for the structure step's
     text: the PDF's own characters and word breaks, which
     _element_accessible_text (and a table cell's /ActualText) prefer to
     Docling's text (see element_text). Words spoken in place of some of them
-    are in it, as in a heading's bookmark. A formula keeps Docling's text; one
-    left without any gets its glyphs' text."""
+    are in it, as in a heading's bookmark. ``as_spoken`` takes the PDF's
+    characters whatever the structure step read: they are what is heard. A
+    formula keeps Docling's text; one left without any gets its glyphs' text."""
     for page_index, elements in pages_elements.items():
         for elem in elements:
             boxes = [elem.get("bbox"), *elem.get("extra_bboxes", [])]
             if elem.get("type") in GLYPH_TEXT_ELEMENT_TYPES and isinstance(boxes[0], dict):
                 text = readable(pdfium_text.in_boxes(page_index, boxes))
-                if accounts_for(text, str(elem.get("text") or "")):
+                if (text and as_spoken) or accounts_for(text, str(elem.get("text") or "")):
                     elem["glyph_text"] = text
                 _speak_accented_words(elem, pdfium_text.accented_words(page_index, boxes))
                 if elem.get("passages"):

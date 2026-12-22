@@ -732,6 +732,7 @@ async def tag_pdf(
             _attach_glyph_text(
                 {number: elems for number, elems in pages_elements.items() if number in chosen},
                 pdfium_text,
+                as_spoken=bool(structure_json.get("plan_decided")),
             )
             table_readability = []
             reading_order_diagnostics = []

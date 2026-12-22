@@ -495,7 +495,8 @@ async def test_a_word_broken_at_a_line_end_keeps_its_hyphen_until_told_otherwise
 
 async def test_a_heading_broken_at_a_line_end_and_its_bookmark_say_the_same(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "guide.pdf", [[("A Student-", 24, 700), ("Created Evalu-", 24, 672), ("ation", 24, 644), (BODY, 12, 600)]])
-    title = _element("heading", "A StudentCreated Evaluation", 644, size=24, level=1)
+    # The layout step joined two words and lost some letters.
+    title = _element("heading", "A StudentCreated Ev lu tion", 644, size=24, level=1)
     title["bbox"]["t"] = 724.0
     plan = await _compiled(path, _structure([title, _element("paragraph", BODY, 600)]))
     assert [b["title"] for b in plan.bookmarks] == ["A Student-Created Evalu-ation"]
