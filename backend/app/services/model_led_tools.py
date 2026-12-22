@@ -58,9 +58,10 @@ PAGE_TOOLS = [
         "or the one before. `alt_text`, `decorative`: "
         "for figures. `text_in_description`: a figure's description already says the text inside "
         "it, its `text_inside`, which is otherwise spoken after the description. `lang`: a BCP-47 "
-        "code, for an element in another language. `continued_from_page_before`: whether text is the "
-        "rest of the last text on the page before; `continues_on_next_page`: whether the first text on "
-        "the next page is the rest of this one. Both parts are then heard as one. `actual_text`: spoken in "
+        "code, for an element in another language. `continued_from_page_before`: whether an element is "
+        "the rest of the paragraph or item that the page before breaks off; `continues_on_next_page`: "
+        "whether the next page has the rest of this one. The two parts are then one element, of the "
+        "first one's type. A new item or paragraph is never the rest of the one before it. `actual_text`: spoken in "
         "place of all the element's own characters, exactly as written, such as a formula said "
         "aloud; an empty string removes it. It stands for everything in the element, links "
         "included, so to change only some of its words use replace_words.",

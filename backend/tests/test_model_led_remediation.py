@@ -2790,6 +2790,25 @@ async def test_a_list_goes_on_over_a_page_and_the_fixer_says_where_another_begin
     assert not plan.handle_update_elements([{"id": 2, "begins_list": True}])["ok"]
 
 
+async def test_the_rest_of_a_paragraph_is_not_an_item_of_its_own_and_the_fixer_is_told(tmp_path: Path) -> None:
+    """Said to go on in a list and to be the rest of the text before it, an item is only the second."""
+    path = _pdf(tmp_path / "rules.pdf", [[("The rules are:", 12, 600)], [("Bring a card", 12, 600), ("Sign in", 12, 560)]])
+    items = [_element("list_item", text, y, page=1) for text, y in (("Bring a card", 600), ("Sign in", 560))]
+    plan = await _compiled(path, _structure([_element("paragraph", "The rules are:", 600), *items], pages=2))
+
+    told = plan.handle_update_elements([{"id": 1, "begins_list": False, "continued_from_page_before": True}])
+    again = plan.handle_update_elements([{"id": 1, "type": "list_item"}])
+    for result in (told, again):
+        assert not result["ok"] and "element 1 is heard as the rest of element 0" in result["errors"][0]
+    await plan.read_back()
+    assert plan.reading(0) == f"The rules are: {CONTINUES}"
+
+    apart = plan.handle_update_elements([{"id": 1, "type": "list_item", "continued_from_page_before": False}])
+    assert apart["ok"]
+    await plan.read_back()
+    assert plan.reading(0) == "The rules are:" and plan.reading(1) == "- Bring a card\n\n- Sign in"
+
+
 async def test_a_page_that_begins_inside_a_list_is_made_with_the_page_before(tmp_path: Path) -> None:
     pages = [["Boats", "Sail"], ["Motor", "Docks"]]
     path = _pdf(

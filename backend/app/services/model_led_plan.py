@@ -2197,6 +2197,7 @@ class RemediationPlan:
         errors = []
         joined: list[dict[str, Any]] = []
         go_on: list[dict[str, Any]] = []
+        items: list[dict[str, Any]] = []
         for ed in edits:
             eid = ed.get("id")
             if eid not in id_map:
@@ -2209,6 +2210,7 @@ class RemediationPlan:
                     errors.append(error)
                     continue
                 self._set_type(elem, ed["type"])
+                items += [elem] if ed["type"] == "list_item" else []
                 applied += 1
             if elem.get("type") != "artifact":
                 elem.pop("silent_because", None)
@@ -2225,6 +2227,7 @@ class RemediationPlan:
                     errors.append(f"element {eid} is not a list item, so no list can begin with it")
                 else:
                     elem["begins_list"] = bool(ed["begins_list"])
+                    items.append(elem)
                     go_on += [] if ed["begins_list"] else [elem]
                     applied += 1
             failed = False
@@ -2304,6 +2307,15 @@ class RemediationPlan:
                     elem.pop("lang", None)
                 applied += 1
         # Judged last, as another of these edits may have changed what is before it.
+        for elem in {elem["_id"]: elem for elem in items}.values():
+            first = self._parts_around(elem)[0] if "continued_from_page_before" in self._joins(elem) else None
+            if first is not None and first["type"] != "list_item":
+                self._set_type(elem, first["type"])
+                errors.append(
+                    f"element {elem['_id']} is heard as the rest of element {first['_id']}, a {first['type']} on "
+                    "the page before, so it can't be a list item of its own. If it is not the rest of that, "
+                    "set continued_from_page_before to false"
+                )
         for elem in go_on:
             if elem["_id"] in self._begin_lists(int(elem.get("page", 0))):
                 errors.append(
