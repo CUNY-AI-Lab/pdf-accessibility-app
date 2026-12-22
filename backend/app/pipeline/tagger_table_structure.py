@@ -32,7 +32,6 @@ import pikepdf
 
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import MeasuredGlyph, union_bbox
-from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES
 from app.pipeline.tagger_ownership import _content_targets, _owner_of
 from app.services.table_decisions import has_headers, header_selection, is_decided, table_action
 
@@ -176,17 +175,12 @@ def _page_height(frame: PageFrame) -> float:
     return frame.top - frame.bottom
 
 
-def text_after_last_table(elements: list[dict]) -> dict | None:
-    """The first of a page's text to be read after its last table, which then
-    ends there. Notes, captions and pictures can follow a table that goes on."""
-    last = max((i for i, e in enumerate(elements) if e.get("type") == "table"), default=len(elements))
-    return next(
-        (
-            e for e in elements[last + 1 :]
-            if e.get("type") in LINK_TEXT_ELEMENT_TYPES - {"note", "caption"} and not e.get("_figure_text")
-        ),
-        None,
-    )
+def table_continued_in(table: dict, before: list[dict]) -> dict | None:
+    """The table on the page before that this one, said to go on from there,
+    is the rest of: the last in as many columns, as a key or another table
+    can be printed below it."""
+    tables = [e for e in before if e.get("type") == "table" and e.get("num_cols") == table.get("num_cols")]
+    return tables[-1] if tables else None
 
 
 def tables_in_line(
@@ -195,17 +189,10 @@ def tables_in_line(
     """A page's last body block and the next page's first, if both are tables
     placed as one that runs over the page break is. A table's own `continues`
     says instead, when a person or a model that saw both pages set it."""
-    said = next((e for e in current if e.get("type") == "table" and "continues" in e), None)
-    if said is not None:
-        tables = [e for e in previous if e.get("type") == "table"]
-        if (
-            not said["continues"]
-            or not tables
-            or tables[-1].get("num_cols") != said.get("num_cols")
-            or text_after_last_table(previous)
-        ):
-            return None
-        return tables[-1], said
+    if said := [e for e in current if e.get("type") == "table" and "continues" in e]:
+        rest = next((e for e in said if e["continues"]), None)
+        first = rest and table_continued_in(rest, previous)
+        return (first, rest) if first and rest else None
     before, after = _body_blocks(previous), _body_blocks(current)
     if not before or not after:
         return None

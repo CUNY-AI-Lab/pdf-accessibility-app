@@ -59,8 +59,8 @@ from app.pipeline.tagger_table_structure import (
     GO_IN_LIST_ITEMS,
     other_header,
     share_header_columns,
+    table_continued_in,
     tables_in_line,
-    text_after_last_table,
 )
 from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
@@ -679,6 +679,13 @@ def _mark_replaced(glyphs: list[Glyph], owners: Iterable[dict[str, Any]]) -> Non
     for glyph in glyphs:
         held = [p for p in passages if is_in_passage(p, glyph.at) and any(_holds(box, glyph) for box in p["boxes"])]
         glyph.replaced, glyph.silent = bool(held), any(p.get("silent") for p in held)
+
+
+IN_THE_SAME_COLUMNS = (
+    "A table goes on in the same columns: write one of them again with write_table, with an empty cell where a "
+    "column has nothing. The rest of a table printed inside a cell is written the same way: a row in the columns "
+    "of the table around it, with a <table> in its cell."
+)
 
 
 def _heard_otherwise(found: Found) -> dict[str, Any]:
@@ -2167,12 +2174,13 @@ class RemediationPlan:
         before, here = ([e for _, e in self.page_elements(n)] for n in (page - 1, page))
         return tables_in_line(before, here, (frames[page - 1], frames[page])) or ()
 
+    def _tables(self, page: int) -> list[dict[str, Any]]:
+        return [e for _, e in self.page_elements(page) if e.get("type") == "table"]
+
     def _table_after(self, table: dict[str, Any]) -> dict[str, Any] | None:
-        """The first table on the next page, for the last one on a page."""
-        page = int(table.get("page", 0))
-        if [e for _, e in self.page_elements(page) if e.get("type") == "table"][-1] is not table:
-            return None
-        return next((e for _, e in self.page_elements(page + 1) if e.get("type") == "table"), None)
+        """The table on the next page that this one can go on in: the first in as many columns, or the first."""
+        after = self._tables(int(table.get("page", 0)) + 1)
+        return next((e for e in after if e.get("num_cols") == table.get("num_cols")), after[0] if after else None)
 
     def _begin_lists(self, page: int) -> set[int]:
         """The items on a page that a list begins with, as the tagger will have it."""
@@ -2650,8 +2658,16 @@ class RemediationPlan:
             )
             if not table is row is None
         ]
-        if any(rest is None for _, rest, _, _ in breaks):
-            return {"ok": False, "error": self._no_table_after(elem)}
+        for side, rest, _, _ in breaks:
+            if rest is None:
+                return {"ok": False, "error": "The next page has no table for it to go on to."}
+            last = table_continued_in(rest, self._tables(int(elem.get("page", 0)))) if side == "next_page" else None
+            if last not in (None, elem):
+                return {
+                    "ok": False,
+                    "error": f"Table {last['_id']} on this page has as many columns as table {rest['_id']} on "
+                    f"the next, so that is the one that can go on there. {IN_THE_SAME_COLUMNS}",
+                }
         if continued_from_page_before and not elem.get("page"):
             return {"ok": False, "error": "This is the first page, so there is no table before it."}
         for _, rest, table, row in breaks:
@@ -2704,12 +2720,21 @@ class RemediationPlan:
         for side, rest, table, _ in breaks:
             if not table or rest is None:
                 continue
-            if apart := self._still_apart(rest):
-                done |= {"ok": False, "error": apart}
+            page = int(rest.get("page", 0))
+            if not (begun := table_continued_in(rest, before := self._tables(page - 1))):
+                # It does as soon as that page allows it, since another fixer may be changing it.
+                table_there = elem if side == "next_page" else before[-1] if before else None
+                done |= {
+                    "ok": False,
+                    "error": f"Not joined yet. Table {table_there['_id']} on page {page} has "
+                    f"{table_there.get('num_cols')} columns and table {rest['_id']} on page {page + 1} has "
+                    f"{rest.get('num_cols')}. {IN_THE_SAME_COLUMNS}"
+                    if table_there
+                    else f"Page {page} has no table.",
+                }
                 continue
             # So that whoever sees one of the two pages can tell whether a row was cut.
-            before = [e for _, e in self.page_elements(int(rest.get("page", 0)) - 1) if e.get("type") == "table"]
-            last, first = _row_texts(before[-1], -1), _row_texts(rest, 0)
+            last, first = _row_texts(begun, -1), _row_texts(rest, 0)
             done[f"joined_to_{side}"] = (
                 {"cells_heard_as_one": [
                     f"{last.get(col, '')[-60:]} + {first.get(col, '')[:60]}" for col in sorted({*last, *first})
@@ -2720,17 +2745,38 @@ class RemediationPlan:
                     "first_row_after_break": [text[:60] for text in first.values()],
                 }
             ) | self._read_twice(rest)
+            if between := self._printed_between(begun, rest):
+                done[f"joined_to_{side}"] |= {
+                    "printed_between": [
+                        {
+                            "id": e["_id"],
+                            "type": e["type"],
+                            "text": (_words_of(e) or " ".join(filter(None, _row_texts(e, 0).values())))[:80],
+                        }
+                        for e in between
+                    ],
+                    "note": "The words printed between the two parts are heard after the whole table now. If a "
+                    "listener needs them before it, move them there. What is printed again on every page is "
+                    "heard once if the others are artifacts. If the first row after the break is only the rest "
+                    "of those words, take the row out with take_apart_table and join it to them as text.",
+                }
         return done
+
+    def _printed_between(self, begun: dict[str, Any], rest: dict[str, Any]) -> list[dict[str, Any]]:
+        """The text and tables between a table's part on one page and that on the next."""
+        page = int(rest.get("page", 0))
+        both = [e for number in (page - 1, page) for _, e in self.page_elements(number)]
+        first, last = (next(at for at, e in enumerate(both) if e is part) for part in (begun, rest))
+        return [e for e in both[first + 1 : last] if e.get("type") in LINK_TEXT_ELEMENT_TYPES | {"table"}]
 
     def _read_twice(self, table: dict[str, Any]) -> dict[str, Any]:
         """The header row of a table's later page, if it isn't the one the table began with."""
         begun, page = table, int(table.get("page", 0))
         while begun.get("continues") and page:
             page -= 1
-            before = [e for _, e in self.page_elements(page) if e.get("type") == "table"]
-            if not before:
+            if not (before := table_continued_in(begun, self._tables(page))):
                 break
-            begun = before[-1]
+            begun = before
         if not (headers := other_header(begun, table)):
             return {}
         return {
@@ -2741,41 +2787,6 @@ class RemediationPlan:
                 "may be no header, or the header of another table.",
             }
         }
-
-    def _no_table_after(self, table: dict[str, Any]) -> str:
-        page = int(table.get("page", 0))
-        last = [e for _, e in self.page_elements(page) if e.get("type") == "table"][-1]
-        if last is not table:
-            return f"Table {last['_id']} comes after it on this page, so it does not go on to the next."
-        return "The next page has no table for it to go on to."
-
-    def _still_apart(self, table: dict[str, Any]) -> str | None:
-        """Why a table said to go on from the page before doesn't yet. It does
-        as soon as that page allows it, since another fixer may be changing it."""
-        page = int(table.get("page", 0))
-        before = [e for _, e in self.page_elements(page - 1)] if page else []
-        tables = [e for e in before if e.get("type") == "table"]
-        texts = [e for e in before if e.get("type") in LINK_TEXT_ELEMENT_TYPES - {"note", "caption"}]
-        if not tables or text_after_last_table(before):
-            why = (
-                f"Page {page} ends with text, not a table (element {texts[-1]['_id']}, "
-                f"\"…{_words_of(texts[-1])[-80:]}\"). If the first row after the break is only the rest of "
-                "that text, take the row out with take_apart_table and join it as text. If that text is in the "
-                "table too, write it there with write_table."
-                if texts
-                else f"Page {page} has no table."
-            )
-        elif (columns := tables[-1].get("num_cols")) != (here := table.get("num_cols")):
-            why = (
-                f"The last table on page {page} has {columns} columns and table {table['_id']} on page "
-                f"{page + 1} has {here}. A table goes on in the same columns: write one of them again with "
-                "write_table, with an empty cell where a column has nothing. The rest of a table printed inside "
-                "a cell is written the same way: a row in the columns of the table around it, with a <table> in "
-                "its cell."
-            )
-        else:
-            return None
-        return f"Not joined yet. {why} The two become one table once nothing stands between them."
 
     def handle_update_cells(self, elem_id: int, edits: list[dict[str, Any]]) -> dict[str, Any]:
         elem = self._by_id().get(elem_id)

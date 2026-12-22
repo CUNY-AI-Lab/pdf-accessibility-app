@@ -1060,9 +1060,10 @@ async def test_a_header_row_after_a_page_break_is_pointed_out_to_whoever_looks_t
     assert not plan.second_header_note(0)
 
 
-async def test_a_table_goes_on_only_from_one_that_ends_its_page(tmp_path: Path) -> None:
-    """A fixer can say so before another finds that the page before has text
-    after its last table. Its page is then read again."""
+@pytest.mark.parametrize("key_is_table", [False, True])
+async def test_a_table_goes_on_past_what_is_printed_at_the_foot_of_its_page(tmp_path: Path, key_is_table: bool) -> None:
+    """As a key to it can be, on every page. Whoever joins the parts is told
+    that those words are heard after the table now."""
     import pikepdf
 
     path = _draw_grid(tmp_path / "t.pdf", FEES)
@@ -1072,23 +1073,26 @@ async def test_a_table_goes_on_only_from_one_that_ends_its_page(tmp_path: Path) 
             pdf.pages[0].Contents.read_bytes() + b"BT /F1 12 Tf 72 300 Td (These fees may change.) Tj ET\n"
         )
         pdf.save(path)
-    after = _element("artifact", "These fees may change.", 300)
+    after = _element("paragraph", "These fees may change.", 300)
+    if key_is_table:
+        cells = [{"row": 0, "col": 0, "text": "These fees may change.", "bbox": after["bbox"]}]
+        after = {"type": "table", "page": 0, "bbox": after["bbox"], "num_rows": 1, "num_cols": 1, "cells": cells}
     plan = await _compiled(path, _structure([_grid(FEES), after, _grid(FEES, page=1)], pages=2))
+    assert plan.reading(1).startswith("<table>") and CONTINUES not in plan.reading(0)
+
     done = plan.handle_update_table(2, header_rows=0, continued_from_page_before=True)
     assert done["ok"]
-    await plan.read_back()
+    [between] = done["joined_to_page_before"]["printed_between"]
+    assert between["id"] == 1 and between["text"] == "These fees may change."
+    checked = await plan.handle_compile_and_verify()
     assert plan.reading(1).startswith("<table continued>") and CONTINUES in plan.reading(0)
-
-    assert plan.handle_update_elements([{"id": 1, "type": "paragraph"}])["ok"]
-    await plan.read_back()
-    assert plan.reading(1).startswith("<table>") and CONTINUES not in plan.reading(0)
-    done = plan.handle_update_table(2, continued_from_page_before=True)
-    assert not done["ok"] and "These fees may change." in done["error"]
-
-    # It was said, so it holds as soon as the page before is put right.
-    assert plan.handle_update_elements([{"id": 1, "type": "artifact"}])["ok"]
-    await plan.read_back()
-    assert plan.reading(1).startswith("<table continued>") and CONTINUES in plan.reading(0)
+    assert not checked["verapdf"]["failed_rules"]
+    assert plan.reading(0).index(CONTINUES) < plan.reading(0).index("These fees may change.")
+    made = tmp_path / "made.pdf"
+    await tag_pdf(path, made, plan.export_clean_plan()[0], [], language="en")
+    with pikepdf.open(made) as pdf:
+        [document] = pdf.Root.StructTreeRoot.K
+        assert [str(node.S) for node in document.K] == ["/Table", "/Table" if key_is_table else "/P"]
 
 
 @pytest.mark.parametrize("goes_on", ["continued_from_page_before", "continues_on_next_page"])
