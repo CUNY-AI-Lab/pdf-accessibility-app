@@ -644,6 +644,26 @@ async def test_what_was_said_last_about_a_header_column_counts_on_every_page(tmp
     assert "<th>Room</th><th>Opens</th>" in plan.reading(0)
 
 
+async def test_the_headings_in_a_cell_can_be_made_plain_text(tmp_path: Path) -> None:
+    """In a cell with other things in it too, which stay as they are."""
+    path = _draw_grid(tmp_path / "t.pdf", [["Week", "Topic"], ["One", "Reading list"], ["", "Chapter two"]])
+    plan = await _compiled(path, _structure([_grid([["Week", "Topic"], ["One", "Reading list"], ["", "Chapter two"]])]))
+    html = (
+        "<table><tr><th>Week</th><th>Topic</th></tr>"
+        "<tr><th>One</th><td><h3>Reading list</h3><ul><li>Chapter two</li></ul></td></tr></table>"
+    )
+    assert (await plan.handle_write_table([0], html))["ok"]
+    await plan.read_back()
+    assert re.search(r"<h\d> ?Reading list</h\d> <ul><li>Chapter two</li></ul>", plan.reading(0))
+    assert [heading["text"] for heading in plan.outline()] == ["Reading list"]
+
+    assert plan.handle_update_cells(0, [{"row": 1, "col": 1, "heading": 0}])["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert "Reading list" in plan.reading(0) and "<ul><li>Chapter two</li></ul>" in plan.reading(0)
+    assert not re.search(r"<h\d>", plan.reading(0)) and not plan.outline()
+    assert not checked["verapdf"]["failed_rules"]
+
+
 async def test_a_table_goes_on_only_from_one_that_ends_its_page(tmp_path: Path) -> None:
     """A fixer can say so before another finds that the page before has text
     after its last table. Its page is then read again."""

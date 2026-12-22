@@ -663,7 +663,17 @@ def _fill_grid(table: dict[str, Any]) -> None:
 def _head_cell(cell: dict[str, Any], level: int, page: int) -> str | None:
     """Make all of a cell's words a heading, or no heading, or say why not."""
     where = f"The cell at row {cell.get('row')}, column {cell.get('col')}"
-    if any(piece.get("type") != "heading" for piece in cell.get("items") or []) or len(cell.get("items") or []) > 1:
+    pieces = cell.get("items") or []
+    several = len(pieces) > 1 or any(piece.get("type") != "heading" for piece in pieces)
+    if several and not level:
+        cell["items"] = [
+            {"path": [*piece["path"][:-1], ["P", piece["path"][-1][1]]], "boxes": piece["boxes"]}
+            if piece.get("type") == "heading"
+            else piece
+            for piece in pieces
+        ]
+        return None
+    if several:
         return f"{where} holds several pieces. Say which of them is a heading with write_table."
     cell.pop("items", None)
     if not level:
