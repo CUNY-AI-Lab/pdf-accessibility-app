@@ -247,6 +247,12 @@ def _tag_link_annotations(
                 continue
 
         parent_struct = _annotation_parent(annotation, page_elements, builder)
+        # A second link to the same place with no words of its own, such as one
+        # left on the space after the first, is the rest of that one.
+        if annotation.objgen not in (link_words or {}):
+            twin = builder.speaking_link_like(annotation, parent_struct)
+            if twin is not None:
+                builder.rest_of_link[annotation.objgen] = twin
         with builder.at_reading_order(_link_order(annotation, page_elements or [])):
             if builder.add_link_annotation(page_ref, annotation, parent=parent_struct):
                 tagged += 1

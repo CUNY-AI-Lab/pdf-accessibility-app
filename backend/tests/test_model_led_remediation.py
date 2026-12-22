@@ -414,25 +414,61 @@ async def test_an_element_shows_the_words_it_speaks(tmp_path: Path) -> None:
     assert plan.reading(0).split("\n\n") == ["Sound 8", "Metadata 9", "- 2. Walk home"]
 
 
-async def test_a_split_follows_the_text_and_not_the_order_of_its_boxes(tmp_path: Path) -> None:
-    """The layout step joined a caption to the column beside it, and gave the
-    column's box first."""
+def _columns(tmp_path: Path) -> tuple[Path, dict[str, Any], str, str]:
+    """A paragraph that runs on at the top of the next column, in a file that
+    draws the next column first."""
+    first, rest = "For complete participation,", "researchers should say so."
+    drawn = f"BT /F1 12 Tf 320 700 Td ({rest}) Tj ET\nBT /F1 12 Tf 72 100 Td ({first}) Tj ET\n"
+    path = _pdf(tmp_path / "columns.pdf", [[]], shapes=drawn)
+    paragraph = _element("paragraph", f"{first} {rest}", 100)
+    paragraph["bbox"]["r"] = 300.0
+    paragraph["extra_bboxes"] = [{"l": 318.0, "b": 696.0, "r": 560.0, "t": 712.0}]
+    return path, _structure([paragraph]), first, rest
+
+
+async def test_text_that_runs_on_in_the_next_column_is_read_in_order(tmp_path: Path) -> None:
+    path, structure, first, rest = _columns(tmp_path)
+    plan = await _compiled(path, structure)
+    assert plan.reading(0) == f"{first} {rest}"
+    # A link and a passage in it keep their places too.
+    path, structure, _, _ = _columns(tmp_path)
+    _add_links(path, (_link_over(path, "researchers"), "https://example.edu/who"))
+    plan = await _compiled(path, structure)
+    assert (await plan.handle_mark_language(0, "complete participation", "es"))["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert plan.reading(0) == (
+        "For <lang es>complete participation,</lang> <link>researchers</link> should say so."
+    )
+    assert checked["visual_fidelity"]["zero_diff"]
+
+
+async def test_texts_put_together_are_read_in_the_order_given(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "parts.pdf", [[("is in the harbor.", 12, 700), ("The oldest boat", 12, 500)]])
+    plan = await _compiled(
+        path, _structure([_element("paragraph", "is in the harbor.", 700), _element("paragraph", "The oldest boat", 500)])
+    )
+    assert plan.handle_merge_elements([1, 0])["ok"]
+    await plan.read_back()
+    assert plan.reading(0) == "The oldest boat is in the harbor."
+
+
+async def test_a_split_gives_each_part_the_words_of_its_own_boxes(tmp_path: Path) -> None:
+    """The layout step joined a caption to the column beside it."""
     caption, column = "A picture of an eye", "Scans are not new and doctors use them"
     path = _pdf(tmp_path / "boxes.pdf", [[(caption, 12, 700), (column, 12, 500)]])
-    both = _element("paragraph", f"{caption} {column}", 500)
+    both = _element("paragraph", f"{column} {caption}", 500)
     both["extra_bboxes"] = [_element("paragraph", caption, 700)["bbox"]]
     plan = await _compiled(path, _structure([both]))
-    assert (
-        await plan.handle_split_element(
-            0,
-            [
-                {"starts_with": "A picture", "type": "paragraph"},
-                {"starts_with": "Scans are not new", "type": "paragraph"},
-            ],
-        )
-    )["ok"]
+    split = await plan.handle_split_element(
+        0,
+        [
+            {"starts_with": "Scans are not new", "type": "paragraph"},
+            {"starts_with": "A picture", "type": "paragraph"},
+        ],
+    )
+    assert split["ok"]
     await plan.read_back()
-    assert plan.reading(0).split("\n\n") == [caption, column]
+    assert plan.reading(0).split("\n\n") == [column, caption]
 
 
 async def test_a_line_the_layout_step_missed_is_an_element_of_its_own(tmp_path: Path) -> None:
@@ -1005,8 +1041,15 @@ async def test_text_can_be_joined_to_the_page_before(tmp_path: Path) -> None:
     await plan.read_back()
     assert CONTINUES not in plan.reading(0) and rest in plan.reading(1)
 
-    # There is no heading on that page's page before to be the rest of.
+    # The rest of a list item is a part of that item, whatever it was taken for.
     plan.handle_update_elements([{"id": 1, "type": "list_item"}])
+    done = plan.handle_update_elements([{"id": 2, "continues": True}])
+    assert done["joined"] == [{"id": 2, "goes_on_from": first}]
+    await plan.read_back()
+    assert f"- {first} {CONTINUES}" in plan.reading(0) and f"{CONTINUED} {rest}" in plan.reading(1)
+
+    # A note goes on from a note, and that page has none.
+    plan.handle_update_elements([{"id": 3, "type": "note"}])
     assert not plan.handle_update_elements([{"id": 3, "continues": True}])["ok"]
 
 
@@ -1268,6 +1311,28 @@ async def test_a_wrapped_address_is_one_link_with_its_hyphen(tmp_path: Path) -> 
     assert without_marks(spoken) == "See https://example-college.edu/rules for the rules."
     assert spoken.count("<link>") == 1
     assert plan.annotation_note(0).count("- link") == 1
+
+
+async def test_a_link_drawn_as_two_is_heard_as_one(tmp_path: Path) -> None:
+    """A producer makes one link for each line of a wrapped one, and can leave
+    another on the blank after it. A second link to somewhere else is its own."""
+    lines = [("See the Harbor", 12, 600), ("Memory Project now", 12, 584)]
+    path = _pdf(tmp_path / "wrapped.pdf", [lines])
+    text = "See the Harbor Memory Project now"
+    paragraph = _element("paragraph", text, 584)
+    paragraph["bbox"]["t"] = 612.0
+    first, more, same = _link_over(path, "Harbor"), _link_over(path, "Memory Project"), "https://example.edu/memory"
+    _add_links(path, (first, same), (more, same), ([300, 582, 340, 584], same))
+    plan = await _compiled(path, _structure([dict(paragraph)]))
+    assert plan.reading(0) == "See the <link>Harbor Memory Project</link> now"
+    assert {link["words"] for link in plan.annotations[0]["links"]} == {"Harbor Memory Project"}
+    assert not plan.found_by_checks()
+
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Annots[1].A.URI = pikepdf.String("https://example.edu/project")
+        pdf.save(path)
+    plan = await _compiled(path, _structure([dict(paragraph)]))
+    assert plan.reading(0) == "See the <link>Harbor</link> <link>Memory Project</link> now"
 
 
 async def test_a_link_is_read_where_it_is_on_the_page(tmp_path: Path) -> None:

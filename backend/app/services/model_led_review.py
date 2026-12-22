@@ -81,9 +81,9 @@ In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " means 
 in by two spaces for each list around its own: it stands for a printed bullet, and a printed
 number or letter follows it; \\- or \\# begins a line where a dash or # is only printed; an
 empty line is where a paragraph, or anything else, ends; <table> marks a table, and
-<table continued> one that began on the page before; where a paragraph or list item runs over
-pages, <continues on a later page> ends its part on one and <continued from an earlier page>
-begins the rest, which is heard straight after that part;
+<table continued> one that began on the page before; where a paragraph, list item or table runs
+over pages, <continues on a later page> ends its part on one and <continued from an earlier
+page>, or <table continued>, begins the rest, which is heard straight after that part;
 <ul> and <li> mark a list in a cell, and <p> each of its paragraphs when it has several;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
 lang="es" a table, row or cell, as being in that language. The words come from the file itself.
@@ -95,8 +95,8 @@ NOT_PROBLEMS = """\
 - a table's header row printed again where the table goes on to a new page, being silent when
   listed as such: the table is one table, and its headers were given where it began
 - a sidebar spoken before or after the text beside it, if it is whole
-- text continued from an earlier page being heard before a picture or box printed above it, which
-  keeps the paragraph whole
+- text or a table continued from an earlier page being heard before what is printed above it on
+  this page, which keeps it whole
 - spacing, hyphens and single line breaks left over from text extraction
 - a picture's words being spoken as its description, when it is listed as holding no text, even
   when it shows a table

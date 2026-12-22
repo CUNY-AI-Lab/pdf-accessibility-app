@@ -1039,6 +1039,8 @@ def _rewrite_content_stream(
                     page_index, page_ref, elem, mark.cell, stream_owner=stream_owner
                 )
                 allocated = (*cell, None) if cell is not None else None
+                if cell is not None and mark.part is not None:
+                    builder.note_part(stream_owner or page_ref, cell[1], mark.part)
                 if cell is not None and mark.item is not None:
                     builder.put_mcid_in_cell_item(stream_owner or page_ref, cell[1], mark.item)
             else:
@@ -1056,6 +1058,8 @@ def _rewrite_content_stream(
                 active = _ARTIFACT_MARK
                 return
             tag, mcid, actual_text = allocated
+            if isinstance(mark, ContentTarget) and mark.cell is None and mark.part is not None:
+                builder.note_part(stream_owner or page_ref, mcid, mark.part, builder.source_element_struct(elem))
             if isinstance(mark, ContentTarget) and mark.list_label:
                 body = builder.source_element_struct(elem)
                 if body is not None:

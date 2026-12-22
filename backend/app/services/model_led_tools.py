@@ -57,7 +57,7 @@ PAGE_TOOLS = [
         "for figures. `text_in_description`: a figure's description already says the text inside "
         "it, its `text_inside`, which is otherwise spoken after the description. `lang`: a BCP-47 "
         "code, for an element in another language. `continues`: whether text is the rest of the last "
-        "element of its type on the page before, so that both are heard as one. `actual_text`: spoken in "
+        "text on the page before, so that both are heard as one. `actual_text`: spoken in "
         "place of all the element's own characters, exactly as written, such as a formula said "
         "aloud; an empty string removes it. It stands for everything in the element, links "
         "included, so to change only some of its words use replace_words.",

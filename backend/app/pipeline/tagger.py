@@ -259,6 +259,9 @@ from app.pipeline.tagger_ownership import (
     _give_links_their_words as _give_links_their_words,
 )
 from app.pipeline.tagger_ownership import _line_boxes as _line_boxes
+from app.pipeline.tagger_ownership import (
+    _number_parts as _number_parts,
+)
 from app.pipeline.tagger_ownership import _ocr_cell_rule_words as _ocr_cell_rule_words
 from app.pipeline.tagger_ownership import _owner_of as _owner_of
 from app.pipeline.tagger_ownership import _owner_of_glyphs as _owner_of_glyphs
@@ -921,10 +924,12 @@ async def tag_pdf(
                          *_covered_text_targets(page_elems, set(alt_lookup), decorative_figures)],
                         stream_starts=stream_starts,
                     ), page_elems)
-                    link_words = _give_links_their_words(
+                    _number_parts(page_word_owners, page_elems)
+                    link_words, rest_of_link = _give_links_their_words(
                         measured, page_word_owners, page_elems,
                         _page_link_targets(page, builder), stream_starts,
                     )
+                    builder.rest_of_link |= rest_of_link
                     _note_whole_links(page_word_owners, builder)
                     text_in_figures |= {
                         page_elems[index]["_inside"]: _line_boxes(

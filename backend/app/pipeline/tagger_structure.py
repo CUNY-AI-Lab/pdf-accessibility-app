@@ -17,7 +17,10 @@ from app.pipeline.tagger_tables import (
     _set_list_numbering_attr,
     _table_summary_text,
 )
-from app.services.pdf_objects import pdf_text
+from app.services.pdf_objects import link_destination, pdf_text
+
+# What a link can be in, inside an element or a table cell.
+INSIDE_TEXT = frozenset({"/Span", "/P", "/L", "/LI", "/LBody", "/Lbl"})
 
 
 def _passage_attributes(passage: tuple[int, str, str | None]) -> dict[str, str]:
@@ -132,6 +135,11 @@ class StructTreeBuilder:
         self._replaced_by_span: dict[tuple[int, int], pikepdf.Object] = {}
         # Spans inside an element, by the element and what each is for.
         self._inside: dict[tuple[Any, ...], pikepdf.Object] = {}
+        # The parts of an element that its file draws in another order than it
+        # is read, by where each comes (see _number_parts).
+        self._parts: dict[tuple[int, int], tuple[pikepdf.Object, dict[tuple, tuple[int, int]]]] = {}
+        # Links that are the rest of another, by which.
+        self.rest_of_link: dict[tuple[int, int], tuple[int, int]] = {}
         # Links that cover the whole element they are in.
         self.whole_links: set[tuple[int, int]] = set()
         self._source_element_structs: dict[Any, pikepdf.Object] = {}
@@ -280,6 +288,7 @@ class StructTreeBuilder:
         element without a position keeps its place after the one before it.
         A list or contents keeps the entries it had from earlier pages first.
         """
+        self._put_parts_in_order()
         self._put_lists_inside()
         for parent, before in self._added_to.values():
             entries = list(parent.K)
@@ -303,6 +312,39 @@ class StructTreeBuilder:
         ordered = [kid for _key, _i, kid in sorted(zip(keys, range(len(keys)), page_kids))]
         self.doc_elem["/K"] = pikepdf.Array([kids[i] for i in range(start)] + ordered)
         self._added_to = {}
+
+    def note_part(
+        self, owner: pikepdf.Object, mcid: int, part: tuple[int, int], elem: pikepdf.Object | None = None
+    ) -> None:
+        """Note where an element's just-allocated text fragment comes in it.
+        Without ``elem``, that is the tag the fragment is in now."""
+        elem = elem if elem is not None else self._struct_elem_for_mcid(owner, mcid)
+        if elem is not None:
+            self._parts.setdefault(elem.objgen, (elem, {}))[1][_obj_key(owner), mcid] = part
+
+    def _put_parts_in_order(self) -> None:
+        """Sort the noted parts of each element, and of the links, passages and
+        items inside it. Whatever has no place of its own stays after what it
+        followed, and what an earlier page has stays first."""
+
+        def sort(node: pikepdf.Object, parts: dict[tuple, tuple[int, int]]) -> tuple[int, int] | None:
+            kids = node.get("/K")
+            places, last = [], (-1, -1)
+            for kid in kids if isinstance(kids, pikepdf.Array) else [kids]:
+                at = None
+                if isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/MCR":
+                    at = parts.get((_obj_key(kid.get("/Stm") or kid.Pg), int(kid.MCID)))
+                elif isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/StructElem":
+                    at = sort(kid, parts)
+                places.append((at, last := at or last, kid))
+            known = [at for at, _, _ in places if at is not None]
+            if known and isinstance(kids, pikepdf.Array):
+                node["/K"] = pikepdf.Array([kid for _, _, kid in sorted(places, key=lambda place: place[1])])
+            return min(known, default=None)
+
+        for elem, parts in self._parts.values():
+            sort(elem, parts)
+        self._parts = {}
 
     def _put_lists_inside(self) -> None:
         """Move each list that the page drew before the one around it."""
@@ -937,6 +979,9 @@ class StructTreeBuilder:
 
         if annotation.objgen in self._link_structs:
             return True
+        if (link := self._link_structs.get(self.rest_of_link.get(annotation.objgen))) is not None:
+            self._add_to_link(link, page_ref, annotation)
+            return True
         if parent is None:
             parent = self.doc_elem
         whole: pikepdf.Object | None = None
@@ -987,6 +1032,37 @@ class StructTreeBuilder:
         self._object_parent_entries.append((annotation, link_elem))
         self._struct_elems_created += 1
         return True
+
+    def _add_to_link(
+        self, link: pikepdf.Object, page_ref: pikepdf.Object, annotation: pikepdf.Object
+    ) -> None:
+        """Put one more annotation in a Link, which can hold several to one place."""
+        annotation["/P"] = page_ref
+        kids = link.get("/K")
+        link["/K"] = pikepdf.Array([
+            *(kids if isinstance(kids, pikepdf.Array) else [kids]),
+            pikepdf.Dictionary({"/Type": pikepdf.Name("/OBJR"), "/Obj": annotation, "/Pg": page_ref}),
+        ])
+        self._link_structs[annotation.objgen] = link
+        self._object_parent_entries.append((annotation, link))
+
+    def speaking_link_like(
+        self, annotation: pikepdf.Object, parent: pikepdf.Object | None
+    ) -> tuple[int, int] | None:
+        """A link in the same element that goes to the same place and has words."""
+        goes_to = link_destination(annotation)
+        if parent is None or goes_to is None:
+            return None
+        for other, link in self._object_parent_entries:
+            kids = link.get("/K") if link.get("/S") == "/Link" else None
+            if not isinstance(kids, pikepdf.Array) or link_destination(other) != goes_to:
+                continue
+            around = link.get("/P")
+            while around is not None and around.objgen != parent.objgen and around.get("/S") in INSIDE_TEXT:
+                around = around.get("/P")
+            if around is not None and around.objgen == parent.objgen:
+                return other.objgen
+        return None
 
     def put_mcid_in_link(
         self, owner: pikepdf.Object, mcid: int,

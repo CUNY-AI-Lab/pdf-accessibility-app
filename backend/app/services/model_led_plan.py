@@ -352,7 +352,9 @@ def _links_with_words(pdf: pikepdf.Pdf) -> set[tuple[int, int]]:
             number = annot.get("/StructParent")
             tag = tags[int(number)] if number is not None and int(number) in tags else None
             kids = tag.get("/K") if isinstance(tag, pikepdf.Dictionary) else None
-            if isinstance(kids, pikepdf.Array) and len(kids) > 1:
+            if isinstance(kids, pikepdf.Array) and any(
+                not isinstance(kid, pikepdf.Dictionary) or kid.get("/Type") != "/OBJR" for kid in kids
+            ):
                 found.add(annot.objgen)
     return found
 
@@ -1648,34 +1650,38 @@ class RemediationPlan:
             merged["starts_here"] = True
 
     def _set_continues(self, elem: dict[str, Any], continues: bool) -> str | None:
-        """Make text the rest of the last such text on the page before, or no
-        longer that, or say why it can't be."""
+        """Make text the rest of the last text on the page before, and so of
+        its type, or no longer that, or say why it can't be. Notes and captions
+        are apart from the rest of a page, so each goes on from its own kind."""
         eid, ref = elem["_id"], elem.get("continued_ref")
-        joined = bool(ref) and self._parts(ref)[0] is not elem
+        parts = self._parts(ref) if ref else [elem]
+        at = parts.index(elem)
         if not continues:
-            if not joined:
+            if not at:
                 return f"element {eid} does not continue from the page before"
             elem["starts_here"] = True
-            return None
-        if joined:
-            elem.pop("starts_here", None)
             return None
         if elem.get("type") not in LINK_TEXT_ELEMENT_TYPES - {"formula"}:
             return f"element {eid} is not text. A table goes on from another page with update_table."
         page = int(elem.get("page", 0))
-        kind = (elem.get("type"), elem.get("level"))
-        before = [
-            e for _, e in self.page_elements(page - 1) if (e.get("type"), e.get("level")) == kind
-        ] if page else []
+        apart = {"note", "caption"}
+        kinds = {elem["type"]} if elem["type"] in apart else LINK_TEXT_ELEMENT_TYPES - {"formula"} - apart
+        before = [e for _, e in self.page_elements(page - 1) if e.get("type") in kinds] if page else []
+        if at and parts[at - 1].get("type") in kinds:
+            before = [parts[at - 1]]
         if not before:
-            return f"The page before has no {elem.get('type')} for element {eid} to go on from."
+            return f"The page before has no text for element {eid} to go on from."
         first = before[-1]
         mine = first.get("continued_ref") or f"joined-{first['_id']}"
-        if taken := next((e for e in self._parts(mine) if int(e.get("page", 0)) == page), None):
+        if taken := next(
+            (e for e in self._parts(mine) if e is not elem and int(e.get("page", 0)) == page), None
+        ):
             return f"Element {taken['_id']} is already the rest of that text."
         first["continued_ref"] = mine
-        for part in self._parts(ref) if ref else [elem]:
+        for part in parts[at:]:
             part["continued_ref"] = mine
+            self._set_type(part, first["type"])
+            self._set_level(part, first.get("level") or first.get("list_level"))
         elem.pop("starts_here", None)
         return None
 
@@ -1860,6 +1866,7 @@ class RemediationPlan:
         id_map = self._by_id()
         applied = 0
         errors = []
+        joined: list[dict[str, Any]] = []
         for ed in edits:
             eid = ed.get("id")
             if eid not in id_map:
@@ -1890,6 +1897,10 @@ class RemediationPlan:
                 if error := self._set_continues(elem, bool(ed["continues"])):
                     errors.append(error)
                     continue
+                if ed["continues"]:
+                    first = self._parts(elem["continued_ref"])
+                    first = first[first.index(elem) - 1]
+                    joined.append({"id": eid, "goes_on_from": str(first.get("text") or "")[-80:]})
                 applied += 1
             if ("alt_text" in ed or "decorative" in ed) and elem.get("type") != "figure":
                 errors.append(f"element {eid} is not a figure")
@@ -1947,7 +1958,9 @@ class RemediationPlan:
         if applied:
             self.edits_count += applied
             self.revision += 1
-        return {"ok": not errors, "applied": applied, "errors": errors}
+        return {"ok": not errors, "applied": applied, "errors": errors} | (
+            {"joined": joined} if joined else {}
+        )
 
     def _link_holding(self, page: int, char: CharBox) -> int | None:
         """The link, by index, that holds the middle of a character in user

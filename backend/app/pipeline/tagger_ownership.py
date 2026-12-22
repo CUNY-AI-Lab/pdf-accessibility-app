@@ -4,6 +4,7 @@ import dataclasses
 import math
 import re
 from collections import Counter
+from itertools import pairwise
 from typing import Any
 
 import pikepdf
@@ -36,6 +37,7 @@ from app.pipeline.tagger_geometry import (
 )
 from app.pipeline.tagger_layout_tables import BULLET
 from app.pipeline.tagger_semantics import _element_actual_text
+from app.services.pdf_objects import link_destination
 
 
 def _content_targets(elements: list[dict]) -> list[ContentTarget]:
@@ -306,15 +308,63 @@ def _link_over(box: dict[str, float], links: list[ContentTarget]) -> ContentTarg
     return min(held, key=lambda link: _bbox_area(link.box), default=None)
 
 
+def _number_parts(owners: dict[tuple, ContentTarget | None], elements: list[dict]) -> None:
+    """An element's boxes, or a cell's, are listed in reading order: a paragraph
+    that runs on in the next column has a box in each. Where the file draws
+    their words in another order, number each word's box, for the tagger to
+    put them in that order."""
+    drawn: dict[tuple, list[tuple[tuple, ContentTarget]]] = {}
+    for key, owner in owners.items():
+        if owner is not None and not elements[owner.elem_idx].get("_figure_text"):
+            drawn.setdefault((owner.elem_idx, owner.cell_key), []).append((key, owner))
+    for (index, _), held in drawn.items():
+        holder = held[0][1].cell or elements[index]
+        items = {owner.item is None for _, owner in held}
+        if len(items) > 1:
+            continue
+        boxes = (
+            [(0, number, box) for number, box in enumerate(_element_boxes(holder))]
+            if items == {True}
+            else [
+                (piece, number, box)
+                for piece, item in enumerate(holder.get("items") or [])
+                for number, box in enumerate(item["boxes"])
+            ]
+        )
+        if len(boxes) < 2:
+            continue
+        parts: dict[tuple, tuple[int, int]] = {}
+        order = []
+        for key, owner in held:
+            x, y = (owner.box["l"] + owner.box["r"]) / 2, (owner.box["b"] + owner.box["t"]) / 2
+            at = next(
+                ((piece, number) for piece, number, box in boxes if box == owner.box),
+                None,
+            ) or next(
+                (
+                    (piece, number) for piece, number, box in boxes
+                    if box["l"] <= x <= box["r"] and box["b"] <= y <= box["t"]
+                ),
+                order[-1] if order else (0, 0),
+            )
+            parts[key] = at
+            if key[0].strip():
+                order.append(at)
+        if order != sorted(order):
+            for key, owner in held:
+                owners[key] = dataclasses.replace(owner, part=parts[key])
+
+
 def _give_links_their_words(
     measured: dict[int, MeasuredTextOp],
     owners: dict[tuple, ContentTarget | None],
     elements: list[dict],
     links: list[ContentTarget],
     stream_starts: set[int] | None = None,
-) -> dict[tuple[int, int], str]:
+) -> tuple[dict[tuple[int, int], str], dict[tuple[int, int], tuple[int, int]]]:
     """Put the words under a link in that link, inside the element they are
-    already in, and return each link's words.
+    already in, and return each link's words, and for each link that is the
+    rest of another, which.
 
     A link's box is the file's own record of what it covers. A word is in the
     link that holds its middle, so a box that stops short of a letter, or runs
@@ -323,9 +373,13 @@ def _give_links_their_words(
     "197,335mt" with one on the unit, is the word shared by letter. A link
     has one place in the tags, so it is in the element, cell or item with most
     of its letters, and any words of another stay there as text. Silent text
-    stays silent."""
+    stays silent.
+
+    A link that runs over a line is often two in the file, one on each. Links
+    to the same place with nothing between their words are one link, and go
+    in one /Link tag with an annotation for each."""
     if not links:
-        return {}
+        return {}, {}
     words, spaces = _measured_words(measured, stream_starts)
     whole: list[tuple[int, list[MeasuredGlyph], list[ContentTarget | None], ContentTarget | None]] = []
     for number, drawn in enumerate(words):
@@ -336,13 +390,14 @@ def _give_links_their_words(
             over = [_link_over(glyph.bbox, links) for glyph in word]
             whole.append((number, word, over, _link_over(box, links) if box else None))
     speaking = {link.link_key for *_, link in whole if link}
-    parts: list[tuple[int, list[MeasuredGlyph], ContentTarget]] = []
+    drawn_on: list[tuple[int, list[MeasuredGlyph], ContentTarget | None]] = []
     for number, word, over, link in whole:
         within = {held.link_key for held in over if held}
         if not within <= speaking:
-            parts += [(number, [g], held) for g, held in zip(word, over, strict=True) if held]
-        elif link:
-            parts.append((number, word, link))
+            drawn_on += [(number, [g], held) for g, held in zip(word, over, strict=True)]
+        else:
+            drawn_on.append((number, word, link))
+    parts = [(number, glyphs, link) for number, glyphs, link in drawn_on if link]
 
     def place(glyph: MeasuredGlyph) -> tuple | None:
         owner = owners.get(_glyph_key(glyph))
@@ -367,17 +422,48 @@ def _give_links_their_words(
             at for glyph in glyphs if (at := place(glyph)) is not None
         )
     homes = {key: held.most_common(1)[0][0] for key, held in places.items() if held}
+
+    def part_of(glyph: MeasuredGlyph) -> tuple[int, int] | None:
+        owner = owners.get(_glyph_key(glyph))
+        return owner.part if owner else None
+
+    # Each link by the first of the ones it is the rest of, or by itself.
+    whole_link = {link.link_key: link for *_, link in parts}
+    for (number, before, link), (following, after, more) in pairwise(drawn_on):
+        if (
+            link and more and following - number <= 1
+            and homes.get(link.link_key) == homes.get(more.link_key) is not None
+            and part_of(before[-1]) == part_of(after[0])
+            and (first := whole_link[link.link_key]).link_key != whole_link[more.link_key].link_key
+            and link_destination(link.annotation) == link_destination(more.annotation) is not None
+        ):
+            rest = whole_link[more.link_key].link_key
+            whole_link |= {key: first for key, held in whole_link.items() if held.link_key == rest}
     for _, glyphs, link in parts:
         for glyph in glyphs:
             if (at := place(glyph)) is not None and at == homes[link.link_key]:
-                give(glyph, link)
-    # A space goes with the word before it, in its link too if it is under it.
+                give(glyph, whole_link[link.link_key])
+    # A space goes with the word before it, in its link too if it is under it
+    # or the next word is in the same one.
     for space, before in spaces:
-        link = _link_over(space.bbox, links) if before >= 0 else None
-        last = owners.get(_glyph_key(words[before][-1])) if link else None
-        if link and last and last.link_key == link.link_key:
-            give(space, link)
-    return {key: " ".join(text.values()) for key, text in texts.items() if key is not None}
+        last = owners.get(_glyph_key(words[before][-1])) if before >= 0 else None
+        if last is None or last.link_key is None:
+            continue
+        following = owners.get(_glyph_key(words[before + 1][0])) if before + 1 < len(words) else None
+        under = _link_over(space.bbox, links)
+        if (under and under.link_key in whole_link and whole_link[under.link_key].link_key == last.link_key) or (
+            following and following.link_key == last.link_key
+        ):
+            give(space, whole_link[last.link_key])
+    said: dict[tuple[int, int], dict[int, str]] = {}
+    for key, text in texts.items():
+        together = said.setdefault(whole_link[key].link_key, {})
+        for number, words_there in text.items():
+            together[number] = together.get(number, "") + words_there
+    return (
+        {key: " ".join(said[held.link_key].values()) for key, held in whole_link.items()},
+        {key: held.link_key for key, held in whole_link.items() if key != held.link_key},
+    )
 
 
 def _ocr_cell_rule_words(

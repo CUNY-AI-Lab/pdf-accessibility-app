@@ -437,6 +437,9 @@ class ContentTarget:
     # Which of its cell's lists, or None for a paragraph, and which of all the
     # items and paragraphs there.
     item: tuple[int | None, int] | None = None
+    # Where the box comes among its owner's, set where the file draws them in
+    # another order (see _number_parts).
+    part: tuple[int, int] | None = None
 
 
 def _glyph_key(glyph: MeasuredGlyph) -> tuple:

@@ -291,9 +291,8 @@ def screen_reader_page_markdown(
     """What a listener hears on each page, in order: headings as ``#`` lines,
     list items as ``-`` lines, tables as HTML and pictures as their description.
     A dash or ``#`` printed at the start of a line has a backslash before it.
-    A table that runs on from the page before opens with ``<table continued>``;
-    where other text runs over, CONTINUES ends its part on one page and CONTINUED
-    begins it on the next. A bullet is the ``-`` alone. ``<link>`` holds a link's words, or its
+    Where a table or text runs over, CONTINUES ends its part on one page; on the
+    next a table opens with ``<table continued>`` and text begins with CONTINUED. A bullet is the ``-`` alone. ``<link>`` holds a link's words, or its
     label when it has none, and ``<lang es>`` what is marked as another language
     than the document's.
 
@@ -419,17 +418,17 @@ def _screen_reader_text(
                 return None
             return language
 
-        def link_annotation(node) -> pikepdf.Dictionary | None:
-            for kid in node if isinstance(node, pikepdf.Array) else [node]:
-                if isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/OBJR":
-                    annotation = kid.get("/Obj")
-                    if isinstance(annotation, pikepdf.Dictionary):
-                        return annotation
-            return None
+        def link_annotations(node) -> list[pikepdf.Dictionary]:
+            return [
+                annotation
+                for kid in (node if isinstance(node, pikepdf.Array) else [node])
+                if isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/OBJR"
+                and isinstance(annotation := kid.get("/Obj"), pikepdf.Dictionary)
+            ]
 
         def link_label(node) -> str:
-            annotation = link_annotation(node)
-            return said(str(annotation.get("/Contents") or "").strip()) if annotation is not None else ""
+            annotations = link_annotations(node)
+            return said(str(annotations[0].get("/Contents") or "").strip()) if annotations else ""
 
         def inline(node, page) -> str:
             parts: list[str] = []
@@ -537,12 +536,12 @@ def _screen_reader_text(
                 walk(node.get("/K"), page, parts)
                 inside = "".join(parts)
                 words = inside.strip() or link_label(node.get("/K"))
-                annotation = link_annotation(node.get("/K"))
-                if links is not None and inside.strip() and annotation is not None:
-                    own = html.unescape(inside) if in_cell[0] else inside
-                    links[annotation.objgen] = " ".join(_TURN.sub("", own).split())
-                if link_owners is not None and inside.strip() and annotation is not None and within:
-                    link_owners[annotation.objgen] = within[-1]
+                for annotation in link_annotations(node.get("/K")) if inside.strip() else []:
+                    if links is not None:
+                        own = html.unescape(inside) if in_cell[0] else inside
+                        links[annotation.objgen] = " ".join(_TURN.sub("", own).split())
+                    if link_owners is not None and within:
+                        link_owners[annotation.objgen] = within[-1]
                 if words:
                     emit(
                         f"{' ' if inside[:1].isspace() or not inside.strip() else ''}"
@@ -615,7 +614,7 @@ def _screen_reader_text(
                     elif tag == "tr":
                         row_page[0] = where
                         if figure_descriptions and where is not None and where != table_page[0]:
-                            emit("</table>\n", table_page[0], out)
+                            emit(f"{CONTINUES}</table>\n", table_page[0], out)
                             emit(f"\n<table continued{table_language[0]}>", where, out)
                             table_page[0] = where
                     emit(f"\n<{tag}{spoken_in}>", where, out)
