@@ -2102,6 +2102,16 @@ class RemediationPlan:
             if int(e.get("page", 0)) == page and e.get("type") == "list_item" and e.get("begins_list")
         }
 
+    def _heard_before(self, elem: dict[str, Any]) -> dict[str, Any] | None:
+        """What is heard just before an element, on its page or the one before."""
+        page, before = int(elem.get("page", 0)), None
+        for near in (page - 1, page):
+            for _, other in self.page_elements(near):
+                if other is elem:
+                    return before
+                before = before if self._is_hidden(other) else other
+        return before
+
     def serialize_page_elements(self, page: int) -> list[dict[str, Any]]:
         items = []
         same_on_pages = self._same_on_pages(page)
@@ -2441,9 +2451,16 @@ class RemediationPlan:
                 )
         for elem in go_on:
             if elem["_id"] in self._begin_lists(int(elem.get("page", 0))):
+                before = self._heard_before(elem)
                 errors.append(
-                    f"a list still begins with element {elem['_id']}: what is read just before it is in no "
-                    f"list of level {elem.get('list_level')} that it could go on in"
+                    f"a list begins with element {elem['_id']} whatever this says: "
+                    + (
+                        f"element {before['_id']}, heard just before it on page {before.get('page', 0)}, is a "
+                        f"{before['type']} that is part of no list item, and that ends a list"
+                        if before is not None and before.get("type") != "list_item"
+                        else "what is heard just before it is in no "
+                        f"list of level {elem.get('list_level')} that it could go on in"
+                    )
                 )
         if applied:
             self.edits_count += applied

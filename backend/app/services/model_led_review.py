@@ -89,9 +89,9 @@ SPOKEN_FORM = """\
 In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " means "list item", set
 in by two spaces for each list around its own: it stands for a printed bullet, and a printed
 number or letter follows it; <new list> between two list items means that a second list begins,
-and not that the first goes on; <list continued> means that the list of an earlier page goes on
-here, as one list with it; <contents entry> begins each entry of a table of contents, set in
-like a list item; \\- or \\# begins a line where a dash or # is only printed; an empty line is
+and not that the first goes on; <list continued> means that a list with items
+on an earlier page goes on here, and is not said of one that was only introduced there;
+<contents entry> begins each entry of a table of contents, set in like a list item; \\- or \\# begins a line where a dash or # is only printed; an empty line is
 where a paragraph, or anything else, ends; <table> marks a table, and
 <table continued> one that began on the page before; where a paragraph, list item or table runs
 over pages, <continues on a later page> ends its part on one and <continued from an earlier

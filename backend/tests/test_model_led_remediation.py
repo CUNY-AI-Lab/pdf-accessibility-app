@@ -3105,6 +3105,7 @@ async def test_a_list_goes_on_over_a_page_and_the_fixer_says_where_another_begin
     assert plan.handle_update_elements([{"id": 2, "type": "paragraph"}])["ok"]
     refused = plan.handle_update_elements([{"id": 3, "begins_list": False}])
     assert not refused["ok"] and "element 3" in refused["errors"][0]
+    assert "element 2, heard just before it on page 1, is a paragraph" in refused["errors"][0]
     assert not plan.handle_update_elements([{"id": 2, "begins_list": True}])["ok"]
 
 
