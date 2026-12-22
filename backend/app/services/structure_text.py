@@ -245,6 +245,7 @@ _OPEN_OR_CLOSED_IN_CELL = re.compile(r"<(/?)(link|lang|ul|li|p|h[1-6])\b[^>]*>")
 CONTINUES = "<continues on a later page>"
 CONTINUED = "<continued from an earlier page>"
 NEW_LIST = "<new list>"
+LIST_CONTINUED = "<list continued>"
 _PRINTED_MARK = re.compile(rf"^([ \t]*{_ITEM_SET_IN}?)(?=(?:#{{1,6}}|-) )", re.MULTILINE)
 
 
@@ -304,7 +305,8 @@ def screen_reader_page_markdown(
     Where a table or text runs over, CONTINUES ends its part on one page; on the
     next a table opens with ``<table continued>``, a row that was cut with
     ``<tr continued>``, and text begins with CONTINUED. A bullet is the ``-``
-    alone, and NEW_LIST parts a list from one straight before it. ``<link>``
+    alone, NEW_LIST parts a list from one straight before it, and
+    LIST_CONTINUED begins the rest of a list on a later page. ``<link>``
     holds a link's words, or its label when it has none, and ``<lang es>`` what
     is marked as another language than the document's.
 
@@ -383,6 +385,8 @@ def _screen_reader_text(
 
         # Whether the last thing read was a list, to its end.
         after_list = [False]
+        # The page the outermost list being read last spoke on.
+        list_page: list[int | None] = [None]
 
         def emit(text: str, page: int | None, out: list[str]) -> None:
             if text.strip():
@@ -395,6 +399,10 @@ def _screen_reader_text(
                 if place and (before := last_page[0]) is not None:
                     page_blocks[before].append(f" {CONTINUES}\n\n")
                     part = f"{CONTINUED} {part}"
+                if figure_descriptions and lists_around[0] and part.strip():
+                    if list_page[0] not in (None, number):
+                        page_blocks[number].append(f"\n\n{LIST_CONTINUED}\n\n")
+                    list_page[0] = number
                 if part:
                     page_blocks[number].append(part)
                     last_page[0] = number
@@ -719,6 +727,8 @@ def _screen_reader_text(
             is_list = markdown and role == "L"
             if is_list and figure_descriptions and after_list[0]:
                 emit(f"\n\n{NEW_LIST}\n\n", page if page is not None else first_page(node), out)
+            if is_list and not lists_around[0]:
+                list_page[0] = None
             lists_around[0] += is_list
             spoken_on.append(set())
             if kids is not None:

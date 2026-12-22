@@ -33,7 +33,7 @@ from app.services.model_led_review import (
     without_marks,
 )
 from app.services.model_led_tools import ToolError, run_tool
-from app.services.structure_text import CONTINUED, CONTINUES, NEW_LIST, _by_page
+from app.services.structure_text import CONTINUED, CONTINUES, LIST_CONTINUED, NEW_LIST, _by_page
 from app.services.unspoken_text import UnspokenLine
 
 TITLE, BODY, NOTICE = (
@@ -1036,7 +1036,8 @@ async def test_text_that_runs_over_a_page_is_shown_on_each_page_it_is_on(tmp_pat
     assert "heard_with_the_page_before" not in plan.handle_reorder_page(0, [0, 1])
     await plan.read_back()
     assert plan.reading(0).rstrip().endswith(f"{first} {CONTINUES}") and rest not in plan.reading(0)
-    assert plan.reading(1).lstrip().startswith(f"{CONTINUED} {rest}\n\n")
+    begins = f"{LIST_CONTINUED}\n\n" if kind == "list_item" else ""
+    assert plan.reading(1).lstrip().startswith(f"{begins}{CONTINUED} {rest}\n\n")
     assert without_marks(plan.reading(1)).split() == f"{rest} {NOTICE}".split()
 
 
@@ -2704,7 +2705,7 @@ async def test_a_list_inside_another_is_spoken_set_in(tmp_path: Path) -> None:
     await plan.read_back()
 
     assert plan.reading(0) == "- Boats\n\n  - Sail\n\n  - Motor"
-    assert plan.reading(1) == "  - Steam\n\n- Docks"
+    assert plan.reading(1) == f"{LIST_CONTINUED}\n\n  - Steam\n\n- Docks"
     assert plan.page_review_digest(0, levels=False) != flat
 
 
@@ -2776,7 +2777,8 @@ async def test_a_list_goes_on_over_a_page_and_the_fixer_says_where_another_begin
 
     # Two groups on one page are two lists; the second goes on over the page.
     assert await lists() == [1, 3] and begin() == [0, 1]
-    assert plan.reading(0) == f"- Boats\n\n{NEW_LIST}\n\n- Sails" and plan.reading(1) == "- Docks\n\n- Piers"
+    assert plan.reading(0) == f"- Boats\n\n{NEW_LIST}\n\n- Sails"
+    assert plan.reading(1) == f"{LIST_CONTINUED}\n\n- Docks\n\n- Piers"
 
     edits = [{"id": 1, "begins_list": False}, {"id": 2, "begins_list": True}]
     assert plan.handle_update_elements(edits)["ok"]
@@ -2827,7 +2829,7 @@ async def test_a_page_that_begins_inside_a_list_is_made_with_the_page_before(tmp
     edits = [{"id": e["_id"], "level": 2} for e in plan.elements if e["text"] in {"Sail", "Motor"}]
     assert plan.handle_update_elements(edits)["ok"]
     await plan.read_back()
-    assert plan.reading(1) == "  - Motor\n\n- Docks"
+    assert plan.reading(1) == f"{LIST_CONTINUED}\n\n  - Motor\n\n- Docks"
 
     [boats] = [e["_id"] for e in plan.elements if e["text"] == "Boats"]
     assert plan.handle_update_elements([{"id": boats, "type": "paragraph"}])["ok"]

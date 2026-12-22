@@ -82,7 +82,9 @@ with a close-up and the file's own letters, because a model reads past an author
   items a page at a time, and in 42 sample documents with items on both sides of a break, about 36
   were one list. Two of its groups on the same page stay two lists. A fixer can say otherwise for
   either (`begins_list`), and a reading shows `<new list>` where a second list begins straight after
-  the first, as a screen reader would announce it.
+  the first, as a screen reader would announce it, and `<list continued>` where one goes on from an
+  earlier page. Before that second mark, reviewers asked for a cue, and the only one a fixer could
+  give was to make the item the rest of the one before.
 - **Over a page.** A table or text can be said to continue from the page before or on the next one,
   and is then one table or paragraph over both pages. A page break belongs to both of its pages, so
   the fixer of either can say so, or that it isn't so, and what is said last counts. The two
@@ -91,7 +93,8 @@ with a close-up and the file's own letters, because a model reads past an author
   page break can be said to be one row too. A table goes on only from one that ends its page: text
   after it means it ended there. The rest of a list
   item looks like a paragraph to whoever sees only its page, so between those two the first part
-  says which the text is; any other type begins a new text. What a fixer says holds from when the page allows it, since the
+  says which the text is; any other type begins a new text. A list item said to be the rest of a
+  paragraph is refused with the reason, as it can't be both. What a fixer says holds from when the page allows it, since the
   fixer of the other page may be about to put that right. The tagger's own rules for all this apply only when nobody has
   said. Fixers and reviewers of a page are shown how the page before it ends and how the next one
   begins, so they can tell a new paragraph from the rest of one.
