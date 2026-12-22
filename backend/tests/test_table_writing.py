@@ -602,9 +602,9 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
     assert f"<td>{CONTINUED} <ul><li>sign in</li> <li>at the desk</li></ul></td>" in plan.reading(1)
 
 
-async def test_a_table_with_row_headers_on_some_pages_only_is_told_to_those_who_see_one_page(
-    tmp_path: Path,
-) -> None:
+def _table_over_two_pages(tmp_path: Path, headed: tuple[bool, bool]) -> tuple[Path, dict[str, Any]]:
+    """Opening hours that go on over a page, and whether each page's part has
+    the names in its first column as headers."""
     import pikepdf
 
     parts = [[["Room", "Opens"], ["Library", "9:30"]], [["Lab", "10:45"], ["Studio", "12:15"]]]
@@ -614,28 +614,49 @@ async def test_a_table_with_row_headers_on_some_pages_only_is_told_to_those_who_
     ) as rest:
         pdf.pages.extend(rest.pages)
         pdf.save(path)
-    first, rest_of_it = _grid(parts[0]), _grid(parts[1], page=1)
-    for cell in first["cells"]:
-        cell["row_header"] = cell["is_header"] = cell["col"] == 0 and cell["row"] > 0
-        cell["column_header"] = cell["row"] == 0
-    structure = _structure(
-        [first | {"table_decided": True}, rest_of_it | {"table_decided": True, "continues": True}], pages=2
-    )
+    tables = [_grid(part, page=page) | {"table_decided": True} for page, part in enumerate(parts)]
+    tables[1]["continues"] = True
+    for page, table in enumerate(tables):
+        for cell in table["cells"]:
+            cell["column_header"] = page == 0 and cell["row"] == 0
+            cell["row_header"] = headed[page] and cell["col"] == 0 and not cell["column_header"]
+            cell["is_header"] = cell["column_header"] or cell["row_header"]
+    return path, _structure(tables, pages=2)
+
+
+async def test_a_table_that_goes_on_has_the_header_column_it_began_with(tmp_path: Path) -> None:
+    plan = await _compiled(*_table_over_two_pages(tmp_path, (True, False)))
+    assert "<th>Lab</th><td>10:45</td>" in plan.reading(1) and "<th>Studio</th>" in plan.reading(1)
+    checked = await plan.handle_compile_and_verify()
+    assert not checked["verapdf"]["failed_rules"] and checked["visual_fidelity"]["zero_diff"]
+
+    # Unless whoever saw that page said otherwise.
+    assert plan.handle_update_cells(1, [{"row": 1, "col": 0, "header": "none"}])["ok"]
+    await plan.read_back()
+    assert "<th>Lab</th>" in plan.reading(1) and "<td>Studio</td>" in plan.reading(1)
+    assert plan.handle_update_table(1, header_cols=0)["ok"]
+    await plan.read_back()
+    assert "<th" not in plan.reading(1)
+
+
+async def test_a_table_with_row_headers_on_its_later_pages_only_is_told_to_those_who_see_one_page(
+    tmp_path: Path,
+) -> None:
+    path, structure = _table_over_two_pages(tmp_path, (False, True))
     plan = await _compiled(path, structure)
-    assert "<th>Library</th>" in plan.reading(0) and "<td>Lab</td>" in plan.reading(1)
-    assert plan.uneven_tables == [{0: True, 1: False}]
+    assert plan.uneven_tables == [{0: False, 1: True}]
 
     def settle(text: str) -> dict[str, Any]:
-        told = "Your job is page 1." in text and "have headers on page 0 but not on page 1" in text
-        change = {"id": 1, "header_rows": 0, "header_cols": 1}
+        told = "Your job is page 0." in text and "have headers on page 1 but not on page 0" in text
+        change = {"id": 0, "header_rows": 1, "header_cols": 1}
         return _call(*([("update_table", change)] if told else []), ("finish", {"summary": "done"}))
 
     reader = _happy("a")
     await _run(path, structure, Model("idle", lambda _: _call(("finish", {"summary": "done"}))), [reader])
-    assert sum("have headers on page 1 but not on page 2" in sent for sent in reader.sent) == 2
+    assert sum("have headers on page 2 but not on page 1" in sent for sent in reader.sent) == 2
     result = await _run(path, structure, Model("fixer", settle), [_happy("a")])
     plan = await _compiled(path, result.structure_json)
-    assert "<th>Lab</th>" in plan.reading(1) and not plan.uneven_tables
+    assert "<th>Library</th>" in plan.reading(0) and not plan.uneven_tables
 
 
 async def test_a_table_goes_on_only_from_one_that_ends_its_page(tmp_path: Path) -> None:

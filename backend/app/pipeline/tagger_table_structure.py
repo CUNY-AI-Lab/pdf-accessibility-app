@@ -3,7 +3,7 @@
 A table that continues on the next page is one Table (ISO 32000-1, Table
 337: its header rows "may be redrawn at the top of each table fragment",
 and there is still one THead). Its rows on the next page are tagged under
-the Table of the page before, so that page's column headers apply to them,
+the Table of the page before, so that page's headers apply to them,
 and a header row the next page repeats is an Artifact, as the PDF
 Association's Tagged PDF Best Practice Guide (4.2.6) asks.
 
@@ -111,6 +111,21 @@ def _row(cells: list[dict], row: int) -> list[tuple[int, int, str]]:
 
 def _column_header_rows(table: dict) -> list[int]:
     return sorted({c.get("row", 0) for c in _cells(table) if _scope(c) in {"Column", "Both"}})
+
+
+def _spans(cell: dict, table: dict) -> bool:
+    """Whether a cell is as wide as its table, so that it heads no single row."""
+    return cell.get("col_span", 1) >= table.get("num_cols", 0) > 1
+
+
+def _header_columns(table: dict) -> set[int]:
+    """The columns that hold the headers of the table's rows."""
+    top = set(_column_header_rows(table))
+    scopes: dict[int, set[str | None]] = defaultdict(set)
+    for cell in _cells(table):
+        if cell.get("row", 0) not in top and _text(cell.get("text")) and not _spans(cell, table):
+            scopes[cell.get("col", 0)].add(_scope(cell))
+    return {col for col, held in scopes.items() if held <= {"Row", "Both"}}
 
 
 def _header_rows(table: dict) -> list[list[tuple[int, int, str]]] | None:
@@ -332,6 +347,10 @@ def _mark_table_continuation(root: dict, table: dict, elements: list[dict]) -> b
                 "_repeats_header": True,
             }
         )
+    headed = _header_columns(root)
+    for cell in _cells(table):
+        if cell.get("col", 0) in headed and not cell.get("header_given") and not _spans(cell, table):
+            cell["is_header"] = cell["row_header"] = True
     table["_continues_table"] = root
     return True
 

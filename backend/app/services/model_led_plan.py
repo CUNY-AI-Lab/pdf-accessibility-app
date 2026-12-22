@@ -94,7 +94,9 @@ CHECKS = "check"
 # A heading in a page's reading: a line of its own, or one in a table cell.
 _HEADING = re.compile(r"^(#{1,6}) (.+)$|<h([1-6])>(.*?)</h\3>", re.MULTILINE)
 
-CELL_HEADERS = ("column_header", "row_header", "is_header", "author_header", "author_scope")
+CELL_HEADERS = (
+    "column_header", "row_header", "is_header", "header_given", "author_header", "author_scope",
+)
 
 VALID_TYPES = frozenset(
     {
@@ -2330,6 +2332,7 @@ class RemediationPlan:
                     updated += 1
                 if header_cols is not None:
                     cell["row_header"] = c < header_cols
+                    cell["header_given"] = True
                     updated += 1
                 if header_rows is not None or header_cols is not None:
                     cell["is_header"] = bool(cell.get("column_header") or cell.get("row_header"))
@@ -2402,6 +2405,7 @@ class RemediationPlan:
                     elem["table_decided"] = True
                     for key in ("author_header", "author_scope"):
                         cell.pop(key, None)
+                    cell["header_given"] = True
                     cell["column_header"] = header in {"column", "both"}
                     cell["row_header"] = header in {"row", "both"}
                     cell["is_header"] = header != "none"

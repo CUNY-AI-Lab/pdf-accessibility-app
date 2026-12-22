@@ -27,9 +27,10 @@ Text recognition, layout, tagging, the PDF/UA check and the fidelity checks stay
    up. The second reading waits until every page is done. Pages this changed are read again.
    Each page is fixed on its own, so a running footer can end up silent on some pages and spoken on
    others. Whoever works on the whole document is given a list of those, and whoever works on one
-   page is told which of its text is printed in the same place on other pages. When a table runs
-   over pages and its rows have headers on only some of them, readers and fixers of those pages are
-   told which.
+   page is told which of its text is printed in the same place on other pages. A table that runs
+   over pages has the header row and header column it began with on all of them, unless a fixer
+   says that a later page's cells are no headers. If its rows still have headers on only some
+   pages, readers and fixers of those pages are told which.
 
 ## When it stops
 

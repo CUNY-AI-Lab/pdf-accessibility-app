@@ -866,7 +866,9 @@ async def test_a_header_with_a_blank_cell_printed_again_is_still_a_repeat(tmp_pa
         [table] = [eid for eid, e in plan.page_elements(page) if e["type"] == "table"]
         assert plan.handle_update_table(table, header_rows=1)["ok"]
     await plan.read_back()
-    assert plan.reading(1).startswith("<table continued>") and "<th" not in plan.reading(1)
+    assert plan.reading(1).startswith("<table continued>") and top[0] not in plan.reading(1)
+    # The steps' numbers are the headers of their rows on both pages.
+    assert f"<th>{STEPS[1][0]}</th>" in plan.reading(0) and f"<th>{MORE[0][0]}</th>" in plan.reading(1)
     assert "header row" in plan.silent_note(1)
 
 
