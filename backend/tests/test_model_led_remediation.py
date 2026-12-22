@@ -2204,7 +2204,7 @@ async def test_what_needs_two_pages_changed_goes_to_a_fixer_who_can_change_both(
     def reads(text: str) -> dict[str, Any]:
         if _is_arbiter(text):
             return _say(json.dumps({"real": f"# {BODY}" not in text, "why": "I looked."}))
-        return _found(problem) if not _is_document_review(text) and "Page 1, as it looks" in text and f"# {BODY}" not in text else _found()
+        return _found(problem) if not _is_document_review(text) and "Page 1 of " in text and f"# {BODY}" not in text else _found()
 
     def fixer(text: str) -> dict[str, Any]:
         if "Problems to fix" not in text:

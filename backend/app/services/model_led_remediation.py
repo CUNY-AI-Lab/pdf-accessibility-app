@@ -370,7 +370,7 @@ class Reviewers:
             )
         notes += self.decided(page)
         return [
-            _text(f"Page {page + 1}, as it looks:"),
+            _text(f"Page {page + 1} of {plan.page_count}, as it looks:"),
             _image(await plan.clean_image(page)),
             _text("\n\n".join(notes)),
         ]
@@ -666,7 +666,7 @@ class Fixers:
         plan = self.plan
         elements, boxed = await plan.page_view(page)
         return [
-            _text(f"Page {page}, as it looks:"),
+            _text(f"Page {page}{', the last one' if page == plan.page_count - 1 else ''}, as it looks:"),
             _image(await plan.clean_image(page)),
             _text(f"Page {page}, with its elements:"),
             boxed,

@@ -78,12 +78,13 @@ def _letters(text: str) -> str:
 _LEADER = re.compile(r"([^\w\s]|_)\1{2,}")
 
 
-# One that leads to the last word there is, with or without space in it.
-_LAST_LEADER = re.compile(r"([^\w\s]|_)(?:\s*\1){2,}(?=\s*\S*$)")
+# One in an entry of a table of contents, with or without space in it. Three
+# dots are an ellipsis unless they lead to the last word there is.
+_ENTRY_LEADER = re.compile(r"([^\w\s]|_)(?:(?:\s*\1){3,}|(?:\s*\1){2}(?=\s*\S*$))")
 
 
-def in_last_leader(words: list[list[str]]) -> list[bool]:
-    """Which characters of an entry's words lead to its page number."""
+def in_leaders(words: list[list[str]]) -> list[bool]:
+    """Which characters of a contents entry's words lead to a page number."""
     text, starts = "", []
     for word in words:
         for letter in word:
@@ -91,8 +92,8 @@ def in_last_leader(words: list[list[str]]) -> list[bool]:
             # An ellipsis is three dots.
             text += unicodedata.normalize("NFKD", letter)
         text += " "
-    leader = _LAST_LEADER.search(text.rstrip())
-    return [leader is not None and leader.start() <= at < leader.end() for at in starts]
+    leaders = [leader.span() for leader in _ENTRY_LEADER.finditer(text.rstrip())]
+    return [any(start <= at < end for start, end in leaders) for at in starts]
 
 
 def beside_leaders(letters: list[str]) -> list[tuple[int, int]]:

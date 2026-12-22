@@ -56,7 +56,8 @@ Rules for what a screen reader should speak:
   over two lines is spoken whole, with a hyphen only if it has one of its own. A bold label that runs into its own sentence ("Note:", "Proof.",
   "Example 3.") is not, and neither are authors, dates, subtitles, pull quotes and captions.
 - Visual lists are lists: one list item per bullet or number, with its marker. Items set in
-  under another item are a list inside it, one level deeper.
+  under another item are a list inside it, one level deeper. A heading, or a paragraph that is
+  part of no item, ends a list: the items after it are another, on the next page too.
 - A table of contents is a series of contents entries, each with its page number. It is not a
   table, even where the numbers stand in a column, nor an ordinary list, and goes on as the same
   one over pages. An entry set in under another is a level deeper. The row of dots between an

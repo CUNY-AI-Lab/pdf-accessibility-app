@@ -2010,6 +2010,8 @@ class RemediationPlan:
         if error := self._no_text_to_join(elem):
             return error
         page = int(elem.get("page", 0))
+        if page == self.page_count - 1:
+            return f"Page {page} is the last page, so element {eid} ends where the file does."
         if rest is None or int(rest.get("page", 0)) != page + 1:
             texts = self._texts(page + 1, self._joined_with(elem))
             if not texts:

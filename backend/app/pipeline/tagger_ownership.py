@@ -10,7 +10,7 @@ from typing import Any
 import pikepdf
 import regex
 
-from app.pipeline.element_text import beside_leaders, in_last_leader
+from app.pipeline.element_text import beside_leaders, in_leaders
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import MeasuredGlyph, MeasuredTextOp, union_bbox
 from app.pipeline.tagger_content_geometry import (
@@ -321,7 +321,7 @@ def _silence_leaders(
     leaders = set()
     for held in entries.values():
         glyphs = [glyph for word in held for glyph in word]
-        leading = in_last_leader([[glyph.text for glyph in word] for word in held])
+        leading = in_leaders([[glyph.text for glyph in word] for word in held])
         for glyph, leads in zip(glyphs, leading, strict=True):
             if leads and (owner := owners[_glyph_key(glyph)]) is not None:
                 owners[_glyph_key(glyph)] = dataclasses.replace(owner, passage=(-1, "", None))
