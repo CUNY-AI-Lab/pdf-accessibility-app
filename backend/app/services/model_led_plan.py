@@ -131,6 +131,27 @@ def _boxes_of(elem: dict[str, Any]) -> list[dict[str, float]]:
     return [b for b in (elem.get("bbox"), *(elem.get("extra_bboxes") or [])) if isinstance(b, dict)]
 
 
+def _uneven_tables(readings: list[str]) -> list[dict[int, bool]]:
+    """Each table whose rows have headers on some of its pages and not on
+    others, as the file speaks it: whether they have on each page that has
+    rows which could."""
+    tables: list[dict[int, bool]] = []
+    for page, reading in enumerate(readings):
+        for part in re.finditer(r"<table( continued)?.*?</table>", reading, re.DOTALL):
+            if not part[1] or not tables:
+                tables.append({})
+            try:
+                table = parse_table(part[0])
+            except ValueError:
+                continue
+            names = [cell for cell in table.cells if cell.col == 0 and cell.text and cell.col_span < table.num_cols]
+            if any(cell.header == "row" for cell in names):
+                tables[-1][page] = True
+            elif any(cell.header is None for cell in names):
+                tables[-1][page] = False
+    return [table for table in tables if len(set(table.values())) > 1]
+
+
 def _letters(text: str) -> str:
     """What makes text the same on another page, whatever number or hyphens it has there."""
     return re.sub(r"[^\w#]", "", line_key(text))
@@ -1241,6 +1262,8 @@ class RemediationPlan:
         # What the last compiled file says, page by page (zero-based).
         self.readings: list[str] = []
         self.silent: list[list[UnspokenLine]] = []
+        # Tables whose rows have headers on some of their pages only.
+        self.uneven_tables: list[dict[int, bool]] = []
         # The same before repeating lines are marked, which takes every page.
         self._unspoken: list[list[UnspokenLine]] = []
         self.annotations: list[dict[str, list[dict[str, Any]]]] = []
@@ -1440,7 +1463,9 @@ class RemediationPlan:
         spoken = self.reading(page)
         if not levels:
             spoken = re.sub(r"^#{1,6} ", "# ", spoken, flags=re.MULTILINE)
-        return page_digest(levels, spoken, self.silent_note(page), self.annotation_note(page))
+        return page_digest(
+            levels, spoken, self.silent_note(page), self.annotation_note(page), self.uneven_table_note(page)
+        )
 
     def reading(self, page: int) -> str:
         return spoken_for_review(self.readings[page]) if page < len(self.readings) else ""
@@ -1545,6 +1570,17 @@ class RemediationPlan:
             if on := sorted(page for page, others in again.items() if others):
                 found[places[0][2]] = on, sorted(set().union(*(again[page] for page in on)))
         return found
+
+    def uneven_table_note(self, page: int, first_page: int = 0) -> str:
+        """Which pages of a table that is partly here have headers for its
+        rows, if only some do. Pages are numbered from ``first_page``."""
+        return "\n".join(
+            "A table on this page runs over several, and is one table. Its rows have headers on page "
+            + ", ".join(str(p + first_page) for p, headed in table.items() if headed)
+            + " but not on page "
+            + ", ".join(str(p + first_page) for p, headed in table.items() if not headed)
+            for table in self.uneven_tables if page in table
+        )
 
     def _same_on_pages(self, page: int) -> dict[int, list[int]]:
         """The other pages with the same words in the same place, by element."""
@@ -3575,6 +3611,7 @@ class RemediationPlan:
             return line
 
         self.readings = updated(self.readings, read_back.readings)
+        self.uneven_tables = _uneven_tables(self.readings)
         self._unspoken = updated(
             self._unspoken, [[repeat(line) for line in lines] for lines in read_back.silent]
         )

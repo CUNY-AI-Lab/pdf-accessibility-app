@@ -11,7 +11,17 @@ import pytest
 from app.pipeline.tagger import tag_pdf
 from app.services.structure_text import CONTINUED, CONTINUES
 from app.services.table_writing import Glyph, cell_boxes, parse_table, place_words
-from tests.test_model_led_remediation import BODY, _compiled, _element, _pdf, _structure
+from tests.test_model_led_remediation import (
+    BODY,
+    Model,
+    _call,
+    _compiled,
+    _element,
+    _happy,
+    _pdf,
+    _run,
+    _structure,
+)
 
 SCHEDULE = [
     [("Day", 72), ("Time", 172), ("Activity", 272)],
@@ -590,6 +600,42 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
     await plan.read_back()
     assert "sign in" not in plan.reading(0) and f"Bring a card, and {CONTINUES}" in plan.reading(0)
     assert f"<td>{CONTINUED} <ul><li>sign in</li> <li>at the desk</li></ul></td>" in plan.reading(1)
+
+
+async def test_a_table_with_row_headers_on_some_pages_only_is_told_to_those_who_see_one_page(
+    tmp_path: Path,
+) -> None:
+    import pikepdf
+
+    parts = [[["Room", "Opens"], ["Library", "9:30"]], [["Lab", "10:45"], ["Studio", "12:15"]]]
+    path = _draw_grid(tmp_path / "t.pdf", parts[0])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf, pikepdf.open(
+        _draw_grid(tmp_path / "rest.pdf", parts[1])
+    ) as rest:
+        pdf.pages.extend(rest.pages)
+        pdf.save(path)
+    first, rest_of_it = _grid(parts[0]), _grid(parts[1], page=1)
+    for cell in first["cells"]:
+        cell["row_header"] = cell["is_header"] = cell["col"] == 0 and cell["row"] > 0
+        cell["column_header"] = cell["row"] == 0
+    structure = _structure(
+        [first | {"table_decided": True}, rest_of_it | {"table_decided": True, "continues": True}], pages=2
+    )
+    plan = await _compiled(path, structure)
+    assert "<th>Library</th>" in plan.reading(0) and "<td>Lab</td>" in plan.reading(1)
+    assert plan.uneven_tables == [{0: True, 1: False}]
+
+    def settle(text: str) -> dict[str, Any]:
+        told = "Your job is page 1." in text and "have headers on page 0 but not on page 1" in text
+        change = {"id": 1, "header_rows": 0, "header_cols": 1}
+        return _call(*([("update_table", change)] if told else []), ("finish", {"summary": "done"}))
+
+    reader = _happy("a")
+    await _run(path, structure, Model("idle", lambda _: _call(("finish", {"summary": "done"}))), [reader])
+    assert sum("have headers on page 1 but not on page 2" in sent for sent in reader.sent) == 2
+    result = await _run(path, structure, Model("fixer", settle), [_happy("a")])
+    plan = await _compiled(path, result.structure_json)
+    assert "<th>Lab</th>" in plan.reading(1) and not plan.uneven_tables
 
 
 async def test_a_table_goes_on_only_from_one_that_ends_its_page(tmp_path: Path) -> None:
