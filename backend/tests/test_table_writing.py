@@ -883,3 +883,28 @@ async def test_what_is_printed_between_two_tables_stays_between_them(tmp_path: P
     await plan.read_back()
     spoken = re.sub(r"\s+", "", plan.reading(0))
     assert spoken == re.sub(r"\s+", "", f"{first}{lines[2][0]}{second}{lines[5][0]}")
+
+
+@pytest.mark.parametrize("dots", ["." * 40, ". " * 20])
+async def test_the_rows_of_a_contents_table_can_be_made_its_entries(tmp_path: Path, dots: str) -> None:
+    """The dots before a page number are decoration in a table of contents,
+    however they are spaced, and stay where they are in other text."""
+    words = [["Course policies", "4"], ["Wait... what is due?", "12"]]
+    grid = _grid(words)
+    grid["bbox"]["r"] = 500.0
+    for cell in grid["cells"]:
+        cell["bbox"] |= {"r": 400.0} if cell["col"] == 0 else {"l": 410.0, "r": 500.0}
+    path = _draw(
+        tmp_path / "t.pdf",
+        [[(f"{title} {dots}", 80), (page, 420)] for title, page in words] + [[(f"Signed {dots}", 80)]],
+    )
+    signed = _element("paragraph", f"Signed {dots}", 660)
+    plan = await _compiled(path, _structure([grid, signed]))
+    done = plan.handle_take_apart_table(0, None, "toc_item", True)
+    assert [e["type"] for e in done["elements"]] == ["toc_item", "toc_item"]
+    checked = await plan.handle_compile_and_verify()
+    spoken = plan.reading(0)
+    assert "<contents entry> Course policies 4" in spoken
+    assert "<contents entry> Wait... what is due? 12" in spoken
+    assert "Signed ." in spoken
+    assert not plan.undecided_lines(0) and not checked["verapdf"]["failed_rules"]

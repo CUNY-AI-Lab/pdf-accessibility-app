@@ -3662,8 +3662,14 @@ class RemediationPlan:
         self.revision += 1
         return {"ok": True, "count": len(cleaned)}
 
-    def handle_take_apart_table(self, elem_id: int, rows: list[int] | None) -> dict[str, Any]:
-        """Make a table's cells, or those of some rows, elements of their own."""
+    def handle_take_apart_table(
+        self,
+        elem_id: int,
+        rows: list[int] | None,
+        new_type: str | None = None,
+        whole_rows: bool = False,
+    ) -> dict[str, Any]:
+        """Make a table's cells, or its rows, or those of some rows, elements of their own."""
         place = next((i for i, e in enumerate(self.elements) if e["_id"] == elem_id), None)
         table = {} if place is None else self.elements[place]
         if place is None or table.get("type") != "table" or not table.get("cells"):
@@ -3687,6 +3693,7 @@ class RemediationPlan:
 
         shared = {key: table[key] for key in ("page", "_docling_order", "lang") if key in table}
         made: list[dict[str, Any]] = []
+        in_row: dict[int, list[int]] = {}
         kept = 0
         start = 0
         while start < count:
@@ -3707,6 +3714,7 @@ class RemediationPlan:
                         if [piece.get("type") for piece in cell.get("items") or []] == ["heading"]:
                             elem |= {"type": "heading", "level": cell["items"][0]["level"]}
                         made.append(elem)
+                        in_row.setdefault(int(cell.get("row", 0)), []).append(elem["_id"])
                     made += [shared | self._drawn_element(int(table["page"]), piece) for piece in pieces]
             elif here:
                 # What is said of the whole table goes with its first part.
@@ -3734,6 +3742,17 @@ class RemediationPlan:
             start = end
         self.elements[place : place + 1] = made
         self._touched(int(table.get("page", 0)))
+        if whole_rows:
+            for ids in in_row.values():
+                if len(ids) > 1:
+                    self.handle_merge_elements(ids, "paragraph")
+            left = {e["_id"] for e in self.elements}
+            made = [e for e in made if e["_id"] in left]
+        if new_type in VALID_TYPES:
+            words = {i for ids in in_row.values() for i in ids}
+            for elem in made:
+                if elem["_id"] in words:
+                    self._set_type(elem, new_type)
         return {
             "ok": True,
             "elements": [

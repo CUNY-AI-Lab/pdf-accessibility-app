@@ -248,6 +248,7 @@ CONTINUES = "<continues on a later page>"
 CONTINUED = "<continued from an earlier page>"
 NEW_LIST = "<new list>"
 LIST_CONTINUED = "<list continued>"
+CONTENTS_ENTRY = "<contents entry>"
 _PRINTED_MARK = re.compile(rf"^([ \t]*{_ITEM_SET_IN}?)(?=(?:#{{1,6}}|-) )", re.MULTILINE)
 
 
@@ -648,6 +649,12 @@ def _screen_reader_text(
                         where = first_page(block) if isinstance(block, pikepdf.Dictionary) else None
                         emit(f"\n{set_in}{_ITEM_SET_IN}{words}\n\n", where if where is not None else page, out)
                 return own_end
+            if markdown and figure_descriptions and role == "TOCI":
+                where = page if page is not None else first_page(node)
+                if text := inline(node, page):
+                    emit(f"\n\n{CONTENTS_ENTRY} {text}\n\n", where, out)
+                reader.last_read = None
+                return
             if in_cell[0] and role in TABLE_HTML:
                 tag, where = TABLE_HTML[role], page if page is not None else first_page(node)
                 emit(f" <{tag}{_cell_spans(node) if tag in ('th', 'td') else ''}>", where, out)

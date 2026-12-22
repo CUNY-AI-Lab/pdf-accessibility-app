@@ -188,10 +188,10 @@ PAGE_TOOLS = [
     ),
     _tool(
         "take_apart_table",
-        "Turn a table, or only the `rows` you list, back into ordinary elements in its place: a "
-        "paragraph for each cell with words in it, to be given the type it should have or split. "
-        "Rows above and below stay tables. Rows count from 0.",
-        {"id": INTEGER, "rows": _list(PAGE)},
+        "Turn a table, or only the `rows` you list, back into ordinary elements in its place: one "
+        "for each cell with words in it, or with `whole_rows` one for each row. `type` is what they "
+        "become, a paragraph if you don't say. Rows above and below stay tables. Rows count from 0.",
+        {"id": INTEGER, "rows": _list(PAGE), "whole_rows": FLAG, "type": TYPE},
         "id",
     ),
     _tool(
@@ -510,7 +510,9 @@ def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[s
                 args.get("row_continues_on_next_page"),
             )
         case "take_apart_table":
-            return plan.handle_take_apart_table(int(args["id"]), args.get("rows"))
+            return plan.handle_take_apart_table(
+                int(args["id"]), args.get("rows"), args.get("type"), bool(args.get("whole_rows"))
+            )
         case "add_element":
             return plan.handle_speak_text(
                 list(args["line_ids"]), str(args["type"]), args.get("level"), args.get("after_id")

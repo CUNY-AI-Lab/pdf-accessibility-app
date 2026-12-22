@@ -78,6 +78,22 @@ def _letters(text: str) -> str:
 _LEADER = re.compile(r"([^\w\s]|_)\1{2,}")
 
 
+# One that leads to the last word there is, with or without space in it.
+_LAST_LEADER = re.compile(r"([^\w\s]|_)(?:\s*\1){2,}(?=\s*\S*$)")
+
+
+def in_last_leader(words: list[list[str]]) -> list[bool]:
+    """Which characters of an entry's words lead to its page number."""
+    text, starts = "", []
+    for word in words:
+        for letter in word:
+            starts.append(len(text))
+            text += letter
+        text += " "
+    leader = _LAST_LEADER.search(text.rstrip())
+    return [leader is not None and leader.start() <= at < leader.end() for at in starts]
+
+
 def beside_leaders(letters: list[str]) -> list[tuple[int, int]]:
     """Where to part characters drawn with no space between them so that a
     leader and what it leads to, or from, are apart."""

@@ -10,7 +10,7 @@ from typing import Any
 import pikepdf
 import regex
 
-from app.pipeline.element_text import beside_leaders
+from app.pipeline.element_text import beside_leaders, in_last_leader
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import MeasuredGlyph, MeasuredTextOp, union_bbox
 from app.pipeline.tagger_content_geometry import (
@@ -286,8 +286,13 @@ def _word_owners(
     if diagnostic is not None:
         diagnostic["before"] = before
         diagnostic["after"] = sum(owner is None for owner in word_owner)
+    leaders = _silence_leaders(words, word_owner, owners, elements or [])
     for glyph, word_index in spaces:
         if word_owner:
+            beside = words[max(word_index, 0)][-1], words[min(word_index + 1, len(words) - 1)][0]
+            if all(_glyph_key(other) in leaders for other in beside):
+                owners[_glyph_key(glyph)] = owners[_glyph_key(beside[0])]
+                continue
             owner = word_owner[max(word_index, 0)]
             after = word_owner[word_index + 1] if 0 <= word_index < len(word_owner) - 1 else None
             if owner is not None and owner.passage and owner.passage[2] and (
@@ -298,6 +303,30 @@ def _word_owners(
                 owner = dataclasses.replace(owner, passage=None)
             owners[_glyph_key(glyph)] = owner
     return owners
+
+
+def _silence_leaders(
+    words: list[list[MeasuredGlyph]],
+    word_owner: list[ContentTarget | None],
+    owners: dict[tuple, ContentTarget | None],
+    elements: list[dict],
+) -> set[tuple]:
+    """Leave the dots between an entry of a table of contents and its page
+    number out of what is spoken, and return them. They are artifacts (PDF
+    Association, Tagged PDF Best Practice Guide 4.1.4.3; ISO 14289-2 8.2.5.8)."""
+    entries: dict[int, list[list[MeasuredGlyph]]] = {}
+    for word, owner in zip(words, word_owner, strict=True):
+        if owner is not None and owner.elem_idx < len(elements) and elements[owner.elem_idx].get("type") == "toc_item":
+            entries.setdefault(owner.elem_idx, []).append(word)
+    leaders = set()
+    for held in entries.values():
+        glyphs = [glyph for word in held for glyph in word]
+        leading = in_last_leader([[glyph.text for glyph in word] for word in held])
+        for glyph, leads in zip(glyphs, leading, strict=True):
+            if leads and (owner := owners[_glyph_key(glyph)]) is not None:
+                owners[_glyph_key(glyph)] = dataclasses.replace(owner, passage=(-1, "", None))
+                leaders.add(_glyph_key(glyph))
+    return leaders
 
 
 def _written_words(word: list[MeasuredGlyph]) -> list[list[MeasuredGlyph]]:
