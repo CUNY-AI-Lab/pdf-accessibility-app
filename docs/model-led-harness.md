@@ -62,6 +62,10 @@ with a close-up and the file's own letters, because a model reads past an author
   or a paragraph, which would drop its description. A picture without a description is a
   problem until it has one or is marked decorative. So is a description, or any other words a
   fixer gave, that the finished file never speaks, down to one replaced word.
+- **Hide text behind a picture unseen.** The layout step can take a poster, or a page of tables,
+  for one picture. The fixer is shown the text the file has inside it from the start. When a
+  description is heard in place of that text, the fixer and the reviewers are told which of the
+  picture's words are not in it.
 - **Approve by failing to answer.** A review that can't be read is asked for again and never
   counts as a pass.
 
@@ -142,8 +146,17 @@ Cloudflare publishes a limit of 20 requests a minute to each model, shared by th
 but allowed far more when tested in December 2026: a first burst of about 85 Inkling requests,
 then about 80 a minute. Each answer took about 2 seconds however many were open, so a long
 document's time is mostly its number of requests over that rate. When Cloudflare does refuse a
-request, every request to that model waits before trying again. A model still thinking after 60 seconds is asked again
-without thinking.
+request, every request to that model waits before trying again. 
+
+Answers are streamed. A model still thinking after four minutes, with nothing of its answer
+begun, is asked again to think less, which for Inkling 2 Small is only a request. An answer that
+has begun may take as long as it needs: writing out a page of large tables takes most of a minute.
+
+Pictures of pages are 2,200 pixels on their longer side. From one that size Inkling 2 Small copied
+every number we asked for from two dense pages of tables; at 1,210 it got a third of the rows
+wrong or more, and thought for longer (December 2026). `zoom` draws an element, or any part of a
+page, just as large. A conversation holds up to 17 or so, which is why the Worker relays requests
+of up to 16 MB, the Gateway's own limit.
 
 ## Where the code is
 

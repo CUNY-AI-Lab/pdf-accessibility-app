@@ -42,11 +42,12 @@ from app.services.llm_client import (
 from app.services.model_led_plan import CHECKS, RemediationPlan
 from app.services.model_led_review import (
     ACCESSIBILITY_RULES,
-    ANSWER_SECONDS,
     DOCUMENT_KINDS,
     DOCUMENT_REVIEW_PROMPT,
     PAGE_REVIEW_PROMPT,
+    SILENT_SECONDS,
     SPOKEN_FORM,
+    THINKING_SECONDS,
     Opinion,
     Problem,
     arbitrate,
@@ -998,7 +999,8 @@ async def remediate_with_harness(
         client = make_llm_client_with_overrides(
             settings,
             model=model,
-            timeout=ANSWER_SECONDS,
+            timeout=SILENT_SECONDS,
+            thinking_seconds=THINKING_SECONDS,
             max_retries=BUSY_RETRIES,
             max_concurrency=max(1, int(settings.llm_harness_workers)),
         )

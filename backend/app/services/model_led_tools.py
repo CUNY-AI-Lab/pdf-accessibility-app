@@ -56,7 +56,7 @@ PAGE_TOOLS = [
         "figure or formula, the level of the list item it belongs inside. `begins_list`: whether a new "
         "list begins with a list item, or it goes on in the list of the item before it, on this page "
         "or the one before. `alt_text`, `decorative`: "
-        "for figures. `text_in_description`: a figure's description already says the text inside "
+        "for figures. `text_in_description`: a figure's description already says all the text inside "
         "it, its `text_inside`, which is otherwise spoken after the description. `lang`: a BCP-47 "
         "code, for an element in another language. `continued_from_page_before`: whether an element is "
         "the rest of the paragraph or item that the page before breaks off; `continues_on_next_page`: "
@@ -175,9 +175,10 @@ PAGE_TOOLS = [
     _tool(
         "write_table",
         "Write a table out when its rows or columns are wrong: cells joined, split or in the wrong "
-        "place, or rows missing. It can also make one table of elements that aren't one yet. `ids` "
+        "place, or rows missing. It can also make one table of elements that aren't one yet, or of the "
+        "text inside a figure. `ids` "
         "are all the elements that hold its words, those add_drawn_element made of words that are "
-        "only drawn among them. `html` is the whole table as this page prints "
+        "only drawn among them; words of theirs outside the table become elements of their own. `html` is the whole table as this page prints "
         "it, or several <table>s if it is really more than one, with <table>, <tr>, <th>, <td>, colspan and rowspan; on a <th> that heads its row, put "
         'scope="row". A cell can hold lists (<ul><li>, without their bullets), lists inside their items, headings (<h1> to <h6>), a <p> for each paragraph when it has several, and a <table> printed inside it. Copy every word into its cell and leave empty cells empty. What is spoken is '
         "still the file's own text: your words only show which cell each belongs in.",
@@ -276,10 +277,12 @@ PAGE_TOOLS = [
         "updates",
     ),
     _tool(
-        "zoom_element",
-        "See one element up close: small print, a QR code, a chart, a dense table.",
-        {"id": INTEGER, "padding": {"type": "integer", "minimum": 0, "maximum": 120}},
-        "id",
+        "zoom",
+        "See an element, or any part of a page, enlarged: small print, a QR code, a chart, some rows "
+        "of a dense table. Give an element's `id`, or a `page` and a `box` on it: [left, top, right, "
+        "bottom] from 0 to 1000, measured from the page's top left corner. The smaller the part, the "
+        "larger it is shown.",
+        {"id": INTEGER, "page": PAGE, "box": BOX},
     ),
     _tool("inspect_pages", "See up to 4 pages again, with their elements as they are now.", {"pages": _list(PAGE)}, "pages"),
     _tool(
@@ -395,7 +398,7 @@ DOCUMENT_TOOLS = [
 
 
 # Tools that change nothing, and so can be used on anyone's page.
-LOOKING = frozenset({"inspect_pages", "zoom_element", "look_across_pages", "read_page"})
+LOOKING = frozenset({"inspect_pages", "zoom", "look_across_pages", "read_page"})
 _CHANGES_NOTHING = LOOKING | {"get_document_map", "inspect_bookmarks"}
 
 
@@ -450,8 +453,10 @@ async def _run(
         return await plan.handle_inspect_pages(list(args["pages"]))
     if name == "look_across_pages":
         return await plan.handle_look_across_pages(int(args["first_page"]), int(args["last_page"]))
-    if name == "zoom_element":
-        return await plan.handle_zoom_element(int(args["id"]), int(args.get("padding", 24)))
+    if name == "zoom":
+        # Whoever works on one page means that one.
+        own = next(iter(pages)) if pages is not None and len(pages := set(pages)) == 1 else None
+        return await plan.handle_zoom(args.get("id"), args.get("page", own), args.get("box"))
     if name == "split_element":
         return await plan.handle_split_element(int(args["id"]), list(args["parts"])), []
     if name == "write_table":

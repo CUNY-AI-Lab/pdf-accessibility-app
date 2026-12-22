@@ -12,7 +12,7 @@ from app.pipeline.tagger_geometry import (
     _bbox_area,
     _bbox_intersection_box,
 )
-from app.pipeline.tagger_ownership import _owner_of
+from app.pipeline.tagger_ownership import _line_boxes, _owner_of, _word_owners
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +134,40 @@ def _covered_text_targets(
         and isinstance(elem.get("bbox"), dict)
         and _text_in_description(elem, described, decorative)
     ]
+
+
+def _text_behind_figures(
+    measured: dict[int, MeasuredTextOp],
+    owners: dict[tuple, ContentTarget | None],
+    elements: list[dict],
+    decorative: set[int],
+    stream_starts: set[int],
+) -> dict[int, list[dict[str, float]]]:
+    """The box of each line of text in a figure that is not spoken with it:
+    its description is heard instead, or it has none yet. By ``plan_id``."""
+    spoken = {elem["_inside"] for elem in elements if elem.get("_figure_text")}
+    figures = [
+        ContentTarget(index, box=elem["bbox"])
+        for index, elem in enumerate(elements)
+        if elem.get("type") == "figure"
+        and isinstance(elem.get("bbox"), dict)
+        and elem.get("plan_id") is not None
+        and elem["plan_id"] not in spoken
+        and elem.get("figure_index") not in decorative
+    ]
+    if not figures:
+        return {}
+    behind = {
+        key: target
+        for key, target in _word_owners(measured, figures, stream_starts=stream_starts).items()
+        if target is not None
+        and ((owner := owners.get(key)) is None or owner.elem_idx == target.elem_idx)
+    }
+    return {
+        elements[figure.elem_idx]["plan_id"]: lines
+        for figure in figures
+        if (lines := _line_boxes(measured, behind, figure.elem_idx, stream_starts))
+    }
 
 
 def _ink(image, background: tuple[int, int, int]) -> int:

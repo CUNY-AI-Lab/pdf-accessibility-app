@@ -6,6 +6,8 @@ Models are scripted here; tagging, veraPDF's stand-in and reading back are real.
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import re
 import time
@@ -17,6 +19,7 @@ from typing import Any, cast
 import httpx
 import pikepdf
 import pytest
+from PIL import Image
 
 from app.config import Settings
 from app.pipeline.page_glyphs import PdfGlyphReader
@@ -385,12 +388,52 @@ async def test_text_in_a_picture_is_spoken_unless_the_description_covers_it(tmp_
     await plan.read_back()
     assert label in plan.reading(0)
 
-    plan.handle_update_elements([{"id": 1, "text_in_description": True}])
+    told = plan.handle_update_elements([{"id": 1, "text_in_description": True}])
+    assert told["ok"] and label in told["no_longer_heard"][0]
     await plan.handle_compile_and_verify()
     assert label not in plan.reading(0)
     assert "Line chart of boats by month." in plan.reading(0)
     # The description accounts for it, so nobody is asked about it.
     assert not plan.found_by_checks()
+    # A reviewer is told which of its words the description leaves out.
+    [told] = [note for note in plan.silent_note(0).split("\n") if label in note]
+    assert "Line chart of boats by month." in told
+    [shown] = [e for e in plan.serialize_page_elements(0) if e["id"] == 1]
+    assert [line["text"] for line in shown["text_inside"]] == [label]
+
+    both = {"alt_text": f"Line chart of boats by month. {label}", "text_in_description": True}
+    assert "no_longer_heard" not in plan.handle_update_elements([{"id": 1} | both])
+    assert label not in plan.silent_note(0)
+
+
+async def test_a_table_taken_for_a_picture_can_be_written_as_a_table(tmp_path: Path) -> None:
+    """The fixer was told only that the picture had no description, and the
+    reviewers never heard that the words of a whole table were in it."""
+    rows = [("Year", "Boats", 600), ("2024", "31", 580), ("2025", "48", 560)]
+    path = _pdf(
+        tmp_path / "poster.pdf",
+        [[(TITLE, 24, 700)] + [(a, 12, y) for a, _, y in rows]],
+        shapes="".join(f"BT /F1 12 Tf 240 {y} Td ({b}) Tj ET\n" for _, b, y in rows)
+        + "0.2 0.4 0.8 rg 72 420 300 120 re f\n0 0 0 rg\n",
+    )
+    picture = {"type": "figure", "text": "", "page": 0, "figure_index": 0,
+               "bbox": {"l": 70.0, "b": 418.0, "r": 374.0, "t": 616.0}}
+    plan = await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), picture]))
+    [shown] = [e for e in plan.serialize_page_elements(0) if e["type"] == "figure"]
+    inside = shown["text_inside"]
+    assert " ".join(line["text"] for line in inside) == "Year Boats 2024 31 2025 48"
+    refused = plan.handle_keep_silent([inside[0]["line_id"]], "It is part of the picture")
+    assert not refused["ok"] and str(shown["id"]) in refused["error"]
+    parts = [{"starts_with": "Year", "type": "paragraph"}, {"starts_with": "2024", "type": "paragraph"}]
+    assert "write_table" in (await plan.handle_split_element(shown["id"], parts))["error"]
+
+    html = "<table>" + "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b, _ in rows) + "</table>"
+    made = await plan.handle_write_table([shown["id"]], html)
+    assert made["ok"], made
+    assert str(shown["id"]) in made["was_a_picture"]
+    await plan.read_back()
+    assert re.sub(r"\s+", "", plan.reading(0)).endswith(re.sub(r"\s+", "", html))
+    assert not plan.lines_behind_pictures
 
 
 async def test_the_end_of_a_headline_a_photo_covers_can_join_the_rest(tmp_path: Path) -> None:
@@ -2607,9 +2650,37 @@ async def test_a_fixer_may_take_as_many_turns_as_it_needs(tmp_path: Path) -> Non
     assert result.structure_json["elements"][1]["actual_text"] == f"{BODY} Draft 39."
 
 
+@pytest.mark.parametrize(("rotate", "box"), [(0, [163, 242, 327, 369]), (90, [631, 163, 758, 327])])
+async def test_any_part_of_a_page_can_be_seen_enlarged(tmp_path: Path, rotate: int, box: list[int]) -> None:
+    """Zooming in on a picture as large as its page gave the same page, smaller."""
+    path = _pdf(tmp_path / "poster.pdf", [[(BODY, 12, 700)]], shapes="100 500 100 100 re f\n")
+    if rotate:
+        with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+            pdf.pages[0].Rotate = rotate
+            pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 700)]))
+
+    def dark(images: list[dict[str, Any]]) -> tuple[float, int]:
+        [url] = [block["image_url"]["url"] for block in images if block["type"] == "image_url"]
+        with Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as shown:
+            grey = shown.convert("L")
+            return sum(grey.histogram()[:64]) / (grey.width * grey.height), sum(grey.histogram()[:64])
+
+    _, whole = await run_tool(plan, "inspect_pages", {"pages": [0]})
+    result, part = await run_tool(plan, "zoom", {"page": 0, "box": box})
+    assert result["ok"]
+    (_, on_page), (share, enlarged) = dark(whole), dark(part)
+    assert share > 0.97 and enlarged > 3 * on_page
+    # Whoever works on one page need not name it.
+    assert (await run_tool(plan, "zoom", {"box": box}, pages=[0]))[1][1] == part[1]
+    for unclear in ({"page": 0}, {"box": box}):
+        refused, none = await run_tool(plan, "zoom", unclear)
+        assert not refused["ok"] and not none
+
+
 async def test_a_fixer_that_only_repeats_itself_is_ended(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
-    again = _call(("zoom_element", {"id": 1}))
+    again = _call(("zoom", {"id": 1}))
     fixer = Model("fixer", lambda text: again)
     result = await _run(path, structure, fixer, [_happy("a")])
 

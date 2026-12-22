@@ -24,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from app.services.llm_client import LlmClient, ModelAccessRefused
+from app.services.llm_client import LlmClient, ModelAccessRefused, StillThinking
 from app.services.unspoken_text import UnspokenLine, line_key
 
 logger = logging.getLogger(__name__)
@@ -58,7 +58,8 @@ Rules for what a screen reader should speak:
 - Visual lists are lists: one list item per bullet or number, with its marker. Items set in
   under another item are a list inside it, one level deeper.
 - A data table has its header row and header column marked. A grid used only for layout is not
-  a table. Cells stay in their own row and column.
+  a table. Cells stay in their own row and column. A table made of real text is a table, even in
+  the middle of a poster or picture: a description can't be read cell by cell.
 - A picture's description says what it means here, including any words, numbers or web address
   it shows. One or two sentences; for a chart, what is plotted and what it shows. No "image
   of". Don't repeat the caption. Don't guess who a person is or anything the picture doesn't
@@ -368,9 +369,13 @@ def merge_problems(found: Iterable[Problem]) -> list[Problem]:
     return merged
 
 
-# In a December 2026 test, every answer that came at all at low effort came in
-# about a minute. The rest ran on until the Gateway stopped them at four.
-ANSWER_SECONDS = 60
+# How long a model may think before its answer begins. Honest work on a dense
+# page took up to 104 seconds in December 2026, so this is only for one that goes
+# round in circles; it is as long as the Gateway gave a whole answer. Once the
+# answer has begun it may take as long as it needs.
+THINKING_SECONDS = 240
+# A connection with nothing on it for so long is dead.
+SILENT_SECONDS = 60
 
 # The setting Inkling's maker trained, tested and serves it at. Makers of other
 # thinking models warn that lower settings can make a model repeat itself
@@ -381,16 +386,17 @@ TEMPERATURE = 1.0
 async def chat(
     client: LlmClient, messages: list[dict[str, Any]], *, effort: str, **options: Any
 ) -> dict[str, Any]:
-    """One answer. A model still thinking at the time limit is asked again
-    without thinking, because asking the same way again runs on again."""
+    """One answer, however long it takes to write. A model still thinking at
+    the time limit is asked again to think as little as it can. That is only
+    a request to this model, so the same limit holds."""
     try:
         return await client.chat_completion(
             messages, temperature=TEMPERATURE, reasoning_effort=effort, **options
         )
-    except httpx.ReadTimeout:
+    except (StillThinking, httpx.ReadTimeout):
         if effort == "none":
             raise
-        logger.warning("%s was still thinking after %ss; asking without", client.model, ANSWER_SECONDS)
+        logger.warning("%s was still thinking after %ss; asking for less", client.model, THINKING_SECONDS)
     return await client.chat_completion(
         messages, temperature=TEMPERATURE, reasoning_effort="none", **options
     )

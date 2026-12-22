@@ -96,6 +96,12 @@ MAX_MAP_ITEMS = 400
 EVERY = -1
 # Pages shown together, small: the most in one picture, how they are laid out,
 # and the box each is fitted in, in pixels.
+# How large a picture of a page is, on its longer side. In a December 2026 test
+# Inkling 2 Small copied every number of a dense page of tables from one this
+# size, and got a third of the rows wrong or more at 1,210. A part of a page is
+# drawn as large, so that zooming in shows more.
+PICTURE_PIXELS = 2200
+SHARPEST_DPI = 400
 TOGETHER_PAGES, TOGETHER_COLUMNS = 8, 4
 TOGETHER_WIDTH, TOGETHER_HEIGHT = 420, 600
 MAX_PAGES_ACROSS = 40
@@ -156,18 +162,27 @@ def _same_place(boxes: list[dict[str, float]], others: list[dict[str, float]]) -
     return any(_share_of(a, b) > 0 for a in boxes for b in others)
 
 
+def _scale_to_show(width: float, height: float) -> float:
+    return min(SHARPEST_DPI / 72.0, PICTURE_PIXELS / max(width, height, 1.0))
+
+
+def _picture_url(img: Image.Image) -> str:
+    buf = io.BytesIO()
+    img.save(buf, format="WEBP", quality=80)
+    return f"data:image/webp;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+
+
 def _render_page_image_sync(
     pdf_path: Path,
     page_index: int,
     page_elements: list[tuple[int, dict[str, Any]]] | None = None,
-    dpi: int = 110,
 ) -> str:
     with PDFIUM_LOCK:
         doc = pdfium.PdfDocument(str(pdf_path))
         try:
             page = doc[page_index]
             pw, ph = page.get_size()
-            img = page.render(scale=dpi / 72.0).to_pil().convert("RGB")
+            img = page.render(scale=_scale_to_show(pw, ph)).to_pil().convert("RGB")
         finally:
             doc.close()
 
@@ -176,7 +191,8 @@ def _render_page_image_sync(
         iw, ih = img.size
         sx = iw / pw if pw else 1.0
         sy = ih / ph if ph else 1.0
-        font = ImageFont.load_default()
+        size = max(10, round(max(iw, ih) / 100))
+        font = ImageFont.load_default(size=size)
         for elem_id, elem in page_elements:
             color = ROLE_COLORS.get(str(elem.get("type", "paragraph")), (60, 60, 60))
             for bbox in _boxes_of(elem):
@@ -185,19 +201,15 @@ def _render_page_image_sync(
                 y0 = max(0, min(ih - 1, int((ph - float(bbox["t"])) * sy)))
                 y1 = max(0, min(ih - 1, int((ph - float(bbox["b"])) * sy)))
                 x1, y1 = max(x1, min(iw - 1, x0 + 2)), max(y1, min(ih - 1, y0 + 2))
-                draw.rectangle([x0, y0, x1, y1], outline=color, width=2)
+                draw.rectangle([x0, y0, x1, y1], outline=color, width=max(2, size // 6))
                 # Beside the box: a label above it would cover the line above.
                 label = str(elem_id)
-                tw, th = len(label) * 6 + 4, 12
+                tw, th = math.ceil(font.getlength(label)) + 4, round(size * 1.2)
                 lx = x0 - tw if x0 >= tw else min(iw - tw, x1 + 1)
                 draw.rectangle([lx, y0, lx + tw, y0 + th], fill=color)
                 draw.text((lx + 2, y0), label, fill=(255, 255, 255), font=font)
 
-    if max(img.size) > 1280:
-        img.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=80)
-    return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+    return _picture_url(img)
 
 
 def _render_pages_together_sync(pdf_path: Path, pages: Sequence[int], first_number: int) -> str:
@@ -222,9 +234,7 @@ def _render_pages_together_sync(pdf_path: Path, pages: Sequence[int], first_numb
         x, y = place % TOGETHER_COLUMNS * (TOGETHER_WIDTH + gap), place // TOGETHER_COLUMNS * height
         sheet.paste(img, (x, y + title))
         draw.text((x + 6, y + 2), f"page {number + first_number}", fill=(255, 255, 255), font=font)
-    buf = io.BytesIO()
-    sheet.save(buf, format="JPEG", quality=80)
-    return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+    return _picture_url(sheet)
 
 
 def _decode_figure_qr_urls_sync(pdf_path: Path, page_index: int, bbox: dict[str, Any]) -> list[str]:
@@ -254,35 +264,24 @@ def _decode_figure_qr_urls_sync(pdf_path: Path, page_index: int, bbox: dict[str,
         return []
 
 
-def _render_element_crop_sync(
-    pdf_path: Path, page_index: int, bbox: dict[str, Any], padding: int = 24, dpi: int = 200
-) -> str:
+def _render_part_sync(pdf_path: Path, page_index: int, box: dict[str, Any], padding: float = 24) -> str:
+    """Part of a page, with some of what is around it, drawn as large as a page is."""
     with PDFIUM_LOCK:
         doc = pdfium.PdfDocument(str(pdf_path))
         try:
             page = doc[page_index]
-            pw, ph = page.get_size()
-            img = page.render(scale=dpi / 72.0).to_pil().convert("RGB")
+            width, height = page.get_size()
+            left, bottom = (max(0.0, float(box[side]) - padding) for side in "lb")
+            right, top = (
+                min(size, float(box[side]) + padding) for side, size in (("r", width), ("t", height))
+            )
+            left, bottom = min(left, width - 12), min(bottom, height - 12)
+            right, top = max(right, left + 12), max(top, bottom + 12)
+            scale = _scale_to_show(right - left, top - bottom)
+            img = page.render(scale=scale, crop=(left, bottom, width - right, height - top))
+            return _picture_url(img.to_pil().convert("RGB"))
         finally:
             doc.close()
-
-    iw, ih = img.size
-    sx = iw / pw if pw else 1.0
-    sy = ih / ph if ph else 1.0
-    x0 = max(0, int((float(bbox.get("l", 0.0)) - padding) * sx))
-    x1 = min(iw, int((float(bbox.get("r", pw)) + padding) * sx))
-    y0 = max(0, int((ph - float(bbox.get("t", ph)) - padding) * sy))
-    y1 = min(ih, int((ph - float(bbox.get("b", 0.0)) + padding) * sy))
-    if x1 <= x0 + 4:
-        x1 = min(iw, x0 + 40)
-    if y1 <= y0 + 4:
-        y1 = min(ih, y0 + 40)
-    crop = img.crop((x0, y0, x1, y1))
-    if max(crop.size) > 1024:
-        crop.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
-    buf = io.BytesIO()
-    crop.save(buf, format="JPEG", quality=85)
-    return f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
 
 
 def _looks_different(before: pdfium.PdfDocument, after: pdfium.PdfDocument, page: int) -> bool:
@@ -1313,6 +1312,9 @@ class RemediationPlan:
         self.lines_by_id: dict[str, UnspokenLine] = {}
         # Lines spoken with a picture because its box is around them.
         self.lines_in_pictures: dict[int, dict[str, UnspokenLine]] = {}
+        # Lines in a picture's box that are not spoken: its description is
+        # heard instead, or it has none yet.
+        self.lines_behind_pictures: dict[int, dict[str, UnspokenLine]] = {}
         # Text the fixer decided stays silent, and why: (page, line) -> reason.
         self.kept_silent: dict[tuple[int, str], str] = {}
         # Silent lines given an element since the last compile.
@@ -1334,7 +1336,7 @@ class RemediationPlan:
         self._unsaid: dict[int, list[dict[str, str]]] = {}
         # Line -> id, so a line keeps its id however often the file is remade.
         self._line_ids: dict[tuple[object, ...], str] = {}
-        self._images: dict[tuple[int, int], str] = {}
+        self._images: dict[int, str] = {}
         self._together: dict[tuple[tuple[int, ...], int], str] = {}
 
     def _new_id(self) -> int:
@@ -1433,13 +1435,11 @@ class RemediationPlan:
                     doc.close()
         return self.source.frames
 
-    async def clean_image(self, page: int, dpi: int = 110) -> str:
+    async def clean_image(self, page: int) -> str:
         """The page as anyone sees it. The input never changes, so draw it once."""
-        if (page, dpi) not in self._images:
-            self._images[(page, dpi)] = await to_thread(
-                _render_page_image_sync, self.input_pdf, page, None, dpi
-            )
-        return self._images[(page, dpi)]
+        if page not in self._images:
+            self._images[page] = await to_thread(_render_page_image_sync, self.input_pdf, page)
+        return self._images[page]
 
     async def pages_together(self, pages: Sequence[int], first_number: int = 0) -> list[tuple[Sequence[int], str]]:
         """Pictures of many pages, small, each with the pages it shows."""
@@ -1554,8 +1554,31 @@ class RemediationPlan:
 
     def line(self, line_id: str) -> UnspokenLine | None:
         """A line of the page that has no element of its own."""
-        inside = (lines[line_id] for lines in self.lines_in_pictures.values() if line_id in lines)
+        pictures = (*self.lines_in_pictures.values(), *self.lines_behind_pictures.values())
+        inside = (lines[line_id] for lines in pictures if line_id in lines)
         return self.lines_by_id.get(line_id) or next(inside, None)
+
+    def _left_out_of_description(self, elem: dict[str, Any]) -> str:
+        """Which words the file has in a picture are not in the description
+        that is heard in their place."""
+        eid = elem["_id"]
+        lines = self.lines_in_pictures.get(eid, {}) | self.lines_behind_pictures.get(eid, {})
+        words = [word for line in lines.values() for word in line.text.split() if _squeezed(word)]
+        described = str(self.figure_overrides.get(eid, {}).get("text") or "")
+        said = Counter(_squeezed(word) for word in described.split())
+        unsaid = []
+        for word in words:
+            if said[_squeezed(word)] > 0:
+                said[_squeezed(word)] -= 1
+            else:
+                unsaid.append(word)
+        if not unsaid:
+            return ""
+        return (
+            f'{len(unsaid)} of the {len(words)} words the file has in the picture described as '
+            f'"{described[:60]}…" are not in its description, so nobody hears them. '
+            f"Among them: {_some(list(dict.fromkeys(unsaid)))}"
+        )
 
     def silent_note(self, page: int) -> str:
         """What the page shows that is not spoken, and why, for a reviewer."""
@@ -1575,6 +1598,11 @@ class RemediationPlan:
                 else "nobody has decided this should be silent"
             )
             notes.append(f'- "{line.text}" ({why})')
+        notes += [
+            f"- {unsaid}"
+            for _, elem in self.page_elements(page)
+            if elem.get("text_in_description") and (unsaid := self._left_out_of_description(elem))
+        ]
         # Words that are drawn, or in a picture, are in none of those lines.
         listed = _squeezed(" ".join(line.text for line in (self.silent[page] if page < len(self.silent) else [])))
         for _, elem in self.page_elements(page):
@@ -2090,7 +2118,9 @@ class RemediationPlan:
                     entry["text_in_description"] = True
                 if inside := [
                     {"line_id": key, "text": line.text}
-                    for key, line in self.lines_in_pictures.get(eid, {}).items()
+                    for key, line in (
+                        self.lines_in_pictures.get(eid, {}) | self.lines_behind_pictures.get(eid, {})
+                    ).items()
                     if key not in self._claimed
                 ]:
                     entry["text_inside"] = inside
@@ -2118,7 +2148,7 @@ class RemediationPlan:
                 if urls:
                     item["qr_urls"] = urls
         uri = await to_thread(
-            _render_page_image_sync, self.input_pdf, page, self.page_elements(page), 110
+            _render_page_image_sync, self.input_pdf, page, self.page_elements(page)
         )
         return elements, {"type": "image_url", "image_url": {"url": uri}}
 
@@ -2144,23 +2174,29 @@ class RemediationPlan:
         ]
         return {"ok": True, "pages_shown": [pages[0], pages[-1]]}, images
 
-    async def handle_zoom_element(
-        self, elem_id: int, padding: int = 24
+    async def handle_zoom(
+        self, elem_id: int | None, page: int | None, box: list[float] | None
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        elem = self._by_id().get(elem_id)
-        if not elem or not isinstance(elem.get("bbox"), dict):
-            return {"ok": False, "error": f"Element {elem_id} not found or has no bbox"}, []
-        page = int(elem.get("page", 0))
-        uri = await to_thread(
-            _render_element_crop_sync, self.input_pdf, page, elem["bbox"], padding, 200
-        )
-        return (
-            {"ok": True, "id": elem_id, "page": page, "type": elem.get("type")},
-            [
-                {"type": "text", "text": f"200-DPI zoom crop of element {elem_id} (page {page}):"},
-                {"type": "image_url", "image_url": {"url": uri}},
-            ],
-        )
+        """An element, or any part of a page, drawn large."""
+        if elem_id is not None:
+            elem = self._by_id().get(elem_id)
+            if not elem or not isinstance(elem.get("bbox"), dict):
+                return {"ok": False, "error": f"Element {elem_id} not found or has no box"}, []
+            page, part, name = int(elem.get("page", 0)), elem["bbox"], f"Element {elem_id}"
+        elif page is not None and box is not None:
+            found = self._part_of_page(page, box)
+            if isinstance(found, str):
+                return {"ok": False, "error": found}, []
+            part, name = found, f"Part {[round(side) for side in box]}"
+        else:
+            missing = "box" if box is None else "page"
+            return {"ok": False, "error": f"`{missing}` is missing. Give an element's id, or a page and a box."}, []
+        padding = 24 if elem_id is not None else 0
+        uri = await to_thread(_render_part_sync, self.input_pdf, page, part, padding)
+        return {"ok": True, "page": page}, [
+            {"type": "text", "text": f"{name} of page {page}, enlarged:"},
+            {"type": "image_url", "image_url": {"url": uri}},
+        ]
 
     async def close_up(self, page: int, quote: str) -> list[dict[str, Any]]:
         """The quoted words enlarged, and the letters the file has there."""
@@ -2168,7 +2204,7 @@ class RemediationPlan:
         if found is None:
             return []
         uri = await to_thread(
-            _render_element_crop_sync, self.input_pdf, page, self.frames()[page].to_docling(found.box)
+            _render_part_sync, self.input_pdf, page, self.frames()[page].to_docling(found.box)
         )
         letters = spoken_for_review(found.text)
         if found.hidden:
@@ -2232,6 +2268,7 @@ class RemediationPlan:
         joined: list[dict[str, Any]] = []
         go_on: list[dict[str, Any]] = []
         items: list[dict[str, Any]] = []
+        described: list[dict[str, Any]] = []
         for ed in edits:
             eid = ed.get("id")
             if eid not in id_map:
@@ -2304,6 +2341,7 @@ class RemediationPlan:
                     errors.append(f"element {eid} is not a figure")
                 else:
                     elem["text_in_description"] = bool(ed["text_in_description"])
+                    described += [elem] if ed["text_in_description"] else []
                     applied += 1
             if "actual_text" in ed and elem.get("type") == "figure":
                 errors.append(
@@ -2359,9 +2397,10 @@ class RemediationPlan:
         if applied:
             self.edits_count += applied
             self.revision += 1
+        unheard = [told for elem in described if (told := self._left_out_of_description(elem))]
         return {"ok": not errors, "applied": applied, "errors": errors} | (
             {"joined": joined} if joined else {}
-        )
+        ) | ({"no_longer_heard": unheard} if unheard else {})
 
     def _link_holding(self, page: int, char: CharBox) -> int | None:
         """The link, by index, that holds the middle of a character in user
@@ -3046,6 +3085,11 @@ class RemediationPlan:
                 "If the page shows them, they are drawn or part of an image: give each cell's an "
                 "element with add_drawn_element, and write the table again with those ids as well."
             )
+        if pictures := [e["_id"] for e in members if e.get("type") == "figure"]:
+            result["was_a_picture"] = (
+                f"Figure {pictures} is this table now. If it also shows something that is not text, "
+                "such as a logo, give that an element with add_drawn_element."
+            )
         if above or below:
             result["left_out"] = {
                 "why": "These words are outside the table you wrote, so they are elements of their own.",
@@ -3455,6 +3499,14 @@ class RemediationPlan:
                 "its text being spoken, set its text_in_description. To stop some of it, give those "
                 "lines an element with add_element and make that an artifact.",
             }
+        if silent := [
+            eid for eid, behind in self.lines_behind_pictures.items() if set(map(str, line_ids)) & set(behind)
+        ]:
+            return {
+                "ok": False,
+                "error": f"Those lines are in figure {silent[0]}, and are spoken after its description "
+                "unless its text_in_description is set.",
+            }
         lines = [self.lines_by_id[i] for i in map(str, line_ids) if i in self.lines_by_id]
         if not lines or len(lines) != len(line_ids):
             return {"ok": False, "error": self._unknown_lines(line_ids)}
@@ -3466,24 +3518,32 @@ class RemediationPlan:
         self.edits_count += 1
         return {"ok": True, "silent": len(lines)}
 
-    def _drawn_in(self, page: int, box: list[float]) -> dict[str, float] | str:
-        """The box around what is drawn in this part of a page and has no
-        element of its own yet, or why there is none."""
+    def _part_of_page(self, page: int, box: list[float]) -> dict[str, float] | str:
+        """The part of a page a model gave as [left, top, right, bottom] from
+        0 to 1000 (see _box_shown), or why it is none."""
         if not 0 <= page < self.page_count:
             return f"Page {page} out of range"
         if len(box) != 4:
             return "Give box as [left, top, right, bottom]"
         left, top, right, bottom = (max(0.0, min(1000.0, float(v))) for v in box)
-        frame = self.frames()[page]
         width, height = self._page_size(page)
-        asked = {
+        part = {
             "l": left * width / 1000,
             "r": right * width / 1000,
             "t": height - top * height / 1000,
             "b": height - bottom * height / 1000,
         }
-        if asked["r"] <= asked["l"] or asked["t"] <= asked["b"]:
+        if part["r"] <= part["l"] or part["t"] <= part["b"]:
             return "That box is empty"
+        return part
+
+    def _drawn_in(self, page: int, box: list[float]) -> dict[str, float] | str:
+        """The box around what is drawn in this part of a page and has no
+        element of its own yet, or why there is none."""
+        asked = self._part_of_page(page, box)
+        if isinstance(asked, str):
+            return asked
+        frame = self.frames()[page]
         taken = {
             eid: e["bbox"]
             for eid, e in self.page_elements(page)
@@ -3701,6 +3761,13 @@ class RemediationPlan:
                 "error": "A table's words are in its cells. take_apart_table makes its cells, or those "
                 "of some rows, elements of their own; write_table can make several tables of it.",
             }
+        if elem.get("type") == "figure" and not str(elem.get("text") or "").strip():
+            return {
+                "ok": False,
+                "error": "A picture has no text of its own to split. If the file has text inside it, "
+                "write_table with this id makes a table of that text, or several, and gives the words "
+                "outside them elements of their own; add_element makes an element of the lines you name.",
+            }
         text, cuts = str(elem.get("text") or ""), [0]
         for needle in needles:
             at = cuts[-1]
@@ -3914,15 +3981,22 @@ class RemediationPlan:
             )
         made = tagged.pages_tagged
         wordless = await to_thread(self._find_wordless, made)
-        inside = await to_thread(self._read_in_pictures, tagged.text_in_figures)
+        inside, behind = await asyncio.gather(
+            to_thread(self._read_in_pictures, tagged.text_in_figures),
+            to_thread(self._read_in_pictures, tagged.text_behind_figures),
+        )
         self._take_in(read_back, made, tagged.headers_repeated)
-        self.lines_in_pictures = {
-            eid: lines
-            for eid, lines in self.lines_in_pictures.items()
-            if any(line.page not in made for line in lines.values())
-        } | {
-            eid: {self._line_id(line): line for line in lines} for eid, lines in inside.items()
-        }
+        self.lines_in_pictures, self.lines_behind_pictures = (
+            {
+                eid: lines
+                for eid, lines in before.items()
+                if any(line.page not in made for line in lines.values())
+            }
+            | {eid: {self._line_id(line): line for line in lines} for eid, lines in now.items()}
+            for before, now in (
+                (self.lines_in_pictures, inside), (self.lines_behind_pictures, behind),
+            )
+        )
         self._claimed -= claimed
         self._page_keys = keys
         self._take_in_words(read_back.held, made, made_from)

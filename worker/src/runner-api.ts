@@ -56,7 +56,8 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
 
   if (action === "v1/chat/completions" && request.method === "POST") {
     if (!(await board.canRelay(jobId, lease, now))) return leaseLost();
-    const limit = 4 * 1024 * 1024;
+    // The Gateway's own limit. A conversation about a page holds many pictures of it.
+    const limit = 16 * 1024 * 1024;
     const reader = request.body?.getReader();
     if (!reader) return detail(400, "Missing model request");
     const decoder = new TextDecoder();

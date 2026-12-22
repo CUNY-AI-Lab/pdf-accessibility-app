@@ -145,6 +145,7 @@ from app.pipeline.tagger_figure_text import (
     _figure_text_elements,
     _figures_on_plain_ground,
     _recover_figure_text_owners,
+    _text_behind_figures,
 )
 from app.pipeline.tagger_geometry import BLANK_PAGE_MAX_INK_RATIO as BLANK_PAGE_MAX_INK_RATIO
 from app.pipeline.tagger_geometry import (
@@ -354,6 +355,9 @@ class TaggingResult:
     # With a ``plan_id`` on the elements given: the box (in user space) of each
     # line of text spoken because it is inside that figure's box.
     text_in_figures: dict[int, list[dict[str, float]]] = field(default_factory=dict)
+    # The same for text that is not spoken, because the figure's description is
+    # heard instead or it has none yet.
+    text_behind_figures: dict[int, list[dict[str, float]]] = field(default_factory=dict)
     # Tables tagged as rows of the table they continue on the page before.
     tables_joined: list[dict[str, Any]] = field(default_factory=list)
     # Each page's header rows (their box, in user space) left silent as a
@@ -740,6 +744,7 @@ async def tag_pdf(
             page_plans: dict[int, list[int | dict[str, float]]] = {}
             table_headers: dict[int, list[dict[str, Any]]] = {}
             text_in_figures: dict[int, list[dict[str, float]]] = {}
+            text_behind_figures: dict[int, list[dict[str, float]]] = {}
             page_owners = {}
             glyphs_by_page = {}
             nonsemantic_pages = set()
@@ -943,6 +948,9 @@ async def tag_pdf(
                         for index in recovered_indices
                         if page_elems[index]["_inside"] is not None
                     }
+                    text_behind_figures |= _text_behind_figures(
+                        measured, page_word_owners, page_elems, decorative_figures, stream_starts
+                    )
                     deferred_figure_text = _DeferredFigureText()
                     pictures = _figure_pictures(
                         page, page_elems, set(alt_lookup) - decorative_figures
@@ -1185,6 +1193,7 @@ async def tag_pdf(
             page_plans=page_plans,
             table_headers=table_headers,
             text_in_figures=text_in_figures,
+            text_behind_figures=text_behind_figures,
             headings=_named(builder.headings),
             pages_tagged=chosen,
             unowned_words_by_page=unowned_words_by_page,
