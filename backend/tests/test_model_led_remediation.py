@@ -1349,6 +1349,24 @@ async def test_a_link_over_two_lines_of_a_cell_is_one_link_once_it_is_set_out(tm
     assert not checked["verapdf"]["failed_rules"]
 
 
+async def test_an_edit_that_changes_nothing_says_so(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "same.pdf", [[(TITLE, 24, 700), ("Boats were counted.", 12, 600)]])
+    elements = [_element("heading", TITLE, 700, size=24, level=1), _element("paragraph", "Boats were counted.", 600)]
+    plan = await _compiled(path, _structure(elements))
+    [_, (text_id, _)] = plan.page_elements(0)
+    for name, args, pages in (
+        ("set_title", {"title": "Harbor survey"}, None),
+        ("update_elements", {"edits": [{"id": text_id, "actual_text": "Forty boats were counted."}]}, [0]),
+        ("set_bookmark_plan", {"entries": [{"title": "Survey", "page": 0, "level": 1}]}, None),
+    ):
+        first, _ = await run_tool(plan, name, args, pages=pages)
+        again, _ = await run_tool(plan, name, args, pages=pages)
+        assert first["ok"] and "changed_nothing" not in first, name
+        assert again["ok"] and "changed_nothing" in again, name
+    looked, _ = await run_tool(plan, "read_page", {"page": 0}, pages=[0])
+    assert "changed_nothing" not in looked
+
+
 async def test_words_left_out_of_a_written_cell_are_named_until_they_are_silent(tmp_path: Path) -> None:
     lines = [("Bring one of:", 600), ("o a photo card", 580), ("o two letters", 560)]
     path = _pdf(tmp_path / "marks.pdf", [[(TITLE, 24, 700), ("Week 1", 12, 600)]], shapes=_beside(*lines))

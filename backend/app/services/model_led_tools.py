@@ -395,6 +395,7 @@ DOCUMENT_TOOLS = [
 
 # Tools that change nothing, and so can be used on anyone's page.
 LOOKING = frozenset({"inspect_pages", "zoom_element", "look_across_pages", "read_page"})
+_CHANGES_NOTHING = LOOKING | {"get_document_map", "inspect_bookmarks"}
 
 
 class ToolError(Exception):
@@ -423,8 +424,21 @@ async def run_tool(
     """One call's result and any pictures it returns.
 
     ``pages`` limits a fixer to the pages it was given, because others are
-    working on the rest at the same time.
+    working on the rest at the same time. An edit that leaves everything as it
+    was says so, or a model takes it for a fix.
     """
+    if name in _CHANGES_NOTHING:
+        return await _run(plan, name, args, pages)
+    before = plan.plan_digest(pages)
+    result, pictures = await _run(plan, name, args, pages)
+    if result.get("ok") and plan.plan_digest(pages) == before:
+        result["changed_nothing"] = "It was like this already."
+    return result, pictures
+
+
+async def _run(
+    plan: RemediationPlan, name: str, args: dict[str, Any], pages: Iterable[int] | None
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     if pages is not None:
         outside = _pages_touched(plan, args) - set(pages)
         if outside and name not in LOOKING:
