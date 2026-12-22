@@ -198,6 +198,20 @@ async def test_a_blank_cell_can_be_a_header(tmp_path: Path, how: str) -> None:
     assert not checked["verapdf"]["failed_rules"]
 
 
+async def test_a_blank_cell_takes_no_words_from_the_cells_around_it(tmp_path: Path) -> None:
+    """Where a blank cell is can only be guessed, by sharing the table out
+    evenly. Beside a tall row that guess lands on another cell's words."""
+    words = [["Room", ""], ["Lab", "Ask the front desk"]]
+    table = _grid(words)
+    for tall in (table, table["cells"][-1]):
+        tall["bbox"]["b"] -= 160
+    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", words), _structure([table]))
+    assert plan.handle_update_table(0, header_rows=1, header_cols=1)["ok"]
+    await plan.read_back()
+    assert "<tr><th>Room</th><th></th></tr>" in plan.reading(0)
+    assert "<tr><th>Lab</th><td>Ask the front desk</td></tr>" in plan.reading(0)
+
+
 FEES = [["Fee", "Full"], ["In state", "9.50"], ["Out of state", ""], ["Tuition", "12.75"], ["Service", "3.25"]]
 
 

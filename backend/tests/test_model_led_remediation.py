@@ -31,6 +31,7 @@ from app.services.model_led_review import (
     without_marks,
 )
 from app.services.model_led_tools import ToolError, run_tool
+from app.services.structure_text import CONTINUED, CONTINUES, _by_page
 from app.services.unspoken_text import UnspokenLine
 
 TITLE, BODY, NOTICE = (
@@ -904,8 +905,32 @@ async def test_what_follows_a_paragraph_that_runs_over_a_page_is_read_apart_from
     plan = await _compiled(path, structure)
     plan.handle_reorder_page(0, [1, 0])
     await plan.read_back()
-    assert f"{first}\n\n{BODY}" in plan.reading(0)
+    assert f"{first} {CONTINUES}\n\n{BODY}" in plan.reading(0)
     assert f"{rest}\n\n{NOTICE}" in plan.reading(1)
+
+
+@pytest.mark.parametrize("kind", ["paragraph", "list_item"])
+async def test_text_that_runs_over_a_page_is_shown_on_each_page_it_is_on(tmp_path: Path, kind: str) -> None:
+    """It is one thing, heard whole before anything else on its second page, so
+    whoever reads that page alone is told so, and so is whoever orders it."""
+    path, structure, first, rest = _over_two_pages(tmp_path)
+    plan = await _compiled(path, structure)
+    plan.handle_update_elements([{"id": i, "type": kind} for i in (1, 2)])
+    ordered = plan.handle_reorder_page(1, [3, 2])
+    assert ordered["heard_with_the_page_before"] == [2]
+    assert "heard_with_the_page_before" not in plan.handle_reorder_page(0, [0, 1])
+    await plan.read_back()
+    assert plan.reading(0).rstrip().endswith(f"{first} {CONTINUES}") and rest not in plan.reading(0)
+    assert plan.reading(1).lstrip().startswith(f"{CONTINUED} {rest}\n\n")
+    assert without_marks(plan.reading(1)).split() == f"{rest} {NOTICE}".split()
+
+
+def test_a_link_or_language_that_runs_over_a_page_is_marked_on_both() -> None:
+    assert _by_page("Ver <lang es><link>el \ue0024\ue002sitio</link></lang> hoy", 3) == [
+        (3, "Ver <lang es><link>el </link></lang>"),
+        (4, "<lang es><link>sitio</link></lang> hoy"),
+    ]
+    assert _by_page("<lang es>\ue0024\ue002hoy</lang>", 3) == [(3, ""), (4, "<lang es>hoy</lang>")]
 
 
 async def test_part_of_a_paragraph_can_be_split_off_or_made_something_else(tmp_path: Path) -> None:
@@ -2300,6 +2325,30 @@ async def test_a_judge_model_decides_whether_a_report_is_real(tmp_path: Path) ->
     assert result.audit["review"] == "passed"
     assert [p["quote"] for p in result.audit["settled"]] == [NOTICE]
     assert judge.sent and not any(_is_arbiter(text) for text in reviewer.sent)
+
+
+async def test_a_report_that_was_right_is_judged_again_once_it_is_worked_on(tmp_path: Path) -> None:
+    """One reader, told what the other reported before, can repeat it after it
+    is put right."""
+    path = _pdf(tmp_path / "again.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
+    structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])
+    problem = {"page": 1, "kind": "heading", "quote": NOTICE, "problem": "Not a heading"}
+
+    def reader(says: Callable[[str], bool]) -> Model:
+        return Model("a", lambda text: _found(problem) if says(text) and not _is_document_review(text) else _found())
+
+    repeats = reader(lambda text: "Reported before" in text and "Already decided" not in text)
+    judge = Model(
+        "j", lambda text: _say(json.dumps({"real": f"# {NOTICE}" not in text, "why": "as it is now"}))
+    )
+
+    def fix(text: str) -> dict[str, Any]:
+        if "Not a heading" in text:
+            return _call(("update_elements", {"edits": [{"id": 1, "type": "heading", "level": 1}]}))
+        return _call(("finish", {"summary": "Looks right."}))
+
+    result = await _run(path, structure, Model("fixer", fix), [repeats, reader(lambda text: True)], judge)
+    assert result.audit["review"] == "passed", result.audit["unresolved"]
 
 
 async def test_a_spelling_report_is_judged_by_the_files_own_letters(tmp_path: Path) -> None:

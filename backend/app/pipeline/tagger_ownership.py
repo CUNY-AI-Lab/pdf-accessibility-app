@@ -50,7 +50,10 @@ def _content_targets(elements: list[dict]) -> list[ContentTarget]:
         if elem_type == "table" and cells:
             for cell in cells:
                 box = _table_cell_bbox(elem, cell)
-                if box is not None:
+                # Without a box of its own a cell has only a guessed one, and
+                # when it is blank that would take the words of another.
+                blank = not (isinstance(cell.get("bbox"), dict) or str(cell.get("text") or "").strip())
+                if box is not None and not blank:
                     key = (
                         _as_positive_int(cell.get("row", 0), default=0),
                         _as_positive_int(cell.get("col", 0), default=0),

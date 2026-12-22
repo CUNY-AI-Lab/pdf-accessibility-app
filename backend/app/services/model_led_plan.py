@@ -1808,7 +1808,10 @@ class RemediationPlan:
         it = iter([current[eid] for eid in wanted])
         self.elements[:] = [next(it) if int(e.get("page", 0)) == page else e for e in self.elements]
         self._touched(page)
-        return {"ok": True, "page": page, "order": wanted, "kept_in_place": missing}
+        result = {"ok": True, "page": page, "order": wanted, "kept_in_place": missing}
+        if begun := [i for i in wanted if "before" in (self._continues(current[i]) or "")]:
+            result["heard_with_the_page_before"] = begun
+        return result
 
     def handle_update_elements(self, edits: list[dict[str, Any]]) -> dict[str, Any]:
         id_map = self._by_id()

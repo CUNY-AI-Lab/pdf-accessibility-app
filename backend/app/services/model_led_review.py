@@ -80,7 +80,10 @@ SPOKEN_FORM = """\
 In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " means "list item", set
 in by two spaces for each list around its own: it stands for a printed bullet, and a printed
 number or letter follows it; \\- or \\# begins a line where a dash or # is only printed; an
-empty line is where a paragraph, or anything else, ends; <table> marks a table, and <table continued> one that began on the page before;
+empty line is where a paragraph, or anything else, ends; <table> marks a table, and
+<table continued> one that began on the page before; where a paragraph or list item runs over
+pages, <continues on a later page> ends its part on one and <continued from an earlier page>
+begins the rest, which is heard straight after that part;
 <ul> and <li> mark a list in a cell;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
 lang="es" a table, row or cell, as being in that language. The words come from the file itself.
@@ -92,8 +95,8 @@ NOT_PROBLEMS = """\
 - a table's header row printed again where the table goes on to a new page, being silent when
   listed as such: the table is one table, and its headers were given where it began
 - a sidebar spoken before or after the text beside it, if it is whole
-- a paragraph that began on the page before being finished before a picture or box printed above
-  the rest of it, which keeps the paragraph whole
+- text continued from an earlier page being heard before a picture or box printed above it, which
+  keeps the paragraph whole
 - spacing, hyphens and single line breaks left over from text extraction
 - a picture's words being spoken as its description, when it is listed as holding no text, even
   when it shows a table
@@ -241,9 +244,9 @@ def spoken_for_review(text: str) -> str:
 
 
 # The marks the screen reader text (structure_text.py) adds of its own: the
-# tags of tables, of lists in cells, of links and of languages, and the marks
-# that begin heading and list lines.
-_BLOCK_MARK = re.compile(r"\s*</?(?:ul|li|table|thead|tbody|tfoot|tr|th|td)\b[^>]*>\s*")
+# tags of tables, of lists in cells, of links and of languages, those where
+# text runs over a page, and the marks that begin heading and list lines.
+_BLOCK_MARK = re.compile(r"\s*</?(?:ul|li|table|thead|tbody|tfoot|tr|th|td|continues|continued)\b[^>]*>\s*")
 _INLINE_MARK = re.compile(r"</?link>|<lang [^>]*>|</lang>")
 _LINE_MARK = re.compile(r"^[ \t]*(?:(?:#{1,6}|-) |\\(?=(?:#{1,6}|-) ))", re.MULTILINE)
 

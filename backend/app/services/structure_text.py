@@ -231,12 +231,36 @@ _ITEM_SET_IN = "\ue000"
 # Before a line's mark as a heading or list item, until the page is whole. A
 # line that begins with a dash or # and lacks it has those printed.
 _MARKED = "\ue001"
+# Before words on another page than those before them in the same paragraph,
+# heading or list item: the number of that page.
+_TURN = re.compile("\ue002(\\d+)\ue002")
+_OPEN_OR_CLOSED = re.compile(r"<(/?)(link|lang)\b[^>]*>")
+CONTINUES = "<continues on a later page>"
+CONTINUED = "<continued from an earlier page>"
 _PRINTED_MARK = re.compile(rf"^([ \t]*{_ITEM_SET_IN}?)(?=(?:#{{1,6}}|-) )", re.MULTILINE)
+
+
+def _by_page(text: str, page: int) -> list[tuple[int, str]]:
+    """What is said on each page of text that begins on ``page``. A link or a
+    language that runs over is closed on one page and opened on the next."""
+    pieces = _TURN.split(text)
+    parts, inside = [], []
+    for number, piece in zip([page, *map(int, pieces[1::2])], pieces[::2], strict=True):
+        opened = "".join(inside)
+        for tag in _OPEN_OR_CLOSED.finditer(piece):
+            if not tag[1]:
+                inside.append(tag[0])
+            elif inside:
+                inside.pop()
+        closed = "".join(f"</{re.split('[<> ]', tag)[1]}>" for tag in reversed(inside))
+        words = _OPEN_OR_CLOSED.sub("", piece).strip()
+        parts.append((number, f"{opened}{piece}{closed}" if words or len(pieces) == 1 else ""))
+    return parts
 
 
 def _as_shown(text: str) -> str:
     """A page, or an element's part of it, as readers are given it."""
-    text = _PRINTED_MARK.sub(r"\1\\", text).replace(_MARKED, "")
+    text = _PRINTED_MARK.sub(r"\1\\", _TURN.sub("", text)).replace(_MARKED, "")
     return _BULLET.sub(r"\1", _tidied(text))
 
 
@@ -261,8 +285,9 @@ def screen_reader_page_markdown(
     """What a listener hears on each page, in order: headings as ``#`` lines,
     list items as ``-`` lines, tables as HTML and pictures as their description.
     A dash or ``#`` printed at the start of a line has a backslash before it.
-    A table that runs on from the page before opens with ``<table continued>``,
-    and a bullet is the ``-`` alone. ``<link>`` holds a link's words, or its
+    A table that runs on from the page before opens with ``<table continued>``;
+    where other text runs over, CONTINUES ends its part on one page and CONTINUED
+    begins it on the next. A bullet is the ``-`` alone. ``<link>`` holds a link's words, or its
     label when it has none, and ``<lang es>`` what is marked as another language
     than the document's.
 
@@ -329,12 +354,23 @@ def _screen_reader_text(
         # The pages each block being read has spoken on so far, innermost last.
         spoken_on: list[set[int]] = [set()]
 
+        # The page each paragraph, heading or list item being read last spoke
+        # on, innermost last.
+        block_page: list[int | None] = []
+
         def emit(text: str, page: int | None, out: list[str]) -> None:
-            out.append(text)
-            if out is blocks and page is not None:
-                page_blocks[page].append(text)
-                last_page[0] = page
-                spoken_on[-1].add(page)
+            if out is not blocks or page is None:
+                out.append(text)
+                return
+            out.append(_TURN.sub("", text))
+            for place, (number, part) in enumerate(_by_page(text, page)):
+                if place and (before := last_page[0]) is not None:
+                    page_blocks[before].append(f" {CONTINUES}\n\n")
+                    part = f"{CONTINUED} {part}"
+                if part:
+                    page_blocks[number].append(part)
+                    last_page[0] = number
+                    spoken_on[-1].add(number)
 
         def first_page(node) -> int | None:
             if isinstance(node, pikepdf.Array):
@@ -350,8 +386,14 @@ def _screen_reader_text(
 
         def read_mcid(page: int, stream: pikepdf.Object | None, mcid: int, out: list[str]) -> None:
             text = reader.read(page, stream, mcid)
-            if text is not None:
-                emit(said(text), page, out)
+            if text is None:
+                return
+            text = said(text)
+            if figure_descriptions and block_page and not in_cell[0]:
+                if block_page[-1] not in (None, page):
+                    text = f"\ue002{page}\ue002{text}"
+                block_page[-1] = page
+            emit(text, page, out)
 
         # How many lists the text being read is inside.
         lists_around = [0]
@@ -419,8 +461,13 @@ def _screen_reader_text(
             begun = len(out)
             planned = isinstance(node, pikepdf.Dictionary) and PLAN_ID in node
             within.extend([int(node[PLAN_ID])] if planned else [])
+            block = isinstance(node, pikepdf.Dictionary) and _standard_role(node, role_map) in BLOCK_ROLES
+            if block:
+                block_page.append(None)
             # A list item's own words end before the blocks it holds.
             own_end = speak(node, page, out)
+            if block:
+                block_page.pop()
             if planned:
                 within.pop()
             if held is not None and planned:
@@ -487,7 +534,7 @@ def _screen_reader_text(
                 annotation = link_annotation(node.get("/K"))
                 if links is not None and inside.strip() and annotation is not None:
                     own = html.unescape(inside) if in_cell[0] else inside
-                    links[annotation.objgen] = " ".join(own.split())
+                    links[annotation.objgen] = " ".join(_TURN.sub("", own).split())
                 if link_owners is not None and inside.strip() and annotation is not None and within:
                     link_owners[annotation.objgen] = within[-1]
                 if words:

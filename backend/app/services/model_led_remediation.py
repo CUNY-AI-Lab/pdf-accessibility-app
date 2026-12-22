@@ -222,8 +222,9 @@ class Reviewers:
         self._verdicts: dict[tuple[Place, str, int], list[Problem]] = {}
         # What each reader found wrong with each place when it last looked.
         self._found: dict[tuple[Place, int], list[Problem]] = {}
-        # Problems a fresh reader decided were real, or were not.
-        self.confirmed: list[Problem] = []
+        # Problems a fresh reader decided were real, each with the state of its
+        # place that was decided about, and those it decided were not.
+        self.confirmed: list[tuple[Problem, str]] = []
         self.settled: list[Problem] = []
         # Problems a fixer said are real but can't be fixed, and why: a person
         # checks them, so they are not given to a fixer again.
@@ -521,6 +522,7 @@ class Reviewers:
             )
         if objection:
             notes.append(f"The person fixing it says: {objection}")
+        asked_about = self._digest(problem.where, found=True)
         opinion = await self._judge(fresh, problem, *notes)
         # What readers said about this place as it was at other times, before
         # this was decided, no longer stands: it may come back to such a state.
@@ -528,7 +530,7 @@ class Reviewers:
         for key in [k for k in self._verdicts if k[0] == problem.where and k[1] not in now]:
             del self._verdicts[key]
         if opinion.real:
-            self.confirmed.append(problem)
+            self.confirmed.append((problem, asked_about))
             if earlier and opinion.undoes:
                 # A settled report also silences reports of its kind on its
                 # words, this one among them, so those are kept from coming
@@ -568,14 +570,18 @@ class Reviewers:
 
     async def confirm(self, problems: Iterable[Problem]) -> None:
         """Get a second opinion on problems only one model has vouched for, and
-        on any that a fix for something else may have made."""
+        on any that a fix for something else may have made. One is no longer
+        vouched for once its place has changed: that may have put it right."""
         await asyncio.gather(
             *(
                 self.second_opinion(p)
                 for p in problems
                 if CHECKS not in p.models
                 and (len(p.models) == 1 or self.earlier(p))
-                and not any(same_problem(p, c) for c in self.confirmed)
+                and not any(
+                    same_problem(p, was) and state == self._digest(p.where, found=True)
+                    for was, state in self.confirmed
+                )
             )
         )
 
