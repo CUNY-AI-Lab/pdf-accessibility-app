@@ -1152,6 +1152,91 @@ async def test_words_that_text_recognition_missed_on_a_scan_can_be_added(tmp_pat
     assert checked["visual_fidelity"]["zero_diff"]
 
 
+async def test_a_table_header_can_head_its_section_as_well(tmp_path: Path) -> None:
+    beside = _beside(("Sample", 600), ("Come on time.", 580))
+    path = _pdf(tmp_path / "policies.pdf", [[(TITLE, 24, 700), ("Policies", 12, 600), ("Attendance", 12, 580)]], shapes=beside)
+    rows = [_element("paragraph", text, y) for text, y in (("Policies Sample", 600), ("Attendance Come on time.", 580))]
+    plan = await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), *rows]))
+    html = "<table><tr><th>Policies</th><th>Sample</th></tr><tr><td>Attendance</td><td>Come on time.</td></tr></table>"
+    table = (await plan.handle_write_table([1, 2], html))["id"]
+    args = {"id": table, "cells": [{"row": 0, "col": 0, "heading": 2}]}
+    assert (await run_tool(plan, "update_cells", args, pages=[0]))[0]["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert [heading["text"] for heading in plan.outline()] == [TITLE, "Policies"]
+    assert "<th><h2>Policies</h2></th><th>Sample</th>" in plan.reading(0)
+    assert not checked["verapdf"]["failed_rules"]
+
+    apart = plan.handle_take_apart_table(table, [0])
+    assert [part["type"] for part in apart["elements"]] == ["heading", "paragraph", "table"]
+
+
+async def _compared(tmp_path: Path) -> tuple[RemediationPlan, int]:
+    """A page with a table whose marks are shapes, and the table's id."""
+    names, notes = [("Draft", 600), ("Final", 570)], [("Needs work", 600), ("Ready", 570)]
+    path = _pdf(
+        tmp_path / "marks.pdf", [[(BODY, 12, 700), *((text, 12, y) for text, y in names)]],
+        shapes=_beside(*notes) + "0 0 0 rg 420 600 12 8 re f 420 570 12 8 re f\n",
+    )
+    rows = [_element("paragraph", f"{name} {note}", y) for (name, y), (note, _) in zip(names, notes, strict=True)]
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 700), *rows]))
+    for box, said in (([670, 220, 720, 250], "Yes"), ([670, 258, 720, 288], "No")):
+        assert plan.handle_speak_drawn_words(0, box, said, "paragraph")["ok"]
+    ids = [eid for eid, elem in plan.page_elements(0) if elem["text"] != BODY]
+    html = (
+        '<table><tr><th scope="row">Draft</th><td>Needs work</td><td>Yes</td></tr>'
+        '<tr><th scope="row">Final</th><td>Ready</td><td>No</td></tr></table>'
+    )
+    made = await plan.handle_write_table(ids, html)
+    assert made["ok"], made
+    return plan, made["id"]
+
+
+async def test_a_cell_can_say_words_that_are_only_drawn(tmp_path: Path) -> None:
+    plan, table = await _compared(tmp_path)
+    checked = await plan.handle_compile_and_verify()
+    read = " ".join(plan.reading(0).split())
+    assert "<th>Draft</th><td>Needs work</td><td>Yes</td>" in read
+    assert "<th>Final</th><td>Ready</td><td>No</td>" in read and read.endswith("</table>")
+    assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
+    assert not plan.unfinished([0])
+
+    # They stay in their cells when the table is written again, and come out
+    # of them when it is taken apart.
+    again = "<table><tr><td>Draft</td><td>Needs work Yes</td></tr><tr><td>Final</td><td>Ready No</td></tr></table>"
+    assert (await plan.handle_write_table([table], again))["ok"]
+    await plan.read_back()
+    read = " ".join(plan.reading(0).split())
+    assert read.count("Yes") == read.count("No") == 1 and "Needs work" in read
+    assert plan.handle_take_apart_table(table, [1])["ok"]
+    await plan.read_back()
+    assert plan.reading(0).split("</table>")[1].split() == ["Final", "Ready", "No"]
+
+
+async def test_words_a_cell_was_given_that_nothing_there_says_are_reported(tmp_path: Path) -> None:
+    plan, table = await _compared(tmp_path)
+    cells = plan._by_id()[table]["cells"]
+    cells.append({"row": 2, "col": 0, "text": "", "bbox": {"l": 70.0, "b": 530.0, "r": 120.0, "t": 550.0}})
+    plan._by_id()[table]["num_rows"] = 3
+    assert plan.handle_update_cells(table, [{"row": 2, "col": 0, "actual_text": "Archive"}])["ok"]
+    await plan.read_back()
+    [left] = plan.unfinished([0])
+    assert "Archive" in left
+    assert [found.quote for found in plan.found_by_checks()] == [""]
+
+
+async def test_a_header_row_text_recognition_missed_can_head_its_table(tmp_path: Path) -> None:
+    plan = await _compiled(_scan(tmp_path / "scan.pdf"), _structure([_element("paragraph", BODY, 600)]))
+    html = f"<table><tr><th>{NOTICE}</th></tr><tr><td>{BODY}</td></tr></table>"
+    missed = await plan.handle_write_table([0], html)
+    assert not missed["ok"] or NOTICE.split()[0] in missed["not_in_the_file"]
+    header = plan.handle_speak_drawn_words(0, [100, 470, 620, 500], NOTICE, "paragraph", None, -1)["id"]
+    [table] = [eid for eid, elem in plan.page_elements(0) if eid != header]
+    assert (await plan.handle_write_table([table, header], html))["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert " ".join(plan.reading(0).split()) == f"<table> <tr><th>{NOTICE}</th></tr> <tr><td>{BODY}</td></tr> </table>"
+    assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
+
+
 async def test_each_way_to_add_an_element_works_with_what_it_requires(tmp_path: Path) -> None:
     path = _pdf(
         tmp_path / "added.pdf", [[(BODY, 12, 600), (TITLE, 12, 500)]],

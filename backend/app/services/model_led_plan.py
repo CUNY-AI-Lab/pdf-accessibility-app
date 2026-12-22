@@ -62,8 +62,10 @@ from app.services.pdf_inspection import inspection_pdf
 from app.services.structure_text import screen_reader_page_markdown
 from app.services.table_decisions import has_headers, header_selection, table_action
 from app.services.table_writing import (
+    Cell,
     Glyph,
     cell_boxes,
+    letters_of,
     parse_table,
     pieces_of,
     place_words,
@@ -584,6 +586,14 @@ UNHEARD = (
 )
 
 
+# What is said of a cell's words that are drawn, or part of an image.
+DRAWN = (
+    "nothing drawn there is without an element, or the cell's words are not text in the file. Give "
+    "words that are drawn, or part of an image, an element with add_drawn_element and a box around "
+    "just them, and write the table again with its id as well."
+)
+
+
 UNSAID = (
     "replace_words could not change it there. Give the whole element its words with actual_text, or "
     "take this back by replacing the words with themselves."
@@ -622,6 +632,22 @@ def _fill_grid(table: dict[str, Any]) -> None:
         table["cells"] = sorted(
             [*cells, *blank], key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0)))
         )
+
+
+def _head_cell(cell: dict[str, Any], level: int, page: int) -> str | None:
+    """Make all of a cell's words a heading, or no heading, or say why not."""
+    where = f"The cell at row {cell.get('row')}, column {cell.get('col')}"
+    if any(piece.get("type") != "heading" for piece in cell.get("items") or []) or len(cell.get("items") or []) > 1:
+        return f"{where} holds several pieces. Say which of them is a heading with write_table."
+    cell.pop("items", None)
+    if not level:
+        return None
+    if not (boxes := _boxes_of(cell)) or not (text := str(cell.get("text") or "").strip()):
+        return f"{where} holds no words."
+    cell["items"] = [
+        {"path": [[f"H{level}", 0]], "boxes": boxes, "type": "heading", "level": level, "text": text, "page": page}
+    ]
+    return None
 
 
 def _span_cell(
@@ -786,6 +812,18 @@ def _replaced_words(owner: dict[str, Any]) -> list[dict[str, str]]:
         for p in owner.get("passages") or []
         if _is_replaced(p)
     ]
+
+
+def _given_in(owner: dict[str, Any]) -> list[dict[str, str]]:
+    """What an element or cell was given to say, and for which words. ``fix``
+    is what to do when it is not heard."""
+    words = str(owner.get("text") or "")
+    given = [replaced | {"fix": UNSAID} for replaced in _replaced_words(owner)]
+    if "row" in owner and (spoken := str(owner.get("actual_text") or "").strip()):
+        given.append({"words": words, "spoken": spoken, "fix": DRAWN})
+    elif drawn := owner.get("drawn"):
+        given += [{"words": piece["text"], "spoken": piece["text"], "fix": DRAWN} for piece in drawn]
+    return given
 
 
 def _marked_words(owner: dict[str, Any]) -> list[str]:
@@ -2276,6 +2314,11 @@ class RemediationPlan:
                     cell["is_header"] = header != "none"
                     if header == "both":
                         cell["author_scope"] = "Both"
+                if ed.get("heading") is not None and (
+                    error := _head_cell(cell, int(ed["heading"]), int(elem.get("page", 0)))
+                ):
+                    errors.append(error)
+                    continue
                 for key in ("lang", "actual_text"):
                     if key in ed:
                         value = str(ed[key] or "").strip()
@@ -2329,6 +2372,17 @@ class RemediationPlan:
             for box in _boxes_of(owner)
         ]
         held_in = boxes
+        # Words the file has no text for: elements made of them, and those a
+        # cell already holds.
+        only_drawn: list[dict[str, Any]] = [
+            piece
+            for e in members
+            for piece in (
+                [{"text": str(e.get("actual_text") or e.get("text") or ""), "bbox": e["bbox"]}]
+                if e.get("drawn_words")
+                else [piece for cell in e.get("cells") or [] for piece in cell.get("drawn") or []]
+            )
+        ]
         # Text in another element's smaller box is that element's, not the table's.
         around = max(map(_area, boxes), default=0.0)
         others = [
@@ -2342,13 +2396,18 @@ class RemediationPlan:
         drawn = [
             g
             for g in glyphs
-            if any(_holds(box, g, 3.0) for box in boxes) and not any(_holds(box, g) for _, box in others)
+            if any(_holds(box, g, 3.0) for box in boxes)
+            and not any(_holds(box, g) for _, box in others)
+            and not any(_holds(piece["bbox"], g) for piece in only_drawn)
         ]
+        for number, piece in enumerate(only_drawn):
+            drawn += letters_of(piece["text"], piece["bbox"], number)
         if not drawn:
             return {
                 "ok": False,
                 "error": "The file has no text there: what it shows is part of an image. Describe it "
-                "in a figure's alt_text, with every row.",
+                "in a figure's alt_text, with every row, or give the words of each cell an element "
+                "with add_drawn_element and write the table with those ids.",
             }
         found = place_words(table, drawn)
         spare = Counter(map(_squeezed, found.missing))
@@ -2378,6 +2437,18 @@ class RemediationPlan:
                 f"did not write: {_some(found.unwritten)}. Write the whole table again with each of "
                 "them in its cell. If your table is right and these are only the file's garbled "
                 "characters, send the same again.",
+            }
+
+        placed: dict[int, list[Cell]] = defaultdict(list)
+        for cell in table.cells:
+            for number in {g.drawn for g in cell.glyphs if g.drawn is not None}:
+                placed[number].append(cell)
+        if apart := [only_drawn[number]["text"] for number, into in placed.items() if len(into) > 1]:
+            return {
+                "ok": False,
+                "error": f"Nothing was changed, because these words are drawn as one piece and you "
+                f"wrote them in more than one cell: {_some(apart)}. Make an element of the words of "
+                "each cell with add_drawn_element, and write the table again with their ids.",
             }
 
         question = (str(sorted(ids)), " ".join(found.missing))
@@ -2420,6 +2491,8 @@ class RemediationPlan:
                 made["is_header"] = cell.header is not None
             else:
                 made |= {key: same[key] for key in CELL_HEADERS if key in same}
+            if inside := [only_drawn[number] for number, into in placed.items() if cell in into]:
+                made["drawn"] = inside
             _set_boxes(made, own)
             cells.append(made)
         _share_passages(
@@ -2465,6 +2538,8 @@ class RemediationPlan:
         ]
         left: dict[tuple[bool, int], list[list[Glyph]]] = defaultdict(list)
         for word in found.outside:
+            if word[0].drawn is not None:
+                continue
             holding_it = [i for i, box in enumerate(held_in) if _holds(box, word[0])]
             if not holding_it:
                 continue
@@ -2484,6 +2559,11 @@ class RemediationPlan:
                     ),
                 }
             )
+        below += [
+            self._drawn_element(page, piece)
+            for number, piece in enumerate(only_drawn)
+            if number not in placed
+        ]
         place = min(i for i, e in enumerate(self.elements) if any(e is m for m in members))
         self.elements[place : place + 1] = [*above, *written, *below]
         self.elements[:] = [e for e in self.elements if not any(e is m for m in members)]
@@ -2494,7 +2574,9 @@ class RemediationPlan:
         )
         if found.missing:
             result["not_in_the_file"] = (
-                f"The file has no such words there, so they are not spoken: {_some(found.missing)}."
+                f"The file has no such words there, so they are not spoken: {_some(found.missing)}. "
+                "If the page shows them, they are drawn or part of an image: give each cell's an "
+                "element with add_drawn_element, and write the table again with those ids as well."
             )
         if above or below:
             result["left_out"] = {
@@ -2742,14 +2824,16 @@ class RemediationPlan:
         ]
 
     def _replaced_but_unsaid(self, elem: dict[str, Any], held: str | None) -> list[dict[str, str]]:
-        """The replaced words of this element that the file does not say in
-        their place: in the element, or on its page where it is not read alone."""
-        heard = _squeezed(without_marks(self.readings[int(elem.get("page", 0))] if held is None else held))
+        """The words this element or its cells were given that the file does not
+        say: in the element, or on its page where it is not read alone."""
+        heard = self.readings[int(elem.get("page", 0))] if held is None else held
+        # What is in a cell is written out as HTML.
+        heard = _squeezed(unescape(without_marks(heard)))
         return [
-            replaced
+            given
             for owner in (elem, *(elem.get("cells") or []))
-            for replaced in _replaced_words(owner)
-            if _squeezed(replaced["spoken"]) not in heard
+            for given in _given_in(owner)
+            if _squeezed(given["spoken"]) not in heard
         ]
 
     def _unsaid_on(self, page: int) -> list[tuple[int, dict[str, str]]]:
@@ -2760,7 +2844,7 @@ class RemediationPlan:
             for eid, unsaid in self._unsaid.items()
             if eid in now
             for replaced in unsaid
-            if any(replaced in _replaced_words(owner) for owner in (now[eid], *(now[eid].get("cells") or [])))
+            if any(replaced in _given_in(owner) for owner in (now[eid], *(now[eid].get("cells") or [])))
         ]
 
     def _given_words(self, elem: dict[str, Any]) -> str:
@@ -2784,7 +2868,7 @@ class RemediationPlan:
             ]
             left += [f"Element {eid} is never heard: {UNHEARD}" for eid in self._unheard(page)]
             left += [
-                f'Element {eid} does not say "{replaced["spoken"]}" for "{replaced["words"]}": {UNSAID}'
+                f'Element {eid} does not say "{replaced["spoken"]}" for "{replaced["words"]}": {replaced["fix"]}'
                 for eid, replaced in self._unsaid_on(page)
             ]
         return left
@@ -2935,6 +3019,14 @@ class RemediationPlan:
             if isinstance(e.get("bbox"), dict)
             and (e.get("type") == "figure" or e.get("drawn_words"))
         }
+        in_cells = [
+            piece["bbox"]
+            for _, e in self.page_elements(page)
+            for cell in e.get("cells") or []
+            for piece in cell.get("drawn") or []
+        ]
+        if any(_share_of(asked, other) >= 0.8 and _share_of(other, asked) >= 0.5 for other in in_cells):
+            return "A table's cell already says what is drawn there."
         for eid, other in taken.items():
             if _share_of(asked, other) >= 0.8 and _share_of(other, asked) >= 0.5:
                 return f"Element {eid} already covers that. Change it with update_elements."
@@ -2945,7 +3037,7 @@ class RemediationPlan:
                 for b in _drawn_boxes_sync(self.input_pdf, page)
             )
             if _share_of(found, asked) >= 0.6
-            and not any(_share_of(found, other) >= 0.9 for other in taken.values())
+            and not any(_share_of(found, other) >= 0.9 for other in (*taken.values(), *in_cells))
         ]
         if not drawn:
             # A part of a scan, or of another larger image, is tagged by
@@ -2984,6 +3076,19 @@ class RemediationPlan:
         self._touched(page)
         return {"ok": True, "id": elem["_id"], "page": page}
 
+    def _drawn_element(self, page: int, piece: dict[str, Any]) -> dict[str, Any]:
+        """An element for words the file holds no text for."""
+        return {
+            "_id": self._new_id(),
+            "type": "paragraph",
+            "text": piece["text"],
+            "actual_text": piece["text"],
+            "page": page,
+            "bbox": piece["bbox"],
+            "drawn_words": True,
+            "added_by_model": True,
+        }
+
     def handle_speak_drawn_words(
         self,
         page: int,
@@ -3002,15 +3107,7 @@ class RemediationPlan:
         found = self._drawn_in(page, box)
         if isinstance(found, str):
             return {"ok": False, "error": found}
-        elem: dict[str, Any] = {
-            "_id": self._new_id(),
-            "text": words.strip(),
-            "actual_text": words.strip(),
-            "page": page,
-            "bbox": found,
-            "drawn_words": True,
-            "added_by_model": True,
-        }
+        elem = self._drawn_element(page, {"text": words.strip(), "bbox": found})
         self._set_type(elem, new_type)
         self._set_level(elem, level)
         self._insert(page, elem, after_id)
@@ -3065,11 +3162,18 @@ class RemediationPlan:
             here = [c for c in cells if start <= int(c.get("row", 0)) < end and _boxes_of(c)]
             if start in taken:
                 for cell in here:
-                    own = ("lang", "passages", "actual_text")
-                    elem = shared | {key: cell[key] for key in own if cell.get(key)}
-                    elem |= {"_id": self._new_id(), "type": "paragraph", "text": str(cell.get("text") or "")}
-                    _set_boxes(elem, _boxes_of(cell))
-                    made.append(elem)
+                    text, pieces = str(cell.get("text") or ""), cell.get("drawn") or []
+                    for piece in pieces:
+                        text = text.replace(piece["text"], "", 1)
+                    if text.strip() or not pieces:
+                        own = ("lang", "passages", "actual_text")
+                        elem = shared | {key: cell[key] for key in own if cell.get(key)}
+                        elem |= {"_id": self._new_id(), "type": "paragraph", "text": text.strip()}
+                        _set_boxes(elem, _boxes_of(cell))
+                        if [piece.get("type") for piece in cell.get("items") or []] == ["heading"]:
+                            elem |= {"type": "heading", "level": cell["items"][0]["level"]}
+                        made.append(elem)
+                    made += [shared | self._drawn_element(int(table["page"]), piece) for piece in pieces]
             elif here:
                 # What is said of the whole table goes with its first part.
                 part = shared | {"_id": self._new_id()} if kept else dict(table)
@@ -3561,7 +3665,7 @@ class RemediationPlan:
                 kind="missing_text",
                 quote=replaced["words"],
                 problem=f'Element {eid} was to say "{replaced["spoken"]}" for this, and the file does not.',
-                fix=UNSAID,
+                fix=replaced["fix"],
                 models={CHECKS},
             )
             for page in range(self.page_count)

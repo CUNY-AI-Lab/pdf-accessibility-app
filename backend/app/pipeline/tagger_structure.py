@@ -882,6 +882,12 @@ class StructTreeBuilder:
         tag = str(cell_elem["/S"]).lstrip("/")
         return tag, mcid
 
+    def table_cell(self, table: dict, cell: dict) -> pikepdf.Object | None:
+        """The tag of a table's cell, made with its table if there is none yet."""
+        with self.at_reading_order(table.get("reading_order")):
+            cells = self._ensure_fragmented_table(table)
+        return cells.get(tuple(_as_positive_int(cell.get(key, 0), default=0) for key in ("row", "col")))
+
     def move_cell_content(self, cell: pikepdf.Object, into: pikepdf.Object) -> None:
         """Put what a table cell holds at the end of another. The language and
         the words spoken for either stay with its own part."""

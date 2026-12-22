@@ -51,6 +51,8 @@ class Glyph:
     text: str
     box: Box
     spaced: bool = False
+    # Which of the words drawn as shapes, or part of an image, it is a letter of.
+    drawn: int | None = None
 
     @property
     def x(self) -> float:
@@ -625,6 +627,23 @@ def _around(glyphs: list[Glyph]) -> Box:
         "r": round(max(g.box["r"] for g in glyphs), 2),
         "t": round(max(g.box["t"] for g in glyphs), 2),
     }
+
+
+def letters_of(words: str, box: Box, number: int) -> list[Glyph]:
+    """Characters for words the file has no text for, set out evenly over the
+    box they are drawn in."""
+    text = " ".join(words.split())
+    width = (box["r"] - box["l"]) / max(1, len(text))
+    return [
+        Glyph(
+            char,
+            {**box, "l": box["l"] + width * at, "r": box["l"] + width * (at + 1)},
+            spaced=at == 0 or text[at - 1] == " ",
+            drawn=number,
+        )
+        for at, char in enumerate(text)
+        if char != " "
+    ]
 
 
 def pieces_of(cell: Cell) -> list[dict[str, Any]]:

@@ -132,7 +132,7 @@ PAGE_TOOLS = [
         f"this page, and {EVERY} is every row or every column. `lang` marks a "
         "cell in another language than the rest of the table, whose own `lang` is set with "
         "update_elements. `row_span` and `col_span` join the cells from there into one; 1 takes them "
-        "apart again. "
+        "apart again. `heading` makes the words of a cell a heading of that level as well, 0 for none. "
         "`actual_text` is spoken instead of garbled characters, exactly as written: markup in it "
         "is read out as characters, so a list in a cell is made with write_table. The result says "
         "which cells changed.",
@@ -144,6 +144,7 @@ PAGE_TOOLS = [
                         "row": {"type": "integer", "minimum": EVERY},
                         "col": {"type": "integer", "minimum": EVERY},
                         "header": {"type": "string", "enum": ["none", "column", "row", "both"]},
+                        "heading": {"type": "integer", "minimum": 0, "maximum": 6},
                         "lang": TEXT,
                         "actual_text": TEXT,
                         "row_span": {"type": "integer", "minimum": 1},
@@ -161,7 +162,8 @@ PAGE_TOOLS = [
         "write_table",
         "Write a table out when its rows or columns are wrong: cells joined, split or in the wrong "
         "place, or rows missing. It can also make one table of elements that aren't one yet. `ids` "
-        "are all the elements that hold its words. `html` is the whole table as this page prints "
+        "are all the elements that hold its words, those add_drawn_element made of words that are "
+        "only drawn among them. `html` is the whole table as this page prints "
         "it, or several <table>s if it is really more than one, with <table>, <tr>, <th>, <td>, colspan and rowspan; on a <th> that heads its row, put "
         'scope="row". A cell can hold lists (<ul><li>, without their bullets), lists inside their items, headings (<h1> to <h6>), and a <p> for each paragraph when it has several. Copy every word into its cell and leave empty cells empty. What is spoken is '
         "still the file's own text: your words only show which cell each belongs in.",

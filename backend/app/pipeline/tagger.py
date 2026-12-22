@@ -93,7 +93,7 @@ from app.pipeline.tagger_content import _allocate_fragment_mcid as _allocate_fra
 from app.pipeline.tagger_content import (
     _artifact_properties_for_element as _artifact_properties_for_element,
 )
-from app.pipeline.tagger_content import _DeferredFigureText
+from app.pipeline.tagger_content import _DeferredFigureText, drawn_in_cells
 from app.pipeline.tagger_content import _figure_of as _figure_of
 from app.pipeline.tagger_content import _figure_pictures as _figure_pictures
 from app.pipeline.tagger_content import _fragment_tag_for_element as _fragment_tag_for_element
@@ -721,6 +721,7 @@ async def tag_pdf(
                 if pg not in pages_elements:
                     pages_elements[pg] = []
                 pages_elements[pg].append(elem)
+                pages_elements[pg] += drawn_in_cells(elem)
             chosen = (
                 set(range(len(frames)))
                 if only_pages is None

@@ -176,7 +176,11 @@ def _allocate_fragment_mcid(
             return "Span", mcid, None
         return tag, mcid, None
 
-    builder.within = builder.body_of_last_item(elem.get("in_list_item_of"))
+    builder.within = (
+        builder.table_cell(*elem["in_cell"])
+        if elem.get("in_cell")
+        else builder.body_of_last_item(elem.get("in_list_item_of"))
+    )
     try:
         return _allocate_new_mcid(builder, elem, tag, elem_type, page_index, page_ref, alt_lookup,
                                   decorative_figures, part_text, stream_owner=stream_owner)
@@ -569,6 +573,20 @@ def _figure_of_drawing(region: ContentRegion, elements: list[dict]) -> int | Non
     if idx is None or (elements[idx]["type"] != "figure" and not _drawn_words(elements[idx])):
         return None
     return idx
+
+
+def drawn_in_cells(table: dict) -> list[dict]:
+    """An element for each stretch of a table's words that the file holds no
+    text for (see _drawn_words), tagged in the cell that says them."""
+    return [
+        {
+            "type": "paragraph", "drawn_words": True, "in_cell": (table, cell),
+            "text": piece["text"], "actual_text": piece["text"], "bbox": piece["bbox"],
+            **{key: table[key] for key in ("page", "reading_order", "_docling_order") if key in table},
+        }
+        for cell in table.get("cells") or []
+        for piece in cell.get("drawn") or []
+    ]
 
 
 def _drawn_words(elem: dict) -> bool:
