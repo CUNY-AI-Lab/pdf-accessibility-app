@@ -50,7 +50,8 @@ PAGE_TOOLS = [
     ),
     _tool(
         "update_elements",
-        "Change what elements are. `type`: `artifact` is silent. `level`: how deep a heading or a "
+        "Change what elements are. `type`: `artifact` is silent; `reason` then says why a listener "
+        "loses nothing, for a reviewer. `level`: how deep a heading or a "
         "list item is (1 in a main list, 2 in a list inside one of its items), or for a paragraph, "
         "figure or formula, the level of the list item it belongs inside. `alt_text`, `decorative`: "
         "for figures. `text_in_description`: a figure's description already says the text inside "
@@ -66,6 +67,7 @@ PAGE_TOOLS = [
                     {
                         "id": INTEGER,
                         "type": TYPE,
+                        "reason": TEXT,
                         "level": LEVEL,
                         "alt_text": TEXT,
                         "decorative": FLAG,
@@ -319,7 +321,9 @@ DOCUMENT_TOOLS = [
                     "max_page": PAGE,
                 }
             ),
-            "set": _object({"type": TYPE, "level": LEVEL, "decorative": FLAG, "alt_text": TEXT}),
+            "set": _object(
+                {"type": TYPE, "reason": TEXT, "level": LEVEL, "decorative": FLAG, "alt_text": TEXT}
+            ),
         },
         "filter",
         "set",

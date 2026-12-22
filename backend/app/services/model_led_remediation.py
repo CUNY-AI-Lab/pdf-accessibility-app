@@ -297,10 +297,16 @@ class Reviewers:
         )
         return to_pass, sum(map(len, found.values()))
 
+    def outline(self) -> str:
+        return "\n".join(
+            f"{'#' * h['level']} {h['text']} (page {h['page'] + 1})" for h in self.plan.outline()
+        )
+
     async def page_content(self, page: int) -> list[dict[str, Any]]:
         plan = self.plan
         notes = [
             f"The document's language: {plan.structure.get('language') or '(none)'}",
+            f"The whole document's headings, for what is a heading elsewhere:\n{self.outline() or '(none)'}",
             f"Page {page + 1}, as a screen reader speaks it:\n{plan.reading(page) or '(nothing)'}",
         ]
         if silent := plan.silent_note(page):
@@ -368,9 +374,6 @@ class Reviewers:
 
     async def document_content(self, part: list[tuple[Sequence[int], str]]) -> list[dict[str, Any]]:
         plan = self.plan
-        outline = "\n".join(
-            f"{'#' * h['level']} {h['text']} (page {h['page'] + 1})" for h in plan.outline()
-        )
         bookmarks = SAME_BOOKMARKS if plan.bookmarks_are_the_headings() else "\n".join(
             f"{'  ' * (b['level'] - 1)}- {b['title']}"
             + (f" (page {b['page'] + 1})" if b["page"] is not None else " (goes nowhere)")
@@ -391,7 +394,7 @@ class Reviewers:
                 f"Pages: {plan.page_count}\nFile name: {plan.original_filename}\n"
                 f"Title: {plan.structure.get('title') or '(none)'}\n"
                 f"Language: {plan.structure.get('language') or '(none)'}\n\n"
-                f"Heading outline:\n{outline or '(no headings)'}\n\n"
+                f"Heading outline:\n{self.outline() or '(no headings)'}\n\n"
                 f"Bookmarks:\n{bookmarks or '(none)'}"
             ),
             *map(_text, self.decided(None)),
@@ -1135,7 +1138,16 @@ def _audit(
         "settled": [p.as_dict() for p in reviewers.settled],
         "left_silent": [
             {"page": page + 1, "text": text, "reason": reason}
-            for (page, text), reason in sorted(plan.kept_silent.items())
+            for page, text, reason in sorted(
+                [
+                    *((page, text, reason) for (page, text), reason in plan.kept_silent.items()),
+                    *(
+                        (int(e.get("page", 0)), str(e.get("text") or ""), e["silent_because"])
+                        for e in plan.elements
+                        if e.get("silent_because")
+                    ),
+                ]
+            )
         ],
         "rounds": rounds,
         "total_edits": plan.edits_count,

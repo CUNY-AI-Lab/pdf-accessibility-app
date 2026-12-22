@@ -242,6 +242,51 @@ async def test_text_kept_silent_needs_a_reason_that_reviewers_see(tmp_path: Path
     assert "This repeats the notice on the cover." in plan.silent_note(0)
 
 
+async def test_an_element_can_be_silenced_with_its_reason(tmp_path: Path) -> None:
+    plan = await _compiled(*_report(tmp_path))
+    footer = next(e["_id"] for e in plan.elements if e["type"] == "artifact")
+    [problem] = plan.found_by_checks()
+    assert problem.quote == NOTICE
+
+    reason = "It is on every page of the paper copy."
+    assert plan.handle_update_elements([{"id": footer, "type": "artifact", "reason": reason}])["ok"]
+    assert not plan.found_by_checks()
+    assert reason in plan.silent_note(0)
+
+    # The reason goes when the element is spoken after all.
+    plan.handle_update_elements([{"id": footer, "type": "paragraph"}])
+    plan.handle_update_elements([{"id": footer, "type": "artifact"}])
+    assert plan.found_by_checks()
+
+
+async def test_a_reviewer_is_told_of_drawn_words_left_silent(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "drawn.pdf", [[(BODY, 12, 600)]], shapes="72 500 80 20 re f\n")
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    drawn = plan.handle_speak_drawn_words(0, [100, 320, 270, 380], "Your Rights", "heading", 2)
+    assert drawn["ok"]
+    plan.handle_update_elements([{"id": drawn["id"], "type": "artifact"}])
+    await plan.read_back()
+    assert "Your Rights" not in plan.reading(0)
+    assert "Your Rights" in plan.silent_note(0)
+
+
+async def test_a_page_is_read_knowing_what_is_a_heading_on_the_others(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "steps.pdf", [[("Plan", 12, 700), (BODY, 12, 600)], [("Conclude", 12, 700)]])
+    plan = await _compiled(
+        path,
+        _structure(
+            [
+                _element("heading", "Plan", 700, level=2),
+                _element("paragraph", BODY, 600),
+                {**_element("paragraph", "Conclude", 700), "page": 1},
+            ]
+        ),
+    )
+    reviewers = Reviewers(plan, [cast(Any, Model("a", lambda text: _found()))], "low")
+    told = json.dumps(await reviewers.page_content(1))
+    assert "Plan (page 1)" in told and BODY not in told
+
+
 async def test_a_missed_picture_can_be_added(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "shapes.pdf", [[(BODY, 12, 600)]], shapes="300 100 80 20 re f\n")
     plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
@@ -366,6 +411,27 @@ async def test_an_element_shows_the_words_it_speaks(tmp_path: Path) -> None:
     assert split["ok"]
     await plan.read_back()
     assert plan.reading(0).split("\n\n") == ["Sound 8", "Metadata 9", "- 2. Walk home"]
+
+
+async def test_a_split_follows_the_text_and_not_the_order_of_its_boxes(tmp_path: Path) -> None:
+    """The layout step joined a caption to the column beside it, and gave the
+    column's box first."""
+    caption, column = "A picture of an eye", "Scans are not new and doctors use them"
+    path = _pdf(tmp_path / "boxes.pdf", [[(caption, 12, 700), (column, 12, 500)]])
+    both = _element("paragraph", f"{caption} {column}", 500)
+    both["extra_bboxes"] = [_element("paragraph", caption, 700)["bbox"]]
+    plan = await _compiled(path, _structure([both]))
+    assert (
+        await plan.handle_split_element(
+            0,
+            [
+                {"starts_with": "A picture", "type": "paragraph"},
+                {"starts_with": "Scans are not new", "type": "paragraph"},
+            ],
+        )
+    )["ok"]
+    await plan.read_back()
+    assert plan.reading(0).split("\n\n") == [caption, column]
 
 
 async def test_a_line_the_layout_step_missed_is_an_element_of_its_own(tmp_path: Path) -> None:
@@ -594,6 +660,78 @@ async def test_restoring_a_page_leaves_the_others_alone(tmp_path: Path) -> None:
     plan.restore_page(0, before)
     assert plan.plan_digest([0]) == unchanged
     assert plan.page_elements(1)[0][1]["type"] == "note"
+
+
+async def test_a_printed_dash_is_not_taken_for_a_list_item(tmp_path: Path) -> None:
+    """A list nobody marked as one would read just like one that is."""
+    lines = ["- Bring a rope", "- Bring a lamp", "# 5 is the last boat"]
+    path = _pdf(tmp_path / "dash.pdf", [[(text, 12, 600 - 40 * n) for n, text in enumerate(lines)]])
+    kinds = ["paragraph", "list_item", "paragraph"]
+    plan = await _compiled(
+        path,
+        _structure([_element(kind, text, 600 - 40 * n) for n, (kind, text) in enumerate(zip(kinds, lines))]),
+    )
+    assert plan.reading(0).split("\n\n") == ["\\- Bring a rope", "- Bring a lamp", "\\# 5 is the last boat"]
+    assert not plan.outline()
+    assert not plan.undecided_lines(0)
+
+
+async def test_elements_joined_keep_what_each_was_spoken_as(tmp_path: Path) -> None:
+    spanish = "Hasta luego dijo el capitan"
+    path = _pdf(tmp_path / "join.pdf", [[(BODY, 12, 600), (NOTICE, 12, 500), (spanish, 12, 400)]])
+
+    async def made() -> RemediationPlan:
+        return await _compiled(
+            path,
+            _structure(
+                [
+                    _element("paragraph", BODY, 600),
+                    _element("paragraph", NOTICE, 500),
+                    _element("paragraph", spanish, 400, lang="es"),
+                ]
+            ),
+        )
+
+    plan = await made()
+    first_word = NOTICE.split()[0]
+    for _ in range(2):  # Asked about once, as it leaves out a word.
+        replaced = await plan.handle_replace_words(1, first_word, "Notice:")
+    assert replaced["ok"], replaced
+    assert plan.handle_merge_elements([0, 1, 2])["ok"]
+    await plan.read_back()
+    spoken = " ".join(plan.reading(0).split())
+    assert BODY in spoken and "Notice:" in spoken and f"<lang es>{spanish}</lang>" in spoken
+
+    # Text in place of one of them does not take the place of the others.
+    plan = await made()
+    plan.structure["elements"][1]["actual_text"] = "A notice."
+    assert plan.handle_merge_elements([1, 0])["ok"]
+    await plan.read_back()
+    assert f"A notice. {BODY}" in " ".join(plan.reading(0).split())
+
+
+async def test_a_paragraph_joined_to_one_that_runs_overleaf_runs_overleaf(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "over.pdf", [[(BODY, 12, 600), ("and then the boats", 12, 80)], [("went home.", 12, 700)]])
+    ref = {"continued_ref": "#/texts/1"}
+    plan = await _compiled(
+        path,
+        _structure(
+            [
+                _element("paragraph", BODY, 600),
+                _element("paragraph", "and then the boats", 80, **ref),
+                _element("paragraph", "went home.", 700, page=1, continuation=True, **ref),
+            ],
+            pages=2,
+        ),
+    )
+    first, second = (e["id"] for e in plan.serialize_page_elements(0))
+    assert plan.handle_merge_elements([first, second])["ok"]
+    [joined] = plan.serialize_page_elements(0)
+    [rest] = plan.serialize_page_elements(1)
+    assert "on the next page" in joined["continues"] and "from the page before" in rest["continues"]
+    tagged = plan.export_clean_plan()[0]["elements"]
+    assert [e["continuation"] for e in tagged] == [False, True]
+    assert len({e["continued_ref"] for e in tagged}) == 1
 
 
 async def test_a_fixer_cannot_touch_another_fixers_page(tmp_path: Path) -> None:

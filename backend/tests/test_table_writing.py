@@ -143,21 +143,30 @@ def _draw_grid(path: Path, words: list[list[str]]) -> Path:
 HOURS = [["Room", "Opens", ""], ["Library", "9:30", "daily"], ["Lab", "10:45", "weekdays"], ["Studio", "12:15", ""]]
 
 
-async def test_a_table_has_the_headers_the_model_gave_it_or_none(tmp_path: Path) -> None:
-    """The draft guesses at headers. From there on the model decides."""
+@pytest.mark.parametrize("before", ["guessed", "chosen"])
+async def test_a_table_has_the_headers_the_model_gave_it_or_none(tmp_path: Path, before: str) -> None:
+    """The draft guesses at headers, or an earlier step chose some. From there
+    on the model decides."""
     grades = [["MIDTERM", "FINAL"], ["98", "87"], ["76", "65"], ["54", "43"]]
-    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", grades), _structure([_grid(grades)]))
-    assert "<tr><th>MIDTERM</th><th>FINAL</th></tr>" in plan.reading(0)
+    more: dict[str, Any] = {}
+    if before == "chosen":
+        grades[0] = ["Midterm", "Final"]
+        more["table_llm_decisions"] = [
+            {"suggested_action": "set_table_headers", "header_rows": [0], "row_header_columns": []}
+        ]
+    top = "".join(f"<th>{word}</th>" for word in grades[0])
+    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", grades), _structure([_grid(grades, **more)]))
+    assert top in plan.reading(0)
 
     # The guess is part of the plan, so other changes leave it.
     assert plan.handle_update_table(0, header_cols=1)["ok"]
     await plan.read_back()
-    assert "<tr><th>MIDTERM</th><th>FINAL</th></tr>" in plan.reading(0)
+    assert top in plan.reading(0)
     assert "<tr><th>98</th><td>87</td></tr>" in plan.reading(0)
 
     assert plan.handle_update_table(0, header_rows=0, header_cols=0)["ok"]
     await plan.handle_compile_and_verify()
-    assert "<tr><td>MIDTERM</td><td>FINAL</td></tr>" in plan.reading(0) and "<th" not in plan.reading(0)
+    assert top.replace("th>", "td>") in plan.reading(0) and "<th" not in plan.reading(0)
 
 
 async def test_what_the_draft_took_for_a_list_can_be_said_to_be_a_table(tmp_path: Path) -> None:

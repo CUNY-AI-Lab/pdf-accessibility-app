@@ -203,7 +203,8 @@ class MarkedContentReader:
 
 
 def screen_reader_text(pdf_path: Path, *, figure_text: bool = False, markdown: bool = False) -> str:
-    return _screen_reader_text(pdf_path, figure_text=figure_text, markdown=markdown)[0]
+    text = _screen_reader_text(pdf_path, figure_text=figure_text, markdown=markdown)[0]
+    return text.replace(_MARKED, "")
 
 
 def screen_reader_text_with_pages(pdf_path: Path) -> tuple[str, list[str]]:
@@ -227,6 +228,16 @@ _BULLET = re.compile(rf"^((?: {{2}})*- ){_BULLET_MARK}", re.MULTILINE)
 # Set in before a list item's later paragraph by the reader, apart from any
 # blanks in the file's own text, which are made one.
 _ITEM_SET_IN = "\ue000"
+# Before a line's mark as a heading or list item, until the page is whole. A
+# line that begins with a dash or # and lacks it has those printed.
+_MARKED = "\ue001"
+_PRINTED_MARK = re.compile(rf"^([ \t]*{_ITEM_SET_IN}?)(?=(?:#{{1,6}}|-) )", re.MULTILINE)
+
+
+def _as_shown(text: str) -> str:
+    """A page, or an element's part of it, as readers are given it."""
+    text = _PRINTED_MARK.sub(r"\1\\", text).replace(_MARKED, "")
+    return _BULLET.sub(r"\1", _tidied(text))
 
 
 def _tidied(text: str) -> str:
@@ -249,6 +260,7 @@ def screen_reader_page_markdown(
 ) -> tuple[list[str], list[set[int]], list[set[int]]]:
     """What a listener hears on each page, in order: headings as ``#`` lines,
     list items as ``-`` lines, tables as HTML and pictures as their description.
+    A dash or ``#`` printed at the start of a line has a backslash before it.
     A table that runs on from the page before opens with ``<table continued>``,
     and a bullet is the ``-`` alone. ``<link>`` holds a link's words, or its
     label when it has none, and ``<lang es>`` what is marked as another language
@@ -271,15 +283,8 @@ def screen_reader_page_markdown(
         link_owners=link_owners,
     )
     for number, text in (held or {}).items():
-        held[number] = _BULLET.sub(r"\1", _tidied(text))
-    return (
-        [
-            _BULLET.sub(r"\1", _tidied(page))
-            for page in pages
-        ],
-        in_figures,
-        marked,
-    )
+        held[number] = _as_shown(text)
+    return [_as_shown(page) for page in pages], in_figures, marked
 
 
 def screen_reader_coverage_text(
@@ -465,7 +470,7 @@ def _screen_reader_text(
                 inside = "".join(parts)
                 lead = inside[: len(inside) - len(inside.lstrip())]
                 tail = inside[len(inside.rstrip()) :]
-                if prefix := re.match(r"(#{1,6}|-) ", inside.strip()):
+                if prefix := re.match(rf"{_MARKED}(#{{1,6}}|-) ", inside.strip()):
                     lead += prefix[0]
                 words = inside.strip().removeprefix(prefix[0] if prefix else "")
                 if words:
@@ -497,7 +502,7 @@ def _screen_reader_text(
             if markdown and role in HEADING_LEVELS:
                 text = inline(node, page)
                 if text:
-                    emit(f"\n\n{'#' * HEADING_LEVELS[role]} {text}\n\n", page if page is not None else first_page(node), out)
+                    emit(f"\n\n{_MARKED}{'#' * HEADING_LEVELS[role]} {text}\n\n", page if page is not None else first_page(node), out)
                 return
             if in_cell[0] and role in {"L", "LI"}:
                 tag = "ul" if role == "L" else "li"
@@ -518,7 +523,7 @@ def _screen_reader_text(
                         walk(part, page, parts)
                 text = " ".join("".join(parts).split())
                 if text:
-                    emit(f"\n{set_in}- {text}\n", page if page is not None else first_page(node), out)
+                    emit(f"\n{set_in}{_MARKED}- {text}\n\n", page if page is not None else first_page(node), out)
                 # The item's words end a block, as its body's end would.
                 reader.last_read = None
                 own_end = len(out)
@@ -530,7 +535,7 @@ def _screen_reader_text(
                     walk(block, page, parts)
                     if words := " ".join("".join(parts).split()):
                         where = first_page(block) if isinstance(block, pikepdf.Dictionary) else None
-                        emit(f"\n{set_in}{_ITEM_SET_IN}{words}\n", where if where is not None else page, out)
+                        emit(f"\n{set_in}{_ITEM_SET_IN}{words}\n\n", where if where is not None else page, out)
                 return own_end
             if markdown and role in TABLE_HTML:
                 tag = TABLE_HTML[role]

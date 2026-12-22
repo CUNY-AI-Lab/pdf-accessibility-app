@@ -43,6 +43,9 @@ Rules for what a screen reader should speak:
   A sidebar, callout or box is read whole, where it belongs or after the text it goes with. A
   caption sits beside its picture or table. A footnote comes right after the paragraph that
   cites it, or at the end of the page.
+- A paragraph is one piece, even where it runs around a picture or box or on into the next
+  column. Only the end of a page parts it. Lines that each say something of their own, such as
+  "Time: 9:00" above "Place: Room 5", are separate paragraphs, not one run together.
 - Every visible section heading is a heading, and nothing else is. The document's title is
   level 1 and its sections start at level 2. If the title is printed again after a cover page,
   it is a level 1 heading there too. An organization's name on a cover is not a heading. Headings that look alike and do the same job get
@@ -76,7 +79,8 @@ Rules for what a screen reader should speak:
 SPOKEN_FORM = """\
 In the spoken text, # marks a level 1 heading, ## level 2 and so on; "- " means "list item", set
 in by two spaces for each list around its own: it stands for a printed bullet, and a printed
-number or letter follows it; <table> marks a table, and <table continued> one that began on the page before;
+number or letter follows it; \\- or \\# begins a line where a dash or # is only printed; an
+empty line is where a paragraph, or anything else, ends; <table> marks a table, and <table continued> one that began on the page before;
 <ul> and <li> mark a list in a cell;
 [Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
 lang="es" a table, row or cell, as being in that language. The words come from the file itself.
@@ -90,7 +94,7 @@ NOT_PROBLEMS = """\
 - a sidebar spoken before or after the text beside it, if it is whole
 - a paragraph that began on the page before being finished before a picture or box printed above
   the rest of it, which keeps the paragraph whole
-- spacing, hyphens and line breaks left over from text extraction
+- spacing, hyphens and single line breaks left over from text extraction
 - a picture's words being spoken as its description, when it is listed as holding no text, even
   when it shows a table
 - where a link can be clicked and where it goes: those are the author's. A link may cover only
@@ -241,7 +245,7 @@ def spoken_for_review(text: str) -> str:
 # that begin heading and list lines.
 _BLOCK_MARK = re.compile(r"\s*</?(?:ul|li|table|thead|tbody|tfoot|tr|th|td)\b[^>]*>\s*")
 _INLINE_MARK = re.compile(r"</?link>|<lang [^>]*>|</lang>")
-_LINE_MARK = re.compile(r"^[ \t]*(?:#{1,6}|-) ", re.MULTILINE)
+_LINE_MARK = re.compile(r"^[ \t]*(?:(?:#{1,6}|-) |\\(?=(?:#{1,6}|-) ))", re.MULTILINE)
 
 
 def without_marks(text: str) -> str:

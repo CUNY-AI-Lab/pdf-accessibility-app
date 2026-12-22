@@ -21,6 +21,8 @@ import tempfile
 import unicodedata
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
+from itertools import groupby
 from pathlib import Path
 from typing import Any, cast
 
@@ -55,6 +57,7 @@ from app.services.model_led_review import Problem, page_digest, spoken_for_revie
 from app.services.page_letters import letters_at
 from app.services.pdf_inspection import inspection_pdf
 from app.services.structure_text import screen_reader_page_markdown
+from app.services.table_decisions import has_headers, header_selection, table_action
 from app.services.table_writing import (
     Glyph,
     cell_boxes,
@@ -751,6 +754,40 @@ def _replaced_words(owner: dict[str, Any]) -> list[dict[str, str]]:
     ]
 
 
+def _join_spoken(merged: dict[str, Any], targets: list[dict[str, Any]]) -> None:
+    """Keep what each element is spoken as, and in what language, when they
+    become one."""
+    langs = {str(e.get("lang") or "") for e in targets}
+    if any(str(e.get("actual_text") or "").strip() for e in targets):
+        # Text in place of the whole of one would silence the rest, so it now
+        # stands for all of them.
+        spoken = []
+        for elem in targets:
+            text = str(elem.get("text") or "")
+            for part in _replaced_words(elem):
+                text = text.replace(part["words"], part["spoken"], 1)
+            spoken.append(str(elem.get("actual_text") or "").strip() or text.strip())
+        merged["actual_text"] = " ".join(filter(None, spoken))
+        merged.pop("passages", None)
+    else:
+        passages = [
+            passage
+            for elem in targets
+            for passage in [
+                *(
+                    [{"lang": elem["lang"], "words": str(elem.get("text") or ""), "boxes": _boxes_of(elem)}]
+                    if len(langs) > 1 and elem.get("lang")
+                    else []
+                ),
+                *(elem.get("passages") or []),
+            ]
+        ]
+        if passages:
+            merged["passages"] = passages
+    if len(langs) > 1:
+        merged.pop("lang", None)
+
+
 CharBox = tuple[float, float, float, float]
 
 
@@ -873,6 +910,25 @@ def _found_after(text: str, needle: str, at: int) -> int | None:
     return found if found > at else None
 
 
+def _places_in(text: str, shown: list[Shown]) -> list[int]:
+    """Where in an element's text each character shown in its boxes is. The
+    boxes need not be in the order the text runs, nor the page's letters be
+    quite the text's: a hyphen printed at a line's end is not in it."""
+    left, places = text, []
+    for _, box in groupby(shown, key=lambda item: item[0]):
+        own = "".join(char for _, char, _ in box)
+        found: list[int | None] = [None] * len(own)
+        for here, there, size in SequenceMatcher(None, own, left, autojunk=False).get_matching_blocks():
+            found[here : here + size] = range(there, there + size)
+            left = left[:there] + "\0" * size + left[there + size :]
+        # What is only printed goes with what is before it, or else after it.
+        near = next((place for place in found if place is not None), len(text))
+        for place in found:
+            near = near if place is None else place
+            places.append(near)
+    return places
+
+
 def _split_boxes_sync(
     input_pdf: Path,
     page_index: int,
@@ -885,10 +941,9 @@ def _split_boxes_sync(
     divided where they meet."""
     shown = _characters_in_sync(input_pdf, page_index, boxes)
     first, second = _squeezed(first_text), _squeezed(second_text)
-    text = "".join(char for _, char, _ in shown)
-    expected = round(len(text) * len(first) / max(1, len(first) + len(second)))
-    starts = [m.start() for m in re.finditer(f"(?={re.escape(second[:24])})", text)]
-    cut = min(starts, key=lambda at: abs(at - expected), default=expected)
+    placed = sorted(zip(_places_in(first + second, shown), shown), key=lambda item: item[0])
+    cut = sum(place < len(first) for place, _ in placed)
+    shown = [item for _, item in placed]
     if not 0 < cut < len(shown):
         if len(boxes) > 1:
             return boxes[:1], boxes[1:]
@@ -901,7 +956,7 @@ def _split_boxes_sync(
 
     def half(part: list[Shown]) -> list[dict[str, float]]:
         whole = []
-        for number in sorted({n for n, _, _ in part}):
+        for number in dict.fromkeys(n for n, _, _ in part):
             mine = [box for n, _, box in part if n == number]
             on_cut_line = [b for b in mine if number == at and low <= 0.5 * (b[1] + b[3]) <= high]
             others = [b for b in mine if b not in on_cut_line]
@@ -1220,8 +1275,29 @@ class RemediationPlan:
             for key, line in self.lines_by_id.items()
             if (page is None or line.page == page)
             and key not in self._claimed
-            and (line.page, line_key(line.text)) not in self.kept_silent
+            and not self._why_silent(line)
         }
+
+    def _hidden_over(self, line: UnspokenLine) -> dict[str, Any] | None:
+        """The smallest silent element that holds this line, if one does."""
+        box = self.frames()[line.page].to_docling(line.bbox)
+        return min(
+            (
+                e
+                for _, e in self.page_elements(line.page)
+                if isinstance(e.get("bbox"), dict)
+                and self._is_hidden(e)
+                and _share_of(box, e["bbox"]) >= 0.5
+            ),
+            key=lambda e: _area(e["bbox"]),
+            default=None,
+        )
+
+    def _why_silent(self, line: UnspokenLine) -> str:
+        """The reason given for leaving a line silent, for itself or for the
+        element that holds it."""
+        given = self.kept_silent.get((line.page, line_key(line.text)))
+        return given or str((self._hidden_over(line) or {}).get("silent_because") or "")
 
     def line(self, line_id: str) -> UnspokenLine | None:
         """A line of the page that has no element of its own."""
@@ -1232,7 +1308,7 @@ class RemediationPlan:
         """What the page shows that is not spoken, and why, for a reviewer."""
         notes = []
         for line in self.silent[page] if page < len(self.silent) else []:
-            reason = self.kept_silent.get((line.page, line_key(line.text)))
+            reason = self._why_silent(line)
             why = (
                 "page number"
                 if line.kind == "page_number"
@@ -1246,6 +1322,13 @@ class RemediationPlan:
                 else "nobody has decided this should be silent"
             )
             notes.append(f'- "{line.text}" ({why})')
+        # Words that are drawn, or in a picture, are in none of those lines.
+        listed = _squeezed(" ".join(line.text for line in (self.silent[page] if page < len(self.silent) else [])))
+        for _, elem in self.page_elements(page):
+            words = " ".join(str(elem.get("text") or "").split())
+            if elem.get("type") == "artifact" and words and _squeezed(words) not in listed:
+                reason = elem.get("silent_because")
+                notes.append(f'- "{words}" (left silent on purpose{f": {reason}" if reason else ""})')
         return "\n".join(notes)
 
     def picture_note(self, page: int) -> str:
@@ -1390,14 +1473,29 @@ class RemediationPlan:
                 self.figure_overrides[elem["_id"]] = {"text": text, "decorative": False}
 
     def _adopt_table_headers(self, found: dict[int, list[dict[str, Any]]]) -> None:
-        """Start from the headers the tagger's own draft gave each table. From
-        here a table has the headers the plan says, or none."""
+        """Start from the headers the tagger's own draft gave each table, or an
+        earlier step chose for it. From here a table has the headers the plan
+        says, or none."""
         by_id = self._by_id()
         for eid, headers in found.items():
             at = {(int(c.get("row", 0)), int(c.get("col", 0))): c for c in by_id[eid].get("cells") or []}
             for header in headers:
                 if cell := at.get((header["row"], header["col"])):
                     cell |= header
+        for table in self.elements:
+            chosen = table.get("table_llm_decisions") or []
+            waiting = [item for item in chosen if table_action(item) != "set_table_headers"]
+            for item in chosen:
+                if item in waiting or has_headers(table):
+                    continue
+                for cell, scope in header_selection(table, item):
+                    cell |= {
+                        "is_header": True,
+                        "column_header": scope == "Column",
+                        "row_header": scope == "Row",
+                    }
+            if len(waiting) < len(chosen):
+                table["table_llm_decisions"] = waiting
 
     def adopt_page_plans(self, plans: dict[int, list[int | dict[str, float]]]) -> None:
         """Start from the tagger's own draft: its reading order, and a paragraph
@@ -1524,6 +1622,19 @@ class RemediationPlan:
         """The parts of text that runs over pages, in order."""
         parts = [e for e in self.elements if e.get("continued_ref") == ref]
         return sorted(parts, key=lambda e: int(e.get("page", 0)))
+
+    def _join_overleaf(self, merged: dict[str, Any], elem: dict[str, Any]) -> None:
+        """Give an element what another one joined to it has on other pages."""
+        ref = elem.get("continued_ref")
+        if not ref or ref == merged.get("continued_ref"):
+            return
+        if mine := merged.get("continued_ref"):
+            for part in self._parts(ref):
+                part["continued_ref"] = mine
+            return
+        merged["continued_ref"] = ref
+        if elem.get("starts_here"):
+            merged["starts_here"] = True
 
     def _continues(self, elem: dict[str, Any]) -> str | None:
         """Which neighboring pages hold the rest of this element."""
@@ -1718,6 +1829,11 @@ class RemediationPlan:
                     # Its picture is now what holds the words it says.
                     elem |= {"drawn_words": True, "text": str(ed["actual_text"]).strip()}
                 self._set_type(elem, ed["type"])
+                applied += 1
+            if elem.get("type") != "artifact":
+                elem.pop("silent_because", None)
+            elif reason := str(ed.get("reason") or "").strip():
+                elem["silent_because"] = reason
                 applied += 1
             if "level" in ed and isinstance(ed["level"], int) and 1 <= ed["level"] <= 6:
                 if not self._set_level(elem, ed["level"]):
@@ -2437,8 +2553,7 @@ class RemediationPlan:
         if elements:
             return (
                 f"{elements} are element ids, for words that have an element. To leave an element "
-                "silent, make it an artifact with update_elements. Its words then appear in the "
-                "never-spoken list with line ids, and keep_silent records the reason for those."
+                "silent, make it an artifact with update_elements and give the reason there."
             )
         return (
             f"{unknown} are not line ids from a never-spoken list. If those words are in no such "
@@ -2799,6 +2914,9 @@ class RemediationPlan:
         page = next(iter(pages))
         keep_id, drop_ids = ids[0], set(ids[1:])
         merged = id_map[keep_id]
+        for elem in targets[1:]:
+            self._join_overleaf(merged, elem)
+        _join_spoken(merged, targets)
         merged["text"] = " ".join(
             str(e.get("text") or "").strip() for e in targets if str(e.get("text") or "").strip()
         )
@@ -2808,9 +2926,7 @@ class RemediationPlan:
             self._set_type(merged, new_type)
         self._set_level(merged, level)
         self.elements[:] = [e for e in self.elements if e["_id"] not in drop_ids]
-        self.edits_count += 1
-        self.edited_pages.add(page)
-        self.revision += 1
+        self._touched(page)
         return {"ok": True, "merged_id": keep_id, "dropped_ids": sorted(drop_ids)}
 
     def export_clean_plan(
@@ -2823,6 +2939,7 @@ class RemediationPlan:
         alt_results: list[AltTextResult] = []
         for e in clean_structure.get("elements", []):
             eid = e.pop("_id")
+            e.pop("silent_because", None)
             if with_ids:
                 e["plan_id"] = eid
             fig_idx = e.get("figure_index")
@@ -3080,23 +3197,13 @@ class RemediationPlan:
     def undecided_note(self, page: int | None = None) -> list[dict[str, Any]]:
         notes = []
         for key, line in self.undecided_lines(page).items():
-            box = self.frames()[line.page].to_docling(line.bbox)
-            holder = min(
-                (
-                    (_area(e["bbox"]), eid)
-                    for eid, e in self.page_elements(line.page)
-                    if isinstance(e.get("bbox"), dict)
-                    and self._is_hidden(e)
-                    and _share_of(box, e["bbox"]) >= 0.5
-                ),
-                default=None,
-            )
+            holder = self._hidden_over(line)
             notes.append(
                 {
                     "line_id": key,
                     "page": line.page,
                     "text": line.text,
-                    "hidden_by_element": holder[1] if holder else None,
+                    "hidden_by_element": holder["_id"] if holder else None,
                 }
             )
         return notes
