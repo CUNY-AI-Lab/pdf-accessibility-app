@@ -88,7 +88,8 @@ def in_last_leader(words: list[list[str]]) -> list[bool]:
     for word in words:
         for letter in word:
             starts.append(len(text))
-            text += letter
+            # An ellipsis is three dots.
+            text += unicodedata.normalize("NFKD", letter)
         text += " "
     leader = _LAST_LEADER.search(text.rstrip())
     return [leader is not None and leader.start() <= at < leader.end() for at in starts]
