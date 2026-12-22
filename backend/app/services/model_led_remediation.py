@@ -117,6 +117,8 @@ You get two pictures of each page, as it looks and with every element boxed and 
 the elements in the order they are read, what a screen reader says for the page now, and any
 text it never says. Pages are numbered from 0 here. Boxes are [left, top, right, bottom] from 0
 to 1000. An element laid out in several places has `more_boxes`, with the same number.
+`same_on_pages` lists the other pages with the same words, though not always the same numbers, in
+the same place.
 
 {SPOKEN_FORM}
 

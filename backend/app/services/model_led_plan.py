@@ -131,6 +131,19 @@ def _boxes_of(elem: dict[str, Any]) -> list[dict[str, float]]:
     return [b for b in (elem.get("bbox"), *(elem.get("extra_bboxes") or [])) if isinstance(b, dict)]
 
 
+def _letters(text: str) -> str:
+    """What makes text the same on another page, whatever number or hyphens it has there."""
+    return re.sub(r"[^\w#]", "", line_key(text))
+
+
+def _is_silent(elem: dict[str, Any] | None) -> bool:
+    return elem is None or elem.get("type") == "artifact"
+
+
+def _same_place(boxes: list[dict[str, float]], others: list[dict[str, float]]) -> bool:
+    return any(_share_of(a, b) > 0 for a in boxes for b in others)
+
+
 def _render_page_image_sync(
     pdf_path: Path,
     page_index: int,
@@ -1500,36 +1513,48 @@ class RemediationPlan:
                 notes.append(f'- "{words}" (left silent on purpose{f": {reason}" if reason else ""})')
         return "\n".join(notes)
 
+    def _printed(self) -> dict[str, list[tuple[int, dict[str, Any] | None, str, list[dict[str, float]]]]]:
+        """Where each text is printed, by its letters: the page, the element
+        it is in unless it is a line that stays silent, its words and its
+        boxes. Its hyphens are left out, because only what is spoken has them
+        as the file does."""
+        printed = defaultdict(list)
+        for elem in self.elements:
+            words = " ".join(str(elem.get("text") or "").split())
+            if elem.get("type") not in {"figure", "table"} and (letters := _letters(words)):
+                printed[letters].append((int(elem.get("page", 0)), elem, words, _boxes_of(elem)))
+        for line in (line for lines in self.silent for line in lines):
+            if letters := _letters(line.text):
+                box = self.frames()[line.page].to_docling(line.bbox)
+                printed[letters].append((line.page, None, line.text, [box]))
+        return printed
+
     def spoken_again(self) -> dict[str, tuple[list[int], list[int]]]:
         """Text printed in one place on several pages and silent on some of
         them, by its words: the pages where it is spoken after it was first
         printed, and those where it is silent."""
-        printed: dict[str, list[tuple[int, bool, list[dict[str, float]]]]] = defaultdict(list)
-        as_printed: dict[str, str] = {}
-        for elem in self.elements:
-            if elem.get("type") not in {"figure", "table"} and (words := line_key(str(elem.get("text") or ""))):
-                silent = elem.get("type") == "artifact"
-                as_printed.setdefault(words, " ".join(str(elem["text"]).split()))
-                printed[words].append((int(elem.get("page", 0)), silent, _boxes_of(elem)))
-        for line in (line for lines in self.silent for line in lines):
-            box = self.frames()[line.page].to_docling(line.bbox)
-            printed[line_key(line.text)].append((line.page, True, [box]))
         found = {}
-        for words, places in printed.items():
-            first = min(page for page, _, _ in places)
-            silent = [(page, boxes) for page, is_silent, boxes in places if is_silent]
+        for places in self._printed().values():
+            first = min(page for page, *_ in places)
+            silent = [(page, boxes) for page, elem, _, boxes in places if _is_silent(elem)]
             again = {
-                page: {
-                    other
-                    for other, there in silent
-                    if other != page and any(_share_of(a, b) > 0 for a in boxes for b in there)
-                }
-                for page, is_silent, boxes in places
-                if not is_silent and page != first
+                page: {other for other, there in silent if other != page and _same_place(boxes, there)}
+                for page, elem, _, boxes in places
+                if not _is_silent(elem) and page != first
             }
             if on := sorted(page for page, others in again.items() if others):
-                found[as_printed[words]] = on, sorted(set().union(*(again[page] for page in on)))
+                found[places[0][2]] = on, sorted(set().union(*(again[page] for page in on)))
         return found
+
+    def _same_on_pages(self, page: int) -> dict[int, list[int]]:
+        """The other pages with the same words in the same place, by element."""
+        return {
+            elem["_id"]: others
+            for places in self._printed().values()
+            for here, elem, _, boxes in places
+            if elem is not None and here == page
+            and (others := sorted({p for p, _, _, there in places if p != page and _same_place(boxes, there)}))
+        }
 
     def picture_note(self, page: int) -> str:
         """The pictures whose words, if any, only a description can speak."""
@@ -1896,6 +1921,7 @@ class RemediationPlan:
 
     def serialize_page_elements(self, page: int) -> list[dict[str, Any]]:
         items = []
+        same_on_pages = self._same_on_pages(page)
         for eid, elem in self.page_elements(page):
             ov = self.figure_overrides.get(eid, {})
             entry: dict[str, Any] = {"id": eid, "type": elem.get("type")}
@@ -1906,6 +1932,8 @@ class RemediationPlan:
                 entry["box"] = self._box_shown(page, elem["bbox"])
             if elem.get("extra_bboxes"):
                 entry["more_boxes"] = [self._box_shown(page, b) for b in elem["extra_bboxes"]]
+            if eid in same_on_pages:
+                entry["same_on_pages"] = same_on_pages[eid]
             for key in ("actual_text", "lang", "caption"):
                 if elem.get(key):
                     entry[key] = elem[key]

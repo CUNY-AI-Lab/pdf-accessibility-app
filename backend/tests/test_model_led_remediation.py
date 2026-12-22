@@ -3229,6 +3229,14 @@ async def test_a_footer_silent_on_some_pages_only_is_told_to_whoever_sees_the_wh
     plan = await _compiled(path, structure)
     # Speaking it where it is first printed is right.
     assert plan.spoken_again() == {NOTICE: ([2], [1, 3])}
+    # A layout step can lose a hyphen the file has, and only spoken text gets it back.
+    for element in plan.elements:
+        if element["type"] == "artifact":
+            element["text"] = NOTICE.replace(" ", "- ", 1)
+    assert list(plan.spoken_again().values()) == [([2], [1, 3])]
+    # Whoever works on one page alone is told where else it is printed.
+    heading, text, notice = plan.serialize_page_elements(2)
+    assert notice["same_on_pages"] == text["same_on_pages"] == [0, 1, 3]
 
     def settle(text: str) -> dict[str, Any]:
         uneven = "The document, as it is now" in text and "spoken on 2; silent on 1, 3" in text
