@@ -376,7 +376,12 @@ class Reviewers:
         how things are now, so without this it can ask for a change to be
         turned back that another reader asked for."""
         here = [
-            f'- "{was.quote}": {was.problem} It asked for: {was.fix or "a correction"}'
+            " ".join(
+                filter(None, (
+                    f'- "{was.quote}": {was.problem} It asked for: {was.fix or "a correction"}',
+                    self.as_it_is(was),
+                ))
+            )
             for was in self.worked_on
             if (
                 was.page is None
@@ -392,6 +397,14 @@ class Reviewers:
             "the opposite of one only if the page shows it was a mistake:\n"
             + "\n".join(dict.fromkeys(here))
         ]
+
+    def as_it_is(self, problem: Problem) -> str:
+        """What the document's title or language is now. A report on it quotes
+        what it was, which may also be the words of a heading."""
+        if problem.page is not None or problem.kind not in ("title", "language"):
+            return ""
+        now = self.plan.structure.get(problem.kind)
+        return f"The document's {problem.kind} is now " + (f'"{now}".' if now else "not set.")
 
     async def page_parts(self) -> list[list[tuple[Sequence[int], str]]]:
         """Every page, small, in as few parts as one request can carry."""
@@ -544,7 +557,8 @@ class Reviewers:
             (c for c in self.clients if c.model not in problem.models), self.clients[0]
         )
         about = f'"{problem.quote}": {problem.problem}'
-        earlier = self.earlier(problem)
+        # One that asked for the same is no reason against this one.
+        earlier = [was for was in self.earlier(problem) if not was.fix or was.fix != problem.fix]
         notes = []
         if earlier:
             notes.append(
@@ -596,6 +610,8 @@ class Reviewers:
         )
         if problem.fix:
             claim += f"\nIt asks for: {problem.fix}"
+        if now := self.as_it_is(problem):
+            claim += f"\n{now}"
         content.append(_text("\n\n".join([claim, *notes])))
         if problem.page is not None and problem.kind in WORD_KINDS:
             content += await self.plan.close_up(problem.page, problem.quote)

@@ -10,6 +10,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -3178,6 +3179,36 @@ async def test_a_report_that_was_right_is_judged_again_once_it_is_worked_on(tmp_
     assert result.audit["review"] == "passed", result.audit["unresolved"]
 
 
+async def test_a_title_that_is_put_right_is_not_taken_for_the_heading_with_its_old_words(tmp_path: Path) -> None:
+    """A reader said again that the title was only the organization's name. The
+    judge took the heading with that name for it."""
+    path = _pdf(tmp_path / "title.pdf", [[(TITLE, 24, 700), (BODY, 12, 600)]])
+    structure = _structure([_element("heading", TITLE, 700, size=24, level=1), _element("paragraph", BODY, 600)])
+    structure["title"], better = TITLE, "Boats counted in 2025"
+    ask = {"page": 1, "kind": "title", "quote": TITLE, "problem": "It names no document", "fix": f"Set it to {better}"}
+    again = ask | {"problem": "It still names no document"}
+
+    def read(text: str) -> dict[str, Any]:
+        if not _is_document_review(text):
+            return _found()
+        return _found(again if "Reported before" in text else ask)
+
+    def judge(text: str) -> dict[str, Any]:
+        told = text.rpartition("The reported problem")[2]
+        return _say(json.dumps({"real": f'is now "{better}"' not in told, "why": "The heading names no document"}))
+
+    def fix(text: str) -> dict[str, Any]:
+        if "names no document" in text:
+            return _call(("set_title", {"title": better}))
+        return _call(("finish", {"summary": "Looks right."}))
+
+    result = await _run(
+        path, structure, Model("fixer", fix), [Model("a", read), Model("b", read)], Model("j", judge)
+    )
+    assert result.audit["review"] == "passed", result.audit["unresolved"]
+    assert result.structure_json["title"] == better
+
+
 async def test_a_spelling_report_is_judged_by_the_files_own_letters(tmp_path: Path) -> None:
     typed = "Repaso final and Presentationes in May"
     path = _pdf(tmp_path / "words.pdf", [[(typed, 12, 600), (BODY, 12, 400)]])
@@ -3201,6 +3232,28 @@ async def test_a_spelling_report_is_judged_by_the_files_own_letters(tmp_path: Pa
 
     assert result.audit["review"] == "passed"
     assert [p["quote"] for p in result.audit["settled"]] == ["Presentaciones"]
+
+
+async def test_a_report_is_not_weighed_against_one_that_asked_for_the_same(tmp_path: Path) -> None:
+    """The judge was told of an earlier report with the same fix as one that
+    this might undo, and it was then put down as decided over itself."""
+    path = _pdf(tmp_path / "same.pdf", [[(TITLE, 24, 700), (NOTICE, 12, 600), (BODY, 12, 500)]])
+    structure = _structure(
+        [
+            _element("heading", TITLE, 700, size=24, level=1),
+            _element("paragraph", NOTICE, 600),
+            _element("paragraph", BODY, 500),
+        ]
+    )
+    plan = await _compiled(path, structure)
+    judge = Model("j", lambda text: _say('{"real": true, "undoes": true, "why": "it is"}'))
+    reviewers = Reviewers(plan, [cast(Any, judge)], "low")
+    first = Problem(0, "heading", NOTICE, "It heads a section but isn't a heading", "Make it a heading")
+    reviewers.worked_on.append(first)
+    assert (await reviewers.second_opinion(replace(first, problem="It is still not a heading")))[0]
+    assert "Earlier changes" not in judge.sent[-1] and not reviewers.decisions
+    assert (await reviewers.second_opinion(replace(first, fix="Leave it as text")))[0]
+    assert "Earlier changes" in judge.sent[-1] and len(reviewers.decisions) == 1
 
 
 async def test_two_readers_who_want_different_things_are_settled(tmp_path: Path) -> None:
