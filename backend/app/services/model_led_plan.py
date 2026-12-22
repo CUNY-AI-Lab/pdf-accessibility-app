@@ -3035,7 +3035,8 @@ class RemediationPlan:
                 }
             )
         # Words that were these elements' and are not in the table keep an
-        # element: one for each box they shared, before the table or after it.
+        # element: one for each box they shared, before the tables, between
+        # them or after them.
         theirs = [
             box
             for _, e in self.page_elements(page)
@@ -3043,7 +3044,7 @@ class RemediationPlan:
             for owner in (e, *(e.get("cells") or []))
             for box in _boxes_of(owner)
         ]
-        left: dict[tuple[bool, int], list[list[Glyph]]] = defaultdict(list)
+        left: dict[tuple[int, int], list[list[Glyph]]] = defaultdict(list)
         for word in found.outside:
             if word[0].drawn is not None:
                 continue
@@ -3052,10 +3053,10 @@ class RemediationPlan:
                 continue
             own = min(holding_it, key=lambda i: _area(held_in[i]))
             if not any(_holds(box, word[0]) and _area(box) <= _area(held_in[own]) for box in theirs):
-                left[word[0].y < written[0]["bbox"]["t"], own].append(word)
-        above, below = [], []
+                left[sum(word[0].y < made["bbox"]["t"] for made in written), own].append(word)
+        outside: dict[int, list[dict[str, Any]]] = defaultdict(list)
         for (after, _), words in left.items():
-            (below if after else above).append(
+            outside[after].append(
                 {key: kept[key] for key in ("page", "_docling_order", "lang") if key in kept}
                 | {
                     "_id": self._new_id(),
@@ -3066,13 +3067,15 @@ class RemediationPlan:
                     ),
                 }
             )
-        below += [
+        outside[len(written)] += [
             self._drawn_element(page, piece)
             for number, piece in enumerate(only_drawn)
             if number not in placed
         ]
         place = min(i for i, e in enumerate(self.elements) if any(e is m for m in members))
-        self.elements[place : place + 1] = [*above, *written, *below]
+        self.elements[place : place + 1] = [
+            *outside[0], *(e for n, made in enumerate(written, 1) for e in (made, *outside[n]))
+        ]
         self.elements[:] = [e for e in self.elements if not any(e is m for m in members)]
         self._touched(page)
         made_now = [{"id": e["_id"], "rows": e["num_rows"], "columns": e["num_cols"]} for e in written]
@@ -3090,10 +3093,10 @@ class RemediationPlan:
                 f"Figure {pictures} is this table now. If it also shows something that is not text, "
                 "such as a logo, give that an element with add_drawn_element."
             )
-        if above or below:
+        if apart := [e for n in range(len(written) + 1) for e in outside[n]]:
             result["left_out"] = {
-                "why": "These words are outside the table you wrote, so they are elements of their own.",
-                "elements": [{"id": e["_id"], "text": e["text"][:80]} for e in (*above, *below)],
+                "why": "These words are outside what you wrote, so they are elements of their own.",
+                "elements": [{"id": e["_id"], "text": e["text"][:80]} for e in apart],
             }
         return result
 

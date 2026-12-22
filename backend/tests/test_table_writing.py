@@ -862,3 +862,24 @@ async def test_a_table_can_be_joined_or_parted_from_either_page(tmp_path: Path, 
     assert plan.handle_update_table(mine, **{f"row_{goes_on}": False})["ok"]
     await plan.read_back()
     assert plan.reading(1).startswith("<table continued>") and "<tr continued>" not in plan.reading(1)
+
+
+async def test_what_is_printed_between_two_tables_stays_between_them(tmp_path: Path) -> None:
+    """It counted as inside, so both tables had to be written again."""
+    lines = [("2023", "31", 700), ("2024", "48", 680), ("Boats are counted in May", "", 650),
+             ("2023", "7", 620), ("2024", "9", 600), ("Ferries are not", "", 570)]
+    path = _pdf(tmp_path / "two.pdf", [[(a, 12, y) for a, _, y in lines]],
+                shapes="".join(f"BT /F1 12 Tf 240 {y} Td ({b}) Tj ET\n" for _, b, y in lines if b))
+    words = " ".join(f"{a} {b}".strip() for a, b, _ in lines)
+    whole = {"type": "paragraph", "text": words, "page": 0, "bbox": {"l": 70.0, "b": 565.0, "r": 300.0, "t": 715.0}}
+    plan = await _compiled(path, _structure([whole]))
+    first, second = (
+        "<table>" + "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b, _ in rows) + "</table>"
+        for rows in (lines[:2], lines[3:5])
+    )
+    made = await plan.handle_write_table([0], first + second)
+    assert made["ok"], made
+    assert [e["text"] for e in made["left_out"]["elements"]] == [lines[2][0], lines[5][0]]
+    await plan.read_back()
+    spoken = re.sub(r"\s+", "", plan.reading(0))
+    assert spoken == re.sub(r"\s+", "", f"{first}{lines[2][0]}{second}{lines[5][0]}")

@@ -9,6 +9,7 @@ beside it and by the row and column the rest of the table puts it in.
 from __future__ import annotations
 
 import unicodedata
+from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
@@ -683,15 +684,22 @@ def _place_the_rest(
     """Words of the page that nobody wrote. One between two words of a cell is
     that cell's, however it was spelled, and so is one just before an item of
     an ordered list (``numbered``)."""
-    held = [g for g, cell in zip(glyphs, owner) if cell is not None]
+    held: dict[int, list[Glyph]] = defaultdict(list)
+    for glyph, cell in zip(glyphs, owner):
+        if cell is not None:
+            held[bisect_right(table.starts, cell.row)].append(glyph)
     if not held:
         return
-    edge = {
-        "l": min(g.box["l"] for g in held) - grid.unit,
-        "b": min(g.box["b"] for g in held) - 0.5 * grid.unit,
-        "r": max(g.box["r"] for g in held) + grid.unit,
-        "t": max(g.box["t"] for g in held) + 0.5 * grid.unit,
-    }
+    # What is printed between two tables is in neither.
+    edges = [
+        {
+            "l": min(g.box["l"] for g in own) - grid.unit,
+            "b": min(g.box["b"] for g in own) - 0.5 * grid.unit,
+            "r": max(g.box["r"] for g in own) + grid.unit,
+            "t": max(g.box["t"] for g in own) + 0.5 * grid.unit,
+        }
+        for own in held.values()
+    ]
     original = list(owner)
     start = 0
     while start < len(glyphs):
@@ -715,7 +723,9 @@ def _place_the_rest(
         if cell is not None and not joined and told and end not in numbered:
             found.kept.append(word)
         if cell is None:
-            if not all_its_own and not (edge["l"] <= x <= edge["r"] and edge["b"] <= y <= edge["t"]):
+            if not all_its_own and not any(
+                edge["l"] <= x <= edge["r"] and edge["b"] <= y <= edge["t"] for edge in edges
+            ):
                 found.outside.append(part)
                 start = end
                 continue
