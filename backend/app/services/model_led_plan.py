@@ -69,6 +69,7 @@ from app.services.structure_text import screen_reader_page_markdown
 from app.services.table_decisions import has_headers, header_selection, table_action
 from app.services.table_writing import (
     Cell,
+    Found,
     Glyph,
     cell_boxes,
     letters_of,
@@ -634,20 +635,28 @@ UNSAID = (
 
 def _mark_replaced(glyphs: list[Glyph], owners: Iterable[dict[str, Any]]) -> None:
     """Mark the letters that replace_words has silenced or given other words."""
-    boxes = [box for owner in owners for p in owner.get("passages") or [] if _is_replaced(p) for box in p["boxes"]]
+    passages = [p for owner in owners for p in owner.get("passages") or [] if _is_replaced(p)]
     for glyph in glyphs:
-        glyph.replaced = any(_holds(box, glyph) for box in boxes)
+        held = [p for p in passages if any(_holds(box, glyph) for box in p["boxes"])]
+        glyph.replaced, glyph.silent = bool(held), any(p.get("silent") for p in held)
 
 
-def _still_spoken(unwritten: list[str]) -> dict[str, Any]:
-    """What a tool says of printed words left out of what a model wrote."""
-    if not unwritten:
-        return {}
-    return {
-        "still_spoken": unwritten[:60],
-        "why": "These words are printed there and you did not write them. replace_words can make "
-        "words silent, or speak others for them.",
-    }
+def _heard_otherwise(found: Found) -> dict[str, Any]:
+    """What a tool says when what is heard is not what a model wrote."""
+    heard: dict[str, Any] = {}
+    if spoken := [*found.kept, *found.unwritten]:
+        heard["still_spoken"] = {
+            "words": spoken[:60],
+            "why": "They are printed there, so they stay, though you did not write them. If a listener should not "
+            "hear them, or should hear others, use replace_words.",
+        }
+    if found.silent:
+        heard["still_silent"] = {
+            "words": found.silent[:60],
+            "why": "You wrote them, but replace_words made them silent. If a listener should hear them, use "
+            "replace_words with the same words as `spoken`.",
+        }
+    return heard
 
 
 def _some(words: list[str]) -> str:
@@ -2615,17 +2624,18 @@ class RemediationPlan:
         written = [ed for ed in edits if "html" in ed]
         result = self.handle_update_cells(elem_id, others) if others or not written else {"ok": True, "changed": []}
         for ed in written:
-            kept = await self._write_cell(elem_id, int(ed["row"]), int(ed["col"]), str(ed["html"]))
-            if isinstance(kept, str):
-                result |= {"ok": False, "error": " ".join(filter(None, (result.get("error"), kept)))}
+            found = await self._write_cell(elem_id, int(ed["row"]), int(ed["col"]), str(ed["html"]))
+            if isinstance(found, str):
+                result |= {"ok": False, "error": " ".join(filter(None, (result.get("error"), found)))}
             else:
-                result["changed"].append({"row": ed["row"], "col": ed["col"], "written": True} | _still_spoken(kept))
+                result["changed"].append(
+                    {"row": ed["row"], "col": ed["col"], "written": True} | _heard_otherwise(found)
+                )
         return result
 
-    async def _write_cell(self, elem_id: int, row: int, col: int, html: str) -> str | list[str]:
+    async def _write_cell(self, elem_id: int, row: int, col: int, html: str) -> str | Found:
         """Set out a cell's words in the lists, headings and paragraphs a model
-        wrote, or say why not. They stay the file's own, and the cell's: those
-        the model left out are returned."""
+        wrote, or say why not. They stay the file's own, and the cell's."""
         elem = self._by_id().get(elem_id) or {}
         where = f"the cell at row {row}, column {col} of {elem_id}"
         cell = next((c for c in elem.get("cells") or [] if (c.get("row", 0), c.get("col", 0)) == (row, col)), None)
@@ -2700,7 +2710,7 @@ class RemediationPlan:
         else:
             cell.pop("items", None)
         self._touched(page)
-        return [*found.kept, *found.unwritten]
+        return found
 
     async def handle_write_table(self, ids: list[int], html: str) -> dict[str, Any]:
         """Make one table of elements, with its cells as a model wrote them
@@ -2926,7 +2936,7 @@ class RemediationPlan:
         made_now = [{"id": e["_id"], "rows": e["num_rows"], "columns": e["num_cols"]} for e in written]
         result: dict[str, Any] = {"ok": True} | (
             made_now[0] if len(made_now) == 1 else {"tables": made_now}
-        ) | _still_spoken([*found.kept, *found.unwritten])
+        ) | _heard_otherwise(found)
         if found.missing:
             result["not_in_the_file"] = (
                 f"The file has no such words there, so they are not spoken: {_some(found.missing)}. "

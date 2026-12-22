@@ -11,7 +11,7 @@ from __future__ import annotations
 import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
 from itertools import zip_longest
 from statistics import median
@@ -56,6 +56,7 @@ class Glyph:
     drawn: int | None = None
     # Whether it is silent, or other words are spoken for it, so nobody has to write it.
     replaced: bool = False
+    silent: bool = False
 
     @property
     def x(self) -> float:
@@ -79,6 +80,8 @@ class Cell:
     # The tables printed inside the cell, each as a table's own rows, columns
     # and cells, with the numbers those have in the places above.
     tables: list[dict[str, Any]] = field(default_factory=list)
+    # Which of its lists are ordered, by the numbers they have in those places.
+    ordered: frozenset[int] = frozenset()
     # What the page has for it: the characters, line by line, and as text.
     lines: list[list[Glyph]] = field(default_factory=list)
     spoken: str = ""
@@ -103,10 +106,11 @@ class Table:
 @dataclass
 class Found:
     """Where the words went: those of the page that nobody wrote, between the
-    words of one cell, elsewhere inside the table and outside it, and those
-    written that the page does not have."""
+    words of one cell, elsewhere inside the table and outside it, those written
+    that the page does not have, and those written that are silent."""
 
     kept: list[str] = field(default_factory=list)
+    silent: list[str] = field(default_factory=list)
     unwritten: list[str] = field(default_factory=list)
     outside: list[list[Glyph]] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
@@ -192,7 +196,7 @@ class _Reader(HTMLParser):
             }
             rows[-1].append(made)
             if inner is None:
-                self.cell = made | {"text": "", "places": [], "tables": {}}
+                self.cell = made | {"text": "", "places": [], "tables": {}, "ordered": set()}
                 rows[-1][-1] = self.cell
                 self.inside, self.last_item, self.made = [], {}, 0
             else:
@@ -203,6 +207,8 @@ class _Reader(HTMLParser):
             return
         elif tag in {"ul", "ol"}:
             self._open("L")
+            if tag == "ol" and self.inside[-1][0] == "L":
+                self.cell["ordered"].add(self.inside[-1][1])
         elif tag == "li" and (
             open_lists := [at for at, (role, _) in enumerate(self.inside) if role in {"L", "TD"}]
         ) and self.inside[open_lists[-1]][0] == "L":
@@ -291,7 +297,7 @@ def parse_table(html: str) -> Table:
     cells = [
         Cell(
             r, col, row_span, made["cols"], " ".join(made["words"]), header, made["pieces"],
-            _inner_tables(made),
+            _inner_tables(made), frozenset(made["ordered"]),
         )
         for r, col, row_span, made, header in laid_out
     ]
@@ -518,15 +524,12 @@ def _turned(glyphs: list[Glyph]) -> list[Glyph]:
     turned = []
     for glyph in glyphs:
         box = glyph.box
-        turned.append(
-            Glyph(
-                glyph.text,
-                {"l": box["b"], "b": -box["r"], "r": box["t"], "t": -box["l"]}
-                if up
-                else {"l": -box["t"], "b": box["l"], "r": -box["b"], "t": box["r"]},
-                glyph.spaced,
-            )
+        across = (
+            {"l": box["b"], "b": -box["r"], "r": box["t"], "t": -box["l"]}
+            if up
+            else {"l": -box["t"], "b": box["l"], "r": -box["b"], "t": box["r"]}
         )
+        turned.append(replace(glyph, box=across))
     return turned
 
 
@@ -612,7 +615,13 @@ def place_words(table: Table, drawn: list[Glyph], *, all_its_own: bool = False) 
     found.share = matched / written if written else 0.0
     used = set(chosen.values())
     missing = [(slots[s][0], word) for s, word in enumerate(as_written) if s not in used]
-    _place_the_rest(table, glyphs, owner, grid(), found, all_its_own)
+    for i in sorted(chosen):
+        word = glyphs[places[i].start : places[i].end]
+        if all(g.silent for g in word):
+            found.silent.append("".join(g.text for g in word))
+    first = _first_of_items(slots, slot_items)
+    numbered = {places[i].start for i, s in chosen.items() if s in first}
+    _place_the_rest(table, glyphs, owner, grid(), found, all_its_own, numbered)
     found.outside = [[as_drawn[id(glyph)] for glyph in word] for word in found.outside]
     _list_the_rest(glyphs, owner, within)
     for i, cell in enumerate(owner):
@@ -645,11 +654,26 @@ def _bare(text: str) -> str:
     return squeezed(text).replace("-", "")
 
 
+def _first_of_items(slots: list[tuple[Cell, int, list[str]]], pieces: list[Piece | None]) -> set[int]:
+    """Which written words begin an item of an ordered list. `<ol>` stands for
+    the numbers printed before them."""
+    first, begun = set(), set()
+    for s, ((cell, _, _), piece) in enumerate(zip(slots, pieces, strict=True)):
+        path = piece[1] if piece else ()
+        for (_, holding), (role, number) in zip(path, path[1:], strict=False):
+            if role == "LI" and holding in cell.ordered and (id(cell), number) not in begun:
+                begun.add((id(cell), number))
+                first.add(s)
+    return first
+
+
 def _place_the_rest(
-    table: Table, glyphs: list[Glyph], owner: list[Cell | None], grid: _Grid, found: Found, all_its_own: bool
+    table: Table, glyphs: list[Glyph], owner: list[Cell | None], grid: _Grid, found: Found, all_its_own: bool,
+    numbered: set[int],
 ) -> None:
     """Words of the page that nobody wrote. One between two words of a cell is
-    that cell's, however it was spelled."""
+    that cell's, however it was spelled, and so is one just before an item of
+    an ordered list (``numbered``)."""
     held = [g for g, cell in zip(glyphs, owner) if cell is not None]
     if not held:
         return
@@ -676,10 +700,10 @@ def _place_the_rest(
         joined = (original[start - 1] if start and not _breaks_before(glyphs, start) else None) or (
             original[end] if end < len(glyphs) and not _breaks_before(glyphs, end) else None
         )
-        cell = joined or (before if before is after else None)
+        cell = joined or (after if before is after or end in numbered else None)
         word = "".join(g.text for g in part)
         told = any(char.isalnum() for char in word) and not all(g.replaced for g in part)
-        if cell is not None and not joined and told:
+        if cell is not None and not joined and told and end not in numbered:
             found.kept.append(word)
         if cell is None:
             if not all_its_own and not (edge["l"] <= x <= edge["r"] and edge["b"] <= y <= edge["t"]):

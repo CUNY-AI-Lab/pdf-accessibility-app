@@ -317,6 +317,27 @@ def test_headers_and_spans_are_read_from_html() -> None:
             parse_table(wrong)
 
 
+def _set_in_lines(lines: list[str]) -> list[Glyph]:
+    glyphs = []
+    for r, line in enumerate(lines):
+        for i, char in enumerate(line):
+            if char != " ":
+                box = {"l": 6.0 * i, "b": -20.0 * r, "r": 6.0 * i + 6, "t": 10.0 - 20 * r}
+                glyphs.append(Glyph(char, box, i == 0 or line[i - 1] == " "))
+    return glyphs
+
+
+def test_an_ordered_list_stands_for_the_numbers_printed_before_its_items() -> None:
+    glyphs = _set_in_lines(["1. Boats", "2. Docks", "a. North", "b. South", "Step 3. Nets"])
+    items = "<li>Boats</li><li>Docks<{0}><li>North</li><li>South</li></{0}></li><li>Nets</li>"
+    for kind, left_out in (("ol", ["Step"]), ("ul", ["1.", "2.", "a.", "b.", "Step", "3."])):
+        table = parse_table(f"<table><tr><td><{kind}>{items.format(kind)}</{kind}></td></tr></table>")
+        found = place_words(table, glyphs, all_its_own=True)
+        assert sorted([*found.kept, *found.unwritten]) == sorted(left_out)
+        # Whether or not anyone is told, no printed word is lost.
+        assert sum(len(line) for line in table.cells[0].lines) == len(glyphs)
+
+
 @pytest.mark.parametrize("way", ["across", "up", "down", "leftward"])
 def test_words_that_repeat_are_told_apart_by_where_they_are(way: str) -> None:
     grid = [["Item", "Pass", "Note"], ["One", "yes", "no"], ["Two", "no", "yes"], ["Three", "yes", "yes"]]

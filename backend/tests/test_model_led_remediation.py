@@ -1365,7 +1365,7 @@ async def test_words_left_out_of_a_written_cell_are_named_until_they_are_silent(
     held = "<p>Bring one of:</p><ul><li>a photo card</li><li>two letters</li></ul>"
     cell = {"row": 0, "col": 1, "html": held}
     [made] = (await plan.handle_write_cells(table_id, [cell]))["changed"]
-    assert made["still_spoken"] == ["o", "o"]
+    assert made["still_spoken"]["words"] == ["o", "o"]
     await plan.read_back()
     assert "<li>o a photo card</li>" in plan.reading(0)
 
@@ -1375,8 +1375,11 @@ async def test_words_left_out_of_a_written_cell_are_named_until_they_are_silent(
         assert done["ok"], done
     [made] = (await plan.handle_write_cells(table_id, [cell]))["changed"]
     assert "still_spoken" not in made
+    marked = "<p>Bring one of:</p><ul><li>o a photo card</li><li>two letters</li></ul>"
+    [made] = (await plan.handle_write_cells(table_id, [cell | {"html": marked}]))["changed"]
+    assert made["still_silent"]["words"] == ["o"] and "still_spoken" not in made
     whole = f"<table><tr><th>Week 1</th><td>{held}</td></tr></table>"
-    assert "still_spoken" not in await plan.handle_write_table([table_id], whole)
+    assert not {"still_spoken", "still_silent"} & (await plan.handle_write_table([table_id], whole)).keys()
     checked = await plan.handle_compile_and_verify()
     assert "<li>a photo card</li> <li>two letters</li>" in plan.reading(0)
     assert not checked["verapdf"]["failed_rules"] and checked["visual_fidelity"]["zero_diff"]
