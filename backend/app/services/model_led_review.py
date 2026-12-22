@@ -114,6 +114,8 @@ NOT_PROBLEMS = """\
 - a table's title or header row printed again where the table goes on to a new page, being
   silent: the table is one table, and both were given where it began
 - a sidebar spoken before or after the text beside it, if it is whole
+- entries printed one after another without bullets or numbers, such as references, being list
+  items or being paragraphs, when all of them are the same
 - text or a table continued from an earlier page being heard before what is printed above it on
   this page, which keeps it whole
 - spacing, hyphens and single line breaks left over from text extraction, outside a heading
