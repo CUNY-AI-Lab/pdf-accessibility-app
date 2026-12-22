@@ -1136,6 +1136,17 @@ async def test_text_can_be_joined_to_the_page_before(tmp_path: Path) -> None:
     assert f"- {first} {CONTINUES}" in plan.reading(0) and f"{CONTINUED} {rest}" in plan.reading(1)
     assert not plan.handle_update_elements([{"id": 3, "continues_on_next_page": True}])["ok"]
 
+    # Whoever has only the next page can take the rest for a paragraph.
+    assert plan.handle_update_elements([{"id": 2, "type": "paragraph"}])["ok"]
+    await plan.read_back()
+    assert f"- {first} {CONTINUES}" in plan.reading(0) and f"{CONTINUED} {rest}" in plan.reading(1)
+    # A heading is something else, and begins there.
+    assert plan.handle_update_elements([{"id": 2, "type": "heading", "level": 2}])["ok"]
+    assert not any("continue" in key for key in plan.serialize_page_elements(1)[0])
+    await plan.read_back()
+    assert CONTINUES not in plan.reading(0) and f"## {rest}" in plan.reading(1)
+    plan.handle_update_elements([{"id": 2, "type": "paragraph"}])
+
     # A note goes on from a note, and that page has none.
     plan.handle_update_elements([{"id": 3, "type": "note"}])
     assert not plan.handle_update_elements([{"id": 3, "continued_from_page_before": True}])["ok"]

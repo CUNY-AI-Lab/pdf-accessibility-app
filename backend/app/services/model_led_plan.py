@@ -736,9 +736,18 @@ def _span_cell(
     return None
 
 
+def _can_be_one_text(first: dict[str, Any], rest: dict[str, Any]) -> bool:
+    """Whether the parts of a text on two pages can be one element, by their
+    types. The rest of a list item looks like a paragraph to whoever sees only
+    its page, so between those two the first part says which it is."""
+    kinds = {first.get("type"), rest.get("type")}
+    return len(kinds) == 1 or kinds == {"paragraph", "list_item"}
+
+
 def _join_continued(elements: list[dict[str, Any]]) -> None:
-    """Say which parts of text that runs over pages are still one element: a
-    part that was split off, or made another type, begins a new one."""
+    """Say which parts of text that runs over pages are still one element, of
+    the type its first part has: a part that was split off, or made something
+    else, such as a heading, begins a new one."""
     groups: dict[Any, list[list[dict[str, Any]]]] = {}
     for elem in sorted(elements, key=lambda e: int(e.get("page", 0))):
         ref = elem.get("continued_ref")
@@ -748,8 +757,7 @@ def _join_continued(elements: list[dict[str, Any]]) -> None:
         if not ref or elem.get("type") == "artifact":
             continue
         runs = groups.setdefault(ref, [])
-        kind = (elem.get("type"), elem.get("level"))
-        if starts or not runs or (runs[-1][0].get("type"), runs[-1][0].get("level")) != kind:
+        if starts or not runs or not _can_be_one_text(runs[-1][0], elem):
             runs.append([])
         runs[-1].append(elem)
     for ref, runs in groups.items():
@@ -757,8 +765,10 @@ def _join_continued(elements: list[dict[str, Any]]) -> None:
             for place, elem in enumerate(run):
                 elem["continued_ref"] = f"{ref}/{number}"
                 elem["continuation"] = place > 0
-                if place and "list_level" in run[0]:
-                    elem["list_level"] = run[0]["list_level"]
+                for key in ("type", "level", "list_level") if place else ():
+                    elem.pop(key, None)
+                    if key in run[0]:
+                        elem[key] = run[0][key]
                 if len(run) == 1:
                     del elem["continued_ref"]
 
@@ -1977,8 +1987,8 @@ class RemediationPlan:
             )
         else:
             first, rest = self._parts_around(elem)
-            before = first is not None and not elem.get("starts_here")
-            after = rest is not None and not rest.get("starts_here")
+            before = first is not None and not elem.get("starts_here") and _can_be_one_text(first, elem)
+            after = rest is not None and not rest.get("starts_here") and _can_be_one_text(elem, rest)
         return {
             key: True
             for key, joined in (("continued_from_page_before", before), ("continues_on_next_page", after))

@@ -84,7 +84,9 @@ with a close-up and the file's own letters, because a model reads past an author
   directions are separate fields: with one called `continues`, 10 of 53 joins in December 2026
   trials were set on a page's last text, and so joined it to the page before. A table row cut by the
   page break can be said to be one row too. A table goes on only from one that ends its page: text
-  after it means it ended there. What a fixer says holds from when the page allows it, since the
+  after it means it ended there. The rest of a list
+  item looks like a paragraph to whoever sees only its page, so between those two the first part
+  says which the text is; any other type begins a new text. What a fixer says holds from when the page allows it, since the
   fixer of the other page may be about to put that right. The tagger's own rules for all this apply only when nobody has
   said. Fixers and reviewers of a page are shown how the page before it ends and how the next one
   begins, so they can tell a new paragraph from the rest of one.
