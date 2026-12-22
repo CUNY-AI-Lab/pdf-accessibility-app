@@ -840,7 +840,8 @@ async def test_a_paragraph_joined_to_one_that_runs_overleaf_runs_overleaf(tmp_pa
     assert plan.handle_merge_elements([first, second])["ok"]
     [joined] = plan.serialize_page_elements(0)
     [rest] = plan.serialize_page_elements(1)
-    assert "on the next page" in joined["continues"] and "from the page before" in rest["continues"]
+    assert joined["continues_on_next_page"] and rest["continued_from_page_before"]
+    assert "continued_from_page_before" not in joined and "continues_on_next_page" not in rest
     tagged = plan.export_clean_plan()[0]["elements"]
     assert [e["continuation"] for e in tagged] == [False, True]
     assert len({e["continued_ref"] for e in tagged}) == 1
@@ -1081,11 +1082,11 @@ async def test_text_wrongly_joined_to_the_page_before_can_stand_on_its_own(tmp_p
     await plan.read_back()
     assert plan.reading(1).index(rest) < plan.reading(1).index(TITLE)
 
-    assert plan.handle_update_elements([{"id": ids[rest], "continues": False}])["ok"]
+    assert plan.handle_update_elements([{"id": ids[rest], "continued_from_page_before": False}])["ok"]
     await plan.read_back()
     assert plan.reading(1).index(TITLE) < plan.reading(1).index(rest)
     assert first in plan.reading(0) and rest not in plan.reading(0)
-    assert not plan.handle_update_elements([{"id": ids[first], "continues": False}])["ok"]
+    assert not plan.handle_update_elements([{"id": ids[first], "continued_from_page_before": False}])["ok"]
 
 
 async def test_text_can_be_joined_to_the_page_before(tmp_path: Path) -> None:
@@ -1104,28 +1105,38 @@ async def test_text_can_be_joined_to_the_page_before(tmp_path: Path) -> None:
             pages=2,
         ),
     )
-    assert plan.handle_update_elements([{"id": 2, "continues": True}])["ok"]
-    taken = plan.handle_update_elements([{"id": 3, "continues": True}])
+    assert plan.handle_update_elements([{"id": 2, "continued_from_page_before": True}])["ok"]
+    taken = plan.handle_update_elements([{"id": 3, "continued_from_page_before": True}])
     assert not taken["ok"] and "2" in taken["errors"][0]
     checked = await plan.handle_compile_and_verify()
     assert f"{first} {CONTINUES}" in plan.reading(0) and f"{CONTINUED} {rest}" in plan.reading(1)
     assert CONTINUED not in plan.reading(1).split(rest)[1]
     assert not checked["verapdf"]["failed_rules"]
 
-    assert plan.handle_update_elements([{"id": 2, "continues": False}])["ok"]
+    assert plan.handle_update_elements([{"id": 2, "continued_from_page_before": False}])["ok"]
     await plan.read_back()
     assert CONTINUES not in plan.reading(0) and rest in plan.reading(1)
 
     # The rest of a list item is a part of that item, whatever it was taken for.
     plan.handle_update_elements([{"id": 1, "type": "list_item"}])
-    done = plan.handle_update_elements([{"id": 2, "continues": True}])
-    assert done["joined"] == [{"id": 2, "goes_on_from": first}]
+    done = plan.handle_update_elements([{"id": 2, "continued_from_page_before": True}])
+    assert done["joined"] == [{"id": 2, "page_ends": first, "next_page_begins": rest}]
     await plan.read_back()
     assert f"- {first} {CONTINUES}" in plan.reading(0) and f"{CONTINUED} {rest}" in plan.reading(1)
 
+    # The fixer of the page it begins on can say so too, and that it doesn't.
+    assert plan.handle_update_elements([{"id": 1, "continues_on_next_page": False}])["ok"]
+    await plan.read_back()
+    assert CONTINUES not in plan.reading(0) and CONTINUED not in plan.reading(1)
+    [joined] = plan.handle_update_elements([{"id": 1, "continues_on_next_page": True}])["joined"]
+    assert joined == {"id": 1, "page_ends": first, "next_page_begins": rest}
+    await plan.read_back()
+    assert f"- {first} {CONTINUES}" in plan.reading(0) and f"{CONTINUED} {rest}" in plan.reading(1)
+    assert not plan.handle_update_elements([{"id": 3, "continues_on_next_page": True}])["ok"]
+
     # A note goes on from a note, and that page has none.
     plan.handle_update_elements([{"id": 3, "type": "note"}])
-    assert not plan.handle_update_elements([{"id": 3, "continues": True}])["ok"]
+    assert not plan.handle_update_elements([{"id": 3, "continued_from_page_before": True}])["ok"]
 
 
 async def test_a_picture_nobody_hears_is_reported(tmp_path: Path) -> None:
@@ -3199,9 +3210,29 @@ async def test_whoever_works_on_a_page_is_told_how_the_page_before_ends(tmp_path
     def join(text: str) -> dict[str, Any]:
         begins_there = first in text and "Your job is page 1." in text and CONTINUED not in text
         return _call(
-            *([("update_elements", {"edits": [{"id": 2, "continues": True}]})] if begins_there else []),
+            *([("update_elements", {"edits": [{"id": 2, "continued_from_page_before": True}]})] if begins_there else []),
             ("finish", {"summary": "done"}),
         )
+
+    reader = _happy("a")
+    result = await _run(path, structure, Model("fixer", join), [reader])
+    apart, last = (e for e in result.structure_json["elements"] if e["text"] in (first, rest))
+    assert apart["continued_ref"] == last["continued_ref"]
+    assert any(f"{first} {CONTINUES}" in sent and f"{CONTINUED} {rest}" in sent for sent in reader.sent)
+
+
+async def test_whoever_works_on_a_page_is_told_how_the_next_one_begins(tmp_path: Path) -> None:
+    """And can join the two from there, before anyone looks at the next page."""
+    path, structure, first, rest = _over_two_pages(tmp_path)
+    for element in structure["elements"]:
+        element.pop("continued_ref", None)
+        element.pop("continuation", None)
+    ends = max(i for i, e in enumerate(structure["elements"]) if e["page"] == 0)
+
+    def join(text: str) -> dict[str, Any]:
+        goes_on = rest in text and "Your job is page 0." in text and f"{first} {CONTINUES}" not in text
+        edit = {"id": ends, "continues_on_next_page": True}
+        return _call(*([("update_elements", {"edits": [edit]})] if goes_on else []), ("finish", {"summary": "done"}))
 
     reader = _happy("a")
     result = await _run(path, structure, Model("fixer", join), [reader])

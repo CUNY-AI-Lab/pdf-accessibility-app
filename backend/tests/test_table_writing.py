@@ -531,7 +531,7 @@ async def test_a_table_said_to_go_on_from_the_page_before_does(tmp_path: Path, b
     assert plan.handle_update_table(0, header_rows=1 if before == "headers" else 0)["ok"]
     if after == "headers":
         assert plan.handle_update_table(1, header_rows=1)["ok"]
-    assert plan.handle_update_table(1, continues=True)["ok"]
+    assert plan.handle_update_table(1, continued_from_page_before=True)["ok"]
     checked = await plan.handle_compile_and_verify()
     assert "<table continued>" in plan.reading(1)
     assert "Studio" in plan.reading(1) and "<table continued>" not in plan.reading(0)
@@ -558,12 +558,12 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
     plan = await _compiled(path, _structure([_grid(head), _grid(tail, page=1)], pages=2))
     assert plan.handle_update_table(0, header_rows=1, header_cols=1)["ok"]
     assert plan.handle_update_table(1, header_rows=0, header_cols=1)["ok"]
-    joined = plan.handle_update_table(1, continues=True)
-    assert joined["last_row_before"] == head[1] and joined["first_row"] == tail[0]
+    joined = plan.handle_update_table(1, continued_from_page_before=True)["joined_to_page_before"]
+    assert joined["last_row_before_break"] == head[1] and joined["first_row_after_break"] == tail[0]
     await plan.read_back()
     assert f"<td>Bring a card, and</td></tr>\n{CONTINUES}</table>" in plan.reading(0)
 
-    assert plan.handle_update_table(1, row_continues=True)["ok"]
+    assert plan.handle_update_table(1, row_continued_from_page_before=True)["ok"]
     checked = await plan.handle_compile_and_verify()
     assert f"<th>Monday</th><td>Bring a card, and {CONTINUES}</td></tr>" in plan.reading(0)
     first, second = re.findall("<tr.*</tr>", plan.reading(1))
@@ -586,7 +586,7 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
         '<tr><th scope="row">Tuesday</th><td>Closed</td></tr></table>'
     )
     assert (await plan.handle_write_table([1], html))["ok"]
-    assert plan.handle_update_table(1, continues=True, row_continues=True)["ok"]
+    assert plan.handle_update_table(1, continued_from_page_before=True, row_continued_from_page_before=True)["ok"]
     await plan.read_back()
     assert "sign in" not in plan.reading(0) and f"Bring a card, and {CONTINUES}" in plan.reading(0)
     assert f"<td>{CONTINUED} <ul><li>sign in</li> <li>at the desk</li></ul></td>" in plan.reading(1)
@@ -678,11 +678,39 @@ async def test_a_table_goes_on_only_from_one_that_ends_its_page(tmp_path: Path) 
         pdf.save(path)
     after = _element("artifact", "These fees may change.", 300)
     plan = await _compiled(path, _structure([_grid(FEES), after, _grid(FEES, page=1)], pages=2))
-    assert "not_joined" not in plan.handle_update_table(2, header_rows=0, continues=True)
+    done = plan.handle_update_table(2, header_rows=0, continued_from_page_before=True)
+    assert "not_joined" not in done["joined_to_page_before"]
     await plan.read_back()
     assert plan.reading(1).startswith("<table continued>") and CONTINUES in plan.reading(0)
 
     assert plan.handle_update_elements([{"id": 1, "type": "paragraph"}])["ok"]
     await plan.read_back()
     assert plan.reading(1).startswith("<table>") and CONTINUES not in plan.reading(0)
-    assert "These fees may change." in plan.handle_update_table(2, continues=True)["not_joined"]
+    done = plan.handle_update_table(2, continued_from_page_before=True)
+    assert "These fees may change." in done["joined_to_page_before"]["not_joined"]
+
+
+@pytest.mark.parametrize("goes_on", ["continued_from_page_before", "continues_on_next_page"])
+async def test_a_table_can_be_joined_or_parted_from_either_page(tmp_path: Path, goes_on: str) -> None:
+    """Each fixer has one page, and either may be the one to see that the
+    draft is wrong about the page break between them."""
+    plan = await _compiled(*_table_over_two_pages(tmp_path, (True, True)))
+    mine = 1 if goes_on == "continued_from_page_before" else 0
+    [table] = plan.serialize_page_elements(mine)
+    was = bool(table.get(goes_on))
+    for joined in (not was, was):
+        done = plan.handle_update_table(mine, **{goes_on: joined})
+        assert done["ok"]
+        await plan.read_back()
+        [table] = plan.serialize_page_elements(mine)
+        assert bool(table.get(goes_on)) == joined
+        assert (CONTINUES in plan.reading(0)) == joined == plan.reading(1).startswith("<table continued>")
+
+    cut = plan.handle_update_table(mine, **{f"row_{goes_on}": True})
+    [sides] = (value for key, value in cut.items() if key.startswith("joined_to_"))
+    assert sides["last_row_before_break"][0] == "Library" and sides["first_row_after_break"][0] == "Lab"
+    await plan.read_back()
+    assert "<tr continued>" in plan.reading(1)
+    assert plan.handle_update_table(mine, **{f"row_{goes_on}": False})["ok"]
+    await plan.read_back()
+    assert plan.reading(1).startswith("<table continued>") and "<tr continued>" not in plan.reading(1)

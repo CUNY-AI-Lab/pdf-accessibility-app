@@ -74,11 +74,15 @@ with a close-up and the file's own letters, because a model reads past an author
 - **Lists.** A list is whatever list items follow one another in the decided order. A heading or
   picture between two items ends one list and starts another.
   An item's level says how deep its list is, so a list can sit inside another.
-- **Over a page.** A table or text can be said to continue from the page before, and is then one
-  table or paragraph over both pages. A table row cut by the page break can be said to be one row
-  too. A table goes on only from one that ends its page: text after it means it ended there. The
-  tagger's own rules for all this apply only when nobody has said. Fixers and reviewers of a page
-  are shown how the page before it ends, so they can tell a new paragraph from the rest of one.
+- **Over a page.** A table or text can be said to continue from the page before or on the next one,
+  and is then one table or paragraph over both pages. A page break belongs to both of its pages, so
+  the fixer of either can say so, or that it isn't so, and what is said last counts. The two
+  directions are separate fields: with one called `continues`, 10 of 53 joins in December 2026
+  trials were set on a page's last text, and so joined it to the page before. A table row cut by the
+  page break can be said to be one row too. A table goes on only from one that ends its page: text
+  after it means it ended there. The tagger's own rules for all this apply only when nobody has
+  said. Fixers and reviewers of a page are shown how the page before it ends and how the next one
+  begins, so they can tell a new paragraph from the rest of one.
 - **In two columns.** Text with several boxes is read in the order of its boxes, whatever order the
   file draws them in. Elements that are joined are read in the order given.
 - **Drawn twice.** Text drawn again over itself to look bold is tagged once, and the second copy is

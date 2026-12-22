@@ -316,6 +316,8 @@ class Reviewers:
             *([f"How page {page} ends, as it is spoken, for what goes on from it:\n{before}"]
               if (before := plan.end_of_reading(page - 1)) else []),
             f"Page {page + 1}, as a screen reader speaks it:\n{plan.reading(page) or '(nothing)'}",
+            *([f"How page {page + 2} begins, as it is spoken, for what goes on there:\n{after}"]
+              if (after := plan.start_of_reading(page + 1)) else []),
         ]
         if silent := plan.silent_note(page):
             notes.append(f"On page {page + 1} but not spoken:\n{silent}")
@@ -630,6 +632,8 @@ class Fixers:
             *([f"How page {page - 1} ends, as it is spoken, for what goes on from it:\n{before}"]
               if (before := plan.end_of_reading(page - 1)) else []),
             f"Spoken now on page {page}:\n{plan.reading(page) or '(nothing)'}",
+            *([f"How page {page + 1} begins, as it is spoken, for what goes on there:\n{after}"]
+              if (after := plan.start_of_reading(page + 1)) else []),
         ]
         if unspoken := plan.undecided_note(page):
             notes.append(f"On page {page} but never spoken:\n{_json(unspoken)}")

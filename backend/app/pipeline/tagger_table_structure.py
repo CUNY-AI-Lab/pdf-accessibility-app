@@ -179,7 +179,7 @@ def text_after_last_table(elements: list[dict]) -> dict | None:
     )
 
 
-def _tables_in_line(
+def tables_in_line(
     previous: list[dict], current: list[dict], frames: tuple[PageFrame, PageFrame]
 ) -> tuple[dict, dict] | None:
     """A page's last body block and the next page's first, if both are tables
@@ -230,7 +230,7 @@ def share_header_columns(pages: dict[int, list[dict]], frames: list[PageFrame]) 
     for number in sorted(pages):
         if not any(e.get("continues") for e in pages[number] if e.get("type") == "table"):
             continue
-        parts = _tables_in_line(
+        parts = tables_in_line(
             pages.get(number - 1, []), pages[number], (frames[number - 1], frames[number])
         )
         if parts is None:
@@ -289,7 +289,7 @@ def pages_made_together(
     tied: dict[int, set[int]] = defaultdict(set)
     parts: dict[object, list[int]] = defaultdict(list)
     for number, elements in pages.items():
-        if _tables_in_line(pages.get(number - 1, []), elements, (frames[number - 1], frames[number])):
+        if tables_in_line(pages.get(number - 1, []), elements, (frames[number - 1], frames[number])):
             parts[number].extend((number - 1, number))
         begins = next((elem for elem in elements if elem.get("type") != "artifact"), {})
         if number and _begins_inside_a_list(begins):
@@ -326,7 +326,7 @@ def _continued_table(
     block, judged before its own headers are inferred: the first table of
     the run (it carries the header rows or the model's layout), and this
     page's part. A table said to go on does, whatever headers it has."""
-    if (in_line := _tables_in_line(previous, current, frames)) is None:
+    if (in_line := tables_in_line(previous, current, frames)) is None:
         return None
     last, first = in_line
     root = last.get("_continues_table") or last

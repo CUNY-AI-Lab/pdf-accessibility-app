@@ -885,16 +885,16 @@ async def test_a_fixer_says_whether_a_table_goes_on_from_the_page_before(tmp_pat
         [eid for eid, e in plan.page_elements(page) if e["type"] == "table"] for page in (0, 1)
     )
 
-    assert plan.handle_update_table(second, continues=False)["ok"]
+    assert plan.handle_update_table(second, continued_from_page_before=False)["ok"]
     await plan.read_back()
     assert plan.reading(1).startswith("<table>")
 
     # Said to go on, it does, wherever the page has it.
     table = plan._by_id()[second]
-    assert plan.handle_update_table(second, continues=True)["ok"]
+    assert plan.handle_update_table(second, continued_from_page_before=True)["ok"]
     await plan.read_back()
     assert plan.reading(1).startswith("<table continued>")
 
-    assert "no table" in plan.handle_update_table(first, continues=True)["error"]
+    assert "no table" in plan.handle_update_table(first, continued_from_page_before=True)["error"]
     table["num_cols"] += 1
-    assert "columns" in plan.handle_update_table(second, continues=True)["error"]
+    assert "columns" in plan.handle_update_table(second, continued_from_page_before=True)["error"]

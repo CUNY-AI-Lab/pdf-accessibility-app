@@ -56,8 +56,9 @@ PAGE_TOOLS = [
         "figure or formula, the level of the list item it belongs inside. `alt_text`, `decorative`: "
         "for figures. `text_in_description`: a figure's description already says the text inside "
         "it, its `text_inside`, which is otherwise spoken after the description. `lang`: a BCP-47 "
-        "code, for an element in another language. `continues`: whether text is the rest of the last "
-        "text on the page before, so that both are heard as one. `actual_text`: spoken in "
+        "code, for an element in another language. `continued_from_page_before`: whether text is the "
+        "rest of the last text on the page before; `continues_on_next_page`: whether the first text on "
+        "the next page is the rest of this one. Both parts are then heard as one. `actual_text`: spoken in "
         "place of all the element's own characters, exactly as written, such as a formula said "
         "aloud; an empty string removes it. It stands for everything in the element, links "
         "included, so to change only some of its words use replace_words.",
@@ -72,7 +73,8 @@ PAGE_TOOLS = [
                         "alt_text": TEXT,
                         "decorative": FLAG,
                         "text_in_description": FLAG,
-                        "continues": FLAG,
+                        "continued_from_page_before": FLAG,
+                        "continues_on_next_page": FLAG,
                         "actual_text": TEXT,
                         "lang": TEXT,
                     },
@@ -112,17 +114,21 @@ PAGE_TOOLS = [
     _tool(
         "update_table",
         "Set how many rows and columns of a table are headers, its caption, that it is only a "
-        "layout grid, or whether it `continues` the last table of the page before: the header row is "
-        "then the one it began with, and `header_cols` counts for all its pages. `row_continues`: its first row is the rest of a row that the page "
-        "break cut in two. Its rows and columns stay as they are.",
+        "layout grid, or whether it is one table with the last table on the page before "
+        "(`continued_from_page_before`) or the first on the next (`continues_on_next_page`): the "
+        "header row is then the one it began with, and `header_cols` counts for all its pages. The "
+        "two `row_` fields say whether a row was cut in two at that page break. Its rows and columns "
+        "stay as they are.",
         {
             "id": INTEGER,
             "header_rows": {"type": "integer", "minimum": 0, "maximum": 5},
             "header_cols": {"type": "integer", "minimum": 0, "maximum": 5},
             "caption": TEXT,
             "is_layout_table": FLAG,
-            "continues": FLAG,
-            "row_continues": FLAG,
+            "continued_from_page_before": FLAG,
+            "row_continued_from_page_before": FLAG,
+            "continues_on_next_page": FLAG,
+            "row_continues_on_next_page": FLAG,
         },
         "id",
     ),
@@ -462,8 +468,10 @@ def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[s
                 args.get("header_cols"),
                 args.get("caption"),
                 args.get("is_layout_table"),
-                args.get("continues"),
-                args.get("row_continues"),
+                args.get("continued_from_page_before"),
+                args.get("row_continued_from_page_before"),
+                args.get("continues_on_next_page"),
+                args.get("row_continues_on_next_page"),
             )
         case "update_cells":
             return plan.handle_update_cells(int(args["id"]), list(args["cells"]))

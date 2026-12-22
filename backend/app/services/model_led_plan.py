@@ -56,6 +56,7 @@ from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.tagger_table_structure import (
     GO_IN_LIST_ITEMS,
     share_header_columns,
+    tables_in_line,
     text_after_last_table,
 )
 from app.pipeline.validator import ValidationResult, validate_pdf
@@ -658,6 +659,10 @@ def _fill_grid(table: dict[str, Any]) -> None:
         table["cells"] = sorted(
             [*cells, *blank], key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0)))
         )
+
+
+def _words_of(elem: dict[str, Any] | None) -> str:
+    return str((elem or {}).get("text") or "")
 
 
 def _head_cell(cell: dict[str, Any], level: int, page: int) -> str | None:
@@ -1466,6 +1471,11 @@ class RemediationPlan:
         last = self.reading(page).split("\n\n")[-3:] if page >= 0 else []
         return "\n\n".join(text if len(text) <= 300 else f"…{text[-300:]}" for text in last)
 
+    def start_of_reading(self, page: int) -> str:
+        """The first few things spoken on a page, for what the one before ends with."""
+        first = self.reading(page).split("\n\n")[:3]
+        return "\n\n".join(text if len(text) <= 300 else f"{text[:300]}…" for text in first)
+
     def undecided_lines(self, page: int | None = None) -> dict[str, UnspokenLine]:
         """Text a listener never hears and nobody has accounted for."""
         return {
@@ -1883,57 +1893,111 @@ class RemediationPlan:
         if elem.get("starts_here"):
             merged["starts_here"] = True
 
-    def _set_continues(self, elem: dict[str, Any], continues: bool) -> str | None:
-        """Make text the rest of the last text on the page before, and so of
-        its type, or no longer that, or say why it can't be. Notes and captions
-        are apart from the rest of a page, so each goes on from its own kind."""
-        eid, ref = elem["_id"], elem.get("continued_ref")
-        parts = self._parts(ref) if ref else [elem]
-        at = parts.index(elem)
-        if not continues:
-            if not at:
+    def _join_to_page_before(self, elem: dict[str, Any], join: bool) -> str | None:
+        """Make text the rest of the last text on the page before, or no longer
+        that, or say why it can't be."""
+        eid, before = elem["_id"], self._parts_around(elem)[0]
+        if not join:
+            if before is None:
                 return f"element {eid} does not continue from the page before"
             elem["starts_here"] = True
             return None
-        if elem.get("type") not in LINK_TEXT_ELEMENT_TYPES - {"formula"}:
-            return f"element {eid} is not text. A table goes on from another page with update_table."
+        if error := self._no_text_to_join(elem):
+            return error
+        page, kinds = int(elem.get("page", 0)), self._joined_with(elem)
+        if before is None or before.get("type") not in kinds:
+            texts = [e for e in self._texts(page - 1, kinds) if e is not elem]
+            if not texts:
+                return f"The page before has no text for element {eid} to go on from."
+            before = texts[-1]
+        return self._join_text(before, elem)
+
+    def _join_to_next_page(self, elem: dict[str, Any], join: bool) -> str | None:
+        """Make the first text on the next page the rest of this text, or no
+        longer that, or say why it can't be."""
+        eid, rest = elem["_id"], self._parts_around(elem)[1]
+        if not join:
+            if rest is None or rest.get("starts_here"):
+                return f"element {eid} does not continue on the next page"
+            rest["starts_here"] = True
+            return None
+        if error := self._no_text_to_join(elem):
+            return error
         page = int(elem.get("page", 0))
+        if rest is None or int(rest.get("page", 0)) != page + 1:
+            texts = self._texts(page + 1, self._joined_with(elem))
+            if not texts:
+                return f"The next page has no text for element {eid} to go on to."
+            rest = texts[0]
+        return self._join_text(elem, rest)
+
+    def _no_text_to_join(self, elem: dict[str, Any]) -> str | None:
+        if elem.get("type") in LINK_TEXT_ELEMENT_TYPES - {"formula"}:
+            return None
+        return f"element {elem['_id']} is not text. Tables are joined over pages with update_table."
+
+    def _joined_with(self, elem: dict[str, Any]) -> frozenset[str]:
+        """The types text can be joined to over a page. Notes and captions are
+        apart from the rest of a page, so each goes on from its own kind."""
         apart = {"note", "caption"}
-        kinds = {elem["type"]} if elem["type"] in apart else LINK_TEXT_ELEMENT_TYPES - {"formula"} - apart
-        before = [e for _, e in self.page_elements(page - 1) if e.get("type") in kinds] if page else []
-        if at and parts[at - 1].get("type") in kinds:
-            before = [parts[at - 1]]
-        if not before:
-            return f"The page before has no text for element {eid} to go on from."
-        first = before[-1]
-        mine = first.get("continued_ref") or f"joined-{first['_id']}"
-        if taken := next(
-            (e for e in self._parts(mine) if e is not elem and int(e.get("page", 0)) == page), None
-        ):
+        return frozenset({elem["type"]} if elem["type"] in apart else LINK_TEXT_ELEMENT_TYPES - {"formula"} - apart)
+
+    def _texts(self, page: int, kinds: frozenset[str]) -> list[dict[str, Any]]:
+        return [e for _, e in self.page_elements(page) if e.get("type") in kinds]
+
+    def _parts_around(self, elem: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """The parts of the same text on the pages before and after, joined or not."""
+        parts = self._parts(elem["continued_ref"]) if elem.get("continued_ref") else [elem]
+        at = next(i for i, part in enumerate(parts) if part is elem)
+        return parts[at - 1] if at else None, parts[at + 1] if at + 1 < len(parts) else None
+
+    def _join_text(self, first: dict[str, Any], rest: dict[str, Any]) -> str | None:
+        """Make one text of two on pages that follow each other, of the first one's type."""
+        ref = first.get("continued_ref") or f"joined-{first['_id']}"
+        page = int(rest.get("page", 0))
+        if taken := next((e for e in self._parts(ref) if e is not rest and int(e.get("page", 0)) == page), None):
             return f"Element {taken['_id']} is already the rest of that text."
-        first["continued_ref"] = mine
-        for part in parts[at:]:
-            part["continued_ref"] = mine
+        parts = self._parts(rest["continued_ref"]) if rest.get("continued_ref") else [rest]
+        first["continued_ref"] = ref
+        for part in parts[next(i for i, part in enumerate(parts) if part is rest) :]:
+            part["continued_ref"] = ref
             self._set_type(part, first["type"])
             self._set_level(part, first.get("level") or first.get("list_level"))
-        elem.pop("starts_here", None)
+        rest.pop("starts_here", None)
         return None
 
-    def _continues(self, elem: dict[str, Any]) -> str | None:
-        """Which neighboring pages hold the rest of this element."""
-        if not elem.get("continued_ref"):
-            return None
-        parts = self._parts(elem["continued_ref"])
-        at = next(i for i, part in enumerate(parts) if part is elem)
-        sides = [
-            side
-            for side, other in (
-                ("from the page before", at > 0 and not elem.get("starts_here")),
-                ("on the next page", at + 1 < len(parts) and not parts[at + 1].get("starts_here")),
+    def _joins(self, elem: dict[str, Any]) -> dict[str, bool]:
+        """Which neighboring pages hold more of this element."""
+        page = int(elem.get("page", 0))
+        if elem.get("type") == "table":
+            frames = self.frames()
+            before, after = (
+                any(table is elem for table in self._tables_over_break(number, frames))
+                for number in (page, page + 1)
             )
-            if other
-        ]
-        return f"{' and '.join(sides)}; only this page's part is here" if sides else None
+        else:
+            first, rest = self._parts_around(elem)
+            before = first is not None and not elem.get("starts_here")
+            after = rest is not None and not rest.get("starts_here")
+        return {
+            key: True
+            for key, joined in (("continued_from_page_before", before), ("continues_on_next_page", after))
+            if joined
+        }
+
+    def _tables_over_break(self, page: int, frames: list[PageFrame]) -> tuple[dict[str, Any], ...]:
+        """The two parts of a table that goes on from the page before this one."""
+        if not 0 < page < self.page_count:
+            return ()
+        before, here = ([e for _, e in self.page_elements(n)] for n in (page - 1, page))
+        return tables_in_line(before, here, (frames[page - 1], frames[page])) or ()
+
+    def _table_after(self, table: dict[str, Any]) -> dict[str, Any] | None:
+        """The first table on the next page, for the last one on a page."""
+        page = int(table.get("page", 0))
+        if [e for _, e in self.page_elements(page) if e.get("type") == "table"][-1] is not table:
+            return None
+        return next((e for _, e in self.page_elements(page + 1) if e.get("type") == "table"), None)
 
     def serialize_page_elements(self, page: int) -> list[dict[str, Any]]:
         items = []
@@ -1955,8 +2019,7 @@ class RemediationPlan:
                     entry[key] = elem[key]
             if replaced := _replaced_words(elem):
                 entry["replaced_words"] = replaced
-            if note := self._continues(elem):
-                entry["continues"] = note
+            entry |= self._joins(elem)
             if elem.get("type") == "figure":
                 entry["alt_text"] = ov.get("text")
                 entry["decorative"] = ov.get("decorative")
@@ -2095,7 +2158,7 @@ class RemediationPlan:
         self.elements[:] = [next(it) if int(e.get("page", 0)) == page else e for e in self.elements]
         self._touched(page)
         result = {"ok": True, "page": page, "order": wanted, "kept_in_place": missing}
-        if begun := [i for i in wanted if "before" in (self._continues(current[i]) or "")]:
+        if begun := [i for i in wanted if "continued_from_page_before" in self._joins(current[i])]:
             result["heard_with_the_page_before"] = begun
         return result
 
@@ -2127,15 +2190,26 @@ class RemediationPlan:
                     errors.append(f"element {eid} can have no level")
                     continue
                 applied += 1
-            if ed.get("continues") is not None:
-                if error := self._set_continues(elem, bool(ed["continues"])):
-                    errors.append(error)
+            failed = False
+            for key, join in (
+                ("continued_from_page_before", self._join_to_page_before),
+                ("continues_on_next_page", self._join_to_next_page),
+            ):
+                if ed.get(key) is None:
                     continue
-                if ed["continues"]:
-                    first = self._parts(elem["continued_ref"])
-                    first = first[first.index(elem) - 1]
-                    joined.append({"id": eid, "goes_on_from": str(first.get("text") or "")[-80:]})
+                if error := join(elem, bool(ed[key])):
+                    errors.append(error)
+                    failed = True
+                    continue
+                if ed[key]:
+                    before, after = self._parts_around(elem)
+                    first, rest = (before, elem) if key == "continued_from_page_before" else (elem, after)
+                    joined.append(
+                        {"id": eid, "page_ends": _words_of(first)[-80:], "next_page_begins": _words_of(rest)[:80]}
+                    )
                 applied += 1
+            if failed:
+                continue
             if ("alt_text" in ed or "decorative" in ed) and elem.get("type") != "figure":
                 errors.append(f"element {eid} is not a figure")
             elif "alt_text" in ed or "decorative" in ed:
@@ -2264,20 +2338,32 @@ class RemediationPlan:
         header_cols: int | None = None,
         caption: str | None = None,
         is_layout_table: bool | None = None,
-        continues: bool | None = None,
-        row_continues: bool | None = None,
+        continued_from_page_before: bool | None = None,
+        row_continued_from_page_before: bool | None = None,
+        continues_on_next_page: bool | None = None,
+        row_continues_on_next_page: bool | None = None,
     ) -> dict[str, Any]:
         elem = self._by_id().get(elem_id)
         if not elem or elem.get("type") != "table":
             return {"ok": False, "error": f"Element {elem_id} is not a table"}
-        if row_continues:
-            continues = True
-        if continues and (error := self._cannot_continue(elem)):
-            return {"ok": False, "error": error}
-        if continues is not None:
-            elem["continues"] = continues
-        if row_continues is not None or not elem.get("continues"):
-            elem["row_continues"] = bool(row_continues)
+        breaks = [
+            (side, rest, True if row else table, row)
+            for side, rest, table, row in (
+                ("page_before", elem, continued_from_page_before, row_continued_from_page_before),
+                ("next_page", self._table_after(elem), continues_on_next_page, row_continues_on_next_page),
+            )
+            if not table is row is None
+        ]
+        for _, rest, table, _ in breaks:
+            if rest is None:
+                return {"ok": False, "error": self._no_table_after(elem)}
+            if table and (error := self._cannot_continue(rest)):
+                return {"ok": False, "error": error}
+        for _, rest, table, row in breaks:
+            if table is not None:
+                rest["continues"] = table
+            if row is not None or not rest.get("continues"):
+                rest["row_continues"] = bool(row)
         updated = 0
         if not (header_rows is header_cols is is_layout_table is None):
             elem["table_decided"] = True
@@ -2320,24 +2406,39 @@ class RemediationPlan:
         self.edited_pages.add(int(elem.get("page", 0)))
         self.revision += 1
         done = {"ok": True, "id": elem_id, "cells_updated": updated, "is_layout_table": bool(is_layout_table)}
-        if continues:
-            # So that whoever sees one of the two pages can tell whether a row was cut.
-            before = [e for _, e in self.page_elements(int(elem.get("page", 0)) - 1)]
-            done["last_row_before"] = [
-                text[-60:] for text in _row_texts([e for e in before if e.get("type") == "table"][-1], -1)
-            ]
-            done["first_row"] = [text[:60] for text in _row_texts(elem, 0)]
-            done["row_continues"] = bool(elem.get("row_continues"))
-            if after := text_after_last_table(before):
-                done["not_joined"] = (
-                    f"Text is read after the last table on the page before (element {after['_id']}, "
-                    f"\"{str(after.get('text') or '')[:80]}\"), so that table ends there and this one is a "
-                    "table of its own for as long as that is so."
-                )
+        for side, rest, table, _ in breaks:
+            if table and rest is not None:
+                done[f"joined_to_{side}"] = self._table_break(rest)
         return done
 
+    def _table_break(self, rest: dict[str, Any]) -> dict[str, Any]:
+        """Both sides of a page break in a table, so that whoever sees one of
+        the pages can tell whether a row was cut."""
+        before = [e for _, e in self.page_elements(int(rest.get("page", 0)) - 1)]
+        last = [e for e in before if e.get("type") == "table"][-1]
+        found: dict[str, Any] = {
+            "last_row_before_break": [text[-60:] for text in _row_texts(last, -1)],
+            "first_row_after_break": [text[:60] for text in _row_texts(rest, 0)],
+            "one_row_cut_in_two": bool(rest.get("row_continues")),
+        }
+        if after := text_after_last_table(before):
+            found["not_joined"] = (
+                f"Text is read after the last table on the earlier page (element {after['_id']}, "
+                f"\"{str(after.get('text') or '')[:80]}\"), so that table ends there and the next is a "
+                "table of its own for as long as that is so. If the first row after the break is only "
+                "the rest of that text, it can be taken out with take_apart_table and joined as text."
+            )
+        return found
+
+    def _no_table_after(self, table: dict[str, Any]) -> str:
+        page = int(table.get("page", 0))
+        last = [e for _, e in self.page_elements(page) if e.get("type") == "table"][-1]
+        if last is not table:
+            return f"Table {last['_id']} comes after it on this page, so it does not go on to the next."
+        return "The next page has no table for it to go on to."
+
     def _cannot_continue(self, table: dict[str, Any]) -> str | None:
-        """Why a table can't go on from one on the page before."""
+        """Why a table can't go on from one on the page before it."""
         page = int(table.get("page", 0))
         before = [e for _, e in self.page_elements(page - 1) if e.get("type") == "table"] if page else []
         if not before:
@@ -2345,9 +2446,9 @@ class RemediationPlan:
         columns, here = before[-1].get("num_cols"), table.get("num_cols")
         if columns != here:
             return (
-                f"The last table on the page before has {columns} columns and this one {here}. A "
-                "table goes on in the same columns: write this one again with write_table, with an "
-                "empty cell where a column has nothing."
+                f"The last table on page {page - 1} has {columns} columns and table {table['_id']} on page "
+                f"{page} has {here}. A table goes on in the same columns: write one of them again with "
+                "write_table, with an empty cell where a column has nothing."
             )
         return None
 

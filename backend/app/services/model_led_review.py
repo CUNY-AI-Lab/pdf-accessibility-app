@@ -37,7 +37,8 @@ ACCESSIBILITY_RULES = """\
 Rules for what a screen reader should speak:
 - Everything real on the page is spoken once. Only three things stay silent: page numbers,
   running headers and footers that repeat across pages, and pure decoration (rules, borders,
-  backgrounds, ornaments). Text that appears once is never decoration: cover-page notices,
+  backgrounds, ornaments). A table's title or header row printed again where the table goes on
+  over a page is such a repeat. Text that appears once is never decoration: cover-page notices,
   contact and copyright lines, dates, captions, photo credits, form instructions.
 - Order follows how a sighted reader takes the page in. Finish a column before the next one.
   A sidebar, callout or box is read whole, where it belongs or after the text it goes with. A
@@ -97,8 +98,8 @@ seems to show in the picture. Files garble symbols, and now and then lose letter
 
 NOT_PROBLEMS = """\
 - page numbers, and headers or footers listed as repeating, being silent
-- a table's header row printed again where the table goes on to a new page, being silent when
-  listed as such: the table is one table, and its headers were given where it began
+- a table's title or header row printed again where the table goes on to a new page, being
+  silent: the table is one table, and both were given where it began
 - a sidebar spoken before or after the text beside it, if it is whole
 - text or a table continued from an earlier page being heard before what is printed above it on
   this page, which keeps it whole
