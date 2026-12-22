@@ -295,6 +295,7 @@ def screen_reader_page_markdown(
     """What a listener hears on each page, in order: headings as ``#`` lines,
     list items as ``-`` lines, tables as HTML and pictures as their description.
     A dash or ``#`` printed at the start of a line has a backslash before it.
+    A word broken at a line end keeps its hyphen, which may be its own.
     Where a table or text runs over, CONTINUES ends its part on one page; on the
     next a table opens with ``<table continued>`` and text begins with CONTINUED. A bullet is the ``-`` alone. ``<link>`` holds a link's words, or its
     label when it has none, and ``<lang es>`` what is marked as another language
@@ -350,6 +351,8 @@ def _screen_reader_text(
         if root is None:
             return "", ["" for _ in pdf.pages], replaced, [set() for _ in pdf.pages]
         pages_text = read_page_text(pdf_path, only_pages)
+        for page_text in pages_text:
+            page_text.line_end_hyphens = markdown
         role_map = root.get("/RoleMap")
         blocks: list[str] = []
         reader = MarkedContentReader(pdf, glyphs, pages_text)

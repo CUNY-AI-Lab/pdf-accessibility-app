@@ -750,16 +750,7 @@ def _characters_in_sync(
 ) -> list[Shown]:
     """The characters drawn inside boxes in user space, in the order the text
     runs, without spaces."""
-    with PDFIUM_LOCK:
-        doc = pdfium.PdfDocument(str(input_pdf))
-        try:
-            page = doc[page_index].get_textpage()
-            characters = [
-                (_squeezed(page.get_text_range(i, 1)), page.get_charbox(i, loose=True))
-                for i in range(page.count_chars())
-            ]
-        finally:
-            doc.close()
+    characters = [(_squeezed(char), box) for char, box in _characters(input_pdf, page_index)]
     return [
         (number, char[0], (left, bottom, right, top))
         for number, box in enumerate(boxes)
@@ -770,9 +761,9 @@ def _characters_in_sync(
     ]
 
 
-def _glyphs_sync(input_pdf: Path, page_index: int, frame: PageFrame) -> list[Glyph]:
-    """Every character drawn on a page, in the order the text runs, with its
-    box in the plan's frame."""
+def _characters(input_pdf: Path, page_index: int) -> list[tuple[str, CharBox]]:
+    """Every character of a page and its box in user space, in the order the
+    text runs. PDFium has a code of its own for a hyphen that ends a line."""
     with PDFIUM_LOCK:
         doc = pdfium.PdfDocument(str(input_pdf))
         try:
@@ -783,6 +774,13 @@ def _glyphs_sync(input_pdf: Path, page_index: int, frame: PageFrame) -> list[Gly
             ]
         finally:
             doc.close()
+    return [("-" if char in {"\x02", "\ufffe"} else char, box) for char, box in drawn]
+
+
+def _glyphs_sync(input_pdf: Path, page_index: int, frame: PageFrame) -> list[Glyph]:
+    """Every character drawn on a page, in the order the text runs, with its
+    box in the plan's frame."""
+    drawn = _characters(input_pdf, page_index)
     glyphs: list[Glyph] = []
     spaced = True
     for text, (left, bottom, right, top) in drawn:
@@ -790,7 +788,7 @@ def _glyphs_sync(input_pdf: Path, page_index: int, frame: PageFrame) -> list[Gly
             spaced = True
             continue
         box = frame.to_docling({"l": left, "b": bottom, "r": right, "t": top})
-        glyphs.append(Glyph("-" if text in "\x02\ufffe" else text, box, spaced))
+        glyphs.append(Glyph(text, box, spaced))
         spaced = False
     return glyphs
 
@@ -951,16 +949,7 @@ def _word_places_sync(
 ) -> list[WordPlace]:
     """Each place these words stand inside the boxes, in the order the page's
     text runs."""
-    with PDFIUM_LOCK:
-        doc = pdfium.PdfDocument(str(input_pdf))
-        try:
-            page = doc[page_index].get_textpage()
-            drawn = [
-                (page.get_text_range(i, 1), page.get_charbox(i, loose=True))
-                for i in range(page.count_chars())
-            ]
-        finally:
-            doc.close()
+    drawn = _characters(input_pdf, page_index)
     # Each squeezed letter with its character's box and number, and whether a word starts there.
     letters: list[tuple[str, CharBox, bool, int]] = []
     previous: CharBox | None = None

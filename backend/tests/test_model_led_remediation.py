@@ -477,6 +477,22 @@ async def test_texts_put_together_are_read_in_the_order_given(tmp_path: Path) ->
     assert plan.reading(0) == "The oldest boat is in the harbor."
 
 
+async def test_a_word_broken_at_a_line_end_keeps_its_hyphen_until_told_otherwise(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "broken.pdf", [[("Bring a student-", 12, 700), ("created guide for evalu-", 12, 686), ("ation.", 12, 672)]])
+    line = _element("paragraph", "Bring a student-created guide for evaluation.", 672)
+    line["bbox"]["t"] = 712.0
+    plan = await _compiled(path, _structure([line]))
+    assert plan.reading(0) == "Bring a student-created guide for evalu-ation."
+    made = await plan.handle_replace_words(0, "evalu-ation", "evaluation")
+    assert made["ok"], made
+    # Part of a word, whose other part is on the next line.
+    made = await plan.handle_replace_words(0, "student", "Student")
+    assert made["ok"], made
+    await plan.read_back()
+    assert plan.reading(0) == "Bring a Student-created guide for evaluation."
+    assert not plan.unfinished([0])
+
+
 async def test_a_split_gives_each_part_the_words_of_its_own_boxes(tmp_path: Path) -> None:
     """The layout step joined a caption to the column beside it."""
     caption, column = "A picture of an eye", "Scans are not new and doctors use them"

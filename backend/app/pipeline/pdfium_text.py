@@ -53,6 +53,9 @@ class PageText:
     marked: dict[tuple[StreamKey, int], list[int]] = field(
         default_factory=lambda: defaultdict(list)
     )
+    # Whether a word broken at a line end keeps the hyphen the file has there.
+    # Nothing in the file says whether it is the word's own ("student-created").
+    line_end_hyphens: bool = False
 
     def text(self, indices: list[int], actual_texts: list[str] | None = None) -> str:
         """The characters at ``indices`` as text: pdfium's inferred spaces
@@ -77,7 +80,7 @@ class PageText:
                     parts.append(" ")
             elif self.chars[index] != LINE_END_HYPHEN:
                 parts.append(self.reads_as.get(index, self.chars[index]))
-            elif self._in_address(index):
+            elif self.line_end_hyphens or self._in_address(index):
                 # A web or email address is only ever broken at its own hyphen.
                 parts.append("-")
         # pdfium gives UTF-16 code units; join surrogate pairs into characters.
