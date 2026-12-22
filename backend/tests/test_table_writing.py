@@ -639,10 +639,17 @@ async def test_a_table_that_goes_on_has_the_header_column_it_began_with(tmp_path
     assert "<th" not in plan.reading(1)
 
 
-async def test_a_table_with_row_headers_on_its_later_pages_only_is_told_to_those_who_see_one_page(
-    tmp_path: Path,
-) -> None:
+async def test_a_header_column_set_on_a_later_page_is_the_whole_tables(tmp_path: Path) -> None:
+    plan = await _compiled(*_table_over_two_pages(tmp_path, (False, True)))
+    assert "<th>Library</th><td>9:30</td>" in plan.reading(0) and "<th>Room</th>" in plan.reading(0)
+    assert "<th>Lab</th>" in plan.reading(1) and not plan.uneven_tables
+
+
+async def test_a_table_headed_on_some_pages_only_is_told_to_those_who_see_one_page(tmp_path: Path) -> None:
+    """As when the fixers of its pages said different things."""
     path, structure = _table_over_two_pages(tmp_path, (False, True))
+    for cell in structure["elements"][0]["cells"]:
+        cell["header_given"] = True
     plan = await _compiled(path, structure)
     assert plan.uneven_tables == [{0: False, 1: True}]
 

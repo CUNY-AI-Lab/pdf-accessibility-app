@@ -231,6 +231,33 @@ def _tables_in_line(
     return last, first
 
 
+def share_header_columns(pages: dict[int, list[dict]], frames: list[PageFrame]) -> None:
+    """Give the header column someone set on a later page of a table to the
+    page before too, and so on to where the table begins. From there it goes
+    to the rest (see _mark_table_continuation)."""
+    for number in sorted(pages, reverse=True):
+        previous = pages.get(number - 1, [])
+        if not previous or not any(e.get("continues") for e in pages[number] if e.get("type") == "table"):
+            continue
+        parts = _tables_in_line(previous, pages[number], (frames[number - 1], frames[number]))
+        if parts and is_decided(parts[1]):
+            _head_rows(parts[0], _header_columns(parts[1]))
+
+
+def _head_rows(table: dict, columns: set[int]) -> None:
+    """Make the cells of these columns the headers of their rows, but for
+    those someone has decided about."""
+    top = _column_header_rows(table)
+    for cell in _cells(table):
+        if (
+            cell.get("col", 0) in columns
+            and cell.get("row", 0) not in top
+            and not cell.get("header_given")
+            and not _spans(cell, table)
+        ):
+            cell["is_header"] = cell["row_header"] = True
+
+
 def pages_made_together(
     wanted: Iterable[int], pages: dict[int, list[dict]], frames: list[PageFrame]
 ) -> set[int]:
@@ -347,10 +374,7 @@ def _mark_table_continuation(root: dict, table: dict, elements: list[dict]) -> b
                 "_repeats_header": True,
             }
         )
-    headed = _header_columns(root)
-    for cell in _cells(table):
-        if cell.get("col", 0) in headed and not cell.get("header_given") and not _spans(cell, table):
-            cell["is_header"] = cell["row_header"] = True
+    _head_rows(table, _header_columns(root))
     table["_continues_table"] = root
     return True
 

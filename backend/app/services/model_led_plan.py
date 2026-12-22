@@ -53,7 +53,11 @@ from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, place_by_posit
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy, headings_in
 from app.pipeline.tagger_ownership import _word_break
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
-from app.pipeline.tagger_table_structure import GO_IN_LIST_ITEMS, text_after_last_table
+from app.pipeline.tagger_table_structure import (
+    GO_IN_LIST_ITEMS,
+    share_header_columns,
+    text_after_last_table,
+)
 from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
 from app.services.model_led_review import Problem, page_digest, spoken_for_review, without_marks
@@ -3516,6 +3520,10 @@ class RemediationPlan:
                 await to_thread(self.adopt_page_plans, draft.page_plans)
             # Others may go on editing while this is made.
             revision, claimed = self.revision, set(self._claimed)
+            share_header_columns(
+                {page: [e for _, e in self.page_elements(page)] for page in range(self.page_count)},
+                self.frames(),
+            )
             structure, alts, _ = self.export_clean_plan(with_ids=True)
             made_from = {eid: _held_by(elem) for eid, elem in self._by_id().items()}
             keys = _page_keys(structure, alts, self.page_count)
