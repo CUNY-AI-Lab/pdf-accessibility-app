@@ -103,6 +103,8 @@ NOT_PROBLEMS = """\
 - spacing, hyphens and single line breaks left over from text extraction, outside a heading
 - a picture's words being spoken as its description, when it is listed as holding no text, even
   when it shows a table
+- a link in a header or footer that stays silent being announced by its label, once on each page:
+  a PDF has to keep every link in reach
 - where a link can be clicked and where it goes: those are the author's. A link may cover only
   part of an address, and underlined words may not be a link in the file
 - \u25af in the spoken text: a symbol a later step repairs

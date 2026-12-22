@@ -342,13 +342,15 @@ def _read_back_sync(pdf_path: Path, only_pages: Collection[int] | None = None) -
 _FIELD_TYPES = {"/Tx": "text", "/Btn": "button", "/Ch": "choice", "/Sig": "signature"}
 
 
-def _links_with_words(pdf: pikepdf.Pdf) -> set[tuple[int, int]]:
-    """Link annotations whose tag holds some of the page's words as well."""
+def _links_as_tagged(pdf: pikepdf.Pdf) -> tuple[set[tuple[int, int]], dict[tuple[int, int], tuple[int, int]]]:
+    """Link annotations whose tag holds some of the page's words as well, and
+    those that are only the rest of another, whose tag they share."""
     root = pdf.Root.get("/StructTreeRoot")
     if not isinstance(root, pikepdf.Dictionary) or "/ParentTree" not in root:
-        return set()
+        return set(), {}
     tags = pikepdf.NumberTree(root.ParentTree)
-    found = set()
+    found, rest = set(), {}
+    first: dict[tuple[int, int], tuple[int, int]] = {}
     for page in pdf.pages:
         for annot in page.get("/Annots") or []:
             if not isinstance(annot, pikepdf.Dictionary) or annot.get("/Subtype") != "/Link":
@@ -358,11 +360,13 @@ def _links_with_words(pdf: pikepdf.Pdf) -> set[tuple[int, int]]:
             number = annot.get("/StructParent")
             tag = tags[int(number)] if number is not None and int(number) in tags else None
             kids = tag.get("/K") if isinstance(tag, pikepdf.Dictionary) else None
+            if tag is not None and first.setdefault(tag.objgen, annot.objgen) != annot.objgen:
+                rest[annot.objgen] = first[tag.objgen]
             if isinstance(kids, pikepdf.Array) and any(
                 not isinstance(kid, pikepdf.Dictionary) or kid.get("/Type") != "/OBJR" for kid in kids
             ):
                 found.add(annot.objgen)
-    return found
+    return found, rest
 
 
 def _named_destinations(pdf: pikepdf.Pdf) -> dict[str, Any]:
@@ -414,10 +418,11 @@ def _read_annotations_sync(
     with inspection_pdf(pdf_path) as pdf:
         page_index = {page.obj.objgen: idx for idx, page in enumerate(pdf.pages)}
         named = _named_destinations(pdf)
-        speaking = _links_with_words(pdf)
+        speaking, rest = _links_as_tagged(pdf)
         for page in pdf.pages:
             links: list[dict[str, Any]] = []
             fields: list[dict[str, Any]] = []
+            numbers: dict[tuple[int, int], int] = {}
             for annot in page.get("/Annots") or []:
                 if not isinstance(annot, pikepdf.Dictionary):
                     continue
@@ -432,9 +437,11 @@ def _read_annotations_sync(
                         )
                         number = _destination_page(dest, named, page_index)
                         target = f"page {number + 1} of this document" if number is not None else "a place in this document"
+                    numbers[annot.objgen] = len(links)
                     links.append(
                         {
                             "index": len(links),
+                            "rest_of": numbers.get(rest.get(annot.objgen, (0, 0))),
                             "label": str(annot.get("/Contents") or "").strip(),
                             "target": target[:300],
                             "own_words": annot.objgen in speaking,
@@ -1575,7 +1582,9 @@ class RemediationPlan:
                         + self._lies_on(page, item["rect"])
                     )
                     + f", goes to {item['target']}"
-                    for item in [i for i in found.get("links", []) if not i["hidden"]][:80]
+                    for item in [
+                        i for i in found.get("links", []) if not i["hidden"] and i["rest_of"] is None
+                    ][:80]
                 ),
                 *(
                     f'- form field {item["index"]} ({item["field_type"]}): spoken "{item["label"]}"'
@@ -2733,6 +2742,9 @@ class RemediationPlan:
             if not isinstance(index, int) or not 0 <= index < len(known):
                 errors.append(f"no {kind[:-1]} {index} on page {page}")
                 continue
+            # The rest of a link is announced with it.
+            if (first := known[index].get("rest_of")) is not None:
+                index = first
             if not any(character.isalnum() for character in label):
                 errors.append(f"{kind[:-1]} {index} on page {page} needs words: say where it goes or what it is for")
                 continue

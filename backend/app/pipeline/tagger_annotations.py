@@ -218,7 +218,10 @@ def _tag_link_annotations(
 
     has_link_annotation = False
     tagged = 0
-    for idx, annotation in enumerate(annots):
+    # The rest of a link comes after the link itself.
+    for idx, annotation in sorted(
+        enumerate(annots), key=lambda numbered: numbered[1].objgen in builder.rest_of_link
+    ):
         try:
             if annotation.get("/Subtype") != pikepdf.Name("/Link"):
                 continue

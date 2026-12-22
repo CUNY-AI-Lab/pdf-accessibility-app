@@ -85,7 +85,8 @@ with a close-up and the file's own letters, because a model reads past an author
 - **Accents.** An accent drawn as a character of its own is read with the letter it sits over.
   Only that word is respelled, so the rest of the text can still be changed.
 - **Links.** Links to the same place with nothing between their words are one link, as when a link
-  runs over a line. So is a link with no words beside one that has them.
+  runs over a line. So is a link with no words beside one that has them. A link in a footer that
+  stays silent is still announced, once, by its label: every link has to stay in reach.
 
 ## Settings
 

@@ -2009,6 +2009,34 @@ async def test_a_link_with_no_words_says_what_it_lies_on(tmp_path: Path) -> None
     assert "on element 2 (figure)" in plan.annotation_note(0)
 
 
+async def test_the_pieces_of_a_link_in_a_silent_footer_are_one_link(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "footer.pdf", [[(BODY, 12, 600), ("Shared under an open license", 9, 40)]])
+    place = "https://example.edu/license"
+    _add_links(
+        path, ([72, 38, 120, 50], place), ([118, 38, 124, 50], place), ([122, 38, 190, 50], place),
+        ([190, 38, 200, 50], "https://example.edu/help"),
+    )
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600), _element("artifact", "Shared", 40)]))
+    assert plan.reading(0).count("<link>") == 2 and plan.annotation_note(0).count("goes to") == 2
+    # A label for any piece is the link's.
+    assert plan.handle_set_link_labels([{"page": 0, "index": 2, "label": "Open license"}])["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert plan.reading(0).count("<link>Open license</link>") == 1 == plan.reading(0).count("license")
+    assert not checked["verapdf"]["failed_rules"]
+
+
+async def test_a_link_with_no_words_beside_one_to_the_same_place_is_the_rest_of_it(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "rest.pdf", [[(BODY, 12, 600)]])
+    words, place = _link_over(path, "survey"), "https://example.edu/who"
+    end = _link_over(path, "harbor")
+    # Past the end of the text, where only a space was.
+    _add_links(path, (end, place), ([end[2] + 5, end[1], end[2] + 8, end[3]], place), (words, "https://example.edu/"))
+    text = _element("paragraph", BODY, 600)
+    text["bbox"]["r"] = end[2] + 3
+    plan = await _compiled(path, _structure([text]))
+    assert plan.reading(0).count("<link>") == 2 and "example" not in plan.reading(0)
+
+
 async def test_labels_reach_the_link_and_field_they_were_written_for(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "form.pdf", [[(BODY, 12, 600)]])
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:

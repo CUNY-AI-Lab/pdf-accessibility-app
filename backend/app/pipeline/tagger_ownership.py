@@ -442,7 +442,8 @@ def _give_links_their_words(
     for (number, before, link), (following, after, more) in pairwise(drawn_on):
         if (
             link and more and following - number <= 1
-            and homes.get(link.link_key) == homes.get(more.link_key) is not None
+            # In the same text, or both in text that stays silent.
+            and homes.get(link.link_key) == homes.get(more.link_key)
             and part_of(before[-1]) == part_of(after[0])
             and (first := whole_link[link.link_key]).link_key != whole_link[more.link_key].link_key
             and link_destination(link.annotation) == link_destination(more.annotation) is not None
