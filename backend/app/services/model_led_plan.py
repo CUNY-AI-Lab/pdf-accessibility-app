@@ -2200,6 +2200,16 @@ class RemediationPlan:
             for cell in cells
         )
 
+    def second_header_note(self, page: int) -> str:
+        """The header row of a table that goes on here, for a reviewer, when
+        it isn't the one the table began with."""
+        found = [self._read_twice(e) for _, e in self.page_elements(page) if e.get("type") == "table"]
+        return "\n".join(
+            f"- {' | '.join(rows['after_the_break'])}\n  The table began with: {' | '.join(rows['where_the_table_begins'])}"
+            for rows in (item.get("header_rows") for item in found)
+            if rows
+        )
+
     async def page_view(self, page: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """A page's elements, and its picture with each one boxed and numbered."""
         elements = self.serialize_page_elements(page)
@@ -2208,6 +2218,8 @@ class RemediationPlan:
         for item in elements:
             if item["id"] in divided:
                 item["line_drawn_between"] = divided[item["id"]]
+            if item["type"] == "table":
+                item |= self._read_twice(by_id[item["id"]])
             box = by_id[item["id"]].get("bbox")
             if item["type"] == "figure" and isinstance(box, dict):
                 urls = await to_thread(_decode_figure_qr_urls_sync, self.input_pdf, page, box)
@@ -2643,7 +2655,8 @@ class RemediationPlan:
             "header_rows": {
                 "where_the_table_begins": headers[0],
                 "after_the_break": headers[1],
-                "why": "They are not the same words, so both are read. Another header can mean another table.",
+                "why": "They are not the same words, so both are read as headers. The row after the break "
+                "may be no header, or the header of another table.",
             }
         }
 

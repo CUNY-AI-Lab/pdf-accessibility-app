@@ -523,6 +523,8 @@ def test_the_words_of_each_list_item_are_told_apart() -> None:
         ("the rest</p><p>next</p>", {"the rest": "P", "next": "P"}),
         ("the rest</p>", {"the rest": "P"}),
         ("the rest</p></li><li>next</li></ul>", {"the rest": "L LI", "next": "L LI"}),
+        ("<ul continued><li continued>the rest</li><li>next</li></ul>", {"the rest": "L LI", "next": "L LI"}),
+        ("<p continued>the rest</p>", {"the rest": "P"}),
     ],
 )
 def test_a_cell_can_begin_with_the_rest_of_an_item_or_paragraph(html: str, places: dict[str, str]) -> None:
@@ -536,8 +538,8 @@ def test_a_cell_can_begin_with_the_rest_of_an_item_or_paragraph(html: str, place
     assert found == wanted and cell.goes_on
 
 
-@pytest.mark.parametrize("html", ["<p>a<ul><li>b</li></ul></p>", "<ul><li>a</li></li><li>b</li></ul></ul>", "a<br>b", "a<p>b</p></p>"])
-def test_a_closing_tag_too_many_does_not_say_that_a_cell_goes_on(html: str) -> None:
+@pytest.mark.parametrize("html", ["<p>a<ul><li>b</li></ul></p>", "<ul><li>a</li></li><li>b</li></ul></ul>", "a<br>b", "a<p>b</p></p>", "a<p continued>b</p>"])
+def test_only_its_beginning_says_that_a_cell_goes_on(html: str) -> None:
     [cell] = parse_table(f"<table><tr><td>{html}</td></tr></table>").cells
     assert not cell.goes_on
 
@@ -772,6 +774,14 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
             "<p continued>sign in</p> <p>at the desk</p>",
             {"/P": 3},
         ),
+        # One page's fixer calls it a paragraph, and the other's an item.
+        (
+            "<ul><li>Bring a card</li><li>and then</li></ul>",
+            "<p continued>sign in</p><ul><li>at the desk</li></ul>",
+            "<ul><li>Bring a card</li> <li>and then</li></ul>",
+            "<ul continued><li continued>sign in</li> <li>at the desk</li></ul>",
+            {"/L": 1, "/LI": 3, "/LBody": 3},
+        ),
         # Told only that the row was cut, what each page has stays apart.
         (
             "<p>Bring a card</p><p>and then</p>",
@@ -967,6 +977,16 @@ async def test_the_headings_in_a_cell_can_be_made_plain_text(tmp_path: Path) -> 
     assert "Reading list" in plan.reading(0) and "<ul><li>Chapter two</li></ul>" in plan.reading(0)
     assert not re.search(r"<h\d>", plan.reading(0)) and not plan.outline()
     assert not checked["verapdf"]["failed_rules"]
+
+
+async def test_a_header_row_after_a_page_break_is_pointed_out_to_whoever_looks_there(tmp_path: Path) -> None:
+    plan = await _compiled(*_table_over_two_pages(tmp_path, (True, True)))
+    assert plan.handle_update_table(0, header_rows=1, continues_on_next_page=True)["ok"]
+    assert plan.handle_update_table(1, header_rows=0)["ok"] and not plan.second_header_note(1)
+    assert plan.handle_update_table(1, header_rows=1)["ok"]
+    [shown] = (await plan.page_view(1))[0]
+    assert shown["header_rows"]["after_the_break"][0] == "Lab" and "Lab" in plan.second_header_note(1)
+    assert not plan.second_header_note(0)
 
 
 async def test_a_table_goes_on_only_from_one_that_ends_its_page(tmp_path: Path) -> None:

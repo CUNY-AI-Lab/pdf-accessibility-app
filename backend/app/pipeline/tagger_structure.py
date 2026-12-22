@@ -41,6 +41,13 @@ def _tag_name(node: pikepdf.Object) -> str | None:
     return str(node.get("/S")) if isinstance(node, pikepdf.Dictionary) and "/S" in node else None
 
 
+def _last_open(node: pikepdf.Object) -> pikepdf.Object:
+    """The list item or paragraph that ends a list, inside any lists in it."""
+    while len(node.K) and _tag_name(node.K[-1]) in {"/L", "/LI", "/LBody", "/P"}:
+        node = node.K[-1]
+    return node
+
+
 def _is_list(node: pikepdf.Object) -> bool:
     return _tag_name(node) == "/L"
 
@@ -969,9 +976,13 @@ class StructTreeBuilder:
     def _join_content(self, part: pikepdf.Object, into: pikepdf.Object, goes_on: bool) -> None:
         """Put what a tag holds at the end of another. A list or table that
         ends the one and begins the other is one, and so, with ``goes_on``, is
-        an item or a paragraph."""
+        an item or a paragraph. What was called a paragraph after the break
+        goes on in the last item, if a list ends the page before."""
         self._give_content(part, into)
         rest = list(part.K)
+        if goes_on and rest and len(into.K) and _is_list(into.K[-1]) and _tag_name(rest[0]) == "/P":
+            self._join_content(rest.pop(0), _last_open(into.K[-1]), False)
+            goes_on = False
         if len(into.K) and rest:
             above, below = into.K[-1], rest[0]
             if (

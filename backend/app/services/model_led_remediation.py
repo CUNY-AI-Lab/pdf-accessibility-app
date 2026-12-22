@@ -358,6 +358,12 @@ class Reviewers:
                 "upright line, or the edge of a colored box, between them. See in the picture whether "
                 f"it divides two columns, whose words are then different cells:\n{divided}"
             )
+        if second := plan.second_header_note(page):
+            notes.append(
+                f"On page {page + 1} a table goes on from the page before, and this row of it is spoken as "
+                "column headers, though the table began with others. See in the picture whether it is a "
+                f"header row:\n{second}"
+            )
         if replaced := plan.replaced_note(page):
             notes.append(
                 f"On page {page + 1}, these words replace the file's own text. Only garbled symbols, "

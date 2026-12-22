@@ -181,7 +181,7 @@ PAGE_TOOLS = [
         "are all the elements that hold its words, those add_drawn_element made of words that are "
         "only drawn among them; words of theirs outside the table become elements of their own. `html` is the whole table as this page prints "
         "it, or several <table>s if it is really more than one, with <table>, <tr>, <th>, <td>, colspan and rowspan; on a <th> that heads its row, put "
-        'scope="row". A cell can hold lists (<ul><li>, without their bullets), lists inside their items, headings (<h1> to <h6>), a <p> for each paragraph when it has several, and a <table> printed inside it. In a row that a page break cut, an item or paragraph that began on the page before has only its closing tag. Copy every word into its cell and leave empty cells empty. What is spoken is '
+        'scope="row". A cell can hold lists (<ul><li>, without their bullets), lists inside their items, headings (<h1> to <h6>), a <p> for each paragraph when it has several, and a <table> printed inside it. In a row that a page break cut, <li continued> or <p continued> is the rest of an item or paragraph that began on the page before. Copy every word into its cell and leave empty cells empty. What is spoken is '
         "still the file's own text: your words only show which cell each belongs in.",
         {"ids": {**_list(INTEGER), "minItems": 1}, "html": TEXT},
         "ids",

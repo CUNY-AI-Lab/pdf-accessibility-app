@@ -187,6 +187,9 @@ class _Reader(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         inner = self._inner_rows()
+        if self.cell is not None and tag in {"li", "p"} and "continued" in dict(attrs):
+            # As the rest of what the page before began is written where a page is read.
+            self.cell["goes_on"] |= all(word.startswith(_HERE) for word in self.cell["text"].split())
         if tag == "table" and self.cell is None:
             self.starts.append(len(self.rows))
         elif tag == "table":
