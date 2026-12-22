@@ -52,7 +52,6 @@ from app.services.model_led_review import (
     Problem,
     arbitrate,
     chat,
-    is_false_alarm,
     merge_problems,
     page_digest,
     review_with,
@@ -488,8 +487,6 @@ class Reviewers:
                 else merge_problems(p for reading in readings for p in reading or [])
             )
         else:
-            spoken = self.plan.reading(place)
-            silent = self.plan.silent[place] if place < len(self.plan.silent) else []
             found = await review_with(
                 client,
                 PAGE_REVIEW_PROMPT,
@@ -497,7 +494,6 @@ class Reviewers:
                 pages=[place],
                 effort=self.effort,
             )
-            found = found and [p for p in found if not is_false_alarm(p, spoken, silent)]
         if found and before is None and reader > 0:
             # The first reader saw nothing wrong here. In December 2026 trials
             # four in five such reports were mistaken, and each would have cost

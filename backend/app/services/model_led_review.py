@@ -25,7 +25,7 @@ from typing import Any
 import httpx
 
 from app.services.llm_client import LlmClient, ModelAccessRefused, StillThinking
-from app.services.unspoken_text import UnspokenLine, line_key
+from app.services.unspoken_text import line_key
 
 logger = logging.getLogger(__name__)
 
@@ -334,23 +334,6 @@ def parse_problems(
             )
         )
     return problems
-
-
-def is_false_alarm(problem: Problem, spoken: str, silent: Iterable[UnspokenLine]) -> bool:
-    """Whether the file itself disproves a claim that text is never spoken.
-
-    Words found in the spoken text are spoken. Page numbers and running headers
-    are silent on purpose. Anything the file can't settle stays a problem.
-    """
-    if problem.kind != "missing_text":
-        return False
-    quote = _words(problem.quote)
-    if not quote:
-        return False
-    if len(quote.split()) >= 3 and f" {quote} " in f" {_words(without_marks(spoken))} ":
-        return True
-    expected = [_words(line.text) for line in silent if line.kind != "unexplained"]
-    return any(quote == text or f" {quote} " in f" {text} " for text in expected if text)
 
 
 def same_problem(one: Problem, other: Problem) -> bool:
