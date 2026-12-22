@@ -249,7 +249,7 @@ def _same_pictures_sync(pdf_path: Path, figures: list[dict[str, Any]]) -> dict[i
     return first
 
 
-def _render_pages_together_sync(pdf_path: Path, pages: Sequence[int], first_number: int) -> str:
+def _render_pages_together_sync(pdf_path: Path, pages: Sequence[int]) -> str:
     """Several pages small in one picture, each under its number, to see what
     looks alike from page to page."""
     small = []
@@ -270,7 +270,7 @@ def _render_pages_together_sync(pdf_path: Path, pages: Sequence[int], first_numb
     for place, (number, img) in enumerate(zip(pages, small, strict=True)):
         x, y = place % TOGETHER_COLUMNS * (TOGETHER_WIDTH + gap), place // TOGETHER_COLUMNS * height
         sheet.paste(img, (x, y + title))
-        draw.text((x + 6, y + 2), f"page {number + first_number}", fill=(255, 255, 255), font=font)
+        draw.text((x + 6, y + 2), f"page {number + 1}", fill=(255, 255, 255), font=font)
     return _picture_url(sheet)
 
 
@@ -1392,7 +1392,7 @@ class RemediationPlan:
         # Line -> id, so a line keeps its id however often the file is remade.
         self._line_ids: dict[tuple[object, ...], str] = {}
         self._images: dict[int, str] = {}
-        self._together: dict[tuple[tuple[int, ...], int], str] = {}
+        self._together: dict[tuple[int, ...], str] = {}
 
     def _new_id(self) -> int:
         self._next_id += 1
@@ -1497,16 +1497,14 @@ class RemediationPlan:
             self._images[page] = await to_thread(_render_page_image_sync, self.input_pdf, page)
         return self._images[page]
 
-    async def pages_together(self, pages: Sequence[int], first_number: int = 0) -> list[tuple[Sequence[int], str]]:
+    async def pages_together(self, pages: Sequence[int]) -> list[tuple[Sequence[int], str]]:
         """Pictures of many pages, small, each with the pages it shows."""
         shown = []
         for at in range(0, len(pages), TOGETHER_PAGES):
             some = tuple(pages[at : at + TOGETHER_PAGES])
-            if (some, first_number) not in self._together:
-                self._together[(some, first_number)] = await to_thread(
-                    _render_pages_together_sync, self.input_pdf, some, first_number
-                )
-            shown.append((some, self._together[(some, first_number)]))
+            if some not in self._together:
+                self._together[some] = await to_thread(_render_pages_together_sync, self.input_pdf, some)
+            shown.append((some, self._together[some]))
         return shown
 
     def page_snapshot(self, page: int) -> dict[str, Any]:
@@ -2076,7 +2074,7 @@ class RemediationPlan:
             return error
         page = int(elem.get("page", 0))
         if page == self.page_count - 1:
-            return f"Page {page} is the last page, so element {eid} ends where the file does."
+            return f"Page {page + 1} is the last page, so element {eid} ends where the file does."
         if rest is None or int(rest.get("page", 0)) != page + 1:
             texts = self._texts(page + 1, self._joined_with(elem))
             if not texts:
@@ -2297,7 +2295,7 @@ class RemediationPlan:
         for page in [p for p in pages if isinstance(p, int) and 0 <= p < self.page_count][:4]:
             elements, image = await self.page_view(page)
             shown.append({"page": page, "elements": elements})
-            images += [{"type": "text", "text": f"Page {page}:"}, image]
+            images += [{"type": "text", "text": f"Page {page + 1}:"}, image]
         return {"pages": shown}, images
 
     async def handle_look_across_pages(
@@ -2305,7 +2303,7 @@ class RemediationPlan:
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         pages = [p for p in range(first, last + 1) if 0 <= p < self.page_count][:MAX_PAGES_ACROSS]
         if not pages:
-            return {"ok": False, "error": f"The pages are 0 to {self.page_count - 1}."}, []
+            return {"ok": False, "error": f"The pages are 1 to {self.page_count}."}, []
         images = [
             {"type": "image_url", "image_url": {"url": picture}}
             for _, picture in await self.pages_together(pages)
@@ -2332,7 +2330,7 @@ class RemediationPlan:
         padding = 24 if elem_id is not None else 0
         uri = await to_thread(_render_part_sync, self.input_pdf, page, part, padding)
         return {"ok": True, "page": page}, [
-            {"type": "text", "text": f"{name} of page {page}, enlarged:"},
+            {"type": "text", "text": f"{name} of page {page + 1}, enlarged:"},
             {"type": "image_url", "image_url": {"url": uri}},
         ]
 
@@ -2384,7 +2382,7 @@ class RemediationPlan:
         current = dict(self.page_elements(page))
         wanted = list(dict.fromkeys(i for i in element_ids if i in current))
         if not wanted:
-            return {"ok": False, "error": f"None of those ids are on page {page}"}
+            return {"ok": False, "error": f"None of those ids are on page {page + 1}"}
         missing = [i for i in current if i not in wanted]
         before = list(current)
         for eid in missing:
@@ -2532,7 +2530,7 @@ class RemediationPlan:
                 errors.append(
                     f"a list begins with element {elem['_id']} whatever this says: "
                     + (
-                        f"element {before['_id']}, heard just before it on page {before.get('page', 0)}, is a "
+                        f"element {before['_id']}, heard just before it on page {int(before.get('page', 0)) + 1}, is a "
                         f"{before['type']} that is part of no list item, and that ends a list"
                         if before is not None and before.get("type") != "list_item"
                         else "what is heard just before it is in no "
@@ -2736,17 +2734,17 @@ class RemediationPlan:
         texts = [e for e in before if e.get("type") in LINK_TEXT_ELEMENT_TYPES - {"note", "caption"}]
         if not tables or text_after_last_table(before):
             why = (
-                f"Page {page - 1} ends with text, not a table (element {texts[-1]['_id']}, "
+                f"Page {page} ends with text, not a table (element {texts[-1]['_id']}, "
                 f"\"…{_words_of(texts[-1])[-80:]}\"). If the first row after the break is only the rest of "
                 "that text, take the row out with take_apart_table and join it as text. If that text is in the "
                 "table too, write it there with write_table."
                 if texts
-                else f"Page {page - 1} has no table."
+                else f"Page {page} has no table."
             )
         elif (columns := tables[-1].get("num_cols")) != (here := table.get("num_cols")):
             why = (
-                f"The last table on page {page - 1} has {columns} columns and table {table['_id']} on page "
-                f"{page} has {here}. A table goes on in the same columns: write one of them again with "
+                f"The last table on page {page} has {columns} columns and table {table['_id']} on page "
+                f"{page + 1} has {here}. A table goes on in the same columns: write one of them again with "
                 "write_table, with an empty cell where a column has nothing. The rest of a table printed inside "
                 "a cell is written the same way: a row in the columns of the table around it, with a <table> in "
                 "its cell."
@@ -3417,25 +3415,25 @@ class RemediationPlan:
         kept = self.structure.setdefault(store, [])
         updated, errors = 0, []
         for item in updates:
-            page, index = item.get("page"), item.get("index")
+            page, index = int(item.get("page", -1)), item.get("index")
             label = str(item.get(field) or "").strip()
             known = (
                 self.annotations[page][kind]
-                if isinstance(page, int) and 0 <= page < len(self.annotations)
+                if 0 <= page < len(self.annotations)
                 else []
             )
             if not isinstance(index, int) or not 0 <= index < len(known):
-                errors.append(f"no {kind[:-1]} {index} on page {page}")
+                errors.append(f"no {kind[:-1]} {index} on page {page + 1}")
                 continue
             # The rest of a link is announced with it.
             if (first := known[index].get("rest_of")) is not None:
                 index = first
             if not any(character.isalnum() for character in label):
-                errors.append(f"{kind[:-1]} {index} on page {page} needs words: say where it goes or what it is for")
+                errors.append(f"{kind[:-1]} {index} on page {page + 1} needs words: say where it goes or what it is for")
                 continue
             if known[index].get("own_words"):
                 errors.append(
-                    f"link {index} on page {page} already speaks the page's own words, "
+                    f"link {index} on page {page + 1} already speaks the page's own words, "
                     f'"{known[index].get("words") or known[index]["label"]}", so a label would not be '
                     "heard. To change what "
                     "is spoken, change the element the words are in."
@@ -3479,7 +3477,7 @@ class RemediationPlan:
     def handle_preview_page_reading(self, page: int) -> dict[str, Any]:
         """What the last compiled file says on this page."""
         if not 0 <= page < len(self.readings):
-            return {"ok": False, "error": f"Page {page} out of range"}
+            return {"ok": False, "error": f"Page {page + 1} out of range"}
         return {
             "ok": True,
             "page": page,
@@ -3693,7 +3691,7 @@ class RemediationPlan:
         """The part of a page a model gave as [left, top, right, bottom] from
         0 to 1000 (see _box_shown), or why it is none."""
         if not 0 <= page < self.page_count:
-            return f"Page {page} out of range"
+            return f"Page {page + 1} out of range"
         if len(box) != 4:
             return "Give box as [left, top, right, bottom]"
         left, top, right, bottom = (max(0.0, min(1000.0, float(v))) for v in box)
@@ -4294,7 +4292,7 @@ class RemediationPlan:
     def _line_id(self, line: UnspokenLine) -> str:
         where = (line.page, line.text, round(line.bbox["l"]), round(line.bbox["b"]))
         number = sum(key[0] == line.page for key in self._line_ids)
-        return self._line_ids.setdefault(where, f"{line.page}:{number}")
+        return self._line_ids.setdefault(where, f"{line.page + 1}:{number}")
 
     def _read_in_pictures(
         self, boxes: dict[int, list[dict[str, float]]]

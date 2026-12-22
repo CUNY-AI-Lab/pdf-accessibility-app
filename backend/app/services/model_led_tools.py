@@ -1,4 +1,8 @@
-"""The tools a fixer calls, and how each call is carried out on the plan."""
+"""The tools a fixer calls, and how each call is carried out on the plan.
+
+Models count pages from 1, as people do and as the problems they pass to each
+other are worded. The plan counts them from 0; ``run_tool`` and
+``pages_from_one`` turn one into the other, and text is worded from 1."""
 
 from __future__ import annotations
 
@@ -8,7 +12,8 @@ from typing import Any
 from app.services.model_led_plan import EVERY, MAX_PAGES_ACROSS, VALID_TYPES, RemediationPlan
 
 INTEGER = {"type": "integer"}
-PAGE = {"type": "integer", "minimum": 0}
+PAGE = {"type": "integer", "minimum": 1}
+PLACE = {"type": "integer", "minimum": 0}  # a row, a column, or a link or field by its number
 TEXT = {"type": "string"}
 FLAG = {"type": "boolean"}
 LEVEL = {"type": "integer", "minimum": 1, "maximum": 6}
@@ -195,7 +200,7 @@ PAGE_TOOLS = [
         {
             "id": INTEGER,
             "one_for_each": {"type": "string", "enum": ["row", "cell"]},
-            "rows": _list(PAGE),
+            "rows": _list(PLACE),
             "type": TYPE,
         },
         "id",
@@ -207,7 +212,7 @@ PAGE_TOOLS = [
         "exactly as the page has them. For a table, give the cell's row and column. When a whole "
         "element or cell is in that language, set its `lang` instead. An empty `lang` removes the "
         "mark.",
-        {"id": INTEGER, "words": TEXT, "lang": TEXT, "row": PAGE, "col": PAGE},
+        {"id": INTEGER, "words": TEXT, "lang": TEXT, "row": PLACE, "col": PLACE},
         "id",
         "words",
         "lang",
@@ -219,7 +224,7 @@ PAGE_TOOLS = [
         "links, stay as they are. If the `words` are there more than once, `occurrence` says which, "
         "counting from 1. For a table, give the cell's row and column. An empty `spoken` makes those words silent; the same words again "
         "as `spoken` undo a replacement.",
-        {"id": INTEGER, "words": TEXT, "spoken": TEXT, "row": PAGE, "col": PAGE, "occurrence": {"type": "integer", "minimum": 1}},
+        {"id": INTEGER, "words": TEXT, "spoken": TEXT, "row": PLACE, "col": PLACE, "occurrence": {"type": "integer", "minimum": 1}},
         "id",
         "words",
         "spoken",
@@ -268,7 +273,7 @@ PAGE_TOOLS = [
         "speak the page's words that they cover.",
         {
             "updates": _list(
-                _object({"page": PAGE, "index": PAGE, "label": TEXT}, "page", "index", "label")
+                _object({"page": PAGE, "index": PLACE, "label": TEXT}, "page", "index", "label")
             )
         },
         "updates",
@@ -278,7 +283,7 @@ PAGE_TOOLS = [
         "Set what is spoken for form fields, by page and field index.",
         {
             "updates": _list(
-                _object({"page": PAGE, "index": PAGE, "tooltip": TEXT}, "page", "index", "tooltip")
+                _object({"page": PAGE, "index": PLACE, "tooltip": TEXT}, "page", "index", "tooltip")
             )
         },
         "updates",
@@ -414,6 +419,35 @@ class ToolError(Exception):
     """A call that can't be carried out, with what to tell the model."""
 
 
+_PAGE_FIELDS = frozenset(
+    {
+        "page", "pages", "first_page", "last_page", "min_page", "max_page", "start_page",
+        "same_on_pages", "sample_pages", "pages_shown",
+    }
+)
+
+
+def _renumbered(value: Any, by: int, *, is_page: bool = False) -> Any:
+    if isinstance(value, dict):
+        return {key: _renumbered(held, by, is_page=key in _PAGE_FIELDS) for key, held in value.items()}
+    if isinstance(value, list | tuple):
+        return [_renumbered(held, by, is_page=is_page) for held in value]
+    return value + by if is_page and isinstance(value, int) else value
+
+
+def pages_from_one(value: Any) -> Any:
+    """What the plan says, with its pages counted from 1, for a model."""
+    return _renumbered(value, 1)
+
+
+def _lowest_page(args: Any, *, is_page: bool = False) -> int:
+    if isinstance(args, dict):
+        return min((_lowest_page(held, is_page=key in _PAGE_FIELDS) for key, held in args.items()), default=1)
+    if isinstance(args, list):
+        return min((_lowest_page(held, is_page=is_page) for held in args), default=1)
+    return args if is_page and isinstance(args, int) else 1
+
+
 def _pages_touched(plan: RemediationPlan, args: dict[str, Any]) -> set[int]:
     """The pages a call reads or changes, from every id and page it names."""
     by_id = plan._by_id()
@@ -439,13 +473,14 @@ async def run_tool(
     working on the rest at the same time. An edit that leaves everything as it
     was says so, or a model takes it for a fix.
     """
-    if name in _CHANGES_NOTHING:
-        return await _run(plan, name, args, pages)
-    before = plan.plan_digest(pages)
+    if _lowest_page(args) < 1:
+        raise ToolError(f"Pages count from 1, up to {plan.page_count}.")
+    args = _renumbered(args, -1)
+    before = None if name in _CHANGES_NOTHING else plan.plan_digest(pages)
     result, pictures = await _run(plan, name, args, pages)
-    if result.get("ok") and plan.plan_digest(pages) == before:
+    if before is not None and result.get("ok") and plan.plan_digest(pages) == before:
         result["changed_nothing"] = "It was like this already."
-    return result, pictures
+    return pages_from_one(result), pictures
 
 
 async def _run(
@@ -455,7 +490,7 @@ async def _run(
         outside = _pages_touched(plan, args) - set(pages)
         if outside and name not in LOOKING:
             raise ToolError(
-                f"Pages {sorted(outside)} are not yours to change, though you can look at them."
+                f"Pages {sorted(page + 1 for page in outside)} are not yours to change, though you can look at them."
             )
     if name == "inspect_pages":
         return await plan.handle_inspect_pages(list(args["pages"]))

@@ -902,7 +902,7 @@ async def test_a_fixer_cannot_touch_another_fixers_page(tmp_path: Path) -> None:
     with pytest.raises(ToolError):
         await run_tool(plan, "update_elements", {"edits": [{"id": other, "type": "note"}]}, pages=[0])
     # Looking changes nothing.
-    assert (await run_tool(plan, "inspect_pages", {"pages": [1]}, pages=[0]))[1]
+    assert (await run_tool(plan, "inspect_pages", {"pages": [2]}, pages=[0]))[1]
 
 
 async def test_header_cells_and_layout_tables(tmp_path: Path) -> None:
@@ -1401,13 +1401,13 @@ async def test_an_edit_that_changes_nothing_says_so(tmp_path: Path) -> None:
     for name, args, pages in (
         ("set_title", {"title": "Harbor survey"}, None),
         ("update_elements", {"edits": [{"id": text_id, "actual_text": "Forty boats were counted."}]}, [0]),
-        ("set_bookmark_plan", {"entries": [{"title": "Survey", "page": 0, "level": 1}]}, None),
+        ("set_bookmark_plan", {"entries": [{"title": "Survey", "page": 1, "level": 1}]}, None),
     ):
         first, _ = await run_tool(plan, name, args, pages=pages)
         again, _ = await run_tool(plan, name, args, pages=pages)
         assert first["ok"] and "changed_nothing" not in first, name
         assert again["ok"] and "changed_nothing" in again, name
-    looked, _ = await run_tool(plan, "read_page", {"page": 0}, pages=[0])
+    looked, _ = await run_tool(plan, "read_page", {"page": 1}, pages=[0])
     assert "changed_nothing" not in looked
 
 
@@ -1589,8 +1589,8 @@ async def test_each_way_to_add_an_element_works_with_what_it_requires(tmp_path: 
     [line] = plan.undecided_lines(0)
     for name, args in (
         ("add_element", {"line_ids": [line], "type": "heading"}),
-        ("add_drawn_element", {"page": 0, "box": [100, 460, 480, 510], "type": "note", "spoken": NOTICE}),
-        ("add_drawn_element", {"page": 0, "box": [100, 620, 480, 760], "type": "figure", "spoken": "A black bar"}),
+        ("add_drawn_element", {"page": 1, "box": [100, 460, 480, 510], "type": "note", "spoken": NOTICE}),
+        ("add_drawn_element", {"page": 1, "box": [100, 620, 480, 760], "type": "figure", "spoken": "A black bar"}),
     ):
         result, _ = await run_tool(plan, name, args, pages=[0])
         assert result["ok"], (name, result)
@@ -2235,13 +2235,13 @@ async def test_what_needs_two_pages_changed_goes_to_a_fixer_who_can_change_both(
     def fixer(text: str) -> dict[str, Any]:
         if "Problems to fix" not in text:
             return _say("Nothing more to do.")
-        if "Your job is pages [0, 1]." in text and ("The notice has to change." if says_so else "It stays a paragraph.") in text:
+        if "Your job is pages [1, 2]." in text and ("The notice has to change." if says_so else "It stays a paragraph.") in text:
             calls.append("both")
             if solved:
                 edits = [{"id": 0, "type": "heading", "level": 1}, {"id": 1, "type": "heading", "level": 2}]
                 return _call(("update_elements", {"edits": edits}), ("finish", {"summary": "done"}))
         else:
-            calls.append("one" if "Your job is page 0." in text else "both")
+            calls.append("one" if "Your job is page 1." in text else "both")
         if says_so:
             return _call(("cannot_fix", {"problem_id": "P1", "reason": "The notice has to change."}))
         return _call(("finish", {"summary": "It stays a paragraph."}))
@@ -2270,7 +2270,7 @@ async def test_a_page_is_not_read_for_what_only_the_whole_document_shows(tmp_pat
         "fixer",
         lambda text: _call(
             ("update_elements", {"edits": [{"id": 1, "actual_text": f"{BODY} Seen."}]}),
-            ("set_bookmark_plan", {"entries": [{"title": "Boats", "page": 0, "level": 1}]}),
+            ("set_bookmark_plan", {"entries": [{"title": "Boats", "page": 1, "level": 1}]}),
         )
         if "It is named badly" in text
         else _say("Done."),
@@ -2336,9 +2336,9 @@ async def test_a_fixer_can_look_across_pages(tmp_path: Path) -> None:
     plan = await _compiled(
         path, _structure([_element("paragraph", BODY, 600, page=n) for n in range(10)], pages=10)
     )
-    shown, pictures = await run_tool(plan, "look_across_pages", {"first_page": 1, "last_page": 40})
-    assert shown == {"ok": True, "pages_shown": [1, 9]} and len(pictures) == 2
-    refused, pictures = await run_tool(plan, "look_across_pages", {"first_page": 12, "last_page": 14})
+    shown, pictures = await run_tool(plan, "look_across_pages", {"first_page": 2, "last_page": 41})
+    assert shown == {"ok": True, "pages_shown": [2, 10]} and len(pictures) == 2
+    refused, pictures = await run_tool(plan, "look_across_pages", {"first_page": 13, "last_page": 15})
     assert not refused["ok"] and not pictures
 
 
@@ -2532,7 +2532,7 @@ async def test_changes_and_finish_take_one_turn(tmp_path: Path) -> None:
         "fixer",
         _script(
             _call(
-                ("add_element", {"line_ids": ["0:0"], "type": "paragraph"}),
+                ("add_element", {"line_ids": ["1:0"], "type": "paragraph"}),
                 ("finish", {"summary": "Spoke the notice."}),
             )
         ),
@@ -2552,7 +2552,7 @@ async def test_a_fixer_cannot_finish_with_text_unaccounted_for(tmp_path: Path) -
         _script(
             _call(("finish", {"summary": "All good."})),
             _call(
-                ("add_element", {"line_ids": ["0:0"], "type": "paragraph"}), ("finish", {"summary": "Spoken."})
+                ("add_element", {"line_ids": ["1:0"], "type": "paragraph"}), ("finish", {"summary": "Spoken."})
             ),
         ),
     )
@@ -2565,7 +2565,7 @@ async def test_a_fixer_cannot_finish_with_text_unaccounted_for(tmp_path: Path) -
 async def test_a_fixer_that_goes_on_sees_what_its_changes_did(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
     fixer = Model(
-        "fixer", _script(_call(("add_element", {"line_ids": ["0:0"], "type": "heading", "level": 2})))
+        "fixer", _script(_call(("add_element", {"line_ids": ["1:0"], "type": "heading", "level": 2})))
     )
     await _run(path, structure, fixer, [_happy("a")])
 
@@ -2669,7 +2669,7 @@ async def test_a_fixer_may_take_as_many_turns_as_it_needs(tmp_path: Path) -> Non
         _call(("update_elements", {"edits": [{"id": 1, "actual_text": f"{BODY} Draft {n}."}]}))
         for n in range(40)
     ]
-    fixer = Model("fixer", _script(*plan_calls, _call(("keep_silent", {"line_ids": ["0:0"], "reason": "It is a repeated notice."}))))
+    fixer = Model("fixer", _script(*plan_calls, _call(("keep_silent", {"line_ids": ["1:0"], "reason": "It is a repeated notice."}))))
     result = await _run(path, structure, fixer, [_happy("a"), _happy("b")])
 
     assert result.audit["fixers"][0]["turns"] == 41
@@ -2692,14 +2692,14 @@ async def test_any_part_of_a_page_can_be_seen_enlarged(tmp_path: Path, rotate: i
             grey = shown.convert("L")
             return sum(grey.histogram()[:64]) / (grey.width * grey.height), sum(grey.histogram()[:64])
 
-    _, whole = await run_tool(plan, "inspect_pages", {"pages": [0]})
-    result, part = await run_tool(plan, "zoom", {"page": 0, "box": box})
+    _, whole = await run_tool(plan, "inspect_pages", {"pages": [1]})
+    result, part = await run_tool(plan, "zoom", {"page": 1, "box": box})
     assert result["ok"]
     (_, on_page), (share, enlarged) = dark(whole), dark(part)
     assert share > 0.97 and enlarged > 3 * on_page
     # Whoever works on one page need not name it.
     assert (await run_tool(plan, "zoom", {"box": box}, pages=[0]))[1][1] == part[1]
-    for unclear in ({"page": 0}, {"box": box}):
+    for unclear in ({"page": 1}, {"box": box}):
         refused, none = await run_tool(plan, "zoom", unclear)
         assert not refused["ok"] and not none
 
@@ -2717,7 +2717,7 @@ async def test_a_fixer_that_only_repeats_itself_is_ended(tmp_path: Path) -> None
 async def test_what_cannot_be_fixed_is_left_for_a_person_by_name(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
     problem = {"page": 1, "kind": "order", "quote": BODY, "problem": "Read too late"}
-    speak = _call(("add_element", {"line_ids": ["0:0"], "type": "paragraph"}))
+    speak = _call(("add_element", {"line_ids": ["1:0"], "type": "paragraph"}))
     fixer = Model("fixer", _script(speak))
     result = await _run(path, structure, fixer, [_content_with("a", problem, BODY), _happy("b")])
 
@@ -2728,7 +2728,7 @@ async def test_what_cannot_be_fixed_is_left_for_a_person_by_name(tmp_path: Path)
 async def test_a_reviewers_mistake_does_not_hold_a_document(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
     problem = {"page": 1, "kind": "order", "quote": BODY, "problem": "Read too late"}
-    speak = _call(("add_element", {"line_ids": ["0:0"], "type": "paragraph"}))
+    speak = _call(("add_element", {"line_ids": ["1:0"], "type": "paragraph"}))
     fresh = Model(
         "b",
         lambda text: _say('{"real": false, "why": "it is read in order"}') if _is_arbiter(text) else _found(),
@@ -2786,10 +2786,46 @@ async def test_a_fixer_with_two_problems_is_asked_about_both(tmp_path: Path) -> 
     assert result.audit["rounds"] == 1
 
 
+async def test_a_reported_page_has_the_same_number_wherever_a_fixer_meets_it(tmp_path: Path) -> None:
+    """A problem on one page can name another, in words nobody renumbers, and
+    the fixer looks there with its tools."""
+    path = _pdf(tmp_path / "three.pdf", [[(f"{BODY} {n}", 12, 600), (NOTICE, 9, 80)] for n in "ABC"])
+    parts = [
+        part
+        for n, name in enumerate("ABC")
+        for part in (_element("paragraph", f"{BODY} {name}", 600, page=n), _element("artifact", NOTICE, 80, page=n))
+    ]
+    problem = {"page": 2, "kind": "heading", "quote": f"{BODY} B", "problem": "It heads page 3", "fix": "Make it one"}
+
+    def review(text: str) -> dict[str, Any]:
+        wrong = "Page 2, as a screen reader" in text and f"# {BODY} B" not in text
+        return _found(problem) if wrong and not _is_document_review(text) else _found()
+
+    def fix(text: str) -> dict[str, Any]:
+        if "It heads page 3" not in text:
+            return _call(("finish", {"summary": "done"}))
+        if '"elements": [' not in text:
+            return _call(("inspect_pages", {"pages": [3]}), ("update_elements", {"edits": [{"id": 4, "type": "note"}]}))
+        return _call(("update_elements", {"edits": [{"id": 2, "type": "heading", "level": 1}]}), ("finish", {"summary": "done"}))
+
+    fixer = Model("fixer", fix)
+    result = await _run(path, _structure(parts, pages=3), fixer, [Model("a", review)])
+    assert result.audit["review"] == "passed"
+    [asked] = [text for text in fixer.sent if '"elements": [' in text]
+    assert "Your job is page 2." in asked and '"page": 2, "kind": "heading"' in asked
+    assert "Page 2, as it looks" in asked and f"Spoken now on page 2:\n{BODY} B" in asked
+    assert '"same_on_pages": [1, 3]' in asked
+    looked = asked.partition('{"pages": [{"page": 3, "elements": [')[2]
+    assert f"{BODY} C" in looked and "Pages [3] are not yours to change" in looked
+    plan = await _compiled(path, _structure(parts, pages=3))
+    with pytest.raises(ToolError, match="count from 1, up to 3"):
+        await run_tool(plan, "inspect_pages", {"pages": [0]})
+
+
 async def test_a_fixer_can_dispute_a_problem(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
     problem = {"page": 1, "kind": "order", "quote": BODY, "problem": "Read too late"}
-    speak = _call(("add_element", {"line_ids": ["0:0"], "type": "paragraph"}))
+    speak = _call(("add_element", {"line_ids": ["1:0"], "type": "paragraph"}))
 
     def fix(text: str) -> dict[str, Any]:
         if "Problems to fix or dispute" not in text:
@@ -3131,7 +3167,7 @@ async def test_a_list_goes_on_over_a_page_and_the_fixer_says_where_another_begin
     assert plan.handle_update_elements([{"id": 2, "type": "paragraph"}])["ok"]
     refused = plan.handle_update_elements([{"id": 3, "begins_list": False}])
     assert not refused["ok"] and "element 3" in refused["errors"][0]
-    assert "element 2, heard just before it on page 1, is a paragraph" in refused["errors"][0]
+    assert "element 2, heard just before it on page 2, is a paragraph" in refused["errors"][0]
     assert not plan.handle_update_elements([{"id": 2, "begins_list": True}])["ok"]
 
 
@@ -3524,7 +3560,7 @@ async def test_a_page_fixer_cannot_use_the_documents_tools(tmp_path: Path) -> No
 
 async def test_a_review_nobody_gave_holds_the_document(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
-    silence = _call(("keep_silent", {"line_ids": ["0:0"], "reason": "It is a repeated notice."}))
+    silence = _call(("keep_silent", {"line_ids": ["1:0"], "reason": "It is a repeated notice."}))
     broken = Model("a", lambda text: _say("I am unable to help with that."))
     result = await _run(path, structure, Model("fixer", _script(silence)), [broken])
     assert result.audit["review"] == "incomplete"
@@ -3547,7 +3583,7 @@ async def test_a_fixer_that_fails_leaves_its_pages_to_review(tmp_path: Path) -> 
         return (
             _say("Done.")
             if '"ok": true' in text
-            else _call(("add_element", {"line_ids": ["0:0"], "type": "paragraph"}))
+            else _call(("add_element", {"line_ids": ["1:0"], "type": "paragraph"}))
         )
 
     result = await _run(path, structure, Model("fixer", fix), [_happy("a")])
@@ -3754,7 +3790,7 @@ async def test_whoever_works_on_a_page_is_told_how_the_page_before_ends(tmp_path
         element.pop("continuation", None)
 
     def join(text: str) -> dict[str, Any]:
-        begins_there = first in text and "Your job is page 1." in text and f"{CONTINUED} {rest}" not in text
+        begins_there = first in text and "Your job is page 2." in text and f"{CONTINUED} {rest}" not in text
         return _call(
             *([("update_elements", {"edits": [{"id": 2, "continued_from_page_before": True}]})] if begins_there else []),
             ("finish", {"summary": "done"}),
@@ -3776,7 +3812,7 @@ async def test_whoever_works_on_a_page_is_told_how_the_next_one_begins(tmp_path:
     ends = max(i for i, e in enumerate(structure["elements"]) if e["page"] == 0)
 
     def join(text: str) -> dict[str, Any]:
-        goes_on = rest in text and "Your job is page 0." in text and f"{first} {CONTINUES}" not in text
+        goes_on = rest in text and "Your job is page 1." in text and f"{first} {CONTINUES}" not in text
         edit = {"id": ends, "continues_on_next_page": True}
         return _call(*([("update_elements", {"edits": [edit]})] if goes_on else []), ("finish", {"summary": "done"}))
 
@@ -3846,8 +3882,8 @@ async def test_a_footer_silent_on_some_pages_only_is_told_to_whoever_sees_the_wh
     assert notice["same_on_pages"] == text["same_on_pages"] == [0, 1, 3]
 
     def settle(text: str) -> dict[str, Any]:
-        uneven = "The document, as it is now" in text and "spoken on 2; silent on 1, 3" in text
-        change = {"filter": {"text_exact": NOTICE, "min_page": 1}, "set": {"type": "artifact", "reason": "footer"}}
+        uneven = "The document, as it is now" in text and "spoken on 3; silent on 2, 4" in text
+        change = {"filter": {"text_exact": NOTICE, "min_page": 2}, "set": {"type": "artifact", "reason": "footer"}}
         return _call(*([("bulk_update_elements", change)] if uneven else []), ("finish", {"summary": "done"}))
 
     reader = _happy("a")

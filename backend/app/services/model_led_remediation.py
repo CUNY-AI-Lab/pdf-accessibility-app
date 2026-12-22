@@ -65,6 +65,7 @@ from app.services.model_led_tools import (
     DOCUMENT_TOOLS,
     PAGE_TOOLS,
     ToolError,
+    pages_from_one,
     run_tool,
 )
 
@@ -116,7 +117,7 @@ You make PDFs read well in a screen reader. You change how a page is tagged, nev
 
 You get two pictures of each page, as it looks and with every element boxed and numbered, then
 the elements in the order they are read, what a screen reader says for the page now, and any
-text it never says. Pages are numbered from 0 here. Boxes are [left, top, right, bottom] from 0
+text it never says. Pages count from 1. Boxes are [left, top, right, bottom] from 0
 to 1000. An element laid out in several places has `more_boxes`, with the same number.
 `same_on_pages` lists the other pages with the same words, though not always the same numbers, or
 the same picture, in the same place.
@@ -425,7 +426,7 @@ class Reviewers:
         """Every page, small, in as few parts as one request can carry."""
         parts: list[list[tuple[Sequence[int], str]]] = [[]]
         size = 0
-        for pages, picture in await self.plan.pages_together(range(self.plan.page_count), 1):
+        for pages, picture in await self.plan.pages_together(range(self.plan.page_count)):
             if parts[-1] and size + len(picture) > PICTURE_BYTES:
                 parts.append([])
                 size = 0
@@ -458,7 +459,7 @@ class Reviewers:
                 f"Heading outline:\n{self.outline() or '(no headings)'}\n\n"
                 f"Bookmarks:\n{bookmarks or '(none)'}"
             ),
-            *([_text(f"{SPOKEN_AGAIN}\n{again}")] if (again := _spoken_again(plan, 1)) else []),
+            *([_text(f"{SPOKEN_AGAIN}\n{again}")] if (again := _spoken_again(plan)) else []),
             *map(_text, self.decided(None)),
         ]
 
@@ -672,9 +673,9 @@ class Fixers:
         plan = self.plan
         elements, boxed = await plan.page_view(page)
         return [
-            _text(f"Page {page}{', the last one' if page == plan.page_count - 1 else ''}, as it looks:"),
+            _text(f"Page {page + 1}{', the last one' if page == plan.page_count - 1 else ''}, as it looks:"),
             _image(await plan.clean_image(page)),
-            _text(f"Page {page}, with its elements:"),
+            _text(f"Page {page + 1}, with its elements:"),
             boxed,
             _text(self._page_now(page, elements)),
         ]
@@ -682,26 +683,26 @@ class Fixers:
     def _page_now(self, page: int, elements: list[dict[str, Any]]) -> str:
         plan = self.plan
         notes = [
-            f"Page {page}'s elements, in reading order:\n{_json(elements)}",
-            *([f"How page {page - 1} ends, as it is spoken, for what goes on from it:\n{before}"]
+            f"Page {page + 1}'s elements, in reading order:\n{_json(pages_from_one(elements))}",
+            *([f"How page {page} ends, as it is spoken, for what goes on from it:\n{before}"]
               if (before := plan.end_of_reading(page - 1)) else []),
-            f"Spoken now on page {page}:\n{plan.reading(page) or '(nothing)'}",
-            *([f"How page {page + 1} begins, as it is spoken, for what goes on there:\n{after}"]
+            f"Spoken now on page {page + 1}:\n{plan.reading(page) or '(nothing)'}",
+            *([f"How page {page + 2} begins, as it is spoken, for what goes on there:\n{after}"]
               if (after := plan.start_of_reading(page + 1)) else []),
         ]
         if unspoken := plan.undecided_note(page):
-            notes.append(f"On page {page} but never spoken:\n{_json(unspoken)}")
+            notes.append(f"On page {page + 1} but never spoken:\n{_json(pages_from_one(unspoken))}")
         if annotations := plan.annotation_note(page):
-            notes.append(f"Links and form fields on page {page}:\n{annotations}")
+            notes.append(f"Links and form fields on page {page + 1}:\n{annotations}")
         return "\n\n".join([*notes, *self.reviewers.decided(page)])
 
     def _document_now(self) -> str:
         return "\n\n".join(
             [
-                f"The document, as it is now:\n{_json(self.plan.handle_get_document_map())}",
+                f"The document, as it is now:\n{_json(pages_from_one(self.plan.handle_get_document_map()))}",
                 "Bookmarks:\n"
-                + (SAME_BOOKMARKS if self.plan.bookmarks_are_the_headings() else _json(self.plan.bookmarks)),
-                *([f"{SPOKEN_AGAIN}\n{again}"] if (again := _spoken_again(self.plan, 0)) else []),
+                + (SAME_BOOKMARKS if self.plan.bookmarks_are_the_headings() else _json(pages_from_one(self.plan.bookmarks))),
+                *([f"{SPOKEN_AGAIN}\n{again}"] if (again := _spoken_again(self.plan)) else []),
                 *self.reviewers.decided(None),
             ]
         )
@@ -718,7 +719,7 @@ class Fixers:
     async def _document_brief(self, *, with_image: bool) -> list[dict[str, Any]]:
         blocks = [_text(self._document_now())]
         if with_image:
-            blocks += [_text("Page 0:"), _image(await self.plan.clean_image(0))]
+            blocks += [_text("Page 1:"), _image(await self.plan.clean_image(0))]
         return blocks
 
     async def _brief(
@@ -734,7 +735,7 @@ class Fixers:
         whole = None in places
         jobs = []
         if pages:
-            jobs.append(f"page {pages[0]}" if len(pages) == 1 else f"pages {pages}")
+            jobs.append(f"page {pages[0] + 1}" if len(pages) == 1 else f"pages {[page + 1 for page in pages]}")
         if whole:
             jobs.append(
                 "the document as a whole: its title, its language, and headings whose levels agree "
@@ -748,7 +749,7 @@ class Fixers:
         )
         if pages and not whole:
             outline = [
-                f"{'#' * int(e.get('level') or 1)} {str(e.get('text') or '')[:100]} (page {e.get('page')})"
+                f"{'#' * int(e.get('level') or 1)} {str(e.get('text') or '')[:100]} (page {int(e.get('page') or 0) + 1})"
                 for e in plan.elements
                 if e.get("type") == "heading"
             ]
@@ -767,7 +768,11 @@ class Fixers:
             blocks += await self._document_brief(with_image=0 not in pages)
         if problems:
             listed = [
-                {**p.as_dict(), "page": p.where, "found_by": "the file itself" if CHECKS in p.models else "a reviewer"}
+                {
+                    **p.as_dict(),
+                    "page": None if p.where is None else p.where + 1,
+                    "found_by": "the file itself" if CHECKS in p.models else "a reviewer",
+                }
                 for p in problems
             ]
             for item in listed:
@@ -946,11 +951,11 @@ class Fixers:
             return {"ok": False, "error": f"Those arguments do not work: {exc}"}, []
 
 
-def _spoken_again(plan: RemediationPlan, first_page: int) -> str:
-    """The running lines that are not silent everywhere, with pages numbered from ``first_page``."""
+def _spoken_again(plan: RemediationPlan) -> str:
+    """The running lines that are not silent everywhere."""
     return "\n".join(
-        f'- "{words}": spoken on {", ".join(str(p + first_page) for p in spoken)}; '
-        f"silent on {', '.join(str(p + first_page) for p in silent)}"
+        f'- "{words}": spoken on {", ".join(str(p + 1) for p in spoken)}; '
+        f"silent on {', '.join(str(p + 1) for p in silent)}"
         for words, (spoken, silent) in plan.spoken_again().items()
     )
 
@@ -1228,9 +1233,9 @@ class _Work:
         for number, problem in enumerate(problems, 1):
             problem.id = f"P{number}"
         section: Section = tuple(p for p in (page - 1, page, page + 1) if 0 <= p < self.plan.page_count)
-        said = [f"A fixer who could change only page {page} said of {left.problem.id}: {left.reason}" for left in taken]
+        said = [f"A fixer who could change only page {page + 1} said of {left.problem.id}: {left.reason}" for left in taken]
         if unsolved:
-            said += [f"A fixer who could change only page {page}: {tried}" for tried in self.stuck[(page,)]]
+            said += [f"A fixer who could change only page {page + 1}: {tried}" for tried in self.stuck[(page,)]]
         run = await self.fixers.fix(section, problems, said)
         await self.settle(section)
         # What the file's own checks find, they show by themselves.
