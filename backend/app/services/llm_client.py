@@ -8,12 +8,14 @@ Transitions::
     access: available -> refused; refused -> refused (retain first reason)
 
 Each request has at most max_retries + 1 attempts and capped backoff. Connection
-failures and selected HTTP statuses retry; uncertain read timeouts do not.
+failures and selected HTTP statuses retry; uncertain read timeouts do not, nor
+do streamed answers that break off.
 Access is checked before dispatch, after semaphore acquisition and on response.
 A new job scope owns a new access latch; nested scopes share the outer latch.
 """
 
 import asyncio
+import json
 import logging
 import random
 import time
@@ -459,6 +461,50 @@ def _record_response_usage(response_json: dict) -> None:
     )
 
 
+class StillThinking(Exception):
+    """A model used up its time to think with nothing of its answer begun."""
+
+
+async def _read_stream(response: httpx.Response, thinking_seconds: float) -> dict[str, Any]:
+    """An answer read as it is written, as the API gives it when it isn't
+    streamed. Only the thinking before it has a time limit."""
+    answer: dict[str, Any] = {"role": "assistant", "content": ""}
+    calls: dict[int, dict[str, Any]] = {}
+    ended, usage = None, None
+    until = time.monotonic() + thinking_seconds
+    async for line in response.aiter_lines():
+        if not line.startswith("data:"):
+            continue
+        if (data := line.removeprefix("data:").strip()) == "[DONE]":
+            break
+        event = json.loads(data)
+        if error := event.get("error"):
+            told = error.get("message") if isinstance(error, dict) else error
+            raise httpx.RemoteProtocolError(str(told)[:300], request=response.request)
+        usage = event.get("usage") or usage
+        for choice in event.get("choices") or []:
+            ended = choice.get("finish_reason") or ended
+            for key, value in (choice.get("delta") or {}).items():
+                if key == "tool_calls":
+                    for part in value or []:
+                        call = calls.setdefault(
+                            part.get("index", 0),
+                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        call["id"] = part.get("id") or call["id"]
+                        for name, text in (part.get("function") or {}).items():
+                            call["function"][name] = call["function"].get(name, "") + (text or "")
+                elif key != "role" and isinstance(value, str):
+                    answer[key] = answer.get(key, "") + value
+        if not calls and not answer["content"].strip() and time.monotonic() > until:
+            raise StillThinking
+    if ended is None:
+        raise httpx.RemoteProtocolError("The answer broke off", request=response.request)
+    if calls:
+        answer["tool_calls"] = [calls[index] for index in sorted(calls)]
+    return {"choices": [{"index": 0, "message": answer, "finish_reason": ended}], "usage": usage}
+
+
 class LlmClient:
     """Thin wrapper around a chat-completions API."""
 
@@ -478,6 +524,7 @@ class LlmClient:
         json_schema: bool = True,
         cache_breakpoints: bool = False,
         rpm_limit: int = 0,
+        thinking_seconds: float | None = None,
     ):
         if headers is None:
             token = api_key.strip()
@@ -505,6 +552,9 @@ class LlmClient:
         self.model = model
         self.max_request_bytes = max_request_bytes
         self.rpm_limit = max(0, int(rpm_limit))
+        # With this, answers are streamed, and one that is still being thought
+        # about after so long is given up with StillThinking.
+        self.thinking_seconds = thinking_seconds
 
     async def prepare_request(self, messages: list[dict], **kwargs) -> dict:
         return await to_thread(
@@ -556,27 +606,38 @@ class LlmClient:
             raise_if_model_access_refused()
             pacer = _pacer_for(self.capability_scope, self.model)
             sent_at = await pacer.acquire(self.rpm_limit)
-            response = await self.client.post(
-                "/chat/completions",
-                json={"model": self.model, "messages": messages, **kwargs},
+            body = {"model": self.model, "messages": messages, **kwargs}
+            if self.thinking_seconds is None:
+                return self._taken(await self.client.post("/chat/completions", json=body), pacer, sent_at)
+            body |= {"stream": True, "stream_options": {"include_usage": True}}
+            async with self.client.stream("POST", "/chat/completions", json=body) as response:
+                streamed = response.headers.get("content-type", "").startswith("text/event-stream")
+                if response.is_error or not streamed:
+                    await response.aread()
+                    return self._taken(response, pacer, sent_at)
+                payload = await _read_stream(response, self.thinking_seconds)
+                _record_response_usage(payload)
+                return payload
+
+    def _taken(self, response: httpx.Response, pacer: _ModelRatePacer, sent_at: float) -> dict:
+        """The answer in a response that came whole."""
+        if response.status_code == 429:
+            pacer.slow_down(sent_at)
+        if response.is_error:
+            logger.warning(
+                "LLM request to %s refused (%s): %s",
+                self.model,
+                response.status_code,
+                _error_message(response),
             )
-            if response.status_code == 429:
-                pacer.slow_down(sent_at)
-            if response.is_error:
-                logger.warning(
-                    "LLM request to %s refused (%s): %s",
-                    self.model,
-                    response.status_code,
-                    _error_message(response),
-                )
-            refusal = _refusal_from(response)
-            if refusal is not None:
-                raise refuse_model_access(refusal)
-            raise_if_model_access_refused()
-            response.raise_for_status()
-            payload = response.json()
-            _record_response_usage(payload)
-            return payload
+        refusal = _refusal_from(response)
+        if refusal is not None:
+            raise refuse_model_access(refusal)
+        raise_if_model_access_refused()
+        response.raise_for_status()
+        payload = response.json()
+        _record_response_usage(payload)
+        return payload
 
     async def close(self):
         await self.client.aclose()
@@ -607,6 +668,7 @@ def make_llm_client_with_overrides(
     retry_backoff_base: float | None = None,
     max_backoff_seconds: float | None = None,
     max_concurrency: int | None = None,
+    thinking_seconds: float | None = None,
 ) -> LlmClient:
     endpoint = current_model_endpoint(settings)
     resolved_model = settings.llm_model if model is None else model
@@ -631,4 +693,5 @@ def make_llm_client_with_overrides(
         ),
         max_concurrency=settings.llm_max_concurrency if max_concurrency is None else max_concurrency,
         rpm_limit=int(getattr(settings, "llm_model_rpm_limit", 0) or 0),
+        thinking_seconds=thinking_seconds,
     )

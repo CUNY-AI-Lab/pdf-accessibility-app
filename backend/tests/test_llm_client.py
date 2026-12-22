@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -8,6 +9,7 @@ from app.services.llm_client import (
     LlmClient,
     ModelAccessRefused,
     ModelEndpoint,
+    StillThinking,
     job_model_access,
     make_llm_client,
     model_service_failure,
@@ -333,3 +335,77 @@ def test_job_endpoint_replaces_the_settings_key():
     assert job_client.client.headers["x-pdf-job-token"] == "lease"
     asyncio.run(app_client.close())
     asyncio.run(job_client.close())
+
+
+def _streaming_client(events: list[tuple[float, dict | str]], thinking_seconds: float) -> LlmClient:
+    """A client whose model sends each event after a wait."""
+
+    class Written(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for wait, event in events:
+                await asyncio.sleep(wait)
+                yield f"data: {event if isinstance(event, str) else json.dumps(event)}\n\n".encode()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)
+        assert sent["stream"] and sent["stream_options"] == {"include_usage": True}
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Written(), request=request)
+
+    client = LlmClient("https://gw.example/v1", "", "writer", max_retries=0, thinking_seconds=thinking_seconds)
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="https://gw.example/v1")
+    return client
+
+
+def _delta(ended: str | None = None, **delta: object) -> dict:
+    return {"choices": [{"index": 0, "delta": delta, "finish_reason": ended}]}
+
+
+def _call_part(index: int, arguments: str, name: str = "") -> dict:
+    begun = {"id": f"call-{index}", "type": "function"} if name else {}
+    function = {"arguments": arguments} | ({"name": name} if name else {})
+    return _delta(tool_calls=[begun | {"index": index, "function": function}])
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_has_begun_may_take_longer_than_the_time_to_think():
+    client = _streaming_client(
+        [
+            (0, _delta(role="assistant", content="")),
+            (0, _delta(reasoning="Two ")),
+            (0, _delta(reasoning="tables.")),
+            (0, _call_part(0, '{"html": ', "write_table")),
+            (0.1, _call_part(0, '"<table>"}')),
+            (0.1, _call_part(1, "{}", "finish")),
+            (0, _delta(ended="tool_calls")),
+            (0, {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 9}}),
+            (0, "[DONE]"),
+        ],
+        thinking_seconds=0.05,
+    )
+    with track_llm_usage() as usage:
+        answer = await client.chat_completion([{"role": "user", "content": "Write them"}])
+    await client.close()
+
+    [choice] = answer["choices"]
+    assert choice["finish_reason"] == "tool_calls" and choice["message"]["reasoning"] == "Two tables."
+    assert [(c["id"], c["function"]["name"], json.loads(c["function"]["arguments"])) for c in choice["message"]["tool_calls"]] == [
+        ("call-0", "write_table", {"html": "<table>"}), ("call-1", "finish", {}),
+    ]
+    assert answer["usage"]["completion_tokens"] == 9 and usage.completion_tokens == 9
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_only_thinks_is_given_up():
+    client = _streaming_client([(0.03, _delta(reasoning="Wait. ")) for _ in range(20)], thinking_seconds=0.05)
+    with pytest.raises(StillThinking):
+        await client.chat_completion([{"role": "user", "content": "Write them"}])
+    await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", [_delta(content="and"), {"error": {"message": "The model stopped"}}])
+async def test_an_answer_that_breaks_off_is_not_taken_for_a_whole_one(last):
+    client = _streaming_client([(0, _delta(content="Boats ")), (0, last)], thinking_seconds=5)
+    with pytest.raises(httpx.RemoteProtocolError):
+        await client.chat_completion([{"role": "user", "content": "Write them"}])
+    await client.close()
