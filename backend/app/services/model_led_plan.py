@@ -95,6 +95,8 @@ from app.services.unspoken_text import (
 logger = logging.getLogger(__name__)
 
 MAX_MAP_ITEMS = 400
+# Marks an element made of one line the layout step missed (see missed_lines).
+MISSED_LINE = "missed_line"
 # The row or column that means all of them.
 EVERY = -1
 # Pages shown together, small: the most in one picture, how they are laid out,
@@ -1983,6 +1985,7 @@ class RemediationPlan:
                             "bbox": self.frames()[page].to_docling(
                                 {side: round(float(entry[side]), 2) for side in "lbrt"}
                             ),
+                            MISSED_LINE: True,
                         }
                         ordered.append(elem)
                     elif entry in current:
@@ -2218,6 +2221,11 @@ class RemediationPlan:
                     return before
                 before = before if self._is_hidden(other) else other
         return before
+
+    def missed_lines(self, page: int) -> list[int]:
+        """The elements that are each one line the layout step missed. Nothing
+        has said what they belong with, so whoever looks at the page must."""
+        return [eid for eid, elem in self.page_elements(page) if elem.get(MISSED_LINE)]
 
     def serialize_page_elements(self, page: int) -> list[dict[str, Any]]:
         items = []
@@ -4084,6 +4092,7 @@ class RemediationPlan:
         page = next(iter(pages))
         keep_id, drop_ids = ids[0], set(ids[1:])
         merged = id_map[keep_id]
+        merged.pop(MISSED_LINE, None)
         for elem in targets[1:]:
             self._join_overleaf(merged, elem)
         _join_spoken(merged, targets)
@@ -4110,6 +4119,7 @@ class RemediationPlan:
         for e in clean_structure.get("elements", []):
             eid = e.pop("_id")
             e.pop("silent_because", None)
+            e.pop(MISSED_LINE, None)
             if with_ids:
                 e["plan_id"] = eid
             fig_idx = e.get("figure_index")

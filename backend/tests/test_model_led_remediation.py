@@ -602,6 +602,19 @@ async def test_a_line_the_layout_step_missed_is_an_element_of_its_own(tmp_path: 
     assert "# LISTS" in plan.reading(0).splitlines()
 
 
+async def test_a_fixer_is_told_which_elements_are_single_lines_the_layout_step_missed(tmp_path: Path) -> None:
+    lines = ["The student must enroll in all remaining", "coursework credits this semester."]
+    path = _pdf(tmp_path / "form.pdf", [[(BODY, 12, 600), (lines[0], 12, 500), (lines[1], 12, 486)]])
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    shown = plan.serialize_page_elements(0)
+    assert plan.missed_lines(0) == [e["id"] for e in shown[1:]]
+
+    assert plan.handle_merge_elements([e["id"] for e in shown[1:]])["ok"]
+    assert not plan.missed_lines(0)
+    await plan.read_back()
+    assert " ".join(lines) in plan.reading(0)
+
+
 async def test_one_split_makes_as_many_parts_as_it_is_given(tmp_path: Path) -> None:
     """A list run together as one paragraph is a list after one call."""
     terms = [("ASMFC Atlantic States Commission", 600), ("GARFO Greater Atlantic Office", 585), ("NEFSC Science Center", 570)]

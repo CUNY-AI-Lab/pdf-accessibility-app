@@ -107,6 +107,12 @@ SAME_BOOKMARKS = "One for every heading, in the same order, at its level and goi
 
 SPOKEN_AGAIN = "Printed in the same place on several pages, and spoken on some but silent on others:"
 
+MISSED_LINES = (
+    "The layout step missed these lines, so each is an element by itself, with no word on which "
+    "belong together: {ids}. Join those that are one paragraph or one item, with each other or "
+    "with what they go on from."
+)
+
 Place = int | None  # a zero-based page, or None for the document as a whole
 
 FIXER_PROMPT = f"""\
@@ -674,6 +680,7 @@ class Fixers:
             _text(f"Page {page + 1}, with its elements:"),
             boxed,
             _text(self._page_now(page, elements)),
+            *([_text(MISSED_LINES.format(ids=_json(missed)))] if (missed := plan.missed_lines(page)) else []),
         ]
 
     def _page_now(self, page: int, elements: list[dict[str, Any]]) -> str:
