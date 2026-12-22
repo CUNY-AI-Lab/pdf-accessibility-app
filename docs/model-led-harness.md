@@ -155,8 +155,9 @@ has begun may take as long as it needs: writing out a page of large tables takes
 Pictures of pages are 2,200 pixels on their longer side. From one that size Inkling 2 Small copied
 every number we asked for from two dense pages of tables; at 1,210 it got a third of the rows
 wrong or more, and thought for longer (December 2026). `zoom` draws an element, or any part of a
-page, just as large. A conversation holds up to 17 or so, which is why the Worker relays requests
-of up to 16 MB, the Gateway's own limit.
+page, just as large. A conversation holds up to 17 or so, so the Worker relays requests of up to
+16 MiB, the Gateway's own limit. Above `LLM_MAX_REQUEST_BYTES` the client shrinks every picture in
+a request, which blurs them.
 
 ## Where the code is
 

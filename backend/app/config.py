@@ -7,7 +7,9 @@ from urllib.parse import urlparse
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-DEFAULT_LLM_MAX_REQUEST_BYTES = 2 * 1024 * 1024
+# Pictures in a larger request are shrunk until it fits. The Gateway takes 16 MiB,
+# and Inkling 2 Small answered requests of 14 when tested in December 2026.
+DEFAULT_LLM_MAX_REQUEST_BYTES = 15 * 1024 * 1024
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent  # pdf-accessibility-app/
 PLACEHOLDER_LLM_KEYS = {
