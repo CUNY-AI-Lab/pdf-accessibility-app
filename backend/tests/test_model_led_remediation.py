@@ -643,6 +643,18 @@ async def test_a_heading_broken_at_a_line_end_and_its_bookmark_say_the_same(tmp_
     assert plan.bookmarks_are_the_headings()
 
 
+async def test_a_reason_alone_does_not_pass_for_silencing_text(tmp_path: Path) -> None:
+    plan = await _compiled(*_report(tmp_path))
+    why = {"reason": "A banner that repeats."}
+    result, _ = await run_tool(plan, "update_elements", {"edits": [{"id": 1} | why]})
+    assert not result["ok"] and "changed_nothing" not in result
+    result, _ = await run_tool(plan, "update_elements", {"edits": [{"id": 1, "type": "artifact"} | why]})
+    assert result["ok"]
+    # One that is silent already can be given another.
+    result, _ = await run_tool(plan, "update_elements", {"edits": [{"id": 1, "reason": "It repeats on every page."}]})
+    assert result["ok"] and "changed_nothing" not in result
+
+
 async def test_a_split_gives_each_part_the_words_of_its_own_boxes(tmp_path: Path) -> None:
     """The layout step joined a caption to the column beside it."""
     caption, column = "A picture of an eye", "Scans are not new and doctors use them"

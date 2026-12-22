@@ -2497,6 +2497,11 @@ class RemediationPlan:
                 applied += 1
             if elem.get("type") != "artifact":
                 elem.pop("silent_because", None)
+                if str(ed.get("reason") or "").strip() and "type" not in ed:
+                    errors.append(
+                        f"element {eid} is a {elem['type']}, which is spoken, so its reason was not kept: a reason "
+                        "is for an artifact, the type that is silent"
+                    )
             elif reason := str(ed.get("reason") or "").strip():
                 elem["silent_because"] = reason
                 applied += 1
@@ -2567,7 +2572,7 @@ class RemediationPlan:
                     # so its links would be left with no words of their own.
                     errors.append(
                         f"Element {eid} holds links {', '.join(map(str, held))} on page "
-                        f"{int(elem.get('page', 0))}, which speak its words, and actual_text would "
+                        f"{int(elem.get('page', 0)) + 1}, which speak its words, and actual_text would "
                         "leave them none, so this was not applied. To change only the words that "
                         "are wrong, use replace_words."
                     )
