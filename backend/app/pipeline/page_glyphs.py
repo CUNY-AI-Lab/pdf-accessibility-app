@@ -51,6 +51,27 @@ logger = logging.getLogger(__name__)
 
 IDENTITY = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
+# Where the box of a letter standing on the line begins, in parts of the type
+# size, for the box's middle to be that of a small letter (which is 0.45 high in
+# Times, 0.47 in Calibri and Cambria): a place all letters have ink around.
+_ON_THE_LINE = 0.46 / 2 - 0.5
+
+
+def _box_begins(font) -> float:
+    """Where the box of a font's letters, as high as the type size, begins. They
+    stand on the line, unless the font's symbols are all higher or lower, as
+    TeX's large brackets, which hang from it. A font's /Ascent and /Descent are for its tallest and
+    deepest symbol, not its letters: Cambria's are three times the type size up
+    and two and a half down."""
+    lowest, top = font.get_descent(), font.get_ascent()
+    if not lowest and not top:
+        return _ON_THE_LINE
+    highest = top - 1
+    if highest < lowest:
+        return (lowest + highest) / 2
+    return min(max(_ON_THE_LINE, lowest), highest)
+
+
 # Names of the Form XObjects drawn to reach a content stream, without the
 # leading slash; () is the page's own content.
 StreamKey = tuple[str, ...]
@@ -252,6 +273,10 @@ class _Recorder(PDFLayoutAnalyzer):
             ]
             bottom = min(y for _, y in corners) * fontsize + rise
             top = max(y for _, y in corners) * fontsize + rise
+        else:
+            bottom = _box_begins(font) * fontsize + rise
+            top = bottom + fontsize
+        if not font.is_vertical():
             points = [
                 apply_matrix_pt(matrix, (x, y))
                 for x in (0, char.adv)

@@ -91,13 +91,13 @@ def test_glyph_positions_match_pdfminers_own_layout(tmp_path):
     _table_pdf(path)
 
     measured = sorted(
-        (glyph.text, round(glyph.bbox["l"], 3), round(glyph.bbox["b"], 3))
+        (glyph.text, round(glyph.bbox["l"], 3), round(glyph.bbox["r"], 3))
         for op in PdfGlyphReader(path).page(0).ops[()]
         for glyph in op.glyphs
     )
     # pdfminer's own layout groups glyphs into boxes, so compare as sets.
     reference = sorted(
-        (char.get_text(), round(char.x0, 3), round(char.y0, 3))
+        (char.get_text(), round(char.x0, 3), round(char.x1, 3))
         for page in extract_pages(path)
         for char in _chars(page)
     )
@@ -112,6 +112,65 @@ def _chars(item):
         yield item
     for child in getattr(item, "_objs", []):
         yield from _chars(child)
+
+
+def _font_that_says(pdf: pikepdf.Pdf, ascent: int, descent: int) -> pikepdf.Object:
+    """Helvetica under another name, with other heights for its symbols:
+    pdfminer has its own for the real one."""
+    font = helvetica(pdf)
+    font.BaseFont = pikepdf.Name("/Harbor")
+    font.FirstChar, font.LastChar, font.Widths = 32, 126, [500] * 95
+    font.FontDescriptor = pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name.FontDescriptor, FontName=font.BaseFont, Flags=32, ItalicAngle=0,
+        FontBBox=[-200, descent, 1200, ascent], Ascent=ascent, Descent=descent, CapHeight=700, StemV=80,
+    ))
+    return font
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ascent", "descent"),
+    [
+        (905, -212),
+        # Two copies of Cambria, which has very tall and very deep symbols.
+        (3117, -2464),
+        (3117, -222),
+        (1021, -680),
+        (0, 0),
+    ],
+)
+async def test_a_line_is_read_where_it_stands_whatever_its_font_says_of_its_height(tmp_path, ascent, descent):
+    source, tagged = tmp_path / "title.pdf", tmp_path / "tagged.pdf"
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(400, 300))
+    font = _font_that_says(pdf, ascent, descent)
+    page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+    lines = [("Harbor survey", 24, 240), ("What it counts", 12, 214), ("Forty boats", 12, 200)]
+    page.Contents = pdf.make_stream(
+        "\n".join(f"BT /F1 {size} Tf 40 {y} Td ({text}) Tj ET" for text, size, y in lines).encode()
+    )
+    pdf.save(source)
+    kinds = ({"type": "heading", "level": 1}, {"type": "heading", "level": 2}, {"type": "paragraph"})
+    elements = [
+        kind | {"page": 0, "text": text, "bbox": {"l": 38, "b": y - 0.2 * size, "r": 360, "t": y + 0.7 * size}}
+        for kind, (text, size, y) in zip(kinds, lines, strict=True)
+    ]
+    await tag_pdf(source, tagged, {"elements": elements, "title": "Harbor survey"}, [], language="en")
+
+    heard = screen_reader_text(tagged, markdown=True).split("\n")
+    assert [line.strip() for line in heard if line.strip()] == ["# Harbor survey", "## What it counts", "Forty boats"]
+
+
+def test_brackets_that_hang_from_the_line_are_below_it(tmp_path):
+    path = tmp_path / "formula.pdf"
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(400, 300))
+    font = _font_that_says(pdf, 40, -600)
+    page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+    page.Contents = pdf.make_stream(b"BT /F1 20 Tf 40 200 Td (\\() Tj ET")
+    pdf.save(path)
+    [op] = PdfGlyphReader(path).page(0).ops[()]
+    assert op.bbox["b"] < 200 - 0.6 * 20 and (op.bbox["b"] + op.bbox["t"]) / 2 < 200
 
 
 @pytest.mark.asyncio
