@@ -107,6 +107,12 @@ COMPLETE_IN_ONE_TURN = {
 
 SAME_BOOKMARKS = "One for every heading, in the same order, at its level and going to its page."
 
+HELD_LEVELS = (
+    "A PDF's first heading is level 1, and each one after goes at most one level deeper than the heading it comes "
+    "under, so these can be no deeper where they are read now. If a heading that belongs above one is read after "
+    "it, the order is what is wrong:"
+)
+
 SPOKEN_AGAIN = "Printed in the same place on several pages, and spoken on some but silent on others:"
 
 MISSED_LINES = (
@@ -471,6 +477,7 @@ class Reviewers:
                 f"Heading outline:\n{self.outline() or '(no headings)'}\n\n"
                 f"Bookmarks:\n{bookmarks or '(none)'}"
             ),
+            *([_text(f"{HELD_LEVELS}\n{held}")] if (held := plan.held_levels_note()) else []),
             *([_text(f"{SPOKEN_AGAIN}\n{again}")] if (again := _spoken_again(plan)) else []),
             *map(_text, self.decided(None)),
         ]

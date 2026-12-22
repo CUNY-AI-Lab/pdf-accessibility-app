@@ -861,10 +861,16 @@ async def test_a_fixer_is_told_when_the_file_gives_a_heading_another_level(tmp_p
     assert section and section.startswith("1,") and title is None
 
     section_id, body_id, title_id = [eid for eid, _ in plan.page_elements(0)]
+    # So is one who sets that level, and the reviewer who would ask for it.
+    set_again = plan.handle_update_elements([{"id": section_id, "level": 2}, {"id": title_id, "level": 1}])
+    assert set_again["ok"] and len(set_again["level_in_the_file"]) == 1
+    assert NOTICE in plan.held_levels_note() and TITLE not in plan.held_levels_note()
     plan.handle_reorder_page(0, [title_id, section_id, body_id])
     await plan.read_back()
     assert told() == [None, None]
     assert f"## {NOTICE}" in plan.reading(0)
+    assert not plan.held_levels_note()
+    assert "level_in_the_file" not in plan.handle_update_elements([{"id": section_id, "level": 2}])
 
 
 async def test_an_order_that_leaves_an_element_out_keeps_it_in_place(tmp_path: Path) -> None:

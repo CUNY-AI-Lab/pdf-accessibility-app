@@ -687,6 +687,7 @@ def _mark_replaced(glyphs: list[Glyph], owners: Iterable[dict[str, Any]]) -> Non
         glyph.replaced, glyph.silent = bool(held), any(p.get("silent") for p in held)
 
 
+TO_GO_DEEPER = "It can go deeper only under a heading heard before it, so if one belongs above it, that one is read first."
 IN_THE_SAME_COLUMNS = (
     "A table goes on in the same columns: write one of them again with write_table, with an empty cell where a "
     "column has nothing. The rest of a table printed inside a cell is written the same way: a row in the columns "
@@ -1917,6 +1918,14 @@ class RemediationPlan:
             if "_id" in planned and planned.get("level") != out["level"]
         }
 
+    def held_levels_note(self) -> str:
+        """The headings that can be no deeper where they are heard, and why, for a reviewer."""
+        by_id = self._by_id()
+        return "\n".join(
+            f'- "{" ".join(_words_of(by_id[eid]).split())}" (page {int(by_id[eid].get("page", 0)) + 1}): level {why}'
+            for eid, why in self._levels_the_file_changes().items()
+        )
+
     def _adopt_author_tags(self) -> None:
         """Start from what the author already tagged: header cells, heading
         levels and descriptions. A fixer can change any of it."""
@@ -2478,6 +2487,7 @@ class RemediationPlan:
         applied = 0
         errors = []
         joined: list[dict[str, Any]] = []
+        leveled: list[int] = []
         go_on: list[dict[str, Any]] = []
         items: list[dict[str, Any]] = []
         described: list[dict[str, Any]] = []
@@ -2509,6 +2519,7 @@ class RemediationPlan:
                 if not self._set_level(elem, ed["level"]):
                     errors.append(f"element {eid} can have no level")
                     continue
+                leveled.append(eid)
                 applied += 1
             if ed.get("begins_list") is not None:
                 if elem.get("type") != "list_item":
@@ -2622,9 +2633,11 @@ class RemediationPlan:
             self.edits_count += applied
             self.revision += 1
         unheard = [told for elem in described if (told := self._left_out_of_description(elem))]
+        changed = self._levels_the_file_changes() if leveled else {}
+        held = [f"Element {eid} is level {changed[eid]}. {TO_GO_DEEPER}" for eid in leveled if eid in changed]
         return {"ok": not errors, "applied": applied, "errors": errors} | (
             {"joined": joined} if joined else {}
-        ) | ({"no_longer_heard": unheard} if unheard else {})
+        ) | ({"no_longer_heard": unheard} if unheard else {}) | ({"level_in_the_file": held} if held else {})
 
     def _link_holding(self, page: int, char: CharBox) -> int | None:
         """The link, by index, that holds the middle of a character in user
