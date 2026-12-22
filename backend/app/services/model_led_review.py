@@ -56,8 +56,8 @@ Rules for what a screen reader should speak:
   "Example 3.") is not, and neither are authors, dates, subtitles, pull quotes and captions.
 - Visual lists are lists: one list item per bullet or number, with its marker. Items set in
   under another item are a list inside it, one level deeper.
-- A data table has its header row and header column marked. A grid used only for layout is not
-  a table. Cells stay in their own row and column.
+- A data table has its header row and header column marked, and the same header column on every
+  page it runs over. A grid used only for layout is not a table. Cells stay in their own row and column.
 - A picture's description says what it means here, including any words, numbers or web address
   it shows. One or two sentences; for a chart, what is plotted and what it shows. No "image
   of". Don't repeat the caption. Don't guess who a person is or anything the picture doesn't
