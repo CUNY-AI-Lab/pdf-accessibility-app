@@ -44,7 +44,7 @@ from app.pipeline.fidelity import (
     _output_figures,
 )
 from app.pipeline.page_frame import PageFrame
-from app.pipeline.pdfium_text import PdfiumText
+from app.pipeline.pdfium_text import PdfiumText, dropped_spaces
 from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import SourceReading, TaggingResult, annotation_rect, tag_pdf
 from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
@@ -855,9 +855,13 @@ def _characters(input_pdf: Path, page_index: int) -> list[tuple[str, CharBox]]:
         doc = pdfium.PdfDocument(str(input_pdf))
         try:
             page = doc[page_index].get_textpage()
+            spaced = dropped_spaces(page)
             drawn = [
-                (page.get_text_range(i, 1), page.get_charbox(i, loose=True))
+                shown
                 for i in range(page.count_chars())
+                for box in [page.get_charbox(i, loose=True)]
+                for shown in ([(" ", (box[0], box[1], box[0], box[3]))] if i in spaced else [])
+                + [(page.get_text_range(i, 1), box)]
             ]
         finally:
             doc.close()

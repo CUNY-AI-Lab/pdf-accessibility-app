@@ -47,6 +47,8 @@ class PageText:
     generated: list[bool] = field(default_factory=list)
     # The marked content with /ActualText covering each character, or None.
     actual: list[int | None] = field(default_factory=list)
+    # The characters the file draws a space before that pdfium leaves out.
+    spaced: set[int] = field(default_factory=set)
     # What a character reads as, where it is not itself: a letter and the
     # accent drawn over it, which are one letter.
     reads_as: dict[int, str] = field(default_factory=dict)
@@ -75,6 +77,8 @@ class PageText:
             if previous is not None and index != previous + 1:
                 if self.breaks_between(previous, index):
                     parts.append(" ")
+            elif previous is not None and index in self.spaced:
+                parts.append(" ")
             actual = self.actual[index] if actual_texts else None
             if instead and index in instead:
                 parts.append(instead[index])
@@ -107,17 +111,19 @@ class PageText:
             if self.chars[at].isspace():
                 break
             before.append(self.chars[at])
+            if at in self.spaced:
+                break
             at -= 1
         return bool(_ADDRESS.search("".join(reversed(before))))
 
     def breaks_between(self, before: int, after: int) -> bool:
         """Whether a word break falls between two characters: other text
-        lies between them, either is a space the PDF draws, or pdfium
-        inferred a space or line break at or between them, unless that line
-        break follows a line-end hyphen."""
+        lies between them, the PDF draws a space there, or pdfium inferred a
+        space or line break at or between them, unless that line break
+        follows a line-end hyphen."""
         if after <= before or any(not self.generated[i] for i in range(before + 1, after)):
             return True
-        if self.chars[before].isspace() or self.chars[after].isspace():
+        if self.chars[before].isspace() or self.chars[after].isspace() or after in self.spaced:
             return True
         if self.chars[before] == LINE_END_HYPHEN:
             return False
@@ -361,7 +367,7 @@ def _page_words(page: pdfium.PdfPage) -> tuple[PageText, list[Word]]:
 
 
 def _textpage_words(textpage: pdfium.PdfTextPage) -> tuple[PageText, list[Word]]:
-    result = PageText()
+    result = PageText(spaced=dropped_spaces(textpage))
     words: list[Word] = []
     for index in range(textpage.count_chars()):
         char = chr(pdfium_c.FPDFText_GetUnicode(textpage.raw, index))
@@ -372,7 +378,10 @@ def _textpage_words(textpage: pdfium.PdfTextPage) -> tuple[PageText, list[Word]]
         if generated or char.isspace():
             continue
         box = textpage.get_charbox(index)
-        if words and words[-1].end == index and result.chars[index - 1] != LINE_END_HYPHEN:
+        if (
+            words and words[-1].end == index and index not in result.spaced
+            and result.chars[index - 1] != LINE_END_HYPHEN
+        ):
             word = words[-1]
             word.end = index + 1
             word.box = (
@@ -385,6 +394,39 @@ def _textpage_words(textpage: pdfium.PdfTextPage) -> tuple[PageText, list[Word]]
             words.append(Word(index, index + 1, box))
     result.reads_as = _accented_letters(textpage, result.chars)
     return result, words
+
+
+def dropped_spaces(textpage: pdfium.PdfTextPage) -> set[int]:
+    """The characters the file draws a space before that pdfium leaves out.
+    pdfium skips a text object with no width, which is what a space drawn by
+    itself is, and then guesses from the gap whether there is one: in a line
+    set tight it guesses wrong ("25 yearsin prison")."""
+    objects = [
+        item
+        for item in textpage.page.get_objects(max_depth=15)
+        if pdfium_c.FPDFPageObj_GetType(item.raw) == pdfium_c.FPDF_PAGEOBJ_TEXT
+    ]
+    order = {_address(item.raw): number for number, item in enumerate(objects)}
+
+    def is_space(number: int) -> bool:
+        """Whether it shows nothing and yet the next text starts further along the line."""
+        left, _, right, _ = objects[number].get_bounds()
+        here, after = (objects[at].get_matrix() for at in (number, number + 1))
+        along = (after.e - here.e) * here.a + (after.f - here.f) * here.b
+        return abs(right - left) < 0.01 and abs(along) > 0.01 * math.hypot(here.a, here.b)
+
+    spaced: set[int] = set()
+    previous: int | None = None
+    for index in range(textpage.count_chars()):
+        char = chr(pdfium_c.FPDFText_GetUnicode(textpage.raw, index))
+        if char.isspace() or char == LINE_END_HYPHEN or pdfium_c.FPDFText_IsGenerated(textpage.raw, index):
+            previous = None
+            continue
+        number = order.get(_address(pdfium_c.FPDFText_GetTextObject(textpage.raw, index)))
+        if previous is not None and number is not None and any(map(is_space, range(previous + 1, number))):
+            spaced.add(index)
+        previous = number
+    return spaced
 
 
 def _accented_letters(textpage: pdfium.PdfTextPage, chars: list[str]) -> dict[int, str]:
@@ -429,7 +471,7 @@ def _page_text(page: pdfium.PdfPage, form_paths: list[StreamKey]) -> PageText:
 def _textpage_text(
     textpage: pdfium.PdfTextPage, streams: dict[int, set[tuple[StreamKey, int]]]
 ) -> PageText:
-    result = PageText()
+    result = PageText(spaced=dropped_spaces(textpage))
     for index in range(textpage.count_chars()):
         result.chars.append(chr(pdfium_c.FPDFText_GetUnicode(textpage.raw, index)))
         generated = bool(pdfium_c.FPDFText_IsGenerated(textpage.raw, index))
