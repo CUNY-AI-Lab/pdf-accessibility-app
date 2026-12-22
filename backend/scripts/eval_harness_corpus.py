@@ -31,6 +31,7 @@ from app.services.model_led_plan import _check_visual_fidelity_sync  # noqa: E40
 from app.services.model_led_remediation import remediate_with_harness  # noqa: E402
 from app.services.thread_work import to_thread  # noqa: E402
 
+CACHED_PRICES = {"inkling-2-small": 0.10}
 MODEL_PRICES: dict[str, tuple[float, float]] = {
     "inkling-2-small": (0.30, 1.00),
     "deepseek-v4.1-flash-1214": (0.30, 1.20),
@@ -94,9 +95,17 @@ def get_api_key() -> str:
     ).strip()
 
 
-def estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
+def estimate_cost(model: str, prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> float:
     pin, pout = MODEL_PRICES.get(model, (0.30, 1.20))
-    return (prompt_tokens * pin + completion_tokens * pout) / 1_000_000.0
+    fresh = prompt_tokens - cached_tokens
+    return (fresh * pin + cached_tokens * CACHED_PRICES.get(model, pin) + completion_tokens * pout) / 1_000_000.0
+
+
+def cached_tokens_in(trace: Path) -> int:
+    """How many tokens the model had read before, over a document's calls."""
+    rows = [json.loads(line) for line in trace.read_text().splitlines()] if trace.exists() else []
+    details = [(row.get("usage") or {}).get("prompt_tokens_details") or {} for row in rows]
+    return sum(int(detail.get("cached_tokens") or 0) for detail in details)
 
 
 async def run_one(
@@ -168,7 +177,9 @@ async def run_one(
             pc = int(structure.get("page_count", 1))
             vf = await to_thread(_check_visual_fidelity_sync, input_pdf, out_pdf)
 
-            est_cost = estimate_cost(settings.llm_model, usage.prompt_tokens, usage.completion_tokens)
+            est_cost = estimate_cost(
+                settings.llm_model, usage.prompt_tokens, usage.completion_tokens, cached_tokens_in(trace)
+            )
             audit = result.audit
             rec: dict[str, Any] = {
                 "doc": doc_key,

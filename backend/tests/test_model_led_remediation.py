@@ -3528,7 +3528,12 @@ async def test_a_fixer_that_fails_leaves_its_pages_to_review(tmp_path: Path) -> 
     assert result.audit["review"] == "passed"
 
 
-async def test_a_model_that_thinks_too_long_is_asked_to_just_answer(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "failure", [llm_client.StillThinking(), httpx.ReadTimeout("silent"), httpx.RemoteProtocolError("broke off")]
+)
+async def test_a_model_that_gives_no_whole_answer_is_asked_to_just_answer(
+    tmp_path: Path, failure: Exception
+) -> None:
     path, structure = _report(tmp_path)
     structure["elements"][2] = _element("paragraph", NOTICE, 400)
 
@@ -3538,7 +3543,7 @@ async def test_a_model_that_thinks_too_long_is_asked_to_just_answer(tmp_path: Pa
         async def chat_completion(self, messages: list[dict[str, Any]], **options: Any) -> dict[str, Any]:
             self.asked.append(options["reasoning_effort"])
             if options["reasoning_effort"] != "none":
-                raise httpx.ReadTimeout("still thinking")
+                raise failure
             return await super().chat_completion(messages, **options)
 
     slow = Slow("a", lambda text: _found())

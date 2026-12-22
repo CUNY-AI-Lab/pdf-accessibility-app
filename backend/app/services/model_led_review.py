@@ -388,15 +388,16 @@ async def chat(
 ) -> dict[str, Any]:
     """One answer, however long it takes to write. A model still thinking at
     the time limit is asked again to think as little as it can. That is only
-    a request to this model, so the same limit holds."""
+    a request to this model, so the same limit holds. An answer that broke off
+    is asked for again too."""
     try:
         return await client.chat_completion(
             messages, temperature=TEMPERATURE, reasoning_effort=effort, **options
         )
-    except (StillThinking, httpx.ReadTimeout):
+    except (StillThinking, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
         if effort == "none":
             raise
-        logger.warning("%s was still thinking after %ss; asking for less", client.model, THINKING_SECONDS)
+        logger.warning("%s gave no whole answer (%s); asking again", client.model, type(exc).__name__)
     return await client.chat_completion(
         messages, temperature=TEMPERATURE, reasoning_effort="none", **options
     )
