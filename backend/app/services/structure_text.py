@@ -416,12 +416,15 @@ def _screen_reader_text(
             text = reader.read(page, stream, mcid)
             if text is None:
                 return
-            text = said(text)
-            if figure_descriptions and block_page and (cut_row[0] or not in_cell[0]):
+            emit(turned(said(text), page), page, out)
+
+        def turned(text: str, page: int | None) -> str:
+            """The text, with a mark before it where its block goes on on this page."""
+            if page is not None and figure_descriptions and block_page and (cut_row[0] or not in_cell[0]):
                 if block_page[-1] not in (None, page):
                     text = f"\ue002{page}\ue002{text}"
                 block_page[-1] = page
-            emit(text, page, out)
+            return text
 
         # How many lists the text being read is inside.
         lists_around = [0]
@@ -694,11 +697,12 @@ def _screen_reader_text(
             if "/ActualText" in node:
                 where = page if page is not None else first_page(node)
                 if role in BLOCK_ROLES:
-                    emit(said(str(node.ActualText)), where, out)
+                    emit(turned(said(str(node.ActualText)), where), where, out)
                     reader.last_read = None
                     emit(block_end, where, out)
                 else:
-                    emit(reader.replaced(marked_refs(node, where), said(str(node.ActualText))), where, out)
+                    text = reader.replaced(marked_refs(node, where), said(str(node.ActualText)))
+                    emit(turned(text, where), where, out)
                 return
             if figure_descriptions and role == "Figure" and str(node.get("/Alt") or "").strip():
                 emit(

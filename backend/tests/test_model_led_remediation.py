@@ -1011,6 +1011,7 @@ async def test_replacing_words_on_one_page_leaves_the_rest_of_the_paragraph(tmp_
     checked = await plan.handle_compile_and_verify()
     assert "The drought of the sixties was clearly the worst" in plan.reading(0)
     assert "on record for this basin." in plan.reading(1) and rest not in plan.reading(1)
+    assert CONTINUES in plan.reading(0) and f"{CONTINUED} on record" in plan.reading(1)
     assert checked["visual_fidelity"]["zero_diff"]
 
 
@@ -1480,6 +1481,19 @@ async def test_a_link_on_a_page_left_alone_can_keep_the_number_it_came_with(tmp_
     await plan.read_back()
     assert plan.reading(0) == f"# {TITLE}"
     assert plan.reading(3) == last
+
+
+async def test_a_hidden_link_does_not_keep_a_number_that_another_link_is_given(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "hidden.pdf", [[(BODY, 12, 600)]])
+    unseen = ([0, 792, 0, 792], "https://example.edu/")
+    _add_links(path, *[unseen] * 4, (_link_over(path, "harbor"), "https://example.edu/harbor"))
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        for number, link in enumerate(list(pdf.pages[0].Annots)[:4]):
+            link.StructParent = number
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    assert "<link>harbor.</link>" in plan.reading(0)
+    assert 'speaks the page\'s own words "harbor."' in plan.annotation_note(0)
 
 
 async def test_a_wrapped_address_is_one_link_with_its_hyphen(tmp_path: Path) -> None:

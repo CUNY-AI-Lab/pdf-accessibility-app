@@ -376,8 +376,7 @@ def _links_as_tagged(pdf: pikepdf.Pdf) -> tuple[set[tuple[int, int]], dict[tuple
         for annot in page.get("/Annots") or []:
             if not isinstance(annot, pikepdf.Dictionary) or annot.get("/Subtype") != "/Link":
                 continue
-            # A hidden link has no tag. One on a page that was not made this
-            # time still has its number from the original file.
+            # A hidden link has no tag, nor has one on a page not made this time.
             number = annot.get("/StructParent")
             tag = tags[int(number)] if number is not None and int(number) in tags else None
             kids = tag.get("/K") if isinstance(tag, pikepdf.Dictionary) else None

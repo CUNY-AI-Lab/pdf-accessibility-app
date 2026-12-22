@@ -1379,6 +1379,17 @@ class StructTreeBuilder:
                 self._headings.append(entry)
         parent_tree_nums = pikepdf.Array([])
 
+        # What has no tag now keeps no number from the original file, which
+        # would point it at the tag of something else.
+        for page in self.pdf.pages:
+            annotations = page.obj.get("/Annots")
+            for numbered, key in [
+                (page.obj, "/StructParents"),
+                *((kid, "/StructParent") for kid in (annotations if isinstance(annotations, pikepdf.Array) else [])),
+            ]:
+                if isinstance(numbered, pikepdf.Dictionary) and key in numbered:
+                    del numbered[key]
+
         owner_entries = sorted(
             self._content_owner_entries.values(),
             key=lambda entry: (int(entry["page_index"]), int(entry["order"])),
