@@ -112,8 +112,8 @@ PAGE_TOOLS = [
     _tool(
         "update_table",
         "Set how many rows and columns of a table are headers, its caption, that it is only a "
-        "layout grid, or whether it `continues` the last table of the page before, whose header "
-        "row and header column are then its own. `row_continues`: its first row is the rest of a row that the page "
+        "layout grid, or whether it `continues` the last table of the page before: the header row is "
+        "then the one it began with, and `header_cols` counts for all its pages. `row_continues`: its first row is the rest of a row that the page "
         "break cut in two. Its rows and columns stay as they are.",
         {
             "id": INTEGER,

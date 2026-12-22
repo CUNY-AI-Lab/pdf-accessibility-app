@@ -118,16 +118,6 @@ def _spans(cell: dict, table: dict) -> bool:
     return cell.get("col_span", 1) >= table.get("num_cols", 0) > 1
 
 
-def _header_columns(table: dict) -> set[int]:
-    """The columns that hold the headers of the table's rows."""
-    top = set(_column_header_rows(table))
-    scopes: dict[int, set[str | None]] = defaultdict(set)
-    for cell in _cells(table):
-        if cell.get("row", 0) not in top and _text(cell.get("text")) and not _spans(cell, table):
-            scopes[cell.get("col", 0)].add(_scope(cell))
-    return {col for col, held in scopes.items() if held <= {"Row", "Both"}}
-
-
 def _header_rows(table: dict) -> list[list[tuple[int, int, str]]] | None:
     """The header rows the tagger will give a table, each as its cells'
     (column, span, text): the rows its extractor or inference marked, the
@@ -232,30 +222,62 @@ def _tables_in_line(
 
 
 def share_header_columns(pages: dict[int, list[dict]], frames: list[PageFrame]) -> None:
-    """Give the header column someone set on a later page of a table to the
-    page before too, and so on to where the table begins. From there it goes
-    to the rest (see _mark_table_continuation)."""
-    for number in sorted(pages, reverse=True):
-        previous = pages.get(number - 1, [])
-        if not previous or not any(e.get("continues") for e in pages[number] if e.get("type") == "table"):
+    """Give a table that is said to go on over pages one header column. Each
+    of its pages may have been decided on apart from the others, so what was
+    said last about a column counts on all of them, and a guess gives way to
+    it. A column whose cells were told apart stays as it is."""
+    tables: list[list[dict]] = []
+    for number in sorted(pages):
+        if not any(e.get("continues") for e in pages[number] if e.get("type") == "table"):
             continue
-        parts = _tables_in_line(previous, pages[number], (frames[number - 1], frames[number]))
-        if parts and is_decided(parts[1]):
-            _head_rows(parts[0], _header_columns(parts[1]))
+        parts = _tables_in_line(
+            pages.get(number - 1, []), pages[number], (frames[number - 1], frames[number])
+        )
+        if parts is None:
+            continue
+        before, part = parts
+        if tables and tables[-1][-1] is before:
+            tables[-1].append(part)
+        else:
+            tables.append([before, part])
+    for table in tables:
+        for column in range(table[0].get("num_cols", 0)):
+            held = [(part, names) for part in table if (names := _row_names(part, column))]
+            said = [
+                (max(cell["header_given"] for cell in names), _heads_row(names[0]))
+                for _, names in held
+                if all(cell.get("header_given") for cell in names) and len(set(map(_heads_row, names))) == 1
+            ]
+            if not said:
+                continue
+            _, headers = max(said)
+            for part, names in held:
+                if len(set(map(_heads_row, names))) == 1 or not all(c.get("header_given") for c in names):
+                    _set_header_column(part, column, headers)
 
 
-def _head_rows(table: dict, columns: set[int]) -> None:
-    """Make the cells of these columns the headers of their rows, but for
-    those someone has decided about."""
+def _heads_row(cell: dict) -> bool:
+    return _scope(cell) in {"Row", "Both"}
+
+
+def _row_names(table: dict, column: int) -> list[dict]:
+    """The cells of a column that could name their rows."""
+    top = _column_header_rows(table)
+    return [
+        cell
+        for cell in _cells(table)
+        if cell.get("col", 0) == column
+        and cell.get("row", 0) not in top
+        and _text(cell.get("text"))
+        and not _spans(cell, table)
+    ]
+
+
+def _set_header_column(table: dict, column: int, headers: bool) -> None:
     top = _column_header_rows(table)
     for cell in _cells(table):
-        if (
-            cell.get("col", 0) in columns
-            and cell.get("row", 0) not in top
-            and not cell.get("header_given")
-            and not _spans(cell, table)
-        ):
-            cell["is_header"] = cell["row_header"] = True
+        if cell.get("col", 0) == column and cell.get("row", 0) not in top and not _spans(cell, table):
+            cell["is_header"] = cell["row_header"] = headers
 
 
 def pages_made_together(
@@ -374,7 +396,10 @@ def _mark_table_continuation(root: dict, table: dict, elements: list[dict]) -> b
                 "_repeats_header": True,
             }
         )
-    _head_rows(table, _header_columns(root))
+    for column in range(root.get("num_cols", 0)):
+        names, here = _row_names(root, column), _row_names(table, column)
+        if names and all(map(_heads_row, names)) and not any(cell.get("header_given") for cell in here):
+            _set_header_column(table, column, True)
     table["_continues_table"] = root
     return True
 

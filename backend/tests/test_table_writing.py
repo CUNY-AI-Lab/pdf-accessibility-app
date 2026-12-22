@@ -11,17 +11,7 @@ import pytest
 from app.pipeline.tagger import tag_pdf
 from app.services.structure_text import CONTINUED, CONTINUES
 from app.services.table_writing import Glyph, cell_boxes, parse_table, place_words
-from tests.test_model_led_remediation import (
-    BODY,
-    Model,
-    _call,
-    _compiled,
-    _element,
-    _happy,
-    _pdf,
-    _run,
-    _structure,
-)
+from tests.test_model_led_remediation import BODY, _compiled, _element, _pdf, _structure
 
 SCHEDULE = [
     [("Day", 72), ("Time", 172), ("Activity", 272)],
@@ -630,40 +620,28 @@ async def test_a_table_that_goes_on_has_the_header_column_it_began_with(tmp_path
     checked = await plan.handle_compile_and_verify()
     assert not checked["verapdf"]["failed_rules"] and checked["visual_fidelity"]["zero_diff"]
 
-    # Unless whoever saw that page said otherwise.
+    # A cell told apart from the rest of its column stays so.
+    assert plan.handle_update_cells(1, [{"row": 0, "col": 0, "header": "row"}])["ok"]
     assert plan.handle_update_cells(1, [{"row": 1, "col": 0, "header": "none"}])["ok"]
     await plan.read_back()
+    assert "<th>Library</th>" in plan.reading(0)
     assert "<th>Lab</th>" in plan.reading(1) and "<td>Studio</td>" in plan.reading(1)
-    assert plan.handle_update_table(1, header_cols=0)["ok"]
+
+
+@pytest.mark.parametrize("last", [0, 1])
+async def test_what_was_said_last_about_a_header_column_counts_on_every_page(tmp_path: Path, last: int) -> None:
+    """The fixers of a table's pages each see one of them, and can disagree."""
+    plan = await _compiled(*_table_over_two_pages(tmp_path, (False, False)))
+    assert plan.handle_update_table(1 - last, header_cols=0)["ok"]
+    assert plan.handle_update_table(last, header_cols=1)["ok"]
     await plan.read_back()
-    assert "<th" not in plan.reading(1)
+    assert "<th>Library</th>" in plan.reading(0) and "<th>Lab</th>" in plan.reading(1)
+    assert "<th>Room</th><th>Opens</th>" in plan.reading(0)
 
-
-async def test_a_header_column_set_on_a_later_page_is_the_whole_tables(tmp_path: Path) -> None:
-    plan = await _compiled(*_table_over_two_pages(tmp_path, (False, True)))
-    assert "<th>Library</th><td>9:30</td>" in plan.reading(0) and "<th>Room</th>" in plan.reading(0)
-    assert "<th>Lab</th>" in plan.reading(1) and not plan.uneven_tables
-
-
-async def test_a_table_headed_on_some_pages_only_is_told_to_those_who_see_one_page(tmp_path: Path) -> None:
-    """As when the fixers of its pages said different things."""
-    path, structure = _table_over_two_pages(tmp_path, (False, True))
-    for cell in structure["elements"][0]["cells"]:
-        cell["header_given"] = True
-    plan = await _compiled(path, structure)
-    assert plan.uneven_tables == [{0: False, 1: True}]
-
-    def settle(text: str) -> dict[str, Any]:
-        told = "Your job is page 0." in text and "have headers on page 1 but not on page 0" in text
-        change = {"id": 0, "header_rows": 1, "header_cols": 1}
-        return _call(*([("update_table", change)] if told else []), ("finish", {"summary": "done"}))
-
-    reader = _happy("a")
-    await _run(path, structure, Model("idle", lambda _: _call(("finish", {"summary": "done"}))), [reader])
-    assert sum("have headers on page 2 but not on page 1" in sent for sent in reader.sent) == 2
-    result = await _run(path, structure, Model("fixer", settle), [_happy("a")])
-    plan = await _compiled(path, result.structure_json)
-    assert "<th>Library</th>" in plan.reading(0) and not plan.uneven_tables
+    assert plan.handle_update_table(1 - last, header_cols=0)["ok"]
+    await plan.read_back()
+    assert "<td>Library</td>" in plan.reading(0) and "<td>Lab</td>" in plan.reading(1)
+    assert "<th>Room</th><th>Opens</th>" in plan.reading(0)
 
 
 async def test_a_table_goes_on_only_from_one_that_ends_its_page(tmp_path: Path) -> None:

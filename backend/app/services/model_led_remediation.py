@@ -329,8 +329,6 @@ class Reviewers:
                 f"On page {page + 1}, these words replace the file's own text. Only garbled symbols, "
                 f"lost letters and math read aloud should differ:\n{replaced}"
             )
-        if uneven := plan.uneven_table_note(page, first_page=1):
-            notes.append(uneven)
         if pictures := plan.picture_note(page):
             notes.append(
                 f"Pictures on page {page + 1} that hold no text in the file, so any words in them "
@@ -637,8 +635,6 @@ class Fixers:
             notes.append(f"On page {page} but never spoken:\n{_json(unspoken)}")
         if annotations := plan.annotation_note(page):
             notes.append(f"Links and form fields on page {page}:\n{annotations}")
-        if uneven := plan.uneven_table_note(page):
-            notes.append(uneven)
         return "\n\n".join([*notes, *self.reviewers.decided(page)])
 
     def _document_now(self) -> str:

@@ -28,9 +28,8 @@ Text recognition, layout, tagging, the PDF/UA check and the fidelity checks stay
    Each page is fixed on its own, so a running footer can end up silent on some pages and spoken on
    others. Whoever works on the whole document is given a list of those, and whoever works on one
    page is told which of its text is printed in the same place on other pages. A table that runs
-   over pages has the header row it began with on all of them, and the header column a fixer gave
-   it on any of them, except in cells a fixer said are no headers. If its rows still have headers on only some
-   pages, readers and fixers of those pages are told which.
+   over pages has one header row, the one it began with, and one header column, as a fixer of any
+   of its pages last said.
 
 ## When it stops
 
