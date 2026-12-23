@@ -2056,6 +2056,37 @@ async def test_lines_that_others_are_printed_between_take_no_words_of_those(tmp_
     assert "read_as_one" not in made and "extra_bboxes" not in plan._by_id()[made["id"]]
 
 
+async def test_a_link_on_a_footer_is_read_where_the_footer_is(tmp_path: Path) -> None:
+    """It broke into the page between two columns, and no edit could move it."""
+    path = _pdf(tmp_path / "journal.pdf", [[("Left column", 12, 200), ("Right column", 12, 640), ("Journal", 8, 40)]])
+    _add_links(path, ([70, 36, 110, 50], "https://example.org/journal"))
+    plan = await _compiled(path, _structure([
+        _element("paragraph", "Left column", 200), _element("paragraph", "Right column", 640),
+        _element("artifact", "Journal", 40, size=8),
+    ]))
+    left, right, link = plan.reading(0).split("\n\n")
+    assert (left, right) == ("Left column", "Right column") and "<link>" in link
+    assert plan.handle_reorder_page(0, [2, 0, 1])["ok"]
+    await plan.read_back()
+    assert "<link>" in plan.reading(0).split("\n\n")[0]
+
+
+@pytest.mark.parametrize("parted_first", [True, False])
+async def test_text_can_go_on_in_other_text_than_it_was_joined_to(tmp_path: Path, parted_first: bool) -> None:
+    """A layout step joined a sentence to the wrong text of the next page."""
+    above, rest, other = "For the random variable", "representing the face value", "for any x."
+    path = _pdf(tmp_path / "dice.pdf", [[(above, 12, 100)], [(rest, 12, 700), (other, 12, 300)]])
+    elements = [_element("paragraph", above, 100), _element("paragraph", rest, 700, page=1),
+                _element("paragraph", other, 300, page=1)]
+    elements[0]["continued_ref"] = elements[2]["continued_ref"] = "wrong"
+    plan = await _compiled(path, _structure(elements, pages=2))
+    assert plan.reading(1).startswith(f"{CONTINUED} {other}")
+    edits = [{"id": 1, "continued_from_page_before": True}, {"id": 2, "continued_from_page_before": False}]
+    assert plan.handle_update_elements(edits[::-1] if parted_first else edits)["ok"]
+    await plan.handle_compile_and_verify()
+    assert plan.reading(1) == f"{CONTINUED} {rest}\n\n{other}"
+
+
 async def test_the_reading_says_what_language_a_list_item_is_in(tmp_path: Path) -> None:
     """A fixer marked every item, the reading left it out, and it was asked again."""
     lines = [(BODY, 600), ("1. Traiga un documento", 560), ("2. Bring a pen", 540)]

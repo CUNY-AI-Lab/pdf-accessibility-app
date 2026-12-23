@@ -2356,7 +2356,10 @@ class RemediationPlan:
         own = self._parts(ref) or [first]
         after = own[next(i for i, part in enumerate(own) if part is first) + 1 :]
         if after and after[0] is not rest and _are_one_text(first, after[0]):
-            return f"Element {after[0]['_id']} is already the rest of that text."
+            return (
+                f"Element {after[0]['_id']} is already the rest of that text. If it is not, set its "
+                f"continued_from_page_before to false and join element {rest['_id']} in the same call."
+            )
         for part in after:
             part["continued_ref"] = f"apart-{after[0]['_id']}"
         first["continued_ref"] = ref
@@ -2668,7 +2671,9 @@ class RemediationPlan:
         items: list[dict[str, Any]] = []
         described: list[dict[str, Any]] = []
         reread: dict[str, Any] = {}
-        for ed in edits:
+        # What is parted from a text makes room for what is joined to it.
+        joins = ("continued_from_page_before", "continues_on_next_page")
+        for ed in sorted(edits, key=lambda ed: all(ed.get(key) is not False for key in joins)):
             eid = ed.get("id")
             if eid not in id_map:
                 errors.append(f"unknown id {eid}")

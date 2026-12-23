@@ -38,11 +38,18 @@ from pdfminer.cmapdb import IdentityCMap, IdentityCMapByte
 from pdfminer.converter import PDFLayoutAnalyzer
 from pdfminer.layout import LTChar
 from pdfminer.pdfdocument import PDFDocument, PDFNoPageLabels
-from pdfminer.pdffont import PDFSimpleFont, PDFType3Font
+from pdfminer.pdffont import PDFSimpleFont, PDFType1Font, PDFType3Font
 from pdfminer.pdfinterp import PDFPageInterpreter, PDFResourceManager
 from pdfminer.pdfpage import PDFPage
 from pdfminer.pdfparser import PDFParser
-from pdfminer.pdftypes import PDFStream, dict_value, stream_value
+from pdfminer.pdftypes import (
+    PDFStream,
+    dict_value,
+    int_value,
+    list_value,
+    resolve_all,
+    stream_value,
+)
 from pdfminer.psparser import literal_name
 from pdfminer.utils import apply_matrix_pt, decode_text
 
@@ -388,7 +395,14 @@ class _Fonts(PDFResourceManager):
         if spec and literal_name(spec.get("Subtype")) == "Type3" and "FontDescriptor" in spec and "FontBBox" in spec:
             descriptor = {**dict_value(spec["FontDescriptor"]), "FontBBox": spec["FontBBox"]}
             spec = {**spec, "FontDescriptor": descriptor}
-        return super().get_font(objid, spec)
+        font = super().get_font(objid, spec)
+        # pdfminer measures a standard font, such as Times-Roman, by a table of
+        # its own, which has no width for a tab. The file's widths come first
+        # (ISO 32000-1, 9.6.2.2).
+        if spec and isinstance(font, PDFType1Font) and "Widths" in spec:
+            first = int_value(spec.get("FirstChar", 0))
+            font.widths = {**font.widths, **dict(enumerate(resolve_all(list_value(spec["Widths"])), first))}
+        return font
 
 
 class _UnlabeledDocument(PDFDocument):

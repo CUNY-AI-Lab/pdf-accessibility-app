@@ -161,6 +161,22 @@ async def test_a_line_is_read_where_it_stands_whatever_its_font_says_of_its_heig
     assert [line.strip() for line in heard if line.strip()] == ["# Harbor survey", "## What it counts", "Forty boats"]
 
 
+def test_a_standard_fonts_letters_are_as_wide_as_the_file_says(tmp_path):
+    """A tab has no width in the standard tables, and one here."""
+    path = tmp_path / "tab.pdf"
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(612, 792))
+    font = helvetica(pdf)
+    font.FirstChar, font.LastChar = 2, 2
+    font.Widths = pikepdf.Array([250])
+    page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+    page.Contents = pdf.make_stream(b"BT /F1 10 Tf 72 700 Td (A\\002B) Tj ET")
+    pdf.save(path)
+    [op] = PdfGlyphReader(path).page(0).ops[()]
+    a, _, b = op.glyphs
+    assert b.bbox["l"] - a.bbox["r"] == pytest.approx(2.5)
+
+
 def test_brackets_that_hang_from_the_line_are_below_it(tmp_path):
     path = tmp_path / "formula.pdf"
     pdf = pikepdf.new()

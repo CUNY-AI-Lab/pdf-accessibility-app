@@ -196,27 +196,28 @@ def _hide_if_unseen(annotation: pikepdf.Object, has_words: bool) -> bool:
     return True
 
 
-def _picture_under(annotation: pikepdf.Object, elements: list[dict]) -> dict | None:
-    """The picture a link is on: most of the link is in it, and not in any text."""
+def _wordless_under(annotation: pikepdf.Object, elements: list[dict]) -> dict | None:
+    """The picture, or the silent text such as a page's footer, that a link is
+    on: most of the link is in it, and not in any text that is spoken."""
     rect = _rect_array_to_bbox(annotation.get("/Rect"))
     if rect is None:
         return None
-    pictures = []
+    under = []
     for element in elements:
         share = max((_containment_ratio(rect, box) for box in _element_boxes(element)), default=0.0)
         if share <= 0.5:
             continue
         if element.get("type") in LINK_TEXT_ELEMENT_TYPES | {"table"}:
             return None
-        if element.get("type") == "figure" and element.get("reading_order") is not None:
-            pictures.append((share, element))
-    return max(pictures, key=lambda found: found[0])[1] if pictures else None
+        if element.get("type") in {"figure", "artifact"} and element.get("reading_order") is not None:
+            under.append((share, element))
+    return max(under, key=lambda found: found[0])[1] if under else None
 
 
 def _link_order(annotation: pikepdf.Object, elements: list[dict]) -> float:
     """Where a link with no text of its own is read on the page."""
-    if picture := _picture_under(annotation, elements):
-        return picture["reading_order"] + 0.5
+    if under := _wordless_under(annotation, elements):
+        return under["reading_order"] + 0.5
     rect = _rect_array_to_bbox(annotation.get("/Rect"))
     order = rect and place_by_position(
         rect,
@@ -354,7 +355,7 @@ def _note_whole_links(
 
 def _annotation_parent(annotation, elements, builder, margin: float = 0.0):
     # A link on a picture is read after it, not in text that its edge touches.
-    if _picture_under(annotation, elements or []) and not margin:
+    if _wordless_under(annotation, elements or []) and not margin:
         return None
     source = _best_annotation_source_element(
         annotation, elements, allowed_types=LINK_TEXT_ELEMENT_TYPES | {"table"}, margin=margin,
