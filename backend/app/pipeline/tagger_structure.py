@@ -90,9 +90,11 @@ def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> 
     The entries of a table of contents have levels too: ``toc_inside`` names
     the contents inside the whole one that an entry is in, outermost first."""
     count = 0
-    # The lists open at this point, outermost first, or the contents: how deep
-    # it is, the layout step's group and the one it is given here.
-    lists: list[tuple[int, Any, str]] = []
+    # The lists open at this point, outermost first: how deep it is, the layout
+    # step's groups that are in it, and the one it is given here. A group whose
+    # first entry goes on in a list is in that list whole.
+    lists: list[tuple[int, set[Any], str]] = []
+    # The contents open at this point: the layout step's group, and ours.
     contents: tuple[Any, str] | None = None
     # How deep the contents open at this point are, and what the inner ones are called.
     inside: list[tuple[int, str]] = []
@@ -140,36 +142,37 @@ def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> 
             while lists and lists[-1][0] > level:
                 lists.pop()
             if lists and lists[-1][0] == level:
-                _, earlier, name = lists[-1]
-                other = group is not None and group != earlier
+                _, held, name = lists[-1]
+                other = group is not None and group not in held
                 begins = False if elem.get("continuation") else elem.get("begins_list")
                 if begins is None:
-                    begins = other and earlier is not None and page == pages[name] and (
+                    begins = other and bool(held) and page == pages[name] and (
                         len(lists) == open_before == 1
                     )
                 if begins:
                     lists.pop()
-                elif other and (earlier is None or page != pages[name]):
-                    lists[-1], pages[name] = (level, group, name), page
+                elif other:
+                    held.add(group)
+                    pages[name] = page
             elem["begins_list"] = not lists or lists[-1][0] < level
             if elem["begins_list"]:
                 count += 1
-                lists.append((level, group, f"list-{count}"))
+                lists.append((level, {group} - {None}, f"list-{count}"))
                 pages[lists[-1][2]] = page
             elem["list_group_ref"] = lists[-1][2]
             elem["parent_list_group_ref"] = lists[-2][2] if len(lists) > 1 else None
             continue
-        refs = [ref for _, ref, _ in lists]
-        if group is not None and group in refs:
-            del lists[refs.index(group) + 1:]
-        elif not lists or (group is not None and refs[-1] is not None):
+        holding = {ref: depth for depth, (_, held, _) in enumerate(lists) for ref in held}
+        if group in holding:
+            del lists[holding[group] + 1:]
+        elif not lists or (group is not None and lists[-1][1]):
             # A new list: inside an open one, or after the last.
-            del lists[refs.index(around) + 1 if around is not None and around in refs else 0:]
+            del lists[holding[around] + 1 if around in holding else 0:]
             count += 1
-            lists.append((len(lists) + 1, group, f"list-{count}"))
-        elif group is not None and refs[-1] is None:
+            lists.append((len(lists) + 1, {group} - {None}, f"list-{count}"))
+        elif group is not None:
             # Begun by an entry the layout step had in no list.
-            lists[-1] = (lists[-1][0], group, lists[-1][2])
+            lists[-1][1].add(group)
         elem["list_group_ref"] = lists[-1][2]
         elem["parent_list_group_ref"] = lists[-2][2] if len(lists) > 1 else None
 

@@ -127,6 +127,11 @@ JOINED_PIECES = (
     "Keep those in which one text goes on, as from one column into the next. Split those whose "
     "pieces are separate things, such as two labels side by side."
 )
+PRINTED_BEFORE = (
+    "These are printed in the same place on an earlier page too: {ids}. A running header or footer, "
+    "letterhead and its logos included, is spoken on the first page that has it and is an artifact "
+    "on the others. Keep what is this page's own content, such as a form printed twice."
+)
 RECOGNIZED = (
     "The words of these elements were read from the picture by text recognition, which takes letters, "
     "figures and marks for others and leaves some out: {ids}. When each holds what it should, read it "
@@ -760,6 +765,7 @@ class Fixers:
             _text(self._page_now(page, elements)),
             *([_text(MISSED_LINES.format(ids=_json(missed)))] if missed else []),
             *([_text(JOINED_PIECES.format(ids=_json(joined)))] if joined else []),
+            *([_text(PRINTED_BEFORE.format(ids=_json(again)))] if (again := plan.printed_before(page)) else []),
             *([_text(RECOGNIZED.format(ids=_json(recognized)))] if recognized else []),
             *([_text(RECOGNIZED_TABLES.format(ids=_json(recognized_tables)))] if recognized_tables else []),
             *([_text(ROW_HEADERS.format(ids=_json(tables)))] if (tables := plan.tables_without_row_headers(page)) else []),

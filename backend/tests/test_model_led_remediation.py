@@ -3378,6 +3378,24 @@ async def test_a_list_goes_on_over_a_page_and_the_fixer_says_where_another_begin
     assert not plan.handle_update_elements([{"id": 2, "begins_list": True}])["ok"]
 
 
+async def test_a_group_whose_first_item_goes_on_in_a_list_is_in_it_whole(tmp_path: Path) -> None:
+    """Taking one item into the list before it must not leave the break at the next item."""
+    items = [("Boats", "a"), ("Sails", "a"), ("Docks", "b"), ("Piers", "b"), ("Ropes", "b"), ("Knots", "a")]
+    path = _pdf(tmp_path / "one.pdf", [[(text, 12, 600 - 40 * place) for place, (text, _) in enumerate(items)]])
+    plan = await _compiled(
+        path,
+        _structure(
+            [_element("list_item", text, 600 - 40 * place, list_group_ref=group) for place, (text, group) in enumerate(items)]
+        ),
+    )
+    await plan.read_back()
+    assert plan.reading(0).count(NEW_LIST) == 2
+
+    assert plan.handle_update_elements([{"id": 2, "begins_list": False}])["ok"]
+    await plan.read_back()
+    assert plan.reading(0) == "\n\n".join(f"- {text}" for text, _ in items)
+
+
 async def test_the_rest_of_a_paragraph_is_not_an_item_of_its_own_and_the_fixer_is_told(tmp_path: Path) -> None:
     """Said to go on in a list and to be the rest of the text before it, an item is only the second."""
     path = _pdf(tmp_path / "rules.pdf", [[("The rules are:", 12, 600)], [("Bring a card", 12, 600), ("Sign in", 12, 560)]])
@@ -4054,11 +4072,18 @@ async def test_a_picture_printed_again_on_other_pages_is_told_as_a_running_line_
     first, _, second, _, other, _, last, _ = (e["_id"] for e in plan.elements)
     told = [plan.serialize_page_elements(n)[0].get("same_on_pages") for n in range(4)]
     assert told == [[1, 3], [0, 3], None, [0, 1]]
+    # Whoever works on a later page is asked about it, and nobody about the first.
+
+    def logos_asked_about() -> list[list[int]]:
+        return [[i for i in plan.printed_before(n) if i in {first, second, other, last}] for n in range(4)]
+
+    assert logos_asked_about() == [[], [second], [], [last]]
 
     describe = [{"id": i, "alt_text": "Lab logo"} for i in (first, other, last)]
     assert plan.handle_update_elements([*describe, {"id": second, "decorative": True}])["ok"]
     await plan.read_back()
     assert plan.spoken_again() == {"[Picture: Lab logo]": ([3], [1])}
+    assert logos_asked_about() == [[], [], [], [last]]
     # A reviewer, who sees it and does not hear it, is told why.
     assert "same picture" in plan.silent_note(1) and not plan.silent_note(3)
 

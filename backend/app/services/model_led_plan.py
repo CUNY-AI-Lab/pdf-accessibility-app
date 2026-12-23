@@ -1887,6 +1887,15 @@ class RemediationPlan:
             and (others := sorted({p for p, _, _, there in places if p != page and _same_place(boxes, there)}))
         }
 
+    def printed_before(self, page: int) -> list[int]:
+        """What is spoken on this page and printed in the same place on an earlier one."""
+        same_on_pages = self._same_on_pages(page)
+        return [
+            eid
+            for eid, elem in self.page_elements(page)
+            if min(same_on_pages.get(eid, [page])) < page and not self._is_hidden(elem)
+        ]
+
     def picture_note(self, page: int) -> str:
         """The pictures whose words, if any, only a description can speak."""
         return "\n".join(
