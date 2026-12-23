@@ -1091,6 +1091,17 @@ def _marked_words(owner: dict[str, Any]) -> list[str]:
     return [f'{p["lang"]}: {p["words"]}' for p in owner.get("passages") or [] if p.get("lang")]
 
 
+def _marks_cut_off(owner: dict[str, Any]) -> str | None:
+    """Why all of an element's or cell's words can't be given, when some are
+    marked as another language."""
+    marked = [f'"{p["words"][:60]}" ({p["lang"]})' for p in owner.get("passages") or [] if p.get("lang")]
+    return marked and (
+        f"has words marked as another language, {', '.join(marked)}, and actual_text is spoken as one "
+        "piece, in one language, so this was not applied. To change only the words that are wrong, "
+        "use replace_words."
+    ) or None
+
+
 def _said_as_one(owner: dict[str, Any], place: dict[str, Any]) -> str | None:
     """How words are spoken that are only some of those another text is spoken for."""
     return next(
@@ -2912,6 +2923,9 @@ class RemediationPlan:
                         "are wrong, use replace_words."
                     )
                     continue
+                if txt and (cut := _marks_cut_off(elem)):
+                    errors.append(f"Element {eid} {cut}")
+                    continue
                 if txt and (question := self._question(f"Element {eid}", elem, elem, txt)):
                     errors.append(question)
                     continue
@@ -3230,6 +3244,9 @@ class RemediationPlan:
                     if key in ed:
                         value = str(ed[key] or "").strip()
                         at = f"The cell at row {cell.get('row')}, column {cell.get('col')} of {elem_id}"
+                        if key == "actual_text" and value and (cut := _marks_cut_off(cell)):
+                            errors.append(f"{at} {cut}")
+                            continue
                         if (
                             key == "actual_text"
                             and value
@@ -3787,7 +3804,10 @@ class RemediationPlan:
         if str(owner.get("actual_text") or "").strip():
             return {
                 "ok": False,
-                "error": "Its words are replaced by actual_text, which is spoken as one piece.",
+                "error": "All its words are replaced by actual_text, which is spoken as one piece, in one "
+                "language. Set actual_text to an empty string, give the words that are wrong in the file "
+                "with replace_words, and mark these. What actual_text changes now: "
+                f"{'; '.join(_changed_words(str(owner.get('text') or ''), str(owner['actual_text']))[:20]) or 'nothing'}.",
             }
         page = int(elem.get("page", 0))
         marked = [

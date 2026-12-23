@@ -1264,6 +1264,35 @@ async def test_words_marked_as_another_language_keep_their_order_around_what_is_
     assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
 
 
+@pytest.mark.parametrize("cell", [False, True], ids=["paragraph", "cell"])
+async def test_giving_all_the_words_does_not_undo_a_language_mark_unsaid(tmp_path: Path, cell: bool) -> None:
+    """One fixer gave the element its words, the next marked its French, and each undid the other."""
+    text = f"Effects- {FRENCH}"
+    path = _pdf(tmp_path / "undone.pdf", [[(text, 12, 600)]])
+    where = _element("paragraph", text, 600)
+    if cell:
+        held = {"row": 0, "col": 0, "text": text, "bbox": where["bbox"]}
+        where = {**where, "type": "table", "text": "", "num_rows": 1, "num_cols": 1, "cells": [held]}
+    plan = await _compiled(path, _structure([where]))
+    at = {"row": 0, "col": 0} if cell else {}
+
+    async def give(words: str) -> dict[str, Any]:
+        name, held_in = ("update_cells", "cells") if cell else ("update_elements", "edits")
+        edit = {"actual_text": words} | (at or {"id": 0})
+        return (await run_tool(plan, name, {held_in: [edit]} | ({"id": 0} if cell else {})))[0]
+
+    french = {"id": 0, "words": FRENCH, "lang": "fr"} | at
+    assert (await give(text.replace("Effects-", "Effects=")))["ok"]
+    refused, _ = await run_tool(plan, "mark_language", french)
+    assert not refused["ok"] and '"Effects-" is now "Effects="' in refused["error"]
+    assert (await give(""))["ok"]
+    assert (await run_tool(plan, "mark_language", french))[0]["ok"]
+    assert "replace_words" in str(await give(text.replace("Effects-", "Effects=")))
+    assert (await run_tool(plan, "replace_words", {"id": 0, "words": "Effects-", "spoken": "Effects="} | at))[0]["ok"]
+    await plan.read_back()
+    assert f"Effects= <lang fr>{FRENCH}</lang>" in " ".join(plan.reading(0).split())
+
+
 async def test_part_of_words_spoken_as_one_piece_cannot_be_changed_by_itself(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "piece.pdf", [[(FRENCH, 12, 600)]])
     plan = await _compiled(path, _structure([_element("paragraph", FRENCH, 600)]))
