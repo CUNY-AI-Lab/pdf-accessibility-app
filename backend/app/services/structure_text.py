@@ -695,9 +695,11 @@ def _screen_reader_text(
                     if link_owners is not None and within:
                         link_owners[annotation.objgen] = within[-1]
                 if words:
+                    # Outside any text, such as on a picture, it is read by itself.
+                    apart = "" if in_cell[0] or block_page else "\n\n"
                     emit(
-                        f"{' ' if inside[:1].isspace() or not inside.strip() else ''}"
-                        f"<link>{words}</link>{' ' if inside[-1:].isspace() else ''}",
+                        f"{apart}{' ' if inside[:1].isspace() or not inside.strip() else ''}"
+                        f"<link>{words}</link>{' ' if inside[-1:].isspace() else ''}{apart}",
                         page if page is not None else first_page(node), out,
                     )
                 return

@@ -354,7 +354,9 @@ def _bookmark_plan_entries(
         return []
 
     entries: list[dict[str, Any]] = []
-    seen: set[tuple[str, int]] = set()
+    # The same title can be on a page twice, each time under another.
+    seen: set[tuple[tuple[str, int], ...]] = set()
+    above: list[tuple[int, tuple[str, int]]] = []
     for order_index, plan_entry in enumerate(bookmark_plan):
         if not isinstance(plan_entry, dict):
             continue
@@ -365,7 +367,8 @@ def _bookmark_plan_entries(
         if not 0 <= page_index < page_count:
             continue
         level = max(1, min(6, _as_positive_int(plan_entry.get("level", 1), default=1)))
-        key = (_normalize_text(text), page_index)
+        above = [*(held for held in above if held[0] < level), (level, (_normalize_text(text), page_index))]
+        key = tuple(title for _, title in above)
         if key in seen:
             continue
         seen.add(key)

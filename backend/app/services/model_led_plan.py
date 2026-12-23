@@ -680,7 +680,7 @@ UNHEARD = (
 
 
 NEW_ITEM = (
-    "The page prints a bullet, number or letter before element {id}, which is now read out in the middle of "
+    "The page prints a bullet, box, number or letter before element {id}, which is now read out in the middle of "
     "the text it was joined to. If that begins an item, set its continued_from_page_before to false. For the "
     "list to go on from the page before, set its begins_list to false."
 )
@@ -770,6 +770,12 @@ def _fill_grid(table: dict[str, Any]) -> None:
 
 def _words_of(elem: dict[str, Any] | None) -> str:
     return str((elem or {}).get("text") or "")
+
+
+def _begins_with_a_mark(words: str) -> bool:
+    """Whether a text begins as an item of a list does: with a number, a letter,
+    a bullet or another symbol, such as a box to tick."""
+    return bool(MARKER.match(words)) or unicodedata.category(words.lstrip()[:1] or "x") == "So"
 
 
 def _head_cell(cell: dict[str, Any], level: int, page: int) -> str | None:
@@ -1785,11 +1791,14 @@ class RemediationPlan:
             letters in there for page, there in enumerate(self._page_letters) if page != line.page
         )
 
+    def _all_lines(self) -> dict[str, UnspokenLine]:
+        """The lines of the document that have no element of their own."""
+        pictures = (*self.lines_in_pictures.values(), *self.lines_behind_pictures.values())
+        return {key: line for lines in (*pictures, self.lines_by_id) for key, line in lines.items()}
+
     def line(self, line_id: str) -> UnspokenLine | None:
         """A line of the page that has no element of its own."""
-        pictures = (*self.lines_in_pictures.values(), *self.lines_behind_pictures.values())
-        inside = (lines[line_id] for lines in pictures if line_id in lines)
-        return self.lines_by_id.get(line_id) or next(inside, None)
+        return self._all_lines().get(line_id)
 
     def _left_out_of_description(self, elem: dict[str, Any]) -> str:
         """Which words the file has in a picture are not in the description
@@ -2718,7 +2727,7 @@ class RemediationPlan:
                     begun, goes_on = (int(part.get("page", 0)) for part in (first, rest))
                     if goes_on - begun > 1:
                         made["passed_over_pages"] = [page + 1 for page in range(begun + 1, goes_on)]
-                    if rest["_id"] in self._bulleted or MARKER.match(_words_of(rest)):
+                    if rest["_id"] in self._bulleted or _begins_with_a_mark(_words_of(rest)):
                         made["is_a_new_item"] = NEW_ITEM.format(id=rest["_id"])
                     joined.append(made)
                 applied += 1
@@ -3956,14 +3965,29 @@ class RemediationPlan:
         if new_type not in VALID_TYPES - {"artifact", "figure", "table"}:
             return {"ok": False, "error": f"Text can't be a {new_type}"}
         page = lines[0].page
-        box = self.frames()[page].to_docling(
-            {
-                "l": min(line.bbox["l"] for line in lines) - 0.5,
-                "b": min(line.bbox["b"] for line in lines) - 0.5,
-                "r": max(line.bbox["r"] for line in lines) + 0.5,
-                "t": max(line.bbox["t"] for line in lines) + 0.5,
+        given = set(map(str, line_ids))
+        others = {i: line for i, line in self._all_lines().items() if line.page == page and i not in given}
+        # One box for lines that follow one another, and another where lines
+        # that are not among these are printed between them.
+        together: list[dict[str, float]] = []
+        between: set[str] = set()
+        for line in lines:
+            joined = {
+                side: (min if side in "lb" else max)(line.bbox[side], (together[-1] if together else line.bbox)[side])
+                for side in "lbrt"
             }
-        )
+            inside = {i for i, other in others.items() if _share_of(other.bbox, joined) > 0.5}
+            if together and not inside:
+                together[-1] = joined
+            else:
+                together.append(dict(line.bbox))
+                between |= inside
+        boxes = [
+            self.frames()[page].to_docling(
+                {side: value + (0.5 if side in "rt" else -0.5) for side, value in box.items()}
+            )
+            for box in together
+        ]
         words = set(" ".join(line.text for line in lines).casefold().split())
         # What hid them would go on hiding them: text belongs to the smallest box.
         hiding = [
@@ -3971,7 +3995,7 @@ class RemediationPlan:
             for _, e in self.page_elements(page)
             if isinstance(e.get("bbox"), dict)
             and self._is_hidden(e)
-            and _share_of(e["bbox"], box) >= 0.8
+            and any(_share_of(e["bbox"], box) >= 0.8 for box in boxes)
         ]
         for elem in hiding:
             other = set(str(elem.get("text") or "").casefold().split()) - words
@@ -3987,8 +4011,8 @@ class RemediationPlan:
             "_id": self._new_id(),
             "text": " ".join(line.text for line in lines),
             "page": page,
-            "bbox": {side: round(value, 2) for side, value in box.items()},
         }
+        _set_boxes(elem, [{side: round(value, 2) for side, value in box.items()} for box in boxes])
         self._set_type(elem, new_type)
         self._set_level(elem, level)
         self._insert(page, elem, after_id)
@@ -3996,7 +4020,15 @@ class RemediationPlan:
         drop = {e["_id"] for e in hiding if e.get("type") == "artifact"}
         self.elements[:] = [e for e in self.elements if e["_id"] not in drop]
         self._touched(page)
-        return {"ok": True, "id": elem["_id"], "page": page, "type": new_type}
+        return {"ok": True, "id": elem["_id"], "page": page, "type": new_type} | (
+            {
+                "read_as_one": f"These {len(lines)} lines are now one {new_type}, though others are printed "
+                f"between them: {', '.join(sorted(between, key=lambda i: int(i.split(':')[1]))[:8])}. If each "
+                "is a text of its own, split it with split_element."
+            }
+            if between
+            else {}
+        )
 
     def _unknown_lines(self, line_ids: list[str]) -> str:
         unknown = [i for i in map(str, line_ids) if i not in self.lines_by_id]

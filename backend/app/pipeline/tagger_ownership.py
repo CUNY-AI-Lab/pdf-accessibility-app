@@ -483,6 +483,10 @@ def _leave_words_partly_in_a_link(owners: dict[tuple, ContentTarget | None]) -> 
             owners[key] = dataclasses.replace(owner, passage=None)
 
 
+# What an entry of a table of contents ends with.
+_PAGE_NUMBER = re.compile(r"\d+|[ivxlcdm]+")
+
+
 def _give_links_their_words(
     measured: dict[int, MeasuredTextOp],
     owners: dict[tuple, ContentTarget | None],
@@ -505,7 +509,8 @@ def _give_links_their_words(
 
     A link that runs over a line is often two in the file, one on each. Links
     to the same place with nothing between their words are one link, and go
-    in one /Link tag with an annotation for each."""
+    in one /Link tag with an annotation for each. The entries of a table of
+    contents that share a page go to the same place too, and each is a link."""
     if not links:
         return {}, {}
     words, spaces = _measured_words(measured, stream_starts)
@@ -575,6 +580,13 @@ def _give_links_their_words(
             and of[here][1] is before and of[there][0] is after
         )
 
+    def ends_entry(word: list[MeasuredGlyph]) -> bool:
+        """Whether a word is the page number that ends an entry of a table of contents."""
+        at = place(word[-1])
+        return at is not None and elements[at[0]].get("type") == "toc_item" and bool(
+            _PAGE_NUMBER.fullmatch("".join(glyph.text for glyph in word).strip())
+        )
+
     # Each link by the first of the ones it is the rest of, or by itself.
     whole_link = {link.link_key: link for *_, link in parts}
     for (number, before, link), (following, after, more) in pairwise(drawn_on):
@@ -583,6 +595,7 @@ def _give_links_their_words(
             # In the same text, or both in text that stays silent.
             and homes.get(link.link_key) == homes.get(more.link_key)
             and goes_on(before[-1], after[0])
+            and not ends_entry(before)
             and (first := whole_link[link.link_key]).link_key != whole_link[more.link_key].link_key
             and link_destination(link.annotation) == link_destination(more.annotation) is not None
         ):

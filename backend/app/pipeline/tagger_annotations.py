@@ -14,6 +14,7 @@ from app.pipeline.tagger_geometry import (
     ContentTarget,
     _as_positive_int,
     _bbox_area,
+    _containment_ratio,
     _element_boxes,
     _normalize_annotation_rect,
     _normalize_text,
@@ -195,8 +196,27 @@ def _hide_if_unseen(annotation: pikepdf.Object, has_words: bool) -> bool:
     return True
 
 
+def _picture_under(annotation: pikepdf.Object, elements: list[dict]) -> dict | None:
+    """The picture a link is on: most of the link is in it, and not in any text."""
+    rect = _rect_array_to_bbox(annotation.get("/Rect"))
+    if rect is None:
+        return None
+    pictures = []
+    for element in elements:
+        share = max((_containment_ratio(rect, box) for box in _element_boxes(element)), default=0.0)
+        if share <= 0.5:
+            continue
+        if element.get("type") in LINK_TEXT_ELEMENT_TYPES | {"table"}:
+            return None
+        if element.get("type") == "figure" and element.get("reading_order") is not None:
+            pictures.append((share, element))
+    return max(pictures, key=lambda found: found[0])[1] if pictures else None
+
+
 def _link_order(annotation: pikepdf.Object, elements: list[dict]) -> float:
     """Where a link with no text of its own is read on the page."""
+    if picture := _picture_under(annotation, elements):
+        return picture["reading_order"] + 0.5
     rect = _rect_array_to_bbox(annotation.get("/Rect"))
     order = rect and place_by_position(
         rect,
@@ -333,6 +353,9 @@ def _note_whole_links(
 
 
 def _annotation_parent(annotation, elements, builder, margin: float = 0.0):
+    # A link on a picture is read after it, not in text that its edge touches.
+    if _picture_under(annotation, elements or []) and not margin:
+        return None
     source = _best_annotation_source_element(
         annotation, elements, allowed_types=LINK_TEXT_ELEMENT_TYPES | {"table"}, margin=margin,
     )

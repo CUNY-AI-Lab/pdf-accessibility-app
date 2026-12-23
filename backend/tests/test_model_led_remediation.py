@@ -2029,6 +2029,69 @@ async def test_a_link_drawn_as_two_is_heard_as_one(tmp_path: Path) -> None:
     assert plan.reading(0) == "See the <link>Harbor</link> <link>Memory Project</link> now"
 
 
+async def test_lines_that_others_are_printed_between_take_no_words_of_those(tmp_path: Path) -> None:
+    """A fixer names the days of a schedule and not the longer lines between them."""
+    lines = ["Monday 2pm:", "Beinart, Writing Politics", "Monday 4pm:", "Robin, Theory of Capitalism"]
+
+    async def schedule() -> tuple[RemediationPlan, dict[str, str]]:
+        """A plan where the layout step took the whole schedule for a picture."""
+        path = _pdf(tmp_path / "schedule.pdf", [[(line, 12, 600 - 16 * i) for i, line in enumerate(lines)]])
+        picture = {"type": "figure", "text": "", "page": 0, "figure_index": 0,
+                   "bbox": {"l": 60.0, "b": 540.0, "r": 400.0, "t": 620.0}}
+        plan = await _compiled(path, _structure([picture]))
+        [shown] = plan.serialize_page_elements(0)
+        return plan, {line["text"]: line["line_id"] for line in shown["text_inside"]}
+
+    plan, ids = await schedule()
+    made = plan.handle_speak_text([ids[lines[0]], ids[lines[2]]], "paragraph")
+    assert made["ok"] and ids[lines[1]] in made["read_as_one"]
+    assert "read_as_one" not in plan.handle_speak_text([ids[lines[1]]], "paragraph")
+    await plan.read_back()
+    assert "Monday 2pm: Monday 4pm:" in plan.reading(0)
+    assert plan.reading(0).count("Politics") == 1
+
+    # Lines that follow one another are one text, in one box.
+    plan, ids = await schedule()
+    made = plan.handle_speak_text([ids[line] for line in lines[:3]], "paragraph")
+    assert "read_as_one" not in made and "extra_bboxes" not in plan._by_id()[made["id"]]
+
+
+async def test_a_link_on_a_picture_is_read_after_it_and_apart(tmp_path: Path) -> None:
+    """A book's cover is a link, and its box touches the paragraph below."""
+    path = _pdf(
+        tmp_path / "books.pdf", [[(BODY, 12, 480), (NOTICE, 12, 440)]],
+        shapes="0.2 0.4 0.8 rg 72 500 100 120 re f\n0 0 0 rg\n",
+    )
+    _add_links(path, ([72, 484, 172, 621], "https://example.org/book"))
+    picture = {"type": "figure", "text": "", "page": 0, "figure_index": 0,
+               "bbox": {"l": 72.0, "b": 500.0, "r": 172.0, "t": 620.0}}
+    plan = await _compiled(path, _structure([picture, _element("paragraph", BODY, 480), _element("paragraph", NOTICE, 440)]))
+    plan.handle_update_elements([{"id": 0, "alt_text": "Cover of Boats."}])
+    await plan.read_back()
+    said = plan.reading(0).split("\n\n")
+    assert "Cover of Boats" in said[0] and said[1].strip().startswith("<link>") and said[2:] == [BODY, NOTICE]
+
+
+async def test_a_bookmark_can_have_the_title_of_one_under_another(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "poster.pdf", [[(BODY, 12, 600)]])
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    asked = [("Faculty", 1), ("Physics", 2), ("Physics", 2), ("Students", 1), ("Physics", 2)]
+    plan.handle_set_bookmark_plan([{"title": title, "page": 0, "level": level} for title, level in asked])
+    await plan.read_back()
+    assert [(b["title"], b["level"]) for b in plan.bookmarks] == [asked[i] for i in (0, 1, 3, 4)]
+
+
+async def test_entries_of_a_contents_list_that_share_a_page_are_each_a_link(tmp_path: Path) -> None:
+    """One runs over a line, in two links, and the next goes to the same page."""
+    lines = [("Grading and", 12, 600), ("Record Keeping 25", 12, 584), ("Office Hours 25", 12, 568)]
+    path = _pdf(tmp_path / "contents.pdf", [lines])
+    entry = _element("toc_item", "Grading and Record Keeping 25 Office Hours 25", 568)
+    entry["bbox"]["t"] = 612.0
+    _add_links(path, *((_link_over(path, words), "https://example.edu/25") for words, *_ in lines))
+    plan = await _compiled(path, _structure([entry]))
+    assert "<link>Grading and Record Keeping 25</link> <link>Office Hours 25</link>" in plan.reading(0)
+
+
 async def test_a_link_is_read_where_it_is_on_the_page(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "links.pdf", [[(TITLE, 24, 700), (BODY, 12, 600), (NOTICE, 12, 400)]])
     _add_links(path, ([72, 560, 200, 576], "https://example.edu/map"))
@@ -3399,7 +3462,8 @@ async def test_a_group_whose_first_item_goes_on_in_a_list_is_in_it_whole(tmp_pat
 
 
 @pytest.mark.parametrize(
-    ("mark", "told"), [("\\225 ", True), ("2. ", True), ("", False)], ids=["a bullet", "a number", "no mark"]
+    ("mark", "told"), [("\\225 ", True), ("2. ", True), ("\\251 ", True), ("", False)],
+    ids=["a bullet", "a number", "a symbol", "no mark"],
 )
 async def test_the_fixer_is_told_when_it_joins_a_new_item_to_the_last_page(tmp_path: Path, mark: str, told: bool) -> None:
     """Meaning that the list goes on, it says that the item does."""
@@ -3414,7 +3478,8 @@ async def test_the_fixer_is_told_when_it_joins_a_new_item_to_the_last_page(tmp_p
         fixed = plan.handle_update_elements([{"id": 1, "continued_from_page_before": False, "begins_list": False}])
         assert fixed["ok"] and not fixed.get("joined")
         await plan.read_back()
-        assert plan.reading(1) == f"{LIST_CONTINUED}\n\n- {mark if mark == '2. ' else ''}Sign in"
+        kept = {"2. ": "2. ", "\\251 ": "© "}.get(mark, "")
+        assert plan.reading(1) == f"{LIST_CONTINUED}\n\n- {kept}Sign in"
 
 
 async def test_the_rest_of_a_paragraph_is_not_an_item_of_its_own_and_the_fixer_is_told(tmp_path: Path) -> None:
