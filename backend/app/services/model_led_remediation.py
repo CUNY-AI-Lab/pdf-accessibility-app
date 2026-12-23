@@ -37,6 +37,7 @@ import httpx
 from app.config import Settings
 from app.pipeline.alt_text import AltTextResult
 from app.services.llm_client import (
+    BUSY_RETRIES,
     LlmClient,
     ModelAccessRefused,
     make_llm_client_with_overrides,
@@ -86,9 +87,6 @@ PICTURE_BYTES = 12_000_000
 EMPTY_REPLIES = 3
 # A request that is wrong as it stands, or too large.
 REFUSED_AS_SENT = {400, 413}
-# Tries after a model says it is too busy. Requests wait their turn at a pace it
-# accepts, so being refused this often means the service is down.
-BUSY_RETRIES = 10
 # Calls that need no answer before the next step. The others show something, or
 # make an element whose id a later call may need.
 COMPLETE_IN_ONE_TURN = {

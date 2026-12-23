@@ -144,9 +144,10 @@ describe("uploads", () => {
     expect((await env.FILES.list({ prefix: "jobs/" })).objects).toHaveLength(0);
   });
 
-  it("refuses a fourth active job for one person but not for another", async () => {
-    for (let i = 0; i < LIMITS.activePerPerson; i += 1) expect((await upload()).status).toBe(201);
-    expect((await upload()).status).toBe(429);
+  it("takes a whole batch from one person, up to a limit that is theirs alone", async () => {
+    const person = await signedIn();
+    for (let i = 0; i < LIMITS.activePerPerson; i += 1) expect((await upload(person)).status).toBe(201);
+    expect((await upload(person)).status).toBe(429);
     expect((await upload(await signedIn(bob))).status).toBe(201);
   });
 
@@ -195,7 +196,7 @@ describe("the job list", () => {
 });
 
 describe("the runner", () => {
-  it("gives the next free slot to the person with fewer tasks running", async () => {
+  it("takes turns between people, in the order of the places it shows them", async () => {
     const alice1 = await createdJobId(await upload());
     const alice2 = await createdJobId(await upload());
     const alice3 = await createdJobId(await upload());
@@ -205,11 +206,31 @@ describe("the runner", () => {
         state.storage.sql.exec("UPDATE jobs SET task_queued_at = ? WHERE id = ?", 1_000 + order, id);
       }
     });
+    const asBob = await signedIn(bob);
+    const places = async () => [(await job(alice1)).ahead, (await job(bob1, asBob)).ahead, (await job(alice2)).ahead, (await job(alice3)).ahead];
+    // Bob asked last, but his first file goes before Alice's second.
+    expect(await places()).toEqual([0, 1, 2, 3]);
     expect((await claim())?.job_id).toBe(alice1);
-    // Alice has one running, Bob none: Bob's later upload goes before Alice's queue.
+    expect(await places()).toEqual([null, 0, 1, 2]);
     expect((await claim())?.job_id).toBe(bob1);
     expect((await claim())?.job_id).toBe(alice2);
     expect((await claim())?.job_id).toBe(alice3);
+    expect(await places()).toEqual([null, null, null, null]);
+    const listed = z.object({ jobs: z.array(jobSchema) }).parse(await (await api("/jobs")).json());
+    expect(listed.jobs.map(({ ahead }) => ahead)).toEqual([null, null, null]);
+  });
+
+  it("gives an interrupted job its place back", async () => {
+    const first = await createdJobId(await upload());
+    const second = await createdJobId(await upload());
+    await runInDurableObject(jobBoard(env), (_board, state) => {
+      for (const [order, id] of [first, second].entries()) state.storage.sql.exec("UPDATE jobs SET task_queued_at = ? WHERE id = ?", 1_000 + order, id);
+    });
+    const task = await claim();
+    expect(task?.job_id).toBe(first);
+    expect((await runner(`/tasks/${first}/release`, { method: "POST", lease: task?.lease ?? "" })).status).toBe(204);
+    expect([(await job(first)).ahead, (await job(second)).ahead]).toEqual([0, 1]);
+    expect((await claim())?.job_id).toBe(first);
   });
 
   it("gives the runner the way of working an upload asked for, and keeps it", async () => {
@@ -226,21 +247,22 @@ describe("the runner", () => {
     expect((await upload(undefined, "x.pdf", PDF, "&pipeline=other")).status).toBe(422);
   });
 
-  it("runs one model-led job at a time, and other jobs beside it", async () => {
-    const first = await createdJobId(await upload(undefined, "1.pdf", PDF, "&pipeline=model_led"));
-    const second = await createdJobId(await upload(await signedIn(bob), "2.pdf", PDF, "&pipeline=model_led"));
-    const plain = await createdJobId(await upload(await signedIn(bob), "3.pdf"));
+  it("runs a few model-led jobs at a time, and lets other jobs by", async () => {
+    const led: string[] = [];
+    for (let i = 0; i <= LIMITS.modelLedAtOnce; i += 1) led.push(await createdJobId(await upload(undefined, `${i}.pdf`, PDF, "&pipeline=model_led")));
+    const plain = await createdJobId(await upload(undefined, "plain.pdf"));
     await runInDurableObject(jobBoard(env), (_board, state) => {
-      for (const [order, id] of [first, second, plain].entries()) {
+      for (const [order, id] of [...led, plain].entries()) {
         state.storage.sql.exec("UPDATE jobs SET task_queued_at = ? WHERE id = ?", 1_000 + order, id);
       }
     });
-    const running = await claim();
-    expect(running?.job_id).toBe(first);
+    const running = [];
+    for (let i = 0; i < LIMITS.modelLedAtOnce; i += 1) running.push(await claim());
+    expect(running.map((task) => task?.job_id)).toEqual(led.slice(0, -1));
     expect((await claim())?.job_id).toBe(plain);
     expect(await claim()).toBeNull();
-    await runner(`/tasks/${first}/fail`, { method: "POST", lease: running?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
-    expect((await claim())?.job_id).toBe(second);
+    await runner(`/tasks/${led[0]}/fail`, { method: "POST", lease: running[0]?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
+    expect((await claim())?.job_id).toBe(led.at(-1));
   });
 
   it("refuses the model-led way of working while it is off", async () => {
@@ -470,9 +492,25 @@ describe("leases and retention", () => {
 
   it("deletes a job and its files after the retention period", async () => {
     const id = await createdJobId(await upload());
+    const task = await claim();
+    await runner(`/tasks/${id}/fail`, { method: "POST", lease: task?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
     await jobBoard(env).sweep(Date.now() + LIMITS.retentionMs + 1000);
     expect((await api(`/jobs/${id}`)).status).toBe(404);
     expect((await env.FILES.list({ prefix: `jobs/${id}/` })).objects).toHaveLength(0);
+  });
+
+  it("keeps a waiting PDF until its sign-in ends, and a visit renews the sign-in", async () => {
+    const shortly = await signedIn(alice, 2 * 3600);
+    const id = await createdJobId(await upload(shortly));
+    const left = await createdJobId(await upload(await signedIn(bob, 2 * 3600)));
+    await job(id, await signedIn(alice, 24 * 3600));
+    // An older sign-in does not take the newer one's place.
+    await job(id, shortly);
+    await jobBoard(env).sweep(Date.now() + LIMITS.retentionMs + 1000);
+    expect((await job(id, shortly)).status).toBe("queued");
+    expect(await job(left, await signedIn(bob))).toMatchObject({ status: "failed", error: MESSAGES.signInEnding });
+    await jobBoard(env).sweep(Date.now() + 24 * 3600_000);
+    expect(await job(id)).toMatchObject({ status: "failed", error: MESSAGES.signInEnding });
   });
 });
 

@@ -120,7 +120,7 @@ export default function FileDropzone({ onFiles, disabled, ref }: FileDropzonePro
         Up to {MAX_UPLOAD_LABEL} per PDF.
         <br />
         <span className="text-xs">
-          Multiple files supported for batch processing.
+          Add as many as you need. Files wait in line and start on their own.
         </span>
       </span>
     </button>

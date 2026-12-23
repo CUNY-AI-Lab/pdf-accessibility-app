@@ -175,9 +175,10 @@ Design (2026-10-27), in [architecture.md](architecture.md#version-2):
   job's deadline is the earlier of three hours after claim and its Gateway
   leg's expiry less ten minutes; the Worker refuses to queue work when the
   leg has under an hour left. Leases last three minutes and are renewed by
-  progress; a job whose host disappears is retried once, then failed. Jobs
-  and files are deleted 12 hours after the last change, with an R2 lifecycle
-  rule as a backstop.
+  progress; a job whose host disappears is retried once, then failed. Up to 50
+  files a person wait in one line and take turns with other people's (see
+  "The line" in `architecture.md`). Finished jobs and files are deleted 12
+  hours after the last change, with an R2 lifecycle rule as a backstop.
 - **Callers and receivers, in deployment order:** (1) Worker
   `cail-pdf-accessibility` with its R2 bucket, Durable Object, `GATEWAY`
   binding, identity JWKS, and runner token; (2) the runner and docling-serve

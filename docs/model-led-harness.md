@@ -7,8 +7,8 @@ before a page passes.
 Uploads don't use it unless they ask. One upload can ask for it (`?pipeline=model_led`) while
 the Worker's `MODEL_LED_JOBS` is `on`, as it is in production for a trial. The upload page offers that to anyone who opens it with
 `?version=new`, and goes on offering it in that browser until opened with `?version=current`.
-The Worker hands out one such job at a time, so the runner's other slot stays free for everyone
-else. `USE_MODEL_LED_HARNESS=true` turns it on for every job of a runner.
+The Worker hands out three such jobs at a time (`modelLedAtOnce`), so half of the six places
+stay free for everyone else. `USE_MODEL_LED_HARNESS=true` turns it on for every job of a runner.
 
 It replaces the app's separate model steps for figures, tables, reading order, headings, title
 and bookmarks. Text recognition, layout, tagging, the PDF/UA check and the fidelity checks stay

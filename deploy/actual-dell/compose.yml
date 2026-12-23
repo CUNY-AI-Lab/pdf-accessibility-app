@@ -8,6 +8,11 @@ services:
     image: ghcr.io/cuny-ai-lab/pdf-accessibility-app:${RUNNER_IMAGE_TAG:?set RUNNER_IMAGE_TAG to a published commit}
     command: ["python", "-m", "app.runner"]
     restart: unless-stopped
+    # Each copy works on two files (RUNNER_SLOTS), so six at once. Copies, and
+    # not more slots: PDFium takes one call at a time per process, and a file
+    # that hangs or fills its copy's memory stops only the file beside it.
+    deploy:
+      replicas: 3
     networks:
       - docling
     cap_drop: [ALL]

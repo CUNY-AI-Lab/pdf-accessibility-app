@@ -49,6 +49,7 @@ export function jobResponse(job: JobRecord, includeStepResults: boolean): JsonVa
     filename: `${job.id}.pdf`,
     original_filename: job.originalFilename,
     status: job.status,
+    ahead: job.ahead,
     classification: job.classification,
     ocr_language: job.ocrLanguage,
     page_count: job.pageCount,

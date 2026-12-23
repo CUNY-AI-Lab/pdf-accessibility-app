@@ -41,6 +41,8 @@ export interface Job {
   page_count?: number;
   file_size_bytes?: number;
   pipeline?: Pipeline;
+  /** How many files go before this one, while it waits. */
+  ahead?: number | null;
   error?: string;
   /** Why the last review action could not be applied, when it could not. */
   notice?: string | null;
