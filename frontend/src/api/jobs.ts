@@ -6,6 +6,7 @@ import {
 import type {
   AppliedChange,
   Job,
+  Pipeline,
   ReviewTask,
   ValidationReport,
 } from "../types";
@@ -116,8 +117,8 @@ export function useEditAppliedChange(jobId: string) {
 export function useCreateJobs() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (file: File) => apiFetch<{ jobs: Job[] }>(
-      `/jobs?filename=${encodeURIComponent(file.name)}`,
+    mutationFn: ({ file, pipeline }: { file: File; pipeline: Pipeline }) => apiFetch<{ jobs: Job[] }>(
+      `/jobs?filename=${encodeURIComponent(file.name)}${pipeline === "standard" ? "" : `&pipeline=${pipeline}`}`,
       { method: "POST", headers: { "Content-Type": "application/pdf" }, body: file },
     ),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["jobs"] }),

@@ -141,7 +141,13 @@ export default function PipelineProgress({ steps }: PipelineProgressProps) {
                 )}
               </div>
               <p className="text-xs text-ink-muted mt-0.5">
-                {step.error || meta.description}
+                {step.error ||
+                  (step.status === "running" &&
+                  step.result &&
+                  typeof step.result === "object" &&
+                  typeof (step.result as Record<string, unknown>).phase_message === "string"
+                    ? ((step.result as Record<string, unknown>).phase_message as string)
+                    : meta.description)}
               </p>
             </div>
           </li>

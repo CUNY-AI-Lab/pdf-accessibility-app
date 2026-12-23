@@ -69,7 +69,7 @@ jobs:
       - name: Install Worker dependencies
         working-directory: worker
         run: bun install --frozen-lockfile
-      - name: Install PDF rendering and OCR tools
+      - name: Install PDF rendering, OCR and Java tools
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -83,7 +83,11 @@ jobs:
           apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           apt-get "${apt_options[@]}" update
           # Tesseract (with English) runs the OCR font-mapping test.
-          apt-get "${apt_options[@]}" install --no-install-recommends -y poppler-utils tesseract-ocr tesseract-ocr-eng
+          apt-get "${apt_options[@]}" install --no-install-recommends -y poppler-utils tesseract-ocr tesseract-ocr-eng \
+            default-jre-headless gnupg unzip wget
+      # The tests check the files they make against PDF/UA with it.
+      - name: Install veraPDF
+        run: ./scripts/install_verapdf.sh
       - name: Run canonical source gate
         run: ./scripts/check.sh
 

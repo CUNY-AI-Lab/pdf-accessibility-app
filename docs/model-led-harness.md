@@ -1,0 +1,195 @@
+# Model-led remediation
+
+In this version a model decides how each page should be read aloud and changes the tags with
+tools. Code still writes the PDF, and the result is read twice against the page's picture
+before a page passes.
+
+It is off by default. One upload can ask for it (`?pipeline=model_led`) when the Worker's
+`MODEL_LED_JOBS` is `on`. The upload page offers that to anyone who opens it with
+`?version=new`, and goes on offering it in that browser until opened with `?version=current`.
+The Worker hands out one such job at a time, so the runner's other slot stays free for everyone
+else. `USE_MODEL_LED_HARNESS=true` turns it on for every job of a runner.
+
+It replaces the app's separate model steps for figures, tables, reading order, headings, title
+and bookmarks. Text recognition, layout, tagging, the PDF/UA check and the fidelity checks stay
+as they are.
+
+## How a document goes through
+
+1. **Draft.** The tagger makes a file from the layout step's structure. The file is read back,
+   so everything after this works from what a screen reader would speak and not from the plan.
+2. **Pages.** Each page goes at its own pace, all at the same time. A fixer gets the page's
+   picture, the same picture with every element numbered, the spoken text, and any text that is
+   never spoken.
+3. **Check.** The changed pages are made again and read back. The file's own checks run, and a
+   reviewer compares the page's picture with its spoken text, without being told how the page
+   was made. When it finds nothing, the page is read a second time. Anything only the second
+   reading finds is checked once more before a fixer gets it. The PDF/UA check needs the whole
+   file, so it runs when everything else has passed.
+4. **Fix again.** Every problem goes to a fixer, with what was tried before. This repeats until
+   the page passes.
+5. **Document.** The title, language, heading levels and bookmarks are settled the same way. This
+   starts when every page has been fixed and read once, so a page that takes longer doesn't hold it
+   up. The second reading waits until every page is done. Pages this changed are read again.
+   Each page is fixed on its own, so a running footer can end up silent on some pages and spoken on
+   others. Whoever works on the whole document is given a list of those, and whoever works on one
+   page is told which of its text is printed in the same place on other pages. A fixer can look at
+   any page, and change only its own. A table that runs
+   over pages has one header row, the one it began with, and one header column, as a fixer of any
+   of its pages last said.
+   After a change, a fixer is shown its own pages again as they are now, and on any other page only
+   what is different. One change here can be to every page of a long document.
+
+## When it stops
+
+There is no limit on turns or rounds. Work ends only when it has stopped helping:
+
+- A fixer that keeps making the same call from the same state is ended.
+- A page with a problem that has had three rounds without getting better is put back to its best
+  version.
+- A fixer that says a problem is real but beyond its tools or its page is done with it.
+
+Once every page is finished, what is left on a page in either of those ways goes to a fixer who can
+change that page and the ones on either side. Fixers keep to one page only because others are at
+work on the rest. What is still wrong after that is named for a person.
+
+A reviewer can be wrong. A problem that outlives a fix gets a fresh look, from a reviewer that is
+only asked whether it is real. A fixer can also dispute a problem, which asks for the same look.
+If fixing it would undo an earlier fix to the same words, that look decides between the two, and
+the decision stands for the rest of the job. A report about spelling or missing words is judged
+with a close-up and the file's own letters, because a model reads past an author's misspelling.
+
+## What the models can't do
+
+- **Change how a page looks.** Pages are compared as pictures before and after.
+- **Lose text.** A new reading order must list every element once. Silencing text needs a reason.
+- **Correct the author.** A replacement that leaves out a word in the file's own text is sent
+  back once, with the words it drops. Reviewers see the file's text beside whatever is spoken
+  instead of it.
+- **Leave a picture silent by accident.** A picture without text can't be turned into a table
+  or a paragraph, which would drop its description. A picture without a description is a
+  problem until it has one or is marked decorative. So is a description, or any other words a
+  fixer gave, that the finished file never speaks, down to one replaced word.
+- **Hide text behind a picture unseen.** The layout step can take a poster, or a page of tables,
+  for one picture. The fixer is shown the text the file has inside it from the start. When a
+  description is heard in place of that text, the fixer and the reviewers are told which of the
+  picture's words are not in it.
+- **Approve by failing to answer.** A review that can't be read is asked for again and never
+  counts as a pass.
+
+## How tables, lists and text are put right
+
+- **Tables.** The layout step often runs rows together or puts text in the wrong column. A fixer
+  can write the table out as HTML, the way the page prints it. Each word is then found on the
+  page, and the cells are made from the file's own text. The HTML only says which words share a
+  cell. Printed words the fixer left out are never dropped: one between two words of a cell stays
+  there, and the fixer is told it is still spoken; for any other, nothing changes until the fixer
+  writes it or sends the same table again. `replace_words` is what makes words silent.
+  A list inside a cell is written with `<ul>` and `<li>`, and becomes a real list in that cell,
+  as does a list inside its items. A heading in a cell is written with `<h1>` to `<h6>`,
+  separate paragraphs with `<p>`, and a table printed inside the cell with a `<table>` of its
+  own. A list or table in a cell that a page break cuts is one list or table in the file.
+  `update_cells` takes one cell, or several, written the same way. Cells written in one call share
+  their words, so a word in the wrong cell moves when both are written. Words
+  of the old table that the new one doesn't have become elements of their own. Words the file has no text for, such as a check mark
+  drawn as a shape or a row a scan's text recognition missed, are first made an element with
+  `add_drawn_element` and then written in their cell like any others.
+- **Words.** `replace_words` changes some words of an element and `mark_language` marks some as
+  another language. The two work on the same words: a corrected word inside a French title is
+  read in French, where it stands. An element's `actual_text` replaces all its words as one
+  piece, so it is refused where it would swallow a link or a language mark, and the fixer is
+  told to use `replace_words`.
+- **Lists.** A list is whatever list items follow one another in the decided order. A heading or
+  picture between two items ends one list and starts another.
+  An item's level says how deep its list is, so a list can sit inside another.
+  A list goes on over a page break when nothing is read between its items. The layout step groups
+  items a page at a time, and in 42 sample documents with items on both sides of a break, about 36
+  were one list. Two of its groups on the same page stay two lists. A fixer can say otherwise for
+  either (`begins_list`), and a reading shows `<new list>` where a second list begins straight after
+  the first, as a screen reader would announce it, and `<list continued>` where one goes on from an
+  earlier page. Before that second mark, reviewers asked for a cue, and the only one a fixer could
+  give was to make the item the rest of the one before.
+- **Over a page.** A table or text can be said to continue from the page before or on the next one,
+  and is then one table or paragraph over both pages. A page break belongs to both of its pages, so
+  the fixer of either can say so, or that it isn't so, and what is said last counts. The two
+  directions are separate fields: with one called `continues`, 10 of 53 joins in December 2026
+  trials were set on a page's last text, and so joined it to the page before. A table row cut by the
+  page break can be said to be one row too. A table goes on only from one that ends its page: text
+  after it means it ended there. The rest of a list
+  item looks like a paragraph to whoever sees only its page, so between those two the first part
+  says which the text is; any other type begins a new text. A list item said to be the rest of a
+  paragraph is refused with the reason, as it can't be both. What a fixer says holds from when the page allows it, since the
+  fixer of the other page may be about to put that right. The tagger's own rules for all this apply only when nobody has
+  said. Fixers and reviewers of a page are shown how the page before it ends and how the next one
+  begins, so they can tell a new paragraph from the rest of one.
+- **In two columns.** Text with several boxes is read in the order of its boxes, whatever order the
+  file draws them in. Elements that are joined are read in the order given.
+- **Where letters stand.** A word belongs to the element whose box holds the middle of its letters.
+  Letters are placed on the line they are written on, not by how deep the font says its deepest
+  symbol goes. Word's old heading font, Cambria, says two and a half letters, and its headings were
+  read two lines too low.
+- **Drawn twice.** Text drawn again over itself to look bold is tagged once, and the second copy is
+  left out of what is read.
+- **Replaced words.** Words spoken in place of some of an element's own stay with those letters when
+  the element is split, joined or written into a table.
+- **Hyphens at a line end.** A tagged PDF has to say which hyphens are only there because the line
+  ends (ISO 32000-1, 14.8.2.2.3), and most files don't. While the draft is made, the model is given
+  every such word once and writes it as it would be in the middle of a line: "student-created",
+  "evaluation". Those without the hyphen are spoken whole. A word it leaves out keeps the hyphen.
+- **Accents.** An accent drawn as a character of its own is read with the letter it sits over.
+  Only that word is respelled, so the rest of the text can still be changed.
+- **Links.** Links to the same place with nothing between their words are one link, as when a link
+  runs over a line. So is a link with no words beside one that has them. A link in a footer that
+  stays silent is still announced, once, by its label: every link has to stay in reach.
+
+## Settings
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MODEL_LED_JOBS` (Worker) | `off` | `on` lets an upload ask for this version |
+| `USE_MODEL_LED_HARNESS` | `false` | Turns this version on for every job |
+| `LLM_MODEL` | `inkling-2-small` | The fixer |
+| `LLM_HARNESS_REVIEW_MODELS` | `inkling-2-small,inkling-2-small` | Who reads each page, in turn. A model named twice reads twice |
+| `LLM_HARNESS_JUDGE_MODEL` | empty | Who decides whether a reported problem is real. Empty: a reader that did not report it |
+| `LLM_HARNESS_FIXER_EFFORT`, `LLM_HARNESS_REVIEW_EFFORT` | `low` | How much each thinks first |
+| `LLM_HARNESS_WORKERS` | `24` | Requests each model may have open at once for one document |
+| `LLM_MODEL_RPM_LIMIT` | `0` | Requests a minute to each model; 0 sets no pace |
+
+The Worker's relay has to allow every model named here (`PDF_RELAY_MODELS` in
+`worker/wrangler.jsonc`).
+
+Cloudflare publishes a limit of 20 requests a minute to each model, shared by the whole account,
+but allowed far more when tested in December 2026: a first burst of about 85 Inkling requests,
+then about 80 a minute. Each answer took about 2 seconds however many were open, so a long
+document's time is mostly its number of requests over that rate. When Cloudflare does refuse a
+request, every request to that model waits before trying again. 
+
+Answers are streamed. A model still thinking after four minutes, with nothing of its answer
+begun, is asked again to think less, which for Inkling 2 Small is only a request. An answer that
+has begun may take as long as it needs: writing out a page of large tables takes most of a minute.
+
+Pictures of pages are 2,200 pixels on their longer side. From one that size Inkling 2 Small copied
+every number we asked for from two dense pages of tables; at 1,210 it got a third of the rows
+wrong or more, and thought for longer (December 2026). `zoom` draws an element, or any part of a
+page, just as large. A conversation holds up to 17 or so, so the Worker relays requests of up to
+16 MiB, the Gateway's own limit. Above `LLM_MAX_REQUEST_BYTES` the client shrinks every picture in
+a request, which blurs them.
+
+A conversation with 16 more pictures than it began with, or one the model refuses, starts again from
+how things are now. Inkling 2 Small refuses one of more than about a million tokens.
+
+## Where the code is
+
+- `app/services/model_led_remediation.py`: the loop, the fixers and the reviewers
+- `app/services/model_led_plan.py`: the document being changed, making the file and reading it back
+- `app/services/model_led_tools.py`: the tools a fixer can call
+- `app/services/table_writing.py`: finding the words of a written-out table on the page
+- `app/services/page_letters.py`: the file's own letters where some words are quoted
+- `app/services/model_led_review.py`: the accessibility rules both sides share, and the review prompts
+- `tests/test_model_led_remediation.py`: what must stay true, tested without a model
+
+## Testing it
+
+`scripts/eval_harness_corpus.py` runs this step alone on documents whose layout is already saved.
+`scripts/pipeline_bench.py` runs the whole pipeline and uses this version when
+`USE_MODEL_LED_HARNESS=true`.

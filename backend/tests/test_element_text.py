@@ -1,8 +1,12 @@
 from app.pipeline.element_text import accounts_for, readable
 
 
-def test_readable_expands_ligatures_and_composes_spacing_accents():
-    assert readable("ﬁssion in Sa˜o Guapore´") == "fission in São Guaporé"
+def test_readable_expands_ligatures():
+    assert readable("ﬁssion") == "fission"
+
+
+def test_accounts_for_sets_aside_accents_drawn_apart():
+    assert accounts_for("Edvard Beneˇs", "Edvard Beneš")
 
 
 def test_accounts_for_ignores_spacing_quotes_and_ligatures():

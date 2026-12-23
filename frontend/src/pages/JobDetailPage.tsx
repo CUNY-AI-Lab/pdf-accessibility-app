@@ -135,6 +135,12 @@ function JobDetail({ id }: { id: string }) {
               <span>{formatClassification(job.classification)}</span>
             </>
           )}
+          {job.pipeline === "model_led" && (
+            <>
+              <span className="opacity-30">&middot;</span>
+              <span>New version</span>
+            </>
+          )}
           {job.page_count && (
             <>
               <span className="opacity-30">&middot;</span>

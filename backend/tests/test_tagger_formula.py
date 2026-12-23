@@ -7,6 +7,7 @@ from app.pipeline.tagger import (
     _formula_alt_text,
     tag_pdf,
 )
+from app.services.structure_text import screen_reader_text
 from tests.pdf_fixtures import helvetica
 
 
@@ -27,8 +28,10 @@ def test_formula_elements_get_formula_tag_with_alt_text():
     builder.finalize()
 
     assert tag == "Formula"
-    assert actual_text == "E = mc^2"
+    # On the element, so it covers every piece of the formula.
+    assert actual_text is None
     formula_elem = builder.doc_elem["/K"][0]
+    assert str(formula_elem.ActualText) == "E = mc^2"
     assert formula_elem.get("/S") == pikepdf.Name("/Formula")
     assert str(formula_elem.get("/Alt")) == "E equals m c squared"
 
@@ -115,4 +118,38 @@ async def test_formula_without_structure_text_reads_its_own_glyphs(tmp_path):
     with pikepdf.open(output) as tagged:
         [formula] = formulas(tagged.Root.StructTreeRoot.K)
         assert str(formula.get("/Alt")) == _formula_alt_text("E = mc2 + ab")
-        assert b"/ActualText" in tagged.pages[0].Contents.read_bytes()
+        assert str(formula.ActualText) == "E = mc2 + ab"
+
+
+@pytest.mark.asyncio
+async def test_a_formula_drawn_in_pieces_is_spoken_once(tmp_path):
+    source = tmp_path / "pieces.pdf"
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(300, 200))
+    page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=helvetica(pdf)))
+    # The sentence is drawn between the formula's two halves.
+    page.Contents = pdf.make_stream(
+        b"BT /F1 14 Tf 100 100 Td (E = ) Tj ET\n"
+        b"BT /F1 14 Tf 100 40 Td (Energy and mass.) Tj ET\n"
+        b"BT /F1 14 Tf 130 100 Td (mc2) Tj ET\n"
+    )
+    pdf.save(source)
+    output = tmp_path / "tagged.pdf"
+    formula_box = {"l": 95, "b": 95, "r": 210, "t": 118}
+    await tag_pdf(
+        input_path=source,
+        output_path=output,
+        structure_json={
+            "title": "Formula",
+            "elements": [
+                {"type": "formula", "text": "E = mc2", "actual_text": "E equals m c squared",
+                 "page": 0, "bbox": formula_box},
+                {"type": "paragraph", "text": "Energy and mass.", "page": 0,
+                 "bbox": {"l": 95, "b": 35, "r": 250, "t": 56}},
+            ],
+        },
+        alt_texts=[],
+        original_filename="pieces.pdf",
+    )
+
+    assert screen_reader_text(output).split("\n") == ["E equals m c squared", "Energy and mass."]

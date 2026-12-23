@@ -1,6 +1,9 @@
 """Step 5: orchestrate PDF/UA tagging; retain the historical tagger imports."""
 
 import logging
+import weakref
+from collections.abc import Collection
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
@@ -19,9 +22,10 @@ from app.pipeline.fonts.resources import _has_embedded_font as _has_embedded_fon
 from app.pipeline.fonts.resources import _iter_pdf_fonts as _iter_pdf_fonts
 from app.pipeline.form_xobjects import unique_form_instances
 from app.pipeline.page_frame import PageFrame
+from app.pipeline.page_glyphs import WORD_MARGIN as WORD_MARGIN
 from app.pipeline.page_glyphs import MeasuredGlyph as MeasuredGlyph
 from app.pipeline.page_glyphs import MeasuredTextOp as MeasuredTextOp
-from app.pipeline.page_glyphs import PdfGlyphReader
+from app.pipeline.page_glyphs import PageGlyphs, PdfGlyphReader
 from app.pipeline.page_glyphs import union_bbox as union_bbox
 from app.pipeline.pdf_repair import add_missing_icc_components as add_missing_icc_components
 from app.pipeline.pdfium_text import PdfiumText
@@ -43,7 +47,8 @@ from app.pipeline.tagger_annotations import (
 )
 from app.pipeline.tagger_annotations import _get_docling_parse_page as _get_docling_parse_page
 from app.pipeline.tagger_annotations import _infer_annotation_contents as _infer_annotation_contents
-from app.pipeline.tagger_annotations import _prepare_link_targets as _prepare_link_targets
+from app.pipeline.tagger_annotations import _note_whole_links as _note_whole_links
+from app.pipeline.tagger_annotations import _page_link_targets as _page_link_targets
 from app.pipeline.tagger_annotations import (
     _prune_incidental_annotations as _prune_incidental_annotations,
 )
@@ -81,6 +86,7 @@ from app.pipeline.tagger_bookmarks import (
     _sort_heading_bookmark_entries as _sort_heading_bookmark_entries,
 )
 from app.pipeline.tagger_bookmarks import _toc_bookmark_entries as _toc_bookmark_entries
+from app.pipeline.tagger_bookmarks import replace_bookmarks
 from app.pipeline.tagger_content import _ARTIFACT_MARK as _ARTIFACT_MARK
 from app.pipeline.tagger_content import _PASSTHROUGH_MARK as _PASSTHROUGH_MARK
 from app.pipeline.tagger_content import PreparedContent as PreparedContent
@@ -88,7 +94,7 @@ from app.pipeline.tagger_content import _allocate_fragment_mcid as _allocate_fra
 from app.pipeline.tagger_content import (
     _artifact_properties_for_element as _artifact_properties_for_element,
 )
-from app.pipeline.tagger_content import _DeferredFigureText
+from app.pipeline.tagger_content import _DeferredFigureText, drawn_in_cells
 from app.pipeline.tagger_content import _figure_of as _figure_of
 from app.pipeline.tagger_content import _figure_pictures as _figure_pictures
 from app.pipeline.tagger_content import _fragment_tag_for_element as _fragment_tag_for_element
@@ -135,10 +141,13 @@ from app.pipeline.tagger_content_geometry import (
     _text_runs_look_like_hidden_ocr_layer as _text_runs_look_like_hidden_ocr_layer,
 )
 from app.pipeline.tagger_content_geometry import _update_text_pos as _update_text_pos
+from app.pipeline.tagger_fields import FieldPlace, place_fields
 from app.pipeline.tagger_figure_text import (
+    _covered_text_targets,
     _figure_text_elements,
     _figures_on_plain_ground,
     _recover_figure_text_owners,
+    _text_behind_figures,
 )
 from app.pipeline.tagger_geometry import BLANK_PAGE_MAX_INK_RATIO as BLANK_PAGE_MAX_INK_RATIO
 from app.pipeline.tagger_geometry import (
@@ -240,16 +249,23 @@ from app.pipeline.tagger_normalization import (
 )
 from app.pipeline.tagger_normalization import _set_document_title as _set_document_title
 from app.pipeline.tagger_normalization import _set_pdfua_identification as _set_pdfua_identification
+from app.pipeline.tagger_normalization import headings_in
 from app.pipeline.tagger_ownership import LIST_LABEL_MAX_LINE_HEIGHTS as LIST_LABEL_MAX_LINE_HEIGHTS
-from app.pipeline.tagger_ownership import NEARBY_LINE_HEIGHTS as NEARBY_LINE_HEIGHTS
 from app.pipeline.tagger_ownership import SCAN_PICTURE_MIN_PAGE_SHARE as SCAN_PICTURE_MIN_PAGE_SHARE
 from app.pipeline.tagger_ownership import UNOWNED_MARGIN_BAND as UNOWNED_MARGIN_BAND
-from app.pipeline.tagger_ownership import WORD_MARGIN as WORD_MARGIN
 from app.pipeline.tagger_ownership import _axis_gap as _axis_gap
 from app.pipeline.tagger_ownership import _best_bbox_match as _best_bbox_match
+from app.pipeline.tagger_ownership import _beyond_cells
 from app.pipeline.tagger_ownership import _column_overlap as _column_overlap
 from app.pipeline.tagger_ownership import _content_targets as _content_targets
 from app.pipeline.tagger_ownership import _fallback_reading_order as _fallback_reading_order
+from app.pipeline.tagger_ownership import (
+    _give_links_their_words as _give_links_their_words,
+)
+from app.pipeline.tagger_ownership import _line_boxes as _line_boxes
+from app.pipeline.tagger_ownership import (
+    _number_parts as _number_parts,
+)
 from app.pipeline.tagger_ownership import _ocr_cell_rule_words as _ocr_cell_rule_words
 from app.pipeline.tagger_ownership import _owner_of as _owner_of
 from app.pipeline.tagger_ownership import _owner_of_glyphs as _owner_of_glyphs
@@ -283,14 +299,17 @@ from app.pipeline.tagger_semantics import _spoken_formula_exponent as _spoken_fo
 from app.pipeline.tagger_semantics import is_placeholder_alt_text as is_placeholder_alt_text
 from app.pipeline.tagger_structure import StructTreeBuilder as StructTreeBuilder
 from app.pipeline.tagger_structure import _source_key as _source_key
+from app.pipeline.tagger_structure import group_lists_in_order
 from app.pipeline.tagger_table_intelligence import _apply_model_table_headers, _model_table_layout
 from app.pipeline.tagger_table_readability import _mark_unreadable_tables
 from app.pipeline.tagger_table_structure import (
+    HEADER_FLAGS,
     _continued_table,
     _finish_table_structure,
     _mark_table_continuation,
     _plan_external_table_headers,
     _table_review_id,
+    pages_made_together,
 )
 from app.pipeline.tagger_tables import _clean_table_summary_text as _clean_table_summary_text
 from app.pipeline.tagger_tables import _complete_table_grid_cells as _complete_table_grid_cells
@@ -302,9 +321,14 @@ from app.pipeline.tagger_tables import _set_list_numbering_attr as _set_list_num
 from app.pipeline.tagger_tables import _table_summary_text as _table_summary_text
 from app.services.pdf_objects import author_text, pdf_dictionary
 from app.services.pdf_objects import pdf_text as pdf_text
+from app.services.structure_text import PLAN_CELL, PLAN_ID
 from app.services.thread_work import to_thread
 
 logger = logging.getLogger(__name__)
+
+
+def _named(headings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [h for h in headings if str(h.get("text") or "").strip()]
 
 
 @dataclass
@@ -330,9 +354,31 @@ class TaggingResult:
     table_readability: list[dict[str, Any]] = field(default_factory=list)
     # Indexes of figures tagged as the text they show (see tagger_figure_text).
     figures_read_as_text: list[int] = field(default_factory=list)
+    # With a ``plan_id`` on the elements given: the box (in user space) of each
+    # line of text spoken because it is inside that figure's box.
+    text_in_figures: dict[int, list[dict[str, float]]] = field(default_factory=dict)
+    # The same for text that is not spoken, because the figure's description is
+    # heard instead or it has none yet.
+    text_behind_figures: dict[int, list[dict[str, float]]] = field(default_factory=dict)
     # Tables tagged as rows of the table they continue on the page before.
     tables_joined: list[dict[str, Any]] = field(default_factory=list)
+    # Each page's header rows (their box, in user space) left silent as a
+    # repeat of the header of the table they continue.
+    headers_repeated: dict[int, list[dict[str, float]]] = field(default_factory=dict)
     author_structure_audit: list[dict[str, Any]] = field(default_factory=list)
+    # With a ``plan_id`` on the elements given: each page's elements in the
+    # order used, as that id, or as the box (in user space) of a paragraph
+    # added for text no element held.
+    page_plans: dict[int, list[int | dict[str, float]]] = field(default_factory=dict)
+    # Its tables' header cells, by the same id: each one's row, column and flags.
+    table_headers: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    # Letters tagged as a table cell's that its boxes do not hold, by the
+    # table's id: the cell's row and column, and each letter's box (in user space).
+    beyond_cells: dict[int, list[tuple[int, int, dict[str, float]]]] = field(default_factory=dict)
+    # The headings tagged, in order, as bookmarks use them.
+    headings: list[dict[str, Any]] = field(default_factory=list)
+    # The pages that were tagged, zero-based.
+    pages_tagged: set[int] = field(default_factory=set)
 
 
 def _render_page_ink_ratio(pdf_path: Path, page_number: int) -> float | None:
@@ -443,6 +489,117 @@ def _should_artifact_nonsemantic_page_content(
 # ──────────────────────────────────────────────────────────────────────────────
 
 
+_PAGE_LABEL_STYLES = {
+    "decimal": pikepdf.Name("/D"),
+    "roman_upper": pikepdf.Name("/R"),
+    "roman_lower": pikepdf.Name("/r"),
+    "alpha_upper": pikepdf.Name("/A"),
+    "alpha_lower": pikepdf.Name("/a"),
+}
+
+
+def annotation_rect(annot: pikepdf.Dictionary) -> list[float]:
+    """An annotation's box to a tenth of a point, to recognize it by."""
+    rect = annot.get("/Rect")
+    return [round(float(x), 1) for x in rect] if isinstance(rect, pikepdf.Array) else []
+
+
+def _apply_harness_pdf_overrides(pdf: pikepdf.Pdf, structure_json: dict) -> None:
+    """Apply optional model-led overrides for page labels, link labels, and form tooltips."""
+    # 1. Page labels (/PageLabels number tree)
+    label_ranges = structure_json.get("page_label_ranges")
+    if isinstance(label_ranges, list) and label_ranges:
+        nums: list[Any] = []
+        seen_starts: set[int] = set()
+        valid = sorted(
+            (r for r in label_ranges if isinstance(r, dict) and isinstance(r.get("start_page"), int)),
+            key=lambda r: int(r["start_page"]),
+        )
+        for item in valid:
+            sp = int(item["start_page"])
+            if sp < 0 or sp >= len(pdf.pages) or sp in seen_starts:
+                continue
+            seen_starts.add(sp)
+            entry = pikepdf.Dictionary()
+            style_name = _PAGE_LABEL_STYLES.get(str(item.get("style") or "").lower())
+            if style_name is not None:
+                entry["/S"] = style_name
+            prefix = str(item.get("prefix") or "")
+            if prefix:
+                entry["/P"] = pikepdf.String(prefix)
+            start_num = item.get("start_num")
+            if isinstance(start_num, int) and start_num >= 1:
+                entry["/St"] = start_num
+            nums.extend([sp, entry])
+        if nums:
+            pdf.Root["/PageLabels"] = pikepdf.Dictionary({"/Nums": pikepdf.Array(nums)})
+
+    # 2. What is spoken for links (/Contents) and form fields (/TU), each
+    # matched to its annotation by its box.
+    for store, subtype, spoken in (
+        ("link_label_overrides", "/Link", "label"),
+        ("form_field_overrides", "/Widget", "tooltip"),
+    ):
+        for item in structure_json.get(store) or []:
+            if not 0 <= item["page"] < len(pdf.pages):
+                continue
+            for annot in pdf.pages[item["page"]].get("/Annots") or []:
+                if (
+                    not isinstance(annot, pikepdf.Dictionary)
+                    or annot.get("/Subtype") != subtype
+                    or annotation_rect(annot) != item["rect"]
+                ):
+                    continue
+                if subtype == "/Link":
+                    annot["/Contents"] = pikepdf.String(item[spoken])
+                    continue
+                annot["/TU"] = pikepdf.String(item[spoken])
+                parent = annot.get("/Parent")
+                if isinstance(parent, pikepdf.Dictionary) and not str(parent.get("/TU") or "").strip():
+                    parent["/TU"] = pikepdf.String(item[spoken])
+
+
+@dataclass
+class SourceReading:
+    """What the source file says: its letters, page by page, its own tags and
+    the frame each page is shown in. Also the copy of it that is tagged, kept
+    as long as this is."""
+
+    frames: list[PageFrame] = field(default_factory=list)
+    glyphs: dict[int, PageGlyphs] = field(default_factory=dict)
+    author: dict[str, Any] | None = None
+
+    # Which of a page's figures, by their boxes, show little but live text.
+    grounds: dict[tuple[int, tuple[tuple[float, ...], ...]], set[int]] = field(default_factory=dict)
+
+    def plain_ground(
+        self, path: Path, page: int, frame: PageFrame, figures: list[dict[str, Any]]
+    ) -> set[int]:
+        key = (page, tuple(tuple(figure["bbox"][side] for side in "lbrt") for figure in figures))
+        if key not in self.grounds:
+            self.grounds[key] = _figures_on_plain_ground(path, page, frame, figures)
+        return self.grounds[key]
+
+    _copy: Path | None = field(default=None, repr=False)
+
+    def forms_copy(self, path: Path) -> Path:
+        """The source with each placement of a form its own (see unique_form_instances)."""
+        if self._copy is None:
+            kept = ExitStack()
+            self._copy = kept.enter_context(unique_form_instances(path))
+            weakref.finalize(self, kept.close)
+        return self._copy
+
+    def author_structure(self, path: Path) -> dict[str, Any]:
+        if self.author is None:
+            try:
+                self.author = read_author_structure(path, self.glyphs)
+            except Exception:  # noqa: BLE001 - a file can be tagged without them
+                logger.warning("Could not read the source's own tags", exc_info=True)
+                self.author = {}
+        return self.author
+
+
 async def tag_pdf(
     input_path: Path,
     output_path: Path,
@@ -450,8 +607,18 @@ async def tag_pdf(
     alt_texts: list[dict] | None = None,
     language: str | None = "en",
     original_filename: str = "",
+    only_pages: Collection[int] | None = None,
+    source: SourceReading | None = None,
 ) -> TaggingResult:
-    """Write PDF/UA structure tags into the PDF."""
+    """Write PDF/UA structure tags into the PDF.
+
+    With ``only_pages``, the file is made only to read back what those pages
+    say: they, and any page their tables and paragraphs run on from or to, are
+    tagged as in the whole file. The others are left out of the tags.
+
+    Whoever makes the file again and again keeps one ``source`` for it, so that
+    what the source file says is read only once."""
+    kept, source = source is not None, source or SourceReading()
 
     def _tag(input_path: Path, resources):
         tags_added = 0
@@ -472,16 +639,21 @@ async def tag_pdf(
             logger.warning(f"docling-parse unavailable for {input_path.name}: {e}")
 
         with (
-            PdfiumText(input_path) as pdfium_text,
-            PdfGlyphReader(input_path) as glyph_reader,
+            PdfiumText(
+                input_path,
+                line_end_hyphens=bool(structure_json.get("plan_decided")),
+                whole_words=structure_json.get("whole_words") or [],
+            ) as pdfium_text,
+            PdfGlyphReader(input_path, source.glyphs) as glyph_reader,
             pikepdf.open(str(input_path)) as pdf,
         ):
-            frames = [PageFrame.of(page) for page in pdfium_text.document]
-            try:
-                author_evidence = read_author_structure(input_path)
-            except Exception:
-                logger.warning("Could not read source semantics before tagging", exc_info=True)
-                author_evidence = {}
+            frames = source.frames = source.frames or [
+                PageFrame.of(page) for page in pdfium_text.document
+            ]
+            author_evidence = {}
+            # A decided plan already weighed the source's own tags.
+            if not structure_json.get("plan_decided"):
+                author_evidence = source.author_structure(input_path)
             enriched = apply_author_structure(structure_json, author_evidence) if author_evidence else structure_json
             elements = _elements_in_user_space(enriched.get("elements", []), frames)
             # A structure stored before author text was cleaned on reading.
@@ -515,14 +687,18 @@ async def tag_pdf(
 
             # 3. Set document title
             _clean_author_text_in_place(pdf)
-            title = _set_document_title(pdf, structure_json, original_filename, pdf_path=input_path)
-            title_set = bool(title)
-            _set_pdfua_identification(pdf)
+            title_set = only_pages is None and bool(
+                _set_document_title(pdf, structure_json, original_filename, pdf_path=input_path)
+            )
+            # A file made only to read pages back is never checked as a whole.
+            if only_pages is None:
+                _set_pdfua_identification(pdf)
             _normalize_optional_content_configs(pdf)
             _remove_dynamic_xfa(pdf)
             _normalize_embedded_file_specs(pdf)
             _normalize_type1_font_charsets(pdf)
-            _normalize_media_clip_data_dicts(pdf)
+            if only_pages is None:
+                _normalize_media_clip_data_dicts(pdf)
 
             # 4. Build structure tree
             builder = StructTreeBuilder(pdf, doc_lang=document_language)
@@ -558,22 +734,40 @@ async def tag_pdf(
                 if pg not in pages_elements:
                     pages_elements[pg] = []
                 pages_elements[pg].append(elem)
-            _attach_glyph_text(pages_elements, pdfium_text)
+                pages_elements[pg] += drawn_in_cells(elem)
+            chosen = (
+                set(range(len(frames)))
+                if only_pages is None
+                else pages_made_together(only_pages, pages_elements, frames)
+            )
+            _attach_glyph_text(
+                {number: elems for number, elems in pages_elements.items() if number in chosen},
+                pdfium_text,
+                as_spoken=bool(structure_json.get("plan_decided")),
+            )
             table_readability = []
             reading_order_diagnostics = []
             unowned_words_by_page = []
+            page_plans: dict[int, list[int | dict[str, float]]] = {}
+            table_headers: dict[int, list[dict[str, Any]]] = {}
+            beyond_cells: dict[int, list[tuple[int, int, dict[str, float]]]] = {}
+            text_in_figures: dict[int, list[dict[str, float]]] = {}
+            text_behind_figures: dict[int, list[dict[str, float]]] = {}
             page_owners = {}
+            glyphs_by_page = {}
             nonsemantic_pages = set()
             for page_index, page in enumerate(pdf.pages):
                 page_elems = pages_elements.setdefault(page_index, [])
+                if page_index not in chosen:
+                    continue
                 nonsemantic = not page_elems and _should_artifact_nonsemantic_page_content(
                     input_path, page, page_index
                 )
                 if nonsemantic:
                     nonsemantic_pages.add(page_index)
-                _prepare_link_targets(page, builder, page_elems)
                 eligible_ops, stream_starts = [], set()
-                for ops in glyph_reader.page(page_index).ops.values():
+                page_glyphs = glyphs_by_page[page_index] = glyph_reader.page(page_index)
+                for ops in page_glyphs.ops.values():
                     stream_starts.add(len(eligible_ops))
                     eligible_ops.extend(ops)
                 glyphs = [g for op in eligible_ops for g in op.glyphs]
@@ -615,11 +809,22 @@ async def tag_pdf(
                 _plan_external_table_headers(
                     page_elems, [g for op in eligible_ops for g in op.glyphs]
                 )
-                _infer_table_headers(
-                    page_elems,
-                    [g for op in eligible_ops for g in op.glyphs],
-                    page,
-                )
+                # A decided plan says which headers each table has, if any.
+                if not structure_json.get("plan_decided"):
+                    _infer_table_headers(
+                        page_elems,
+                        [g for op in eligible_ops for g in op.glyphs],
+                        page,
+                    )
+                table_headers |= {
+                    elem["plan_id"]: [
+                        {key: cell.get(key) for key in ("row", "col", *HEADER_FLAGS)}
+                        for cell in elem.get("cells") or []
+                        if any(cell.get(flag) for flag in HEADER_FLAGS)
+                    ]
+                    for elem in page_elems
+                    if elem.get("type") == "table" and "plan_id" in elem
+                }
                 if continued:
                     _mark_table_continuation(*continued, page_elems)
                 diagnostic = {"page": page_index, "before": 0, "after": 0}
@@ -647,15 +852,26 @@ async def tag_pdf(
                         page,
                         page_index,
                         page_elems,
-                        glyph_reader.page(page_index).ops,
+                        page_glyphs.ops,
                         frames[page_index],
                         decorative_figures,
                         word_owners=owners,
+                        decided=bool(structure_json.get("plan_decided")),
                     )
                 )
+                for elem_idx, letters in _beyond_cells(owners).items():
+                    if "plan_id" in page_elems[elem_idx]:
+                        beyond_cells[page_elems[elem_idx]["plan_id"]] = letters
+                page_plans[page_index] = [
+                    elem["plan_id"] if "plan_id" in elem else elem["bbox"]
+                    for elem in page_elems
+                    if "plan_id" in elem or elem.get("fallback")
+                ]
                 page_owners[page_index] = owners
                 unowned_words_by_page.append(diagnostic)
             elements = [elem for pg in sorted(pages_elements) for elem in pages_elements[pg]]
+            if structure_json.get("plan_decided"):
+                group_lists_in_order(elements, decorative_figures)
             _normalize_heading_hierarchy(
                 [elem for elem in elements if not elem.get("continuation")]
             )
@@ -669,8 +885,10 @@ async def tag_pdf(
             decorative_figures_artifacted = 0
 
             for page_index, page in enumerate(pdf.pages):
+                if page_index not in chosen:
+                    continue
                 page_elems = pages_elements.get(page_index, [])
-                page_glyphs = glyph_reader.page(page_index)
+                page_glyphs = glyphs_by_page.pop(page_index)
                 page_words = _items_in_user_space(
                     _build_docling_parse_page_words(
                         parser_doc, page_index, docling_parse_word_cache
@@ -693,6 +911,8 @@ async def tag_pdf(
                 page["/Tabs"] = pikepdf.Name("/S")
                 page_tagged_elements: list[dict] = []
                 first_page_kid = len(builder.doc_elem.get("/K") or [])
+                link_words: dict[tuple[int, int], str] = {}
+                field_places: dict[tuple[float, ...], FieldPlace] = {}
                 nonsemantic_page = page_index in nonsemantic_pages
                 has_words = any(op.glyphs for ops in page_glyphs.ops.values() for op in ops)
                 has_semantics = any(
@@ -714,18 +934,36 @@ async def tag_pdf(
                         decorative_figures,
                         set(alt_lookup),
                         plain_ground=partial(
-                            _figures_on_plain_ground, input_path, page_index, frames[page_index]
+                            source.plain_ground, input_path, page_index, frames[page_index]
                         ),
                     )
-                    _prepare_link_targets(page, builder, recovered)
                     page_elems.extend(recovered)
                     recovered_indices = set(range(len(page_elems) - len(recovered), len(page_elems)))
                     _recover_figure_text_owners(page_word_owners, _word_owners(
                         measured,
-                        [target for target in _content_targets(page_elems)
-                         if target.elem_idx in recovered_indices],
+                        [*(target for target in _content_targets(page_elems)
+                           if target.elem_idx in recovered_indices),
+                         *_covered_text_targets(page_elems, set(alt_lookup), decorative_figures)],
                         stream_starts=stream_starts,
-                    ))
+                    ), page_elems)
+                    _number_parts(page_word_owners, page_elems)
+                    link_words, rest_of_link = _give_links_their_words(
+                        measured, page_word_owners, page_elems,
+                        _page_link_targets(page, builder), stream_starts,
+                    )
+                    builder.rest_of_link |= rest_of_link
+                    _note_whole_links(page_word_owners, builder)
+                    field_places = place_fields(page, measured_ops, page_word_owners, page_elems)
+                    text_in_figures |= {
+                        page_elems[index]["_inside"]: _line_boxes(
+                            measured, page_word_owners, index, stream_starts
+                        )
+                        for index in recovered_indices
+                        if page_elems[index]["_inside"] is not None
+                    }
+                    text_behind_figures |= _text_behind_figures(
+                        measured, page_word_owners, page_elems, decorative_figures, stream_starts
+                    )
                     deferred_figure_text = _DeferredFigureText()
                     pictures = _figure_pictures(
                         page, page_elems, set(alt_lookup) - decorative_figures
@@ -839,10 +1077,9 @@ async def tag_pdf(
                             ]))
                             figures_tagged += 1
 
-                # Widgets participate in page order; links and other OBJRs
-                # are attached after ordering. Finalize before adding bookmarks.
-                _tag_widget_annotations(page, page.obj, builder, page_widgets, page_tagged_elements)
-                builder.order_page_kids(first_page_kid)
+                # Widgets and links participate in page order; other OBJRs are
+                # attached after ordering. Finalize before adding bookmarks.
+                _tag_widget_annotations(page, page.obj, builder, page_widgets, page_tagged_elements, field_places)
                 links_tagged += _tag_link_annotations(
                     page,
                     page.obj,
@@ -850,7 +1087,9 @@ async def tag_pdf(
                     page_elems,
                     page_words,
                     page_hyperlinks,
+                    link_words,
                 )
+                builder.order_page_kids(first_page_kid)
                 annotations_tagged += _tag_generic_annotations(page, page.obj, builder)
 
             # 5. Finalize structure tree
@@ -870,21 +1109,50 @@ async def tag_pdf(
                 for elem in elements
                 if elem.get("_joined_table")
             ]
-            builder.finalize()
+            headers_repeated: dict[int, list[dict[str, float]]] = {}
+            for elem in elements:
+                if elem.get("_repeats_header") and isinstance(elem.get("bbox"), dict):
+                    headers_repeated.setdefault(int(elem["page"]), []).append(dict(elem["bbox"]))
+            builder.finalize(headings_in(
+                elem for elem in elements
+                if elem.get("page", 0) not in chosen and not elem.get("continuation")
+            ))
+
+            for elem in elements:
+                node = builder.source_element_struct(elem) if "plan_id" in elem else None
+                if node is not None:
+                    # A list item is its number or bullet as well as its words.
+                    item = node["/P"] if node.get("/S") == "/LBody" else node
+                    item[PLAN_ID] = int(elem["plan_id"])
+                if "plan_id" in elem and elem.get("type") == "table":
+                    tagged_cells = builder._fragmented_table_cache.get(id(elem), {})
+                    for cell in elem.get("cells") or []:
+                        node = tagged_cells.get((cell.get("row", 0), cell.get("col", 0)))
+                        if node is not None:
+                            node[PLAN_CELL] = pikepdf.Array([
+                                int(elem["plan_id"]), int(cell.get("_plan_row", cell.get("row", 0))), int(cell.get("col", 0)),
+                            ])
 
             # 6. Add bookmarks from headings
-            bookmarks_added = _add_bookmarks(
-                pdf,
-                builder.headings,
-                [
-                    elem
-                    for elem in elements
-                    if not elem.get("continuation") and not elem.get("_table_header_recovered")
-                ],
-                structure_json.get("bookmark_plan"),
-                structure_json.get("native_toc"),
-                structure_json.get("title"),
-            )
+            if structure_json.get("plan_decided"):
+                bookmarks_added = replace_bookmarks(
+                    pdf,
+                    _bookmark_plan_entries(structure_json.get("bookmark_plan"), len(pdf.pages))
+                    or _named(builder.headings),
+                )
+            else:
+                bookmarks_added = _add_bookmarks(
+                    pdf,
+                    builder.headings,
+                    [
+                        elem
+                        for elem in elements
+                        if not elem.get("continuation") and not elem.get("_table_header_recovered")
+                    ],
+                    structure_json.get("bookmark_plan"),
+                    structure_json.get("native_toc"),
+                    structure_json.get("title"),
+                )
             _sanitize_outline_leaf_counts(pdf)
 
             # Count actual emitted nodes, separately from proposed evidence matches.
@@ -915,7 +1183,8 @@ async def tag_pdf(
                     author_structure_audit.append(entry)
                 elif entry["kind"] == "language" and str(pdf.Root.get("/Lang")) == entry["value"]:
                     author_structure_audit.append(entry)
-            _save_pdf_for_viewer_compatibility(pdf, output_path)
+            _apply_harness_pdf_overrides(pdf, structure_json)
+            _save_pdf_for_viewer_compatibility(pdf, output_path, linearize=only_pages is None)
 
         total_tags = tags_added + builder.struct_elems_created
         logger.info(
@@ -942,6 +1211,13 @@ async def tag_pdf(
             bookmarks_added=bookmarks_added,
             title_set=title_set,
             reading_order_diagnostics=reading_order_diagnostics,
+            page_plans=page_plans,
+            table_headers=table_headers,
+            beyond_cells=beyond_cells,
+            text_in_figures=text_in_figures,
+            text_behind_figures=text_behind_figures,
+            headings=_named(builder.headings),
+            pages_tagged=chosen,
             unowned_words_by_page=unowned_words_by_page,
             table_intelligence_audit=table_intelligence_audit,
             table_readability=table_readability,
@@ -951,13 +1227,14 @@ async def tag_pdf(
                 if elem.get("_figure_text_box") and isinstance(elem.get("figure_index"), int)
             ],
             tables_joined=tables_joined,
+            headers_repeated=headers_repeated,
             author_structure_audit=author_structure_audit,
         )
 
     def _tag_with_forms():
-        from contextlib import ExitStack
-
-        with ExitStack() as resources, unique_form_instances(input_path) as tagging_input:
-            return _tag(tagging_input, resources)
+        with ExitStack() as resources:
+            if kept:
+                return _tag(source.forms_copy(input_path), resources)
+            return _tag(resources.enter_context(unique_form_instances(input_path)), resources)
 
     return await to_thread(_tag_with_forms)

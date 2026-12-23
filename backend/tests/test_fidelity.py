@@ -1544,11 +1544,11 @@ def _text_pdf(path: Path, lines: list[str] = _BODY_LINES) -> Path:
     return path
 
 
-def _assess_real(input_pdf: Path, output_pdf: Path, classification: str = "digital"):
+def _assess_real(input_pdf: Path, output_pdf: Path, classification: str = "digital", **structure):
     return assess_fidelity(
         input_pdf=input_pdf,
         output_pdf=output_pdf,
-        structure_json={"elements": []},
+        structure_json={"elements": [], **structure},
         alt_entries=[],
         validation_report=_validation_report(compliant=True, violations=[]),
         tagging_metrics={"tables_tagged": 0},
@@ -1783,6 +1783,14 @@ def test_three_by_three_table_requires_header_cells(tmp_path, headers):
         assert check["metrics"]["tables_without_headers"] == [
             {"page": 1, "table_index": 1, "rows": 3, "columns": 3},
         ]
+
+
+@pytest.mark.parametrize("review", ["passed", "off"])
+def test_a_table_reviewed_by_models_needs_no_header_it_is_not_printed_with(tmp_path, review):
+    path = tagged_table(tmp_path / "table.pdf", headers=False, summary=True)
+    report, tasks = _assess_real(path, path, model_led_harness_audit={"review": review})
+    assert report["passed"] is (review == "passed")
+    assert any(task["task_type"] == "table_semantics" for task in tasks) is (review == "off")
 
 
 def test_visual_gap_on_unreadable_pdf_records_error_and_holds_document(tmp_path):

@@ -28,6 +28,7 @@ export default defineConfig({
           CAIL_IDENTITY_JWKS: JSON.stringify({ keys: [rsa.publicJwk, mlDsa.publicJwk] }),
           RUNNER_TOKEN: "runner-secret",
           PDF_RELAY_MODELS: "qwen3-vl,budget-spent",
+          MODEL_LED_JOBS: "on",
           TEST_PRIVATE_JWKS: JSON.stringify({ "ML-DSA-87": mlDsa.privateJwk, RS256: rsa.privateJwk }),
         },
         serviceBindings: { GATEWAY: { name: "cail-pdf-accessibility", entrypoint: "GatewayDouble" } },

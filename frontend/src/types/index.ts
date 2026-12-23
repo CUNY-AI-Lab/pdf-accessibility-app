@@ -28,6 +28,9 @@ export interface PipelineStep {
   result?: Record<string, unknown>;
 }
 
+/** The two ways a PDF can be worked on; an upload asks for one. */
+export type Pipeline = "standard" | "model_led";
+
 export interface Job {
   id: string;
   filename: string;
@@ -37,6 +40,7 @@ export interface Job {
   ocr_language?: string;
   page_count?: number;
   file_size_bytes?: number;
+  pipeline?: Pipeline;
   error?: string;
   /** Why the last review action could not be applied, when it could not. */
   notice?: string | null;

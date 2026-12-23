@@ -2418,7 +2418,16 @@ def _check_table_readability(tagging_metrics: dict[str, Any], out: _FidelityColl
     )
 
 
+def _reviewed(inputs: _FidelityInputs) -> bool:
+    """Whether models compared every page with what is spoken for it."""
+    audit = inputs.structure_json.get("model_led_harness_audit")
+    return isinstance(audit, dict) and audit.get("review") not in {None, "off"}
+
+
 def _check_table_headers(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
+    if _reviewed(inputs):
+        # Whether a table is printed with headers was judged from its picture.
+        return
     try:
         missing = _output_tables_without_headers(inputs.output_pdf)
     except Exception as exc:
@@ -3132,6 +3141,65 @@ def _check_font_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollector) 
         )
 
 
+def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
+    """Hold a document whose model-led review (model_led_remediation) did not
+    end with every page passing."""
+    if not _reviewed(inputs):
+        return
+    audit = inputs.structure_json["model_led_harness_audit"]
+    unresolved = audit.get("unresolved") or []
+    unreviewed = audit.get("unreviewed_pages") or []
+    for number, problem in enumerate(unresolved):
+        page = problem.get("page")
+        out.add_task(
+            f"review:independent_review:{number}",
+            task_type="content_fidelity",
+            title=f"Check page {page}" if page else "Check the document's title and headings",
+            detail=" ".join(
+                part
+                for part in (
+                    problem.get("problem"),
+                    f"The words: \u201c{problem['quote']}\u201d." if problem.get("quote") else "",
+                    problem.get("fix"),
+                    f"Not fixed automatically: {problem['cannot_fix']}" if problem.get("cannot_fix") else "",
+                )
+                if part
+            ),
+            severity="high",
+            metadata={
+                "check": "independent_review",
+                "kind": problem.get("kind"),
+                "pages_to_check": [page] if page else [],
+            },
+        )
+    if audit["review"] == "incomplete":
+        out.add_task(
+            "review:independent_review:incomplete",
+            task_type="content_fidelity",
+            title="Some pages were not reviewed",
+            detail=(
+                "The models that check each page did not give an answer for all of it. Uploading "
+                "the PDF again should finish the review, or check these pages by hand."
+            ),
+            severity="high",
+            metadata={"check": "independent_review", "pages_to_check": unreviewed},
+        )
+    passed = audit["review"] == "passed"
+    out.checks.append(
+        {
+            "check": "independent_review",
+            "status": "pass" if passed else "fail",
+            "message": "Models that had not worked on the document compared every page with what a "
+            "screen reader says for it.",
+            "metrics": {
+                "unresolved_problems": len(unresolved),
+                "unreviewed_pages": len(unreviewed),
+                "rounds": audit.get("rounds", 0),
+            },
+        }
+    )
+
+
 @inspection_scope()
 def assess_fidelity(
     *,
@@ -3179,6 +3247,7 @@ def assess_fidelity(
     _check_link_text(inputs, out)
     _check_internal_links(inputs, out)
     _check_font_text_fidelity(inputs, out)
+    _check_independent_review(inputs, out)
     report, tasks = out.result()
     apply_release_policy(report, tasks, compliant=bool(validation_report.get("compliant")))
     return report, tasks

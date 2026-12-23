@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app.config import Settings
+from app.config import Settings, get_settings
 from app.models import AltTextEntry, AppliedChange, Job, ReviewTask
 from app.runner import tasks as runner_tasks
 from app.runner import views as runner_views
@@ -233,6 +233,29 @@ async def test_process_task_runs_through_the_relay_and_uploads_views(
     assert worker.completed["has_state"] is True
     assert not input_path(settings, JOB_ID).exists()
     assert not database_path(settings, JOB_ID).exists()
+
+
+@pytest.mark.parametrize("asked", [None, "standard", "model_led"])
+async def test_a_task_is_worked_on_the_way_its_upload_asked(tmp_path, monkeypatch, quiet_previews, asked):
+    worker = FakeWorker()
+    client = worker.client()
+    seen = []
+
+    async def fake_pipeline(job_id, session_maker, settings_arg, sink):
+        seen.append((settings_arg.use_model_led_harness, get_settings().use_model_led_harness))
+        await _finish_as_reviewed(session_maker, settings_arg, job_id)
+
+    monkeypatch.setattr(runner_tasks, "run_pipeline", fake_pipeline)
+    # A Worker from before there was a choice sends none.
+    task = _task(**({"pipeline": asked} if asked else {}))
+    await runner_tasks.run_task(client, task, _settings(tmp_path))
+    await client.close()
+    assert worker.failed is None and seen == [(asked == "model_led",) * 2]
+
+
+def test_a_task_that_asks_for_an_unknown_pipeline_is_refused():
+    with pytest.raises(ValueError, match="pipeline"):
+        _task(pipeline="other")
 
 
 @pytest.mark.asyncio

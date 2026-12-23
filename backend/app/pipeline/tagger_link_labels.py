@@ -153,7 +153,7 @@ def _visible_link_contents_from_page_hyperlinks(
         annotation_bbox = _rect_array_to_bbox(annotation.get("/Rect"))
     except Exception:
         annotation_bbox = None
-    matched = _best_bbox_match(annotation_bbox, page_hyperlinks, margin=6.0)
+    matched = _best_bbox_match(annotation_bbox, page_hyperlinks)
     if not matched:
         return "", None
 
@@ -202,13 +202,25 @@ def _is_safe_inferred_link_label(
     return True
 
 
+def _is_generated_label(label: str, uri: str, has_dest: bool) -> bool:
+    """Whether a link's label says nothing its author wrote."""
+    return (
+        not label
+        or label in {"Link", "Link to destination"}
+        or bool(uri and label == f"Link to {uri}")
+        or (has_dest and label.startswith("Link to "))
+    )
+
+
 def _infer_link_contents(
     annotation: pikepdf.Object,
     page_elements: list[dict[str, Any]] | None = None,
     page_words: list[dict[str, Any]] | None = None,
     page_hyperlinks: list[dict[str, Any]] | None = None,
+    own_words: str = "",
 ) -> str:
-    """Create a useful /Contents description for link annotations."""
+    """Create a useful /Contents description for link annotations. The page's
+    own words in the link, when known, are what is spoken for it."""
     try:
         existing = pdf_text(annotation.get("/Contents")).strip()
     except Exception:
@@ -225,6 +237,9 @@ def _infer_link_contents(
         has_dest = bool(dest)
     except Exception:
         has_dest = False
+
+    if any(character.isalnum() for character in own_words):
+        return own_words if _is_generated_label(existing, uri, has_dest) else existing
 
     try:
         annotation_bbox = _rect_array_to_bbox(annotation.get("/Rect"))
@@ -259,14 +274,7 @@ def _infer_link_contents(
 
     if not visible_text:
         visible_text, visible_type = _visible_link_contents_from_page_elements(annotation, page_elements)
-    existing_is_generated = (
-        not existing
-        or existing == "Link"
-        or existing == "Link to destination"
-        or (uri and existing == f"Link to {uri}")
-        or (has_dest and existing.startswith("Link to "))
-    )
-    if visible_text and existing_is_generated:
+    if visible_text and _is_generated_label(existing, uri, has_dest):
         if uri and existing == f"Link to {uri}" and visible_type != "hyperlink":
             return existing
         return visible_text
@@ -299,7 +307,7 @@ def _infer_widget_accessible_name(
         annotation_bbox = _rect_array_to_bbox(annotation.get("/Rect"))
     except Exception:
         annotation_bbox = None
-    matched = _best_bbox_match(annotation_bbox, page_widgets, margin=6.0)
+    matched = _best_bbox_match(annotation_bbox, page_widgets)
     if not matched:
         return ""
 
@@ -315,9 +323,10 @@ def _best_annotation_source_element(
     page_elements: list[dict[str, Any]] | None,
     *,
     allowed_types: frozenset[str],
-    margin: float = 6.0,
+    margin: float = 0.0,
 ) -> dict[str, Any] | None:
-    """Find the visible structure-json element that contains an annotation."""
+    """Find the visible structure-json element that contains an annotation,
+    or else the one nearest to it within ``margin``."""
     if not page_elements:
         return None
     try:

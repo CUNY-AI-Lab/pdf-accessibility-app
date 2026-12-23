@@ -64,8 +64,8 @@ export async function api(path: string, init: RequestInit & { as?: Headers } = {
   return SELF.fetch(`${ORIGIN}/pdf-accessibility/api${path}`, { ...init, headers });
 }
 
-export async function upload(as?: Headers, name = "syllabus.pdf", bytes: Uint8Array = PDF): Promise<Response> {
-  return api(`/jobs?filename=${encodeURIComponent(name)}`, {
+export async function upload(as?: Headers, name = "syllabus.pdf", bytes: Uint8Array = PDF, options = ""): Promise<Response> {
+  return api(`/jobs?filename=${encodeURIComponent(name)}${options}`, {
     method: "POST",
     headers: { "content-type": "application/pdf", "content-length": String(bytes.length), origin: ORIGIN },
     body: bytes,
@@ -90,6 +90,7 @@ export const taskSchema = z.object({
   action: z.object({ type: z.string(), change_id: z.number(), text: z.string().optional() }).nullable(),
   overrides: z.object({ changes: z.record(z.string(), z.string()), tasks: z.record(z.string(), z.string()) }),
   overrides_version: z.number(),
+  pipeline: z.string(),
 });
 export type TestTask = z.infer<typeof taskSchema>;
 
@@ -106,6 +107,7 @@ export const jobSchema = z.object({
   notice: z.string().nullable(),
   original_filename: z.string(),
   has_html: z.boolean(),
+  pipeline: z.string(),
   page_count: z.number().nullable(),
   steps: z.array(z.object({ step_name: z.string(), status: z.string(), result: z.record(z.string(), z.unknown()).nullable() })),
 });

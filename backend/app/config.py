@@ -7,7 +7,9 @@ from urllib.parse import urlparse
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-DEFAULT_LLM_MAX_REQUEST_BYTES = 2 * 1024 * 1024
+# Pictures in a larger request are shrunk until it fits. The Gateway takes 16 MiB,
+# and Inkling 2 Small answered requests of 14 when tested in December 2026.
+DEFAULT_LLM_MAX_REQUEST_BYTES = 15 * 1024 * 1024
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent  # pdf-accessibility-app/
 PLACEHOLDER_LLM_KEYS = {
@@ -68,6 +70,22 @@ class Settings(BaseSettings):
     assist_toc_with_llm: bool = True
     assist_title_with_llm: bool = True
     assist_bookmarks_with_llm: bool = True
+    # Model-led remediation: models fix every page with tools, others check it.
+    use_model_led_harness: bool = False
+    # Requests each model may have open at once for one document.
+    llm_harness_workers: int = 24
+    # Models that read every page in turn, separated by commas. One named twice
+    # reads twice. Empty turns review off.
+    llm_harness_review_models: str = "inkling-2-small,inkling-2-small"
+    # Model that decides whether a reported problem is real. Empty: a reader
+    # that did not report it.
+    llm_harness_judge_model: str = ""
+    # How long models think before answering: none, low, medium or high.
+    llm_harness_fixer_effort: str = "low"
+    llm_harness_review_effort: str = "low"
+    # Requests a minute to each model, over all jobs together (0 = no set pace).
+    # Either way, when a model refuses a request, every request to it waits.
+    llm_model_rpm_limit: int = 0
 
     # veraPDF
     verapdf_path: str = "verapdf"
