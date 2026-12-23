@@ -146,6 +146,8 @@ VALID_TYPES = frozenset(
 )
 
 HAVE_LIST_LEVELS = frozenset({"list_item", "toc_item"})
+# What says which kind of thing an element is, and so what joining it to another changes.
+WHAT_IT_IS = ("type", "level", "list_level", "begins_list")
 
 ROLE_COLORS: dict[str, tuple[int, int, int]] = {
     "heading": (210, 40, 40),
@@ -887,8 +889,8 @@ def _join_continued(elements: list[dict[str, Any]]) -> None:
             runs.append([])
         runs[-1].append(elem)
     for elem in elements:
-        elem.pop("starts_here", None)
-        elem.pop("ends_here", None)
+        for key in ("starts_here", "ends_here", "before_joining"):
+            elem.pop(key, None)
     for ref, runs in groups.items():
         for number, run in enumerate(runs):
             for place, elem in enumerate(run):
@@ -2367,6 +2369,7 @@ class RemediationPlan:
         if not join:
             if before is None and not elem.get("page"):
                 return f"element {eid} does not continue from the page before"
+            self._as_before_joining(before, elem)
             elem["starts_here"] = True
             return None
         if error := self._no_text_to_join(elem):
@@ -2385,6 +2388,7 @@ class RemediationPlan:
         if page == self.page_count - 1:
             return f"Page {page + 1} is the last page, so element {eid} ends where the file does."
         if not join:
+            self._as_before_joining(elem, rest)
             elem["ends_here"] = True
             return None
         if error := self._no_text_to_join(elem):
@@ -2446,12 +2450,24 @@ class RemediationPlan:
             part["continued_ref"] = f"apart-{after[0]['_id']}"
         first["continued_ref"] = ref
         for part in parts:
+            part.setdefault("before_joining", {key: part[key] for key in WHAT_IT_IS if key in part})
             part["continued_ref"] = ref
             self._set_type(part, first["type"])
             self._set_level(part, first.get("level") or first.get("list_level"))
         first.pop("ends_here", None)
         rest.pop("starts_here", None)
         return None
+
+    def _as_before_joining(self, first: dict[str, Any] | None, rest: dict[str, Any] | None) -> None:
+        """Make what was joined to a text what it was, as the two are parted."""
+        if first is None or rest is None or not _are_one_text(first, rest):
+            return
+        parts = self._parts(rest["continued_ref"]) if rest.get("continued_ref") else [rest]
+        for part in parts[next(i for i, part in enumerate(parts) if part is rest) :]:
+            if was := part.pop("before_joining", None):
+                for key in WHAT_IT_IS:
+                    part.pop(key, None)
+                part.update(was)
 
     def _joins(self, elem: dict[str, Any]) -> dict[str, bool]:
         """Which neighboring pages hold more of this element."""
@@ -2774,6 +2790,7 @@ class RemediationPlan:
                 if error := self._cannot_be(elem, ed["type"], str(ed.get("actual_text") or "").strip()):
                     errors.append(error)
                     continue
+                elem.pop("before_joining", None)
                 self._set_type(elem, ed["type"])
                 items += [elem] if ed["type"] == "list_item" else []
                 applied += 1

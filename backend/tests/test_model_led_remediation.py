@@ -464,6 +464,26 @@ async def test_a_table_taken_for_a_picture_can_be_written_as_a_table(tmp_path: P
     assert not plan.lines_behind_pictures
 
 
+@pytest.mark.parametrize("undo", [{"id": 0, "continues_on_next_page": False}, {"id": 1, "continued_from_page_before": False}])
+async def test_undoing_a_join_makes_a_heading_a_heading_again(tmp_path: Path, undo: dict[str, Any]) -> None:
+    """A sentence the author left unfinished was joined to the next page's title."""
+    path = _pdf(tmp_path / "cut.pdf", [[("If it slides", 12, 100)], [(TITLE, 24, 700), (BODY, 12, 500)]])
+    item, title = _element("list_item", "If it slides", 100), _element("heading", TITLE, 700, page=1, size=24, level=3)
+    plan = await _compiled(path, _structure([item, title, _element("paragraph", BODY, 500, page=1)], pages=2))
+
+    def is_now() -> tuple[Any, ...]:
+        return tuple(plan.elements[1].get(key) for key in ("type", "level", "list_level"))
+
+    join = {"id": 0, "continues_on_next_page": True}
+    was = is_now()
+    assert plan.handle_update_elements([join])["ok"] and is_now() != was
+    assert plan.handle_update_elements([undo])["ok"] and is_now() == was
+    # What it is said to be, in the same breath or since, stands.
+    assert plan.handle_update_elements([join])["ok"]
+    assert plan.handle_update_elements([{"id": 1, "type": "heading", "level": 2}, undo])["ok"]
+    assert is_now() == ("heading", 2, None)
+
+
 async def test_a_stray_mark_inside_a_picture_can_be_silenced(tmp_path: Path) -> None:
     """The words in a picture are no element's until they are made one."""
     path = _pdf(tmp_path / "icon.pdf", [[("~ Follow us online", 12, 600), (BODY, 12, 200)]], shapes="72 560 300 60 re S\n")
