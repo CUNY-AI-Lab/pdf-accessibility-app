@@ -4338,3 +4338,49 @@ async def test_words_can_be_added_from_a_box_that_runs_past_the_edge_of_their_pi
     assert not plan.handle_speak_drawn_words(0, [550, 200, 700, 260], NOTICE, "paragraph")["ok"]
     checked = await plan.handle_compile_and_verify()
     assert plan.reading(0).count(NOTICE) == 1 and checked["visual_fidelity"]["zero_diff"]
+
+
+async def test_a_letter_of_mathematics_can_be_given_a_name(tmp_path: Path) -> None:
+    """Its number is above U+FFFF, so PDFium counts it as two characters."""
+    path = _pdf(tmp_path / "symbols.pdf", [[("The value of Q for some property", 12, 600)]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Resources.Font.F1.ToUnicode = pdf.make_stream(
+            b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+            b"1 beginbfrange\n<20> <50> <0020>\nendbfrange\n1 beginbfchar\n<51> <D835DC39>\nendbfchar\n"
+            b"1 beginbfrange\n<52> <7E> <0052>\nendbfrange"
+        )
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", "The value of \U0001d439 for some property", 600)]))
+    assert "of \U0001d439 for" in plan.reading(0)
+    assert (await plan.handle_replace_words(0, "\U0001d439", "F"))["ok"]
+    await plan.read_back()
+    assert plan.reading(0) == "The value of F for some property"
+
+
+def _split_line(path: Path) -> tuple[Path, dict[str, Any]]:
+    """A paragraph whose box stops short of its line's last word."""
+    path = _pdf(path, [[(TITLE, 12, 700), ("These courses", 12, 600)]], shapes="BT /F1 12 Tf 156 600 Td (are) Tj ET\n")
+    short = _element("paragraph", "These courses", 600)
+    short["bbox"]["r"] = 148.0
+    return path, _structure([_element("heading", TITLE, 700, level=1), short])
+
+
+async def test_a_word_is_not_read_again_after_text_that_says_it(tmp_path: Path) -> None:
+    plan = await _compiled(*_split_line(tmp_path / "courses.pdf"))
+    assert plan.reading(0).split("\n\n")[1].strip() == "These courses are"
+    assert plan.handle_update_elements([{"id": 1, "actual_text": "These courses are"}])["ok"]
+    await plan.read_back()
+    assert plan.reading(0).split("\n\n")[1:] == ["These courses are"]
+
+
+async def test_a_word_an_edit_leaves_in_no_element_gets_one_of_its_own(tmp_path: Path) -> None:
+    """Otherwise it is read out where no fixer can change it."""
+    plan = await _compiled(*_split_line(tmp_path / "courses.pdf"))
+    assert plan.handle_update_elements([{"id": 1, "actual_text": "These two courses"}])["ok"]
+    await plan.read_back()
+    assert plan.reading(0).split("\n\n")[1:] == ["These two courses", "are"]
+    left_over = next(e for e in plan.serialize_page_elements(0) if e["text"] == "are")
+    assert plan.handle_merge_elements([1, left_over["id"]])["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert plan.reading(0).split("\n\n")[1:] == ["These two courses are"]
+    assert [e["id"] for e in plan.serialize_page_elements(0)] == [0, 1] and checked["visual_fidelity"]["zero_diff"]

@@ -945,6 +945,15 @@ def _shown(text: str) -> str:
     return text.replace(LINE_END_HYPHEN, "-")
 
 
+def _character(page: Any, index: int) -> str:
+    """A character of a page's text. PDFium counts one beyond U+FFFF, as most
+    letters of mathematics are, as two, and the second is nothing by itself."""
+    code = pdfium_c.FPDFText_GetUnicode(page.raw, index)
+    if 0xDC00 <= code < 0xE000:
+        return ""
+    return page.get_text_range(index, 2 if 0xD800 <= code < 0xDC00 else 1)
+
+
 def _drawn_characters(
     input_pdf: Path, page_index: int
 ) -> list[tuple[str, CharBox, dict[str, float]]]:
@@ -961,7 +970,7 @@ def _drawn_characters(
                 for box in [page.get_charbox(i, loose=True)]
                 for at in [_as_box(letter_point(page, i) * 2)]
                 for shown in ([(" ", (box[0], box[1], box[0], box[3]), at)] if i in spaced else [])
-                + [(page.get_text_range(i, 1), box, at)]
+                + [(_character(page, i), box, at)]
             ]
         finally:
             doc.close()
@@ -2163,30 +2172,54 @@ class RemediationPlan:
                     elem["text"] = own.strip() or elem.get("text")
                 if elem.get("extra_bboxes") and elem.get("type") not in {"table", "figure", "artifact"}:
                     self.joined_pieces.add(elem["_id"])
-            for page, plan in plans.items():
-                current = dict(self.page_elements(page))
-                ordered: list[dict[str, Any]] = []
-                for entry in plan:
-                    if isinstance(entry, dict):
-                        elem = {
-                            "_id": self._new_id(),
-                            "type": "paragraph",
-                            "text": words.in_boxes(page, [entry]),
-                            "page": page,
-                            "bbox": self.frames()[page].to_docling(
-                                {side: round(float(entry[side]), 2) for side in "lbrt"}
-                            ),
-                        }
-                        self.missed_lines.add(elem["_id"])
-                        ordered.append(elem)
-                    elif entry in current:
-                        ordered.append(current.pop(entry))
-                if not ordered:
-                    continue
-                snapshot = self.page_snapshot(page)
-                snapshot["elements"] = [*ordered, *current.values()]
-                self.restore_page(page, snapshot)
+            self._adopt_order(plans, words)
+        self.revision += 1
         self.structure["plan_decided"] = True
+
+    def _adopt_order(self, plans: dict[int, list[int | dict[str, float]]], words: PdfiumText) -> None:
+        """Take on the order the tagger used on these pages, with an element
+        for each paragraph it added for text no element held."""
+        for page, plan in plans.items():
+            current = dict(self.page_elements(page))
+            ordered: list[dict[str, Any]] = []
+            for entry in plan:
+                if isinstance(entry, dict):
+                    elem = {
+                        "_id": self._new_id(),
+                        "type": "paragraph",
+                        "text": words.in_boxes(page, [entry]),
+                        "page": page,
+                        "bbox": self.frames()[page].to_docling(
+                            {side: round(float(entry[side]), 2) for side in "lbrt"}
+                        ),
+                    }
+                    self.missed_lines.add(elem["_id"])
+                    ordered.append(elem)
+                elif entry in current:
+                    ordered.append(current.pop(entry))
+            now = iter([*ordered, *current.values()])
+            places = [i for i, e in enumerate(self.elements) if int(e.get("page", 0)) == page]
+            start = places[0] if places else next(
+                (i for i, e in enumerate(self.elements) if int(e.get("page", 0)) > page), len(self.elements)
+            )
+            others = [e for e in self.elements[start:] if int(e.get("page", 0)) != page]
+            self.elements[start:] = [*now, *others]
+
+    def _adopt_lines_left_over(
+        self, plans: dict[int, list[int | dict[str, float]]], made: list[dict[str, Any]], made_from: dict[int, str]
+    ) -> None:
+        """An edit can leave words of the page in no element, and they are read
+        as a paragraph of their own. Give each an element, for a fixer to see,
+        on the pages that have not been edited since ``made``."""
+        left_over = {page: plan for page, plan in plans.items() if any(isinstance(entry, dict) for entry in plan)}
+        for page in list(left_over):
+            then = [e["plan_id"] for e in made if int(e.get("page", 0)) == page]
+            now = self.page_elements(page)
+            if then != [eid for eid, _ in now] or any(made_from[eid] != _held_by(elem) for eid, elem in now):
+                del left_over[page]
+        if left_over:
+            with PdfiumText(self.input_pdf) as words:
+                self._adopt_order(left_over, words)
 
     def _by_id(self) -> dict[int, dict[str, Any]]:
         return {e["_id"]: e for e in self.elements}
@@ -4610,6 +4643,7 @@ class RemediationPlan:
         )
         self._claimed -= claimed
         self._page_keys = keys
+        self._adopt_lines_left_over(tagged.page_plans, structure["elements"], made_from)
         self._take_in_words(read_back.held, made, made_from)
         self._bulleted |= read_back.bulleted
         if self.revision == revision:

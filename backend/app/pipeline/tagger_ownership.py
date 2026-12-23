@@ -776,8 +776,10 @@ def _fallback_reading_order(box: dict, elements: list[dict], turn: int) -> float
 
     Preserve Docling's order between existing elements, including columns;
     within the gap after/before an anchor, increasing distance moves the new
-    paragraph farther after/before it.
+    paragraph farther after/before it. What stands beside it on its own line
+    (see _word_lines) is nearest, and there the left comes first.
     """
+    height = max(box["t"] - box["b"], 1.0)
     anchors = []
     for elem in elements:
         if elem.get("type") not in LINK_TEXT_ELEMENT_TYPES | {"table", "figure"} or elem.get(
@@ -786,11 +788,14 @@ def _fallback_reading_order(box: dict, elements: list[dict], turn: int) -> float
             continue
         for raw in _element_boxes(elem):
             other = _upright(raw, turn)
-            gap = _axis_gap(box, other, "b", "t")
+            beside = _axis_gap(box, other, "l", "r") <= 2 * height and all(
+                a["b"] <= (b["b"] + b["t"]) / 2 <= a["t"] for a, b in ((box, other), (other, box))
+            )
             anchors.append(
                 (
+                    not beside,
                     _column_overlap(box, other) < 0.5,
-                    gap,
+                    _axis_gap(box, other, "b", "t"),
                     _axis_gap(box, other, "l", "r"),
                     elem["reading_order"],
                     other,
@@ -798,10 +803,11 @@ def _fallback_reading_order(box: dict, elements: list[dict], turn: int) -> float
             )
     if not anchors:
         return -box["t"] + box["l"] / 100000
-    _, gap, _, order, other = min(anchors, key=lambda item: item[:4])
+    apart, *_, order, other = min(anchors, key=lambda item: item[:5])
     distance = abs(other["t"] - box["t"])
-    offset = 0.49 * (distance + 1) / (distance + max(box["t"] - box["b"], 1) + 1)
-    return order + (offset if box["t"] < other["t"] else -offset)
+    offset = 0.49 * (distance + 1) / (distance + height + 1)
+    after = box["t"] < other["t"] if apart else box["l"] > other["l"]
+    return order + (offset if after else -offset)
 
 
 def _word_lines(
@@ -851,6 +857,15 @@ def _line_boxes(
         union_bbox(boxes[i] for i in line)
         for line in _word_lines(list(range(len(words))), words, boxes)
     ]
+
+
+def _says_too(said: str, word: list[MeasuredGlyph], held: list[list[MeasuredGlyph]]) -> bool:
+    """Whether what is said in place of the words an element holds says this
+    word as well: more often than they have it."""
+    text = "".join(glyph.text for glyph in word).casefold()
+    return said.casefold().split().count(text) > sum(
+        "".join(glyph.text for glyph in other).casefold() == text for other in held
+    )
 
 
 def _recover_unowned_words(
@@ -1014,14 +1029,20 @@ def _recover_unowned_words(
         if pictures and not scan_picture:
             continue
         # A correction's ActualText replaces all its descendants; new words
-        # must get their own P rather than be hidden by it.
+        # must get their own P rather than be hidden by it, unless it says them.
         beside = [
             (_axis_gap(box, _upright(boxes[j], turn), "l", "r"), j)
             for j in line_of[index]
             if (owner := original[j]) is not None
             and (elem := elements[owner.elem_idx]).get("type") in LINK_TEXT_ELEMENT_TYPES
             and elem.get("type") != "formula"
-            and not _element_actual_text(elem)
+            and (
+                not (said := _element_actual_text(elem))
+                or _says_too(said, word, [
+                    other for other, its in zip(words, owners, strict=True)
+                    if its is not None and its.elem_idx == owner.elem_idx
+                ])
+            )
         ]
         if beside and not scan_picture:
             owners[index] = original[min(beside)[1]]
