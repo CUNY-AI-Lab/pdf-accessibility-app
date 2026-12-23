@@ -1278,6 +1278,7 @@ class StructTreeBuilder:
         kids = list(link.K) if isinstance(link.get("/K"), pikepdf.Array) else [link.K]
         objr, mcr = kids.pop(), kids.pop()
         key = (link.objgen, passage)
+        self._leave_what_was_followed(key, link, _passage_attributes(passage))
         if key not in self._inside:
             span = self.pdf.make_indirect(pikepdf.Dictionary({
                 "/Type": pikepdf.Name.StructElem, "/S": pikepdf.Name("/Span"),
@@ -1341,7 +1342,22 @@ class StructTreeBuilder:
         """Move a just-allocated text fragment into its parent's Span for `key`."""
         parent = self._struct_elem_for_mcid(owner, mcid)
         if parent is not None:
+            self._leave_what_was_followed((parent.objgen, key), parent, attributes)
             self._put_mcid_inside(owner, mcid, [("Span", (parent.objgen, key), attributes)])
+
+    def _leave_what_was_followed(
+        self, key: Any, parent: pikepdf.Object, attributes: dict[str, str]
+    ) -> None:
+        """Have text go on in a new Span where something else stands between
+        it and its Span, such as a link or words spoken as others. Words
+        spoken in place of a passage are said once, so that one stays whole."""
+        kids = list(parent.K)[:-1] if isinstance(parent.get("/K"), pikepdf.Array) else []
+        if parent.get("/S") == "/Link":
+            kids = kids[:-1]
+        if key in self._inside and "/ActualText" not in attributes and (
+            not kids or getattr(kids[-1], "objgen", None) != self._inside[key].objgen
+        ):
+            del self._inside[key]
 
     def _put_mcid_inside(
         self, owner: pikepdf.Object, mcid: int, path: list[tuple[str, Any, dict[str, str]]],

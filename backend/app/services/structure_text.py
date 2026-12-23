@@ -273,6 +273,8 @@ _OPEN_OR_CLOSED = re.compile(r"<(/?)(link|lang)\b[^>]*>")
 _IN_CELL = re.compile(
     rf"{_TURN.pattern}|<(/?)(link|lang|ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td)\b[^>]*>"
 )
+# Where words in a language end and others in it go on, on the same line.
+_GOES_ON = re.compile(r"(<lang [^>]+>)((?:(?!</?lang\b).)*)</lang>( *)\1")
 CONTINUES = "<continues on a later page>"
 CONTINUED = "<continued from an earlier page>"
 NEW_LIST = "<new list>"
@@ -376,6 +378,10 @@ def _tidied(text: str) -> str:
         rf"^((?: {{2}})+)(?=- |{CONTENTS_ENTRY}|{_ITEM_SET_IN})|[ \t]+", lambda blanks: blanks[1] or " ", text, flags=re.MULTILINE
     )
     text = re.sub(rf"^((?: {{2}})*){_ITEM_SET_IN} ?", r"\1  ", text, flags=re.MULTILINE)
+    # Words in one language are in several tags where a link or replaced words
+    # stand among them, and heard in one voice.
+    while (joined := _GOES_ON.sub(r"\1\2\3", text)) != text:
+        text = joined
     # A page can begin inside a list.
     begins = re.match(r"(?:\s*\n)?((?: {2})+(?:- |\S))", text)
     return text[begins.start(1):].rstrip() if begins else text.strip()

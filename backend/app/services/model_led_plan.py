@@ -54,7 +54,13 @@ from app.pipeline.tagger_fields import ANNOUNCED_AFTER, ANNOUNCES
 from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, ContentTarget, place_by_position
 from app.pipeline.tagger_layout_tables import MARKER
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy, headings_in
-from app.pipeline.tagger_ownership import _owner_of, _page_vertical_rules, _word_break
+from app.pipeline.tagger_ownership import (
+    _owner_of,
+    _page_vertical_rules,
+    _word_break,
+    is_replaced,
+    mostly_in,
+)
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.tagger_structure import group_lists_in_order
 from app.pipeline.tagger_table_structure import (
@@ -705,6 +711,10 @@ DRAWN = (
 )
 
 
+SAID_AS_ONE = (
+    "Take that back first, by replacing those words with themselves, and replace only the words "
+    "that are wrong."
+)
 UNSAID = (
     "replace_words could not change it there. Give the whole element its words with actual_text, or "
     "take this back by replacing the words with themselves."
@@ -713,7 +723,7 @@ UNSAID = (
 
 def _mark_replaced(glyphs: list[Glyph], owners: Iterable[dict[str, Any]]) -> None:
     """Mark the letters that replace_words has silenced or given other words."""
-    passages = [p for owner in owners for p in owner.get("passages") or [] if _is_replaced(p)]
+    passages = [p for owner in owners for p in owner.get("passages") or [] if is_replaced(p)]
     for glyph in glyphs:
         held = [p for p in passages if is_in_passage(p, glyph.at) and any(_holds(box, glyph) for box in p["boxes"])]
         glyph.replaced, glyph.silent = bool(held), any(p.get("silent") for p in held)
@@ -1057,7 +1067,7 @@ def _replaced_words(owner: dict[str, Any]) -> list[dict[str, str]]:
     return [
         {"words": spoken_for_review(p["words"]), "spoken": p["spoken"]}
         for p in owner.get("passages") or []
-        if _is_replaced(p)
+        if is_replaced(p)
     ]
 
 
@@ -1081,8 +1091,16 @@ def _marked_words(owner: dict[str, Any]) -> list[str]:
     return [f'{p["lang"]}: {p["words"]}' for p in owner.get("passages") or [] if p.get("lang")]
 
 
-def _is_replaced(passage: dict[str, Any]) -> bool:
-    return bool(passage.get("spoken") or passage.get("silent"))
+def _said_as_one(owner: dict[str, Any], place: dict[str, Any]) -> str | None:
+    """How words are spoken that are only some of those another text is spoken for."""
+    return next(
+        (
+            f'part of "{p["words"][:80]}", which is spoken as one piece, "{str(p["spoken"])[:80]}"'
+            for p in owner.get("passages") or []
+            if is_replaced(p) and mostly_in(place, p) and not mostly_in(p, place)
+        ),
+        None,
+    )
 
 
 def _meet(one: dict[str, float], other: dict[str, float]) -> bool:
@@ -1128,7 +1146,7 @@ def _share_passages(passages: list[dict[str, Any]], parts: list[dict[str, Any]])
         ]
         if not any(held):
             continue
-        if _is_replaced(passage):
+        if is_replaced(passage):
             shared[held.index(max(held))].append(passage)
             continue
         for part, own, size in zip(parts, shared, held, strict=True):
@@ -3779,16 +3797,13 @@ class RemediationPlan:
             owner["passages"] = [p for p in owner["passages"] if p not in marked]
             self._touched(page)
             return {"ok": True, "id": elem_id, "marked": _marked_words(owner)}
-        frame = self.frames()[page]
-        found = await to_thread(
-            _word_places_sync,
-            self.input_pdf,
-            page,
-            [frame.to_user_space(box) for box in [*(_boxes_of(owner) or _boxes_of(elem)), *(owner.get("beyond") or [])]],
-            words,
-        )
+        found = await self._places_of(elem, owner, words)
         if not found:
             return {"ok": False, "error": f'"{words[:80]}" is not in its text as the file has it.'}
+        frame = self.frames()[page]
+        as_one = [_said_as_one(owner, _in_frame(place.drawn_at, frame)) for place in found]
+        if lang.strip() and all(as_one):
+            return {"ok": False, "error": f'"{words[:80]}" is {as_one[0]}. {SAID_AS_ONE}'}
         passages = [
             p
             for p in owner.get("passages") or []
@@ -3799,6 +3814,24 @@ class RemediationPlan:
         owner["passages"] = passages
         self._touched(page)
         return {"ok": True, "id": elem_id, "marked": _marked_words(owner)}
+
+    async def _places_of(self, elem: dict[str, Any], owner: dict[str, Any], words: str) -> list[WordPlace]:
+        """Where an element, or one of its cells, has these words: as the file
+        has them, or else as they are spoken now, where some are replaced."""
+        page = int(elem.get("page", 0))
+        frame = self.frames()[page]
+        boxes = [*(_boxes_of(owner) or _boxes_of(elem)), *(owner.get("beyond") or [])]
+        within = [frame.to_user_space(box) for box in boxes]
+        printed = words
+        for passage in owner.get("passages") or []:
+            # Printed words are replaced whole, with the punctuation beside them.
+            now, file_has = (re.sub(r"^\W+|\W+$", "", str(passage.get(key) or "")) for key in ("spoken", "words"))
+            if now and file_has:
+                printed = re.sub(rf"(?<!\w){re.escape(now)}(?!\w)", lambda _, said=file_has: said, printed)
+        for wanted in dict.fromkeys((words, printed)):
+            if found := await to_thread(_word_places_sync, self.input_pdf, page, within, wanted):
+                return found
+        return []
 
     async def handle_replace_words(
         self,
@@ -3834,20 +3867,14 @@ class RemediationPlan:
         taken_back = [
             p
             for p in owner.get("passages") or []
-            if _is_replaced(p) and _squeezed(spoken_for_review(p["words"])) == _squeezed(words) == _squeezed(spoken)
+            if is_replaced(p) and _squeezed(spoken_for_review(p["words"])) == _squeezed(words) == _squeezed(spoken)
         ]
         if len(taken_back) == 1 or (taken_back and occurrence == EVERY):
             owner["passages"] = [p for p in owner["passages"] if not any(p is again for again in taken_back)]
             self._touched(page)
             return {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}
         frame = self.frames()[page]
-        found = await to_thread(
-            _word_places_sync,
-            self.input_pdf,
-            page,
-            [frame.to_user_space(box) for box in [*(_boxes_of(owner) or _boxes_of(elem)), *(owner.get("beyond") or [])]],
-            words,
-        )
+        found = await self._places_of(elem, owner, words)
         if not found and owner is not elem and _squeezed(words) in _squeezed(
             unescape(without_marks("".join(self.readings[page : page + 1])))
         ):
@@ -3897,11 +3924,10 @@ class RemediationPlan:
             ):
                 return {"ok": False, "error": question}
             drawn_at = _in_frame(place.drawn_at, frame)
-            passages = [
-                p
-                for p in passages
-                if not (_is_replaced(p) and all(p.get(kind) == drawn_at.get(kind) for kind in ("boxes", "letters")))
-            ]
+            if one := _said_as_one(owner, drawn_at):
+                return {"ok": False, "error": f'"{words[:80]}" is {one}. {SAID_AS_ONE}'}
+            # What was said for some of these words before, this is said for now.
+            passages = [p for p in passages if not (is_replaced(p) and mostly_in(p, drawn_at))]
             if then != now:
                 passages.append({"words": now, "spoken": then, "silent": not then} | drawn_at)
         owner["passages"] = passages
@@ -4549,7 +4575,7 @@ class RemediationPlan:
         shares: list[list[dict[str, float]]] = [[] for _ in texts]
         if boxes := _boxes_of(elem):
             frame = self.frames()[page]
-            replaced = [p for p in elem.get("passages") or [] if _is_replaced(p)]
+            replaced = [p for p in elem.get("passages") or [] if is_replaced(p)]
             found_boxes = await to_thread(
                 _split_boxes_sync,
                 self.input_pdf,

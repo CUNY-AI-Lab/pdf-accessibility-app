@@ -129,16 +129,16 @@ def _speak_as_read(owner: dict, words: list[tuple[str, list[Box]]]) -> None:
     given = list(owner.get("passages") or [])
     for spoken, lines in words:
         middles = [((box[0] + box[2]) / 2, (box[1] + box[3]) / 2) for box in lines]
-        about = [
-            passage
+        if any(
+            b["l"] <= x <= b["r"] and b["b"] <= y <= b["t"]
             for passage in given
-            if any(b["l"] <= x <= b["r"] and b["b"] <= y <= b["t"] for b in passage["boxes"] for x, y in middles)
-        ]
-        if any(passage.get("spoken") or passage.get("silent") for passage in about):
+            if passage.get("spoken") or passage.get("silent")
+            for b in passage["boxes"]
+            for x, y in middles
+        ):
             continue
-        lang = next((passage["lang"] for passage in about if passage.get("lang")), "")
         boxes = [dict(zip("lbrt", box, strict=True)) for box in lines]
-        owner.setdefault("passages", []).append({"spoken": spoken, "lang": lang, "boxes": boxes})
+        owner.setdefault("passages", []).append({"spoken": spoken, "boxes": boxes})
 
 
 def _element_actual_text(elem: dict) -> str | None:

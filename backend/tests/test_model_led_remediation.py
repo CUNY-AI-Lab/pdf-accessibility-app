@@ -1219,6 +1219,64 @@ async def test_a_phrase_in_another_language_is_marked_where_it_stands(tmp_path: 
     assert text in plan.reading(0)
 
 
+FRENCH = "Le changement 4 long terme des savoirs"
+
+
+@pytest.mark.parametrize("mark_first", [True, False], ids=["marked first", "replaced first"])
+@pytest.mark.parametrize("spoken", ["à", "", None], ids=["other words", "silent", "a link"])
+@pytest.mark.parametrize("cell", [False, True], ids=["paragraph", "cell"])
+async def test_words_marked_as_another_language_keep_their_order_around_what_is_in_them(
+    tmp_path: Path, cell: bool, spoken: str | None, mark_first: bool
+) -> None:
+    """Corrected words, and links, were read after the passage they are in."""
+    text = f"Godoy: {FRENCH}. In print."
+    path = _pdf(tmp_path / "french.pdf", [[(text, 12, 600)]])
+    if spoken is None:
+        assert _link_over(path, "4")
+    where = _element("paragraph", text, 600)
+    if cell:
+        held = {"row": 0, "col": 0, "text": text, "bbox": where["bbox"]}
+        where = {**where, "type": "table", "text": "", "num_rows": 1, "num_cols": 1, "cells": [held]}
+    plan = await _compiled(path, _structure([where]))
+    at = (0, 0) if cell else (None, None)
+
+    async def mark(words: str = FRENCH) -> dict[str, Any]:
+        return await plan.handle_mark_language(0, words, "fr", *at)
+
+    if mark_first:
+        assert (await mark())["ok"]
+    if spoken is not None:
+        assert (await plan.handle_replace_words(0, "4", spoken, *at))["ok"]
+    if not mark_first:
+        # As it is spoken now, which is how whoever marks it reads it.
+        assert (await mark(FRENCH.replace("4 ", f"{spoken} ".lstrip()) if spoken else FRENCH))["ok"]
+    checked = await plan.handle_compile_and_verify()
+    if spoken:
+        assert (await plan.handle_replace_words(0, "savoirs", "SAVOIRS", *at))["ok"]
+        assert (await mark(FRENCH.replace("4", spoken).replace("savoirs", "SAVOIRS")))["ok"]
+        assert (await plan.handle_replace_words(0, "SAVOIRS", "savoirs", *at))["ok"]
+        checked = await plan.handle_compile_and_verify()
+    said = FRENCH if spoken is None else " ".join(FRENCH.replace("4", spoken).split())
+    read = " ".join(plan.reading(0).split())
+    assert f"Godoy: {said}. In print." in " ".join(without_marks(read).split())
+    if spoken is not None:
+        assert f"<lang fr>{said}.</lang>" in read.replace("</lang>.", ".</lang>")
+    assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
+
+
+async def test_part_of_words_spoken_as_one_piece_cannot_be_changed_by_itself(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "piece.pdf", [[(FRENCH, 12, 600)]])
+    plan = await _compiled(path, _structure([_element("paragraph", FRENCH, 600)]))
+    assert (await plan.handle_replace_words(0, "changement 4 long", "changement à long"))["ok"]
+    for tried in (plan.handle_mark_language(0, "long", "fr"), plan.handle_replace_words(0, "4", "à")):
+        result = await tried
+        assert not result["ok"] and '"changement 4 long"' in result["error"]
+    # All of it can be, and more than it: what is said last is said once.
+    assert (await plan.handle_replace_words(0, "Le changement 4 long terme", "Le changement à long terme"))["ok"]
+    await plan.read_back()
+    assert plan.reading(0).split() == FRENCH.replace("4", "à").split()
+
+
 async def test_a_described_picture_is_not_reported_until_the_next_full_check(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "picture.pdf", [[(BODY, 12, 700)]], shapes="80 500 90 90 re f\n")
     box = {"l": 78.0, "b": 498.0, "r": 172.0, "t": 592.0}

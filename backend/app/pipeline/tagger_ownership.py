@@ -88,20 +88,40 @@ def _path_in_cell(piece: dict) -> tuple[tuple[str, int], ...]:
 def _passage_targets(
     idx: int, owner: dict, cell_key: tuple[int, int] | None = None
 ) -> list[ContentTarget]:
+    """Where an element's or cell's passages are. Words spoken as others are in
+    the language of the passage most of them are in."""
     cell = owner if cell_key is not None else None
-    return [
-        ContentTarget(
-            idx, cell_key, box, cell,
-            passage=(
-                number,
-                str(passage.get("lang") or ""),
-                None if passage.get("silent") else str(passage.get("spoken") or ""),
-            ),
-            passage_drawn=passage,
-        )
-        for number, passage in enumerate(owner.get("passages") or [])
-        for box in passage["boxes"]
+    passages = owner.get("passages") or []
+    languages = [
+        (passage, (number, str(passage["lang"]), ""))
+        for number, passage in enumerate(passages)
+        if passage.get("lang") and not is_replaced(passage)
     ]
+    targets = []
+    for number, passage in enumerate(passages):
+        around = next(
+            (key for outer, key in languages if is_replaced(passage) and mostly_in(passage, outer)), None
+        )
+        lang = str(passage.get("lang") or (around or ("", ""))[1])
+        said = None if passage.get("silent") else str(passage.get("spoken") or "")
+        targets += [
+            ContentTarget(
+                idx, cell_key, box, cell, passage=(number, lang, said), around=around, passage_drawn=passage
+            )
+            for box in passage["boxes"]
+        ]
+    return targets
+
+
+def is_replaced(passage: dict) -> bool:
+    """Whether a passage is spoken as other words, or not at all."""
+    return bool(passage.get("spoken") or passage.get("silent"))
+
+
+def mostly_in(passage: dict, other: dict) -> bool:
+    """Whether most of what one passage covers is in another one too."""
+    held = sum(_bbox_intersection(box, around) for box in passage["boxes"] for around in other["boxes"])
+    return held > sum(map(_bbox_area, passage["boxes"])) / 2
 
 
 def _upright(box: dict[str, float], turn: int) -> dict[str, float]:
@@ -172,11 +192,14 @@ def _owner_of(
         if better:
             best, best_area = target, area
     if best is not None:
-        for _, target in sorted(inside, key=lambda held: -held[0]):
+        # The smallest, but words spoken as others are one piece, whatever is in it.
+        for _, target in sorted(
+            inside, key=lambda held: (bool(held[1].passage and held[1].passage[2] != ""), -held[0])
+        ):
             if (target.elem_idx, target.cell_key) == (best.elem_idx, best.cell_key):
-                best = dataclasses.replace(
-                    best, passage=target.passage or best.passage, item=target.item or best.item
-                )
+                best = dataclasses.replace(best, item=target.item or best.item)
+                if target.passage is not None:
+                    best = dataclasses.replace(best, passage=target.passage, around=target.around)
     return best
 
 
@@ -304,7 +327,7 @@ def _word_owners(
             ):
                 # Words spoken in place of a passage stand for its words, not
                 # the space after them, which is read with the text around.
-                owner = dataclasses.replace(owner, passage=None)
+                owner = dataclasses.replace(owner, passage=owner.around)
             owners[_glyph_key(glyph)] = owner
     return owners
 
@@ -480,7 +503,7 @@ def _leave_words_partly_in_a_link(owners: dict[tuple, ContentTarget | None]) -> 
             links.setdefault((owner.elem_idx, owner.cell_key, owner.passage), set()).add(owner.link_key)
     for key, owner in owners.items():
         if owner is not None and len(links.get((owner.elem_idx, owner.cell_key, owner.passage), ())) > 1:
-            owners[key] = dataclasses.replace(owner, passage=None)
+            owners[key] = dataclasses.replace(owner, passage=owner.around)
 
 
 # What an entry of a table of contents ends with.

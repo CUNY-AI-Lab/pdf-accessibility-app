@@ -434,6 +434,8 @@ class ContentTarget:
     # its owner's (or ""), and the words spoken for it ("" for its own, None
     # for a passage that is silent).
     passage: tuple[int, str, str | None] | None = None
+    # The passage in another language around those words, when they are spoken as others.
+    around: tuple[int, str, str | None] | None = field(default=None, compare=False, hash=False)
     # That passage as the plan has it (see is_in_passage).
     passage_drawn: dict = field(default_factory=dict, compare=False, hash=False)
     # Which of its cell's pieces, and the elements around that piece in the
