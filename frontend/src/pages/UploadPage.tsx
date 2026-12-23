@@ -25,6 +25,8 @@ export default function UploadPage() {
   const createJobs = useCreateJobs();
   const { state, send, read } = useMachine(emptyUpload, uploadTransition);
   const busy = state.requestId !== null;
+  const sent = state.items.filter(({ outcome }) => outcome.status === "accepted").length;
+  const toSend = state.items.filter(({ outcome }) => outcome.status !== "refused").length;
   const [params] = useSearchParams();
   const [offered] = useState(() => newVersionOffered(params));
   const [newVersion, setNewVersion] = useState(offered);
@@ -175,7 +177,7 @@ export default function UploadPage() {
                     <svg aria-hidden="true" className="animate-spin w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                       <path d="M12 2a10 10 0 0 1 10 10" strokeLinecap="round" />
                     </svg>
-                    Uploading...
+                    {toSend > 1 ? `Uploading (${sent} of ${toSend} done)` : "Uploading…"}
                   </>
                 ) : (
                   <>
@@ -198,7 +200,7 @@ export default function UploadPage() {
             What to expect
           </h2>
           <p className="text-sm text-ink-muted leading-relaxed max-w-md mx-auto">
-            {pipeline === "standard" && <>Processing typically takes 1&ndash;3 minutes. </>}You'll get an accessible
+            {pipeline === "standard" && <>Each PDF typically takes 1&ndash;3 minutes once it starts. </>}You'll get an accessible
             PDF with proper structure tags, alt text for images, and a compliance report.
           </p>
         </div>

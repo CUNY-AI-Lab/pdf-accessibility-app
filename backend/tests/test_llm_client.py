@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from app.services import llm_client
 from app.services.llm_client import (
     LlmClient,
     ModelAccessRefused,
@@ -289,13 +290,14 @@ def test_refused_credential_ends_the_jobs_model_calls(monkeypatch, status, heade
     assert "refused" not in str(refusal)
 
 
-def test_retryable_rate_limit_is_not_a_refusal(monkeypatch):
+def test_a_busy_model_is_waited_out_and_is_not_a_refusal(monkeypatch):
     response = httpx.Response(
         429,
-        headers={"x-should-retry": "true"},
+        headers={"x-should-retry": "true", "retry-after": "0"},
         json={"error": {"code": "upstream_rate_limited", "message": "busy"}},
     )
-    client, posts = _refusing_client(monkeypatch, response, max_retries=1)
+    monkeypatch.setattr(llm_client, "_FIRST_GAP_SECONDS", 0.0)
+    client, posts = _refusing_client(monkeypatch, response, max_retries=0)
 
     async def run():
         with job_model_access() as access:
@@ -305,7 +307,58 @@ def test_retryable_rate_limit_is_not_a_refusal(monkeypatch):
 
     assert asyncio.run(run()) is None
     asyncio.run(client.close())
-    assert len(posts) == 2
+    assert len(posts) == 1 + llm_client.BUSY_RETRIES
+
+
+def test_one_person_out_of_budget_does_not_slow_the_others():
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.headers["authorization"] == "Bearer spent":
+            return httpx.Response(
+                429, headers={"x-should-retry": "false"}, json={"error": {"code": "quota_exceeded"}}, request=request
+            )
+        return _ok_response(request)
+
+    async def run() -> float:
+        spent, good = (LlmClient("https://gateway.test/v1", "", "shared") for _ in range(2))
+        for client, key in ((spent, "spent"), (good, "good")):
+            await client.client.aclose()
+            client.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(answer), base_url=client.base_url,
+                headers={"authorization": f"Bearer {key}"},
+            )
+        for _ in range(3):
+            with job_model_access(), pytest.raises(ModelAccessRefused):
+                await spent.chat_completion([])
+        started = asyncio.get_running_loop().time()
+        for _ in range(3):
+            await good.chat_completion([])
+        return asyncio.get_running_loop().time() - started
+
+    assert asyncio.run(run()) < llm_client._FIRST_GAP_SECONDS
+
+
+def test_jobs_take_turns_however_many_requests_each_has():
+    async def run() -> list[str]:
+        turns, went = llm_client._Turns(), []
+
+        async def request(job: int, name: str) -> None:
+            async with turns.turn(job):
+                went.append(name)
+                await asyncio.sleep(0)
+
+        async with turns.turn(1):
+            waiting = [asyncio.create_task(request(1, f"big {n}")) for n in range(4)]
+            waiting += [asyncio.create_task(request(2, f"small {n}")) for n in range(2)]
+            await asyncio.sleep(0)
+            waiting[1].cancel()
+        # Cancelled as its turn comes: the turn goes on to the next.
+        waiting[0].cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
+        async with turns.turn(3):
+            went.append("later")
+        return went
+
+    assert asyncio.run(run()) == ["small 0", "small 1", "big 2", "big 3", "later"]
 
 
 def test_job_endpoint_replaces_the_settings_key():

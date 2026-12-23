@@ -9,7 +9,8 @@ Transitions::
 
 Each request has at most max_retries + 1 attempts and capped backoff. Connection
 failures and selected HTTP statuses retry; uncertain read timeouts do not, nor
-do streamed answers that break off.
+do streamed answers that break off. A model too busy to take a request has not
+failed it: that is waited out, up to BUSY_RETRIES times, on top of the attempts.
 Access is checked before dispatch, after semaphore acquisition and on response.
 A new job scope owns a new access latch; nested scopes share the outer latch.
 """
@@ -20,7 +21,8 @@ import logging
 import random
 import time
 from collections import deque
-from contextlib import contextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -38,6 +40,9 @@ logger = logging.getLogger(__name__)
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 DEFAULT_MAX_BACKOFF_SECONDS = 60.0
+# Tries after a model says it is too busy. Requests wait their turn at a pace it
+# accepts, so being refused this often means the service is down.
+BUSY_RETRIES = 10
 _RPM_WINDOW_SECONDS = 60.0
 
 
@@ -47,18 +52,59 @@ _FIRST_GAP_SECONDS = 0.5
 _GAP_HALVES_SECONDS = 10.0
 
 
-class _ModelRatePacer:
-    """Gives each request to one model its turn, over every job in the process.
+class _Turns:
+    """A lock that jobs take in turn, each in the order of its own requests.
 
-    Turns come in the order they were asked for. When the model refuses a
-    request, nothing goes out for as long as it asked, and after that requests
-    go out one at a time, twice as far apart as before. The distance shrinks
-    with time, so the pace settles near what the model accepts without anyone
-    having to know its limit. ``rpm_limit`` sets a pace from the start.
+    A job can have dozens of requests waiting. First come, first served would
+    put another job's single request behind all of them.
     """
 
     def __init__(self) -> None:
-        self._lock = asyncio.Lock()
+        self._taken = False
+        self._waiting: dict[int, deque[asyncio.Future[None]]] = {}
+
+    @asynccontextmanager
+    async def turn(self, job: int) -> AsyncIterator[None]:
+        if self._taken:
+            mine: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._waiting.setdefault(job, deque()).append(mine)
+            try:
+                await mine
+            except asyncio.CancelledError:
+                if not mine.cancelled():  # cancelled just as its turn came
+                    self._pass_on()
+                raise
+        self._taken = True
+        try:
+            yield
+        finally:
+            self._pass_on()
+
+    def _pass_on(self) -> None:
+        while self._waiting:
+            job = next(iter(self._waiting))
+            line = self._waiting.pop(job)
+            mine = line.popleft()
+            if line:
+                self._waiting[job] = line  # behind the other jobs
+            if not mine.done():
+                mine.set_result(None)
+                return
+        self._taken = False
+
+
+class _ModelRatePacer:
+    """Gives each request to one model its turn, over every job in the process.
+
+    Jobs take turns. When the model refuses a request, nothing goes out for as
+    long as it asked, and after that requests go out one at a time, twice as far
+    apart as before. The distance shrinks with time, so the pace settles near
+    what the model accepts without anyone having to know its limit.
+    ``rpm_limit`` sets a pace from the start.
+    """
+
+    def __init__(self) -> None:
+        self._turns = _Turns()
         self._dispatches: deque[float] = deque()
         self._blocked_until: float = 0.0
         self._next_turn: float = 0.0
@@ -70,9 +116,9 @@ class _ModelRatePacer:
             return 0.0
         return self._gap * 0.5 ** ((now - self._slowed_at) / _GAP_HALVES_SECONDS)
 
-    async def acquire(self, rpm_limit: int) -> float:
-        """Wait for a turn, and say when it came."""
-        async with self._lock:
+    async def acquire(self, rpm_limit: int, job: int = 0) -> float:
+        """Wait for this job's turn, and say when it came."""
+        async with self._turns.turn(job):
             while True:
                 now = time.monotonic()
                 ready = max(self._blocked_until, self._next_turn)
@@ -274,6 +320,8 @@ class RequestAttempt:
     max_attempts: int
     state: RequestState = RequestState.WAITING
     attempts: int = 0
+    # Times the model was too busy to take it. Those don't count as attempts.
+    turned_away: int = 0
 
     def transition(self, state: RequestState) -> None:
         if state not in _REQUEST_TRANSITIONS[self.state]:
@@ -283,6 +331,10 @@ class RequestAttempt:
                 raise ValueError("LLM request attempt limit reached")
             self.attempts += 1
         self.state = state
+
+    def was_turned_away(self) -> None:
+        self.attempts -= 1
+        self.turned_away += 1
 
 
 def refuse_model_access(reason: ModelAccessRefused) -> ModelAccessRefused:
@@ -576,19 +628,25 @@ class LlmClient:
                 try:
                     response = await self._do_chat_completion(messages, **prepared)
                 except Exception as exc:
-                    if not _is_retryable(exc) or attempt.attempts >= attempt.max_attempts:
+                    busy = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429
+                    if busy:
+                        if attempt.turned_away >= BUSY_RETRIES:
+                            raise
+                        attempt.was_turned_away()
+                    elif not _is_retryable(exc) or attempt.attempts >= attempt.max_attempts:
                         raise
                     attempt.transition(RequestState.BACKOFF)
                     delay = _retry_delay_seconds(
                         exc,
-                        attempt_number=attempt.attempts,
+                        attempt_number=attempt.attempts + attempt.turned_away,
                         retry_backoff_base=self.retry_backoff_base,
                         max_backoff_seconds=self.max_backoff_seconds,
                     )
-                    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                    if busy:
                         _pacer_for(self.capability_scope, self.model).pause(delay)
-                    logger.warning("LLM request failed (%s), retrying in %.1fs [%s/%s]",
-                                   type(exc).__name__, delay, attempt.attempts, attempt.max_attempts)
+                    logger.warning("LLM request failed (%s), retrying in %.1fs [%s/%s, turned away %s]",
+                                   type(exc).__name__, delay, attempt.attempts, attempt.max_attempts,
+                                   attempt.turned_away)
                     await asyncio.sleep(delay)
                     continue
                 attempt.transition(RequestState.SUCCEEDED)
@@ -605,7 +663,8 @@ class LlmClient:
         async with self._semaphore:
             raise_if_model_access_refused()
             pacer = _pacer_for(self.capability_scope, self.model)
-            sent_at = await pacer.acquire(self.rpm_limit)
+            # Everything a job asks shares its access; without one, a client is a job.
+            sent_at = await pacer.acquire(self.rpm_limit, id(_MODEL_ACCESS.get() or self))
             body = {"model": self.model, "messages": messages, **kwargs}
             if self.thinking_seconds is None:
                 return self._taken(await self.client.post("/chat/completions", json=body), pacer, sent_at)
@@ -621,8 +680,6 @@ class LlmClient:
 
     def _taken(self, response: httpx.Response, pacer: _ModelRatePacer, sent_at: float) -> dict:
         """The answer in a response that came whole."""
-        if response.status_code == 429:
-            pacer.slow_down(sent_at)
         if response.is_error:
             logger.warning(
                 "LLM request to %s refused (%s): %s",
@@ -632,7 +689,10 @@ class LlmClient:
             )
         refusal = _refusal_from(response)
         if refusal is not None:
+            # One person's budget says nothing about how busy the model is.
             raise refuse_model_access(refusal)
+        if response.status_code == 429:
+            pacer.slow_down(sent_at)
         raise_if_model_access_refused()
         response.raise_for_status()
         payload = response.json()

@@ -41,8 +41,11 @@ import { type FailureReason, jobFinished, parseReportChecks, parseReviewTasks } 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 export const LIMITS = {
-  activePerPerson: 3,
-  activeGlobal: 12,
+  /** Files one person, and everyone together, may have waiting or being worked on. */
+  activePerPerson: 50,
+  activeGlobal: 500,
+  /** The runners hold six files. An hour-long model-led one never takes the last places. */
+  modelLedAtOnce: 3,
   attempts: 2,
   leaseMs: 3 * MINUTE,
   jobMaxMs: 3 * HOUR,
@@ -62,6 +65,26 @@ export const MESSAGES = {
   reviewSignInEnding:
     "Your sign-in ended before this change could be applied, so the earlier result was kept. Sign in again and make the change again.",
 };
+
+/**
+ * The line: every waiting task and its place, 1 being next. Reviews go before
+ * whole PDFs. After that people take turns: a person's first waiting task
+ * counts as their first turn, or a later one if the runners already hold some
+ * of their files, and equal turns go to whoever asked first. So one person's
+ * batch never makes someone else wait for all of it. Claims and the places
+ * people see both read this.
+ */
+const LINE = `line AS (
+  SELECT id, owner, ROW_NUMBER() OVER (ORDER BY whole, turn, task_queued_at, id) AS place FROM (
+    SELECT id, owner, task_queued_at, task_kind = 'process' AS whole,
+      ROW_NUMBER() OVER (PARTITION BY owner ORDER BY task_kind = 'process', task_queued_at, id)
+        + (SELECT COUNT(*) FROM jobs AS held WHERE held.task_state = 'claimed' AND held.owner = jobs.owner) AS turn
+    FROM jobs WHERE task_state = 'queued'))`;
+
+/** A signed-in person's Gateway leg, as their latest request brought it. */
+export type SignIn = { gatewayJwt: string; gatewayExpiresAt: number };
+/** How much longer a new leg must last before it replaces a waiting task's. */
+const SIGN_IN_STEP_MS = HOUR;
 
 const jobRowSchema = z.object({
   id: z.string(),
@@ -171,6 +194,8 @@ export interface JobRecord {
   pipeline: string;
   /** A task is queued or running for the job. */
   busy: boolean;
+  /** How many tasks go before this waiting PDF; null once its turn has come. */
+  ahead: number | null;
 }
 
 export interface NewJob {
@@ -296,7 +321,7 @@ function iso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-function toRecord(row: RecordRow): JobRecord {
+function toRecord(row: RecordRow, ahead = new Map<string, number>()): JobRecord {
   const view = row.job_json === null ? null : jobViewJsonSchema.parse(row.job_json);
   const text = (key: string): string | null => {
     const value = view?.[key];
@@ -322,6 +347,7 @@ function toRecord(row: RecordRow): JobRecord {
     overrides: parseOverrides(row.overrides_json),
     pipeline: row.pipeline,
     busy: row.task_kind !== null || row.pending_review_json !== null,
+    ahead: row.status === "queued" ? (ahead.get(row.id) ?? null) : null,
   };
 }
 
@@ -481,7 +507,7 @@ export class JobBoard extends DurableObject<Env> {
     this.sql.exec("DELETE FROM uploads WHERE id = ?", job.id);
     this.sql.exec("DELETE FROM upload_writes WHERE id = ?", job.id);
     const row = this.row(job.id);
-    return { admission, record: row === null ? null : toRecord(row) };
+    return { admission, record: row === null ? null : toRecord(row, this.ahead(job.owner)) };
   }
 
   /**
@@ -489,7 +515,9 @@ export class JobBoard extends DurableObject<Env> {
    * results, which grow with the document, so SQLite leaves them out: a day of
    * uploads with whole results would not fit in one RPC reply (32 MiB).
    */
-  listJobs(owner: string): JobRecord[] {
+  listJobs(owner: string, signIn?: SignIn): JobRecord[] {
+    if (signIn !== undefined) this.renewSignIn(owner, signIn);
+    const ahead = this.ahead(owner);
     return this.sql
       .exec(
         `SELECT id, owner, original_filename, file_size_bytes, status, error, notice, created_at, updated_at,
@@ -500,12 +528,32 @@ export class JobBoard extends DurableObject<Env> {
         owner,
       )
       .toArray()
-      .map((row) => toRecord(recordRowSchema.parse(row)));
+      .map((row) => toRecord(recordRowSchema.parse(row), ahead));
   }
 
-  getJob(owner: string, id: string): JobRecord | null {
+  getJob(owner: string, id: string, signIn?: SignIn): JobRecord | null {
+    if (signIn !== undefined) this.renewSignIn(owner, signIn);
     const row = this.owned(owner, id);
-    return row === null ? null : toRecord(row);
+    return row === null ? null : toRecord(row, this.ahead(owner));
+  }
+
+  /** For each of a person's waiting tasks, how many go before it. */
+  private ahead(owner: string): Map<string, number> {
+    const places = this.sql.exec<{ id: string; place: number }>(`WITH ${LINE} SELECT id, place FROM line WHERE owner = ?`, owner).toArray();
+    return new Map(places.map(({ id, place }) => [id, place - 1]));
+  }
+
+  /**
+   * A waiting task runs on the sign-in it was asked for with, which lasts a
+   * day at most. Whenever the person comes back, their waiting tasks take the
+   * newer one, so a long line does not outlast it.
+   */
+  private renewSignIn(owner: string, { gatewayJwt, gatewayExpiresAt }: SignIn): void {
+    this.sql.exec(
+      `UPDATE jobs SET gateway_jwt = ?, gateway_exp = ?
+         WHERE task_state = 'queued' AND owner = ? AND task_kind != 'sync' AND gateway_exp < ?`,
+      gatewayJwt, gatewayExpiresAt, owner, gatewayExpiresAt - SIGN_IN_STEP_MS,
+    );
   }
 
   async deleteJob(owner: string, id: string): Promise<boolean> {
@@ -648,30 +696,22 @@ export class JobBoard extends DurableObject<Env> {
   }
 
   /**
-   * Give a queued task to a runner: reviews first, then the person with the
-   * fewest tasks running, oldest first. One person's batch cannot hold every
-   * slot while someone else's upload waits behind it.
-   */
-  /**
-   * The next task. A model-led job can hold one of the runner's two slots for
-   * an hour, so only one runs at a time and the other slot stays free.
+   * Give a runner the first task in the line that it can take. A model-led
+   * file waits, and lets others by, while as many as may run are running.
    */
   async claim(now: number, reviewActions: string[] = []): Promise<ClaimedTask | null> {
     const lease = randomToken();
     const leaseHash = await sha256Hex(lease);
     for (;;) {
       const row = this.rows(
-        `SELECT * FROM jobs AS queued WHERE queued.task_state = 'queued'
-           AND (COALESCE(json_extract(queued.task_action_json, '$.type'), '') NOT IN ('batch_edit', 'check_repair')
+        `WITH ${LINE} SELECT queued.* FROM line JOIN jobs AS queued ON queued.id = line.id
+         WHERE (COALESCE(json_extract(queued.task_action_json, '$.type'), '') NOT IN ('batch_edit', 'check_repair')
              OR json_extract(queued.task_action_json, '$.type') IN (SELECT value FROM json_each(?)))
            AND (? OR NOT EXISTS (SELECT 1 FROM json_each(queued.files_json) WHERE value = 'repair.pdf'))
-           AND NOT (queued.task_kind = 'process' AND queued.pipeline = 'model_led' AND EXISTS (
-             SELECT 1 FROM jobs AS running WHERE running.task_state = 'claimed' AND running.task_kind = 'process' AND running.pipeline = 'model_led'))
-           ORDER BY queued.task_kind = 'process',
-             (SELECT COUNT(*) FROM jobs AS running WHERE running.owner = queued.owner AND running.task_state = 'claimed'),
-             queued.task_queued_at
-           LIMIT 1`,
-        JSON.stringify(reviewActions), Number(reviewActions.includes("check_repair")),
+           AND NOT (queued.task_kind = 'process' AND queued.pipeline = 'model_led' AND ? <= (
+             SELECT COUNT(*) FROM jobs AS running WHERE running.task_state = 'claimed' AND running.task_kind = 'process' AND running.pipeline = 'model_led'))
+         ORDER BY line.place LIMIT 1`,
+        JSON.stringify(reviewActions), Number(reviewActions.includes("check_repair")), LIMITS.modelLedAtOnce,
       )[0];
       if (row === undefined) return null;
       const kind = row.task_kind ?? "process";
@@ -1178,7 +1218,10 @@ export class JobBoard extends DurableObject<Env> {
       // cleanup, and the alarm that retries it, open for good.
       this.sql.exec("DELETE FROM upload_writes WHERE id = ?", id);
     }
-    for (const row of this.sql.exec<{ id: string }>("SELECT id FROM jobs WHERE updated_at <= ?", now - LIMITS.retentionMs).toArray()) {
+    // A waiting PDF has no result yet to have kept long enough: its turn comes, or its sign-in ends.
+    for (const row of this.sql.exec<{ id: string }>(
+      "SELECT id FROM jobs WHERE updated_at <= ? AND NOT (COALESCE(task_state, '') = 'queued' AND task_kind != 'sync')", now - LIMITS.retentionMs,
+    ).toArray()) {
       this.requestCleanup(`jobs/${row.id}/`, now);
       this.sql.exec("DELETE FROM completions WHERE job_id = ?", row.id);
       this.sql.exec("DELETE FROM jobs WHERE id = ?", row.id);
@@ -1187,6 +1230,7 @@ export class JobBoard extends DurableObject<Env> {
     await this.cleanFiles(now);
   }
 
+  /** Back to the line, in the place it had: an interruption costs nobody their turn. */
   private requeue(row: JobRow, now: number): void {
     guardTaskTransition(row, "retry");
     this.artifactTransition(row.id, row.next_rev, "abandoned");
@@ -1194,9 +1238,9 @@ export class JobBoard extends DurableObject<Env> {
     const status = row.task_kind === "process" ? "queued" : row.status;
     guardJobTransition(row, status);
     this.sql.exec(
-      `UPDATE jobs SET task_state = 'queued', task_queued_at = ?, lease_hash = NULL, lease_expires = NULL,
+      `UPDATE jobs SET task_state = 'queued', lease_hash = NULL, lease_expires = NULL,
          deadline = NULL, next_rev = NULL, status = ?, steps_json = ? WHERE id = ?`,
-      now, status, JSON.stringify(row.task_kind === "sync" ? parseSteps(row.steps_json) : resetSteps(parseSteps(row.steps_json), row.task_kind === "review")), row.id,
+      status, JSON.stringify(row.task_kind === "sync" ? parseSteps(row.steps_json) : resetSteps(parseSteps(row.steps_json), row.task_kind === "review")), row.id,
     );
   }
 

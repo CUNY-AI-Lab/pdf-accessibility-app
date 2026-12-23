@@ -55,6 +55,8 @@ export default function DashboardPage() {
     setDeleted({ id: job.id, neighbor: (jobs[index + 1] ?? jobs[index - 1])?.id });
   };
 
+  const waiting = data?.jobs.filter((job) => job.status === "queued").length ?? 0;
+  const working = data?.jobs.filter((job) => job.status === "processing").length ?? 0;
   const hasCompletedJobs = data?.jobs.some(
     (j) => j.status === "complete" || j.status === "manual_remediation",
   );
@@ -68,6 +70,14 @@ export default function DashboardPage() {
           <p role="status" className="text-sm text-ink-muted mt-1">
             {data ? `${data.total} ${pluralize(data.total, "document")}` : isLoading ? "Loading documents…" : ""}
           </p>
+          {waiting > 0 && (
+            <p className="text-sm text-ink-muted mt-1">
+              {working} being worked on, {waiting} waiting. You can close this page and come back; files keep their place.
+            </p>
+          )}
+          {data && data.jobs.length > 0 && (
+            <p className="text-sm text-ink-muted mt-1">Files are deleted 12 hours after they finish.</p>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-3">
           {data?.jobs.some(job => job.status === "complete") && (

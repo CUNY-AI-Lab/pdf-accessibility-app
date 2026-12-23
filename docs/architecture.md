@@ -77,13 +77,23 @@ flowchart LR
   a job belongs to the signed-in subject. There are no anonymous sessions.
 - **Jobs.** One SQLite Durable Object, `JobBoard`, holds every job, its
   steps, its task (process, review, or sync), and its lease, and enforces
-  the per-person and global limits. R2 holds the input PDF and, for each
-  revision of a job's result, the files the read routes serve.
-- **Work.** The runner claims the oldest task (reviews and re-renders
-  before new uploads), downloads the input or the job's saved state, runs
-  v1's pipeline against a per-job SQLite file, reports each step, and
-  uploads the views the routes serve, rendered by v1's response code. It
-  keeps nothing between tasks.
+  the limits: 50 files waiting or running for one person, 500 for everyone.
+  R2 holds the input PDF and, for each revision of a job's result, the files
+  the read routes serve.
+- **The line.** Uploads wait in one line, defined once in `board.ts` (`LINE`)
+  and read both by claims and by the place each person sees. Reviews and
+  re-renders go first. Then people take turns, so a batch of fifty does not
+  hold up someone with one file. An interrupted file gets its place back. A
+  waiting file runs on its owner's Gateway leg, which lasts a day at most;
+  each visit renews it for all their waiting files.
+- **Work.** Three copies of the runner work on two files each. A runner claims
+  the first task in the line that it can take, downloads the input or the
+  job's saved state, runs v1's pipeline against a per-job SQLite file, reports
+  each step, and uploads the views the routes serve, rendered by v1's response
+  code. It keeps nothing between tasks. The files share the model's rate limit
+  and the layout server: within a runner they take turns asking the model, a
+  busy model is waited out, and a layout server that restarts is sent its
+  files again.
 - **Model calls.** The runner's model endpoint is the Worker's relay for
   that task; the task's lease is its credential. The Worker forwards each
   call to the Gateway with the person's own leg, so spend lands on the
@@ -93,7 +103,7 @@ flowchart LR
   hour left. A task's deadline is the earlier of three hours and the leg's
   expiry; a lease lasts three minutes and is renewed by progress. A job
   whose runner goes quiet is retried once. Jobs and files are deleted 12
-  hours after their last change.
+  hours after their last change, and never while they wait.
 
 The runner contract (paths, headers, payloads) is defined on both sides,
 `worker/src/contract.ts` and `backend/app/runner/client.py`; change them

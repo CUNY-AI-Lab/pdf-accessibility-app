@@ -103,6 +103,7 @@ export async function claim(): Promise<TestTask | null> {
 export const jobSchema = z.object({
   id: z.string(),
   status: z.string(),
+  ahead: z.number().nullable(),
   error: z.string().nullable(),
   notice: z.string().nullable(),
   original_filename: z.string(),

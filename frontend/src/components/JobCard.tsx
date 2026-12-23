@@ -2,7 +2,7 @@ import type { Ref } from "react";
 import { Link } from "react-router-dom";
 import { useDeleteConfirmation } from "../hooks/useDeleteConfirmation";
 import { announce } from "../state/announcer";
-import { jobProgress, knownJobStatus } from "../state/jobView";
+import { jobProgress, knownJobStatus, placeInLine } from "../state/jobView";
 import { formatBytes, formatClassification, formatDate } from "../utils/format";
 import ConfirmDialog from "./ConfirmDialog";
 import type { Job, JobStatus } from "../types";
@@ -59,6 +59,7 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
   });
   const { completed: completedSteps, total, percent: progress } = jobProgress(job);
 
+  const place = placeInLine(job);
   const isCompliant = job.validation_compliant ?? null;
   const linkTo = `/jobs/${job.id}`;
 
@@ -123,8 +124,10 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
           </span>
         </div>
 
+        {place && <p className="text-xs text-ink-muted mb-3">{place}</p>}
+
         {/* Progress bar */}
-        {(job.status === "processing" || job.status === "queued") && (
+        {!place && (job.status === "processing" || job.status === "queued") && (
           <div className="mb-3">
             <div className="h-1.5 bg-paper-warm rounded-full overflow-hidden">
               <div
