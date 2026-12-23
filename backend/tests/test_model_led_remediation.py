@@ -1812,8 +1812,34 @@ async def test_words_a_cell_was_given_that_nothing_there_says_are_reported(
     assert plan.handle_update_cells(table, [{"row": row, "col": column, "actual_text": words}])["ok"]
     await plan.read_back()
     [left] = plan.unfinished([0])
-    assert words in left
+    assert words in left and f"row {row}, column {column}" in left
     assert [found.quote for found in plan.found_by_checks()] == [""]
+
+
+async def test_words_for_a_cell_that_holds_nothing_are_refused_at_once(tmp_path: Path) -> None:
+    plan, table = await _compared(tmp_path)
+    cells = plan._by_id()[table]["cells"]
+    cells.append({"row": 2, "col": 0, "text": ""})
+    plan._by_id()[table].update(num_rows=3)
+    edits = [{"row": 0, "col": 0, "actual_text": "Drafts"}, {"row": 2, "col": 0, "actual_text": "Archive"}]
+    result, _ = await run_tool(plan, "update_cells", {"id": table, "cells": edits})
+    assert not result["ok"] and "row 2, column 0" in result["error"] and "add_drawn_element" in result["error"]
+    await plan.read_back()
+    assert "Drafts" in plan.reading(0) and not plan.unfinished([0])
+
+
+async def test_what_one_cell_was_given_stays_with_it_when_its_table_is_written_again(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "same.pdf", [[("Red", 12, 700), ("9-11", 12, 660), ("Blue", 12, 620), ("9-11", 12, 580)]])
+    plan = await _compiled(path, _structure([_element("paragraph", "Red", 700), _element("paragraph", "9-11", 660),
+                                             _element("paragraph", "Blue", 620), _element("paragraph", "9-11", 580)]))
+    row = "<tr><td>{}</td><td></td></tr>"
+    html = f"<table>{''.join(row.format(words) for words in ('Red', '9-11', 'Blue', '9-11'))}</table>"
+    assert (await plan.handle_write_table([0, 1, 2, 3], html))["ok"]
+    [table] = [eid for eid, _ in plan.page_elements(0)]
+    assert plan.handle_update_cells(table, [{"row": 3, "col": 0, "actual_text": "nine to eleven"}])["ok"]
+    assert (await plan.handle_write_table([table], html))["ok"]
+    given = {(c["row"], c["col"]): c["actual_text"] for c in plan._by_id()[table]["cells"] if c.get("actual_text")}
+    assert given == {(3, 0): "nine to eleven"}
 
 
 async def test_a_header_row_text_recognition_missed_can_head_its_table(tmp_path: Path) -> None:

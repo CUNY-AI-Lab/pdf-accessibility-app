@@ -695,10 +695,13 @@ NEW_ITEM = (
 
 
 # What is said of a cell's words that are drawn, or part of an image.
+GIVE_ELEMENT = (
+    "Give words that are drawn, or part of an image, an element with add_drawn_element and a box "
+    "around just them, and write the table again with its id as well."
+)
 DRAWN = (
-    "nothing drawn there is without an element, or the cell's words are not text in the file. Give "
-    "words that are drawn, or part of an image, an element with add_drawn_element and a box around "
-    "just them, and write the table again with its id as well."
+    "nothing drawn there is without an element, or the cell's words are not text in the file. "
+    + GIVE_ELEMENT
 )
 
 
@@ -1090,6 +1093,20 @@ def _meet(one: dict[str, float], other: dict[str, float]) -> bool:
         one[low] <= (other[low] + other[high]) / 2 <= one[high]
         or other[low] <= (one[low] + one[high]) / 2 <= other[high]
         for low, high in (("l", "r"), ("b", "t"))
+    )
+
+
+def _same_cell(cells: list[dict[str, Any]], words: str, boxes: list[dict[str, float]]) -> dict[str, Any]:
+    """The cell that had these very words, where they are: others can have the
+    same ones, and empty cells all do."""
+    return next(
+        (
+            cell
+            for cell in cells
+            if _squeezed(str(cell.get("text") or "")) == _squeezed(words)
+            and any(_meet(was, box) for was in _boxes_of(cell) for box in boxes)
+        ),
+        {},
     )
 
 
@@ -3257,7 +3274,28 @@ class RemediationPlan:
                 cell.update(was)
             self._by_id()[elem_id]["cells"] = as_it_was
             result["changed"] = [made for made in result["changed"] if "written" not in made]
+        if unsaid := self._nothing_to_say(elem_id, edits):
+            result |= {"ok": False, "error": " ".join(filter(None, (result.get("error"), unsaid)))}
         return result
+
+    def _nothing_to_say(self, elem_id: int, edits: list[dict[str, Any]]) -> str:
+        """Take words back from cells that hold nothing to say them for, and say so."""
+        cells = [
+            cell
+            for ed in edits
+            if str(ed.get("actual_text") or "").strip()
+            for cell in (self._by_id().get(elem_id) or {}).get("cells") or []
+            if (cell.get("row"), cell.get("col")) == (ed.get("row"), ed.get("col"))
+            and cell.get("actual_text")
+            and not _boxes_of(cell)
+        ]
+        for cell in cells:
+            del cell["actual_text"]
+        where = ", ".join(f"row {cell['row']}, column {cell['col']}" for cell in cells)
+        return where and (
+            f"The file has no words in the cell at {where}, so actual_text would not be heard there. If "
+            f"another cell holds them, write both with html in one call. {GIVE_ELEMENT}"
+        )
 
     async def _share_words(
         self, elem_id: int, written: list[dict[str, Any]]
@@ -3556,16 +3594,14 @@ class RemediationPlan:
             return {"ok": False, "error": "Those elements were changed meanwhile"}
         tables = [e for e in members if e.get("type") == "table"]
         kept = (tables or members)[0]
-        before = {
-            _squeezed(str(c.get("text") or "")): c for t in tables for c in t.get("cells") or []
-        }
+        before = [c for t in tables for c in t.get("cells") or []]
         marked = any(cell.header for cell in table.cells)
         filled = [cell for cell in table.cells if cell.lines]
         boxes = {(c.row, c.col): own for c, own in zip(filled, cell_boxes(filled), strict=True)}
         cells: list[dict[str, Any]] = []
         for cell in table.cells:
             own = boxes.get((cell.row, cell.col), [])
-            same = before.get(_squeezed(cell.spoken), {})
+            same = _same_cell(before, cell.spoken, own)
             made: dict[str, Any] = {
                 key: same[key] for key in ("lang", "actual_text") if same.get(key)
             }
@@ -4033,15 +4069,16 @@ class RemediationPlan:
             if _squeezed(given["spoken"]) not in _squeezed(unescape(without_marks(heard)))
         ]
 
-    def _unsaid_on(self, page: int) -> list[tuple[int, dict[str, str]]]:
-        """Each replacement on this page that is not heard, and its element."""
+    def _unsaid_on(self, page: int) -> list[tuple[str, dict[str, str]]]:
+        """Each replacement on this page that is not heard, and where it is."""
         now = {eid: elem for eid, elem in self.page_elements(page) if not self._is_hidden(elem)}
         return [
-            (eid, replaced)
+            (f"Element {eid}" + (f", row {owner['row']}, column {owner['col']}," if "row" in owner else ""), given)
             for eid, unsaid in self._unsaid.items()
             if eid in now
-            for replaced in unsaid
-            if any(replaced in _given_in(owner) for owner in (now[eid], *(now[eid].get("cells") or [])))
+            for owner in (now[eid], *(now[eid].get("cells") or []))
+            for given in _given_in(owner)
+            if given in unsaid
         ]
 
     def _given_words(self, elem: dict[str, Any]) -> str:
@@ -4065,8 +4102,8 @@ class RemediationPlan:
             ]
             left += [f"Element {eid} is never heard: {UNHEARD}" for eid in self._unheard(page)]
             left += [
-                f'Element {eid} does not say "{replaced["spoken"]}" for "{replaced["words"]}": {replaced["fix"]}'
-                for eid, replaced in self._unsaid_on(page)
+                f'{where} does not say "{replaced["spoken"]}" for "{replaced["words"]}": {replaced["fix"]}'
+                for where, replaced in self._unsaid_on(page)
             ]
         return left
 
@@ -4984,12 +5021,12 @@ class RemediationPlan:
                 page=page,
                 kind="missing_text",
                 quote=replaced["words"],
-                problem=f'Element {eid} was to say "{replaced["spoken"]}" for this, and the file does not.',
+                problem=f'{where} was to say "{replaced["spoken"]}" for this, and the file does not.',
                 fix=replaced["fix"],
                 models={CHECKS},
             )
             for page in range(self.page_count)
-            for eid, replaced in self._unsaid_on(page)
+            for where, replaced in self._unsaid_on(page)
         ]
         problems += [
             Problem(
