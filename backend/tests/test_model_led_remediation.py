@@ -3398,6 +3398,25 @@ async def test_a_group_whose_first_item_goes_on_in_a_list_is_in_it_whole(tmp_pat
     assert plan.reading(0) == "\n\n".join(f"- {text}" for text, _ in items)
 
 
+@pytest.mark.parametrize(
+    ("mark", "told"), [("\\225 ", True), ("2. ", True), ("", False)], ids=["a bullet", "a number", "no mark"]
+)
+async def test_the_fixer_is_told_when_it_joins_a_new_item_to_the_last_page(tmp_path: Path, mark: str, told: bool) -> None:
+    """Meaning that the list goes on, it says that the item does."""
+    began = "1. " if mark == "2. " else mark or "\\225 "
+    path = _pdf(tmp_path / "rules.pdf", [[(f"{began}Bring a card", 12, 600)], [(f"{mark}Sign in", 12, 600)]])
+    items = [_element("list_item", text, 600, page=page) for page, text in enumerate(("Bring a card", "Sign in"))]
+    plan = await _compiled(path, _structure(items, pages=2))
+
+    [joined] = plan.handle_update_elements([{"id": 1, "continued_from_page_before": True}])["joined"]
+    assert ("is_a_new_item" in joined) == told
+    if told:
+        fixed = plan.handle_update_elements([{"id": 1, "continued_from_page_before": False, "begins_list": False}])
+        assert fixed["ok"] and not fixed.get("joined")
+        await plan.read_back()
+        assert plan.reading(1) == f"{LIST_CONTINUED}\n\n- {mark if mark == '2. ' else ''}Sign in"
+
+
 async def test_the_rest_of_a_paragraph_is_not_an_item_of_its_own_and_the_fixer_is_told(tmp_path: Path) -> None:
     """Said to go on in a list and to be the rest of the text before it, an item is only the second."""
     path = _pdf(tmp_path / "rules.pdf", [[("The rules are:", 12, 600)], [("Bring a card", 12, 600), ("Sign in", 12, 560)]])

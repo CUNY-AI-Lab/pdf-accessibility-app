@@ -216,7 +216,8 @@ try {
   console.log(`  ${tasks.length} review tasks, ${pending.length} changes to review, ${figures.length} figure decisions`);
   for (const task of tasks) console.log(`    ${task.blocking ? "blocking" : "to check"}: ${task.title}. ${task.detail}`);
   for (const task of tasks) {
-    for (const page of task.metadata?.pages_to_check ?? []) {
+    // The review page shows the first three pages of a task.
+    for (const page of [...(task.metadata?.pages_to_check ?? [])].sort((a, b) => a - b).slice(0, 3)) {
       check((await api(`/jobs/${id}/pages/${page}/preview`)).ok, `preview of page ${page} for "${task.title}"`);
     }
   }

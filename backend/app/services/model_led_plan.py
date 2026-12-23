@@ -52,6 +52,7 @@ from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
 from app.pipeline.tagger_bookmarks import _bookmark_plan_entries
 from app.pipeline.tagger_fields import ANNOUNCED_AFTER, ANNOUNCES
 from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, ContentTarget, place_by_position
+from app.pipeline.tagger_layout_tables import MARKER
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy, headings_in
 from app.pipeline.tagger_ownership import _owner_of, _page_vertical_rules, _word_break
 from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
@@ -394,15 +395,19 @@ class ReadBack:
     figures: list[dict[str, Any]]
     # What each of the plan's text elements on those pages says.
     held: dict[int, str]
+    # Those with a bullet of their own, which is not among their words.
+    bulleted: set[int]
 
 
 def _read_back_sync(pdf_path: Path, only_pages: Collection[int] | None = None) -> ReadBack:
     held: dict[int, str] = {}
     links: dict[tuple[int, int], str] = {}
     owners: dict[tuple[int, int], int] = {}
-    readings, in_figures, marked = screen_reader_page_markdown(pdf_path, only_pages, held, links, owners)
+    bulleted: set[int] = set()
+    readings, in_figures, marked = screen_reader_page_markdown(pdf_path, only_pages, held, links, owners, bulleted)
     return ReadBack(
         held=held,
+        bulleted=bulleted,
         readings=readings,
         silent=unspoken_lines(pdf_path, in_figures, marked, only_pages),
         annotations=_read_annotations_sync(pdf_path, links, owners),
@@ -671,6 +676,13 @@ UNHEARD = (
     "picture decorative, or make anything else an artifact. If a picture's description should be heard "
     "in place of silent text there, set its text_in_description. If its box is wrong, make another one "
     "with add_drawn_element."
+)
+
+
+NEW_ITEM = (
+    "The page prints a bullet, number or letter before element {id}, which is now read out in the middle of "
+    "the text it was joined to. If that begins an item, set its continued_from_page_before to false. For the "
+    "list to go on from the page before, set its begins_list to false."
 )
 
 
@@ -1404,6 +1416,8 @@ class RemediationPlan:
         self.source = SourceReading()
         # The upright lines and the characters of pages with tables.
         self._drawn_on: dict[int, tuple[list[dict[str, float]], list[Glyph]]] = {}
+        # The elements that a page prints a bullet before.
+        self._bulleted: set[int] = set()
         # A picture printed in the same place on several pages -> the first of them.
         self._same_picture: dict[int, int] = {}
         self.original_filename = original_filename
@@ -2704,6 +2718,8 @@ class RemediationPlan:
                     begun, goes_on = (int(part.get("page", 0)) for part in (first, rest))
                     if goes_on - begun > 1:
                         made["passed_over_pages"] = [page + 1 for page in range(begun + 1, goes_on)]
+                    if rest["_id"] in self._bulleted or MARKER.match(_words_of(rest)):
+                        made["is_a_new_item"] = NEW_ITEM.format(id=rest["_id"])
                     joined.append(made)
                 applied += 1
             if failed:
@@ -4558,6 +4574,7 @@ class RemediationPlan:
         self._claimed -= claimed
         self._page_keys = keys
         self._take_in_words(read_back.held, made, made_from)
+        self._bulleted |= read_back.bulleted
         if self.revision == revision:
             structure, alts, _ = self.export_clean_plan(with_ids=True)
             self._page_keys = _page_keys(structure, alts, self.page_count)

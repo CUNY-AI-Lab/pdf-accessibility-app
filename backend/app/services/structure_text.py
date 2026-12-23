@@ -381,6 +381,7 @@ def screen_reader_page_markdown(
     pdf_path: Path, only_pages: Collection[int] | None = None, held: dict[int, str] | None = None,
     links: dict[tuple[int, int], str] | None = None,
     link_owners: dict[tuple[int, int], int] | None = None,
+    bulleted: set[int] | None = None,
 ) -> tuple[list[str], list[set[int]], list[set[int]]]:
     """What a listener hears on each page, in order: headings as ``#`` lines,
     list items as ``-`` lines, tables as HTML and pictures as their description.
@@ -399,7 +400,8 @@ def screen_reader_page_markdown(
     the other pages are left empty. ``held`` is given what each element of the
     plan speaks, for those that carry its number (see TaggingResult), ``links``
     the words of the page's own each link annotation speaks, by its object number,
-    and ``link_owners`` the number of the plan's element each is spoken in."""
+    ``link_owners`` the number of the plan's element each is spoken in, and
+    ``bulleted`` the numbers of those whose bullet the page prints."""
     _, pages, in_figures, marked = _screen_reader_text(
         pdf_path,
         markdown=True,
@@ -411,6 +413,8 @@ def screen_reader_page_markdown(
         link_owners=link_owners,
     )
     for number, text in (held or {}).items():
+        if bulleted is not None and _BULLET.match(_tidied(text.replace(_MARKED, ""))):
+            bulleted.add(number)
         held[number] = _as_shown(text)
     return [_as_shown(page) for page in pages], in_figures, marked
 
