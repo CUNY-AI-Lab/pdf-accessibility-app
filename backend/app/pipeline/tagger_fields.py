@@ -62,6 +62,8 @@ def place_fields(
         for annotation in (annotations if isinstance(annotations, pikepdf.Array) else [])
         if (box := field_box(annotation)) is not None
     ]
+    if not fields:
+        return {}
     homes = {field_key(box): home for box in fields if (home := _home_of(box, elements)) is not None}
     words: dict[tuple, list[MeasuredGlyph]] = defaultdict(list)
     for glyph in (glyph for op in measured for glyph in op.glyphs):
