@@ -1190,6 +1190,8 @@ class WordPlace:
     # them (tagger_ownership._measured_words), and are tagged whole.
     before: str
     after: str
+    # Whether its capitals are where the words asked for have them.
+    same_case: bool
     # The page's text around it.
     around: str
     # Where it is, as a passage has it (see _drawn_at).
@@ -1200,6 +1202,11 @@ def _around_unreadable(reading: str) -> list[str]:
     """Each character with no meaning in what is spoken, with the words around it."""
     spoken = " ".join(without_marks(reading).split())
     return [spoken[max(at.start() - 20, 0) : at.end() + 20].strip() for at in re.finditer(NO_MEANING, spoken)]
+
+
+def _capitals(text: str) -> list[bool]:
+    """Which of its letters are capitals."""
+    return [char.isupper() for char in unicodedata.normalize("NFKC", text) if char.isalpha()]
 
 
 def _word_places_sync(
@@ -1238,12 +1245,14 @@ def _word_places_sync(
         held = letters[start:end]
         first, last = held[0][3], held[-1][3]
         around = _shown("".join(char for char, *_ in drawn[max(first - 30, 0) : last + 30]))
+        begins, ends = letters[match.start()][3], letters[match.end() - 1][3] + 1
         places.append(
             WordPlace(
                 chars=list(dict.fromkeys(box for _, box, _, _ in held)),
                 drawn_at=_drawn_at(drawn, {number for *_, number in held}),
-                before=_shown("".join(char for char, *_ in drawn[first : letters[match.start()][3]])).strip(),
-                after=_shown("".join(char for char, *_ in drawn[letters[match.end() - 1][3] + 1 : last + 1])).strip(),
+                before=_shown("".join(char for char, *_ in drawn[first:begins])).strip(),
+                after=_shown("".join(char for char, *_ in drawn[ends : last + 1])).strip(),
+                same_case=_capitals("".join(char for char, *_ in drawn[begins:ends])) == _capitals(words),
                 around=" ".join(spoken_for_review(around).split()),
             )
         )
@@ -3728,11 +3737,13 @@ class RemediationPlan:
                 "it, or a word of it, is another cell's. To move a word to the cell it is printed in, write "
                 "both cells in one update_cells call, each with the words printed in it.",
             }
+        # As a word of its own, where it is one: "o" as a bullet, not every o.
+        # A sign is one wherever it stands. Within longer words, only as it is
+        # written: "F" is not the f of "of".
+        own = [place for place in found if not any(char.isalnum() for char in place.before + place.after)]
+        found = [place for place in found if place in own or place.same_case]
         if not found:
             return {"ok": False, "error": f'"{words[:80]}" is not in its text as the file has it.'}
-        # As a word of its own, where it is one: "o" as a bullet, not every o.
-        # A sign is one wherever it stands.
-        own = [place for place in found if not any(char.isalnum() for char in place.before + place.after)]
         inside = 0
         if own and any(char.isalnum() for char in words):
             found, inside = own, len(found) - len(own)

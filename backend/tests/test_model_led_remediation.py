@@ -4353,6 +4353,8 @@ async def test_a_letter_of_mathematics_can_be_given_a_name(tmp_path: Path) -> No
     plan = await _compiled(path, _structure([_element("paragraph", "The value of \U0001d439 for some property", 600)]))
     assert "of \U0001d439 for" in plan.reading(0)
     assert (await plan.handle_replace_words(0, "\U0001d439", "F"))["ok"]
+    # No P is printed, though "property" has the letter twice.
+    assert not (await plan.handle_replace_words(0, "\U0001d443", "P", occurrence=1))["ok"]
     await plan.read_back()
     assert plan.reading(0) == "The value of F for some property"
 
