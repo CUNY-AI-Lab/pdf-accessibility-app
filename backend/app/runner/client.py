@@ -2,7 +2,8 @@
 
 Every request carries the host credential in ``x-pdf-runner-token``; calls
 about one task also carry that task's lease in ``x-pdf-job-token``. Doorway
-strips ``Authorization`` on the way in, so neither travels there.
+strips ``Authorization`` and every ``x-cail-`` header on the way in, so nothing
+travels there.
 """
 
 import asyncio
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 RUNNER_TOKEN_HEADER = "x-pdf-runner-token"
 JOB_TOKEN_HEADER = "x-pdf-job-token"
+CONVERSATION_HEADER = "x-pdf-conversation"
 TASK_KINDS = frozenset({"process", "review", "sync"})
 # Counterpart: worker/src/contract.ts.
 MODEL_LED = "model_led"
@@ -166,6 +168,7 @@ class WorkerClient:
             headers={RUNNER_TOKEN_HEADER: self._token, JOB_TOKEN_HEADER: task.lease},
             # Every task's relay reaches the same Gateway.
             capability_scope=f"{self.base_url}/v1",
+            conversation_header=CONVERSATION_HEADER,
         )
 
     async def claim(self, runner_id: str) -> Task | None:

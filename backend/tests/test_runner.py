@@ -30,7 +30,7 @@ from app.runner.state import (
     unpack_state,
 )
 from app.runner.views import preview_pages_for_task
-from app.services.llm_client import current_model_endpoint
+from app.services.llm_client import current_model_endpoint, job_model_access, make_llm_client
 from tests.pdf_fixtures import tagged_text_pages
 
 WORKER = "https://tools.test/pdf-accessibility/runner"
@@ -233,6 +233,26 @@ async def test_process_task_runs_through_the_relay_and_uploads_views(
     assert worker.completed["has_state"] is True
     assert not input_path(settings, JOB_ID).exists()
     assert not database_path(settings, JOB_ID).exists()
+
+
+async def test_the_worker_hears_which_conversation_a_request_belongs_to(tmp_path):
+    client = FakeWorker().client()
+    with job_model_access(client.model_endpoint(_task())):
+        model = make_llm_client(_settings(tmp_path))
+    arrived = []
+
+    def doorway(request: httpx.Request) -> httpx.Response:
+        arrived.append({k: v for k, v in request.headers.items() if not k.startswith("x-cail-")})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    model.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(doorway), base_url=model.base_url, headers=model.client.headers
+    )
+    await model.chat_completion([], conversation="page 3")
+    await model.close()
+    await client.close()
+    assert arrived[0]["x-pdf-conversation"] == "page 3"
+    assert arrived[0][JOB_TOKEN_HEADER] == "lease-token"
 
 
 @pytest.mark.parametrize("asked", [None, "standard", "model_led"])
