@@ -31,7 +31,7 @@ from app.pipeline.tagger_link_labels import (
 from app.pipeline.tagger_ownership import _best_bbox_match
 from app.pipeline.tagger_semantics import _element_accessible_text
 from app.pipeline.tagger_structure import StructTreeBuilder
-from app.services.form_fields import button_option_name, name_widget_field
+from app.services.form_fields import button_option_name, name_widget_field, spoken_field
 from app.services.pdf_objects import pdf_text
 
 
@@ -346,10 +346,13 @@ def _annotation_parent(annotation, elements, builder, margin: float = 0.0):
 
 def _widget_label_order(annotation: pikepdf.Object, elements: list[dict]) -> float | None:
     """Place a field just after the closest label to its left on the same
-    line, or, failing that, the closest text above it."""
+    line, or, failing that, the closest text above it. The label of a checkbox
+    or radio button is the text that follows it (WCAG technique G162)."""
     rect = _rect_array_to_bbox(annotation.get("/Rect"))
     if rect is None:
         return None
+    _, kind = spoken_field(annotation) or ("", "")
+    follows = []
     same_line = []
     above = []
     for element in elements:
@@ -362,9 +365,13 @@ def _widget_label_order(annotation: pikepdf.Object, elements: list[dict]) -> flo
             middle = (box["b"] + box["t"]) / 2
             if rect["b"] <= middle <= rect["t"] and box["l"] < rect["l"]:
                 same_line.append((max(0, rect["l"] - box["r"]), -order, order))
+            elif rect["b"] <= middle <= rect["t"] and kind in {"checkbox", "radio button"}:
+                follows.append((box["l"] - rect["r"], order))
             elif box["b"] >= rect["t"]:
                 horizontal_gap = max(box["l"] - rect["r"], rect["l"] - box["r"], 0)
                 above.append((box["b"] - rect["t"], horizontal_gap, -order, order))
+    if follows:
+        return min(follows)[-1] - 0.5
     if same_line:
         return min(same_line)[-1] + 0.5
     if above:

@@ -91,13 +91,18 @@ def _home_of(box: Box, elements: list[dict]) -> tuple[int, tuple[int, int] | Non
         for cell in (None, *(element.get("cells") or [])):
             if list(field_key(box)) in ((element if cell is None else cell).get(ANNOUNCES) or []):
                 return index, None if cell is None else (int(cell["row"]), int(cell["col"]))
-    around = _best_bbox_match(
-        box, [e for e in elements if e.get("type") in LINK_TEXT_ELEMENT_TYPES | {"table"}]
-    )
+    held = [e for e in elements if e.get("type") in LINK_TEXT_ELEMENT_TYPES | {"table"}]
+    around = _best_bbox_match(box, held) or next((e for e in held if _is_between(box, _element_boxes(e))), None)
     if around is None:
         return None
     index = next(i for i, element in enumerate(elements) if element is around)
     return index, _cell_in_line_with(around, box) if around.get("type") == "table" else None
+
+
+def _is_between(box: Box, parts: list[Box]) -> bool:
+    """Whether an element's boxes are on both sides of a field on its line."""
+    line = [own for own in parts if box["b"] <= (own["b"] + own["t"]) / 2 <= box["t"]]
+    return any(own["r"] <= box["l"] for own in line) and any(own["l"] >= box["r"] for own in line)
 
 
 def _cell_at(table: dict, place: tuple[int, int]) -> dict | None:

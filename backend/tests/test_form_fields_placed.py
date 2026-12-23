@@ -24,7 +24,7 @@ def _standard_check(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(model_led_plan, "validate_pdf", passes)
 
 
-def _form(path: Path, words: list[tuple[str, float, float]], fields: Fields) -> Path:
+def _form(path: Path, words: list[tuple[str, float, float]], fields: Fields, kind: str = "/Tx") -> Path:
     """A page with these words, each at its left end and baseline, and fields."""
     with pikepdf.new() as pdf:
         page = pdf.add_blank_page(page_size=(612, 792))
@@ -39,7 +39,7 @@ def _form(path: Path, words: list[tuple[str, float, float]], fields: Fields) -> 
         page.Annots = pikepdf.Array(
             pdf.make_indirect(
                 pikepdf.Dictionary(
-                    Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Widget, FT=pikepdf.Name.Tx,
+                    Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Widget, FT=pikepdf.Name(kind),
                     T=pikepdf.String(name), TU=pikepdf.String(name), Rect=rect,
                 )
             )
@@ -64,7 +64,7 @@ def _paragraph(text: str, left: float, bottom: float, right: float, top: float, 
 
 def _heard(plan: RemediationPlan) -> str:
     """The page as read, with each field as its name in brackets."""
-    named = re.sub(r"\[Field \d+: ([^,\]]+), text field\]", r"[\1]", plan.reading(0))
+    named = re.sub(r"\[Field \d+: ([^,\]]+), (?:text field|checkbox)\]", r"[\1]", plan.reading(0))
     return " ".join(named.split())
 
 
@@ -97,6 +97,22 @@ async def test_a_field_comes_after_words_that_are_replaced(tmp_path: Path) -> No
     path = _form(tmp_path / "in.pdf", [(LINE, 72, 700)], {"City": BLANKS["City"]})
     plan = await _compiled(path, [_paragraph(LINE, 72, 696, 218, 710, actual_text="City, state and zip code")])
     assert _heard(plan) == "City, state and zip code [City]"
+
+
+async def test_a_checkbox_outside_any_text_comes_before_the_words_beside_it(tmp_path: Path) -> None:
+    words = [("Counselor", 72, 700), ("Date", 300, 700), ("I agree", 90, 680)]
+    path = _form(tmp_path / "in.pdf", words, {"Agree": [74, 677, 84, 687]}, kind="/Btn")
+    texts = [_paragraph(text, x, y - 3, x + 6 * len(text), y + 9) for text, x, y in words]
+    plan = await _compiled(path, texts)
+    assert _heard(plan) == "Counselor Date [Agree] I agree"
+
+
+async def test_a_field_between_the_parts_of_one_text_is_among_its_words(tmp_path: Path) -> None:
+    words = [("Action: Add", 72, 700), ("Drop", 170, 700), ("Swap", 230, 700)]
+    boxes = [{"l": x, "b": y - 3, "r": x + 6 * len(text), "t": y + 9} for text, x, y in words]
+    path = _form(tmp_path / "in.pdf", words, {"A": [145, 697, 155, 707], "D": [205, 697, 215, 707]}, kind="/Btn")
+    text = _paragraph("Action: Add Drop Swap", 72, 697, 138, 709, extra_bboxes=boxes[1:])
+    assert _heard(await _compiled(path, [text])) == "Action: Add [A] Drop [D] Swap"
 
 
 GRID = [("Name", 72, 700), ("Credits", 200, 700), ("First course", 72, 680), ("Second course", 72, 660)]
