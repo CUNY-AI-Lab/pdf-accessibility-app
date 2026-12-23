@@ -4041,10 +4041,14 @@ class RemediationPlan:
         if not drawn:
             # A part of a scan, or of another larger image, is tagged by
             # itself (see tagger_content._image_region_targets).
-            in_image = _images_sync(self.input_pdf, page)
-            if any(_share_of(asked, frame.to_docling(image)) >= 0.95 for image in in_image):
-                return {side: round(value, 2) for side, value in asked.items()}
-            return "Nothing without an element is drawn inside that box"
+            # A box drawn by eye may run past the image's edge.
+            images = [frame.to_docling(image) for image in _images_sync(self.input_pdf, page)]
+            image = max(images, key=lambda box: _share_of(asked, box), default=None)
+            if image is None or not _share_of(asked, image):
+                return "Nothing without an element is drawn inside that box"
+            inside = {side: max(asked[side], image[side]) for side in ("l", "b")}
+            inside |= {side: min(asked[side], image[side]) for side in ("r", "t")}
+            return {side: round(value, 2) for side, value in inside.items()}
         return {
             "l": round(min(b["l"] for b in drawn) - 0.5, 2),
             "b": round(min(b["b"] for b in drawn) - 0.5, 2),

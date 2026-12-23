@@ -105,7 +105,9 @@ COMPLETE_IN_ONE_TURN = {
     CANNOT_FIX_TOOL["function"]["name"],
 }
 
-SAME_BOOKMARKS = "One for every heading, in the same order, at its level and going to its page."
+SAME_BOOKMARKS = (
+    "One for every heading, in the same order, saying exactly the heading's words, at its level and going to its page."
+)
 
 HELD_LEVELS = (
     "A PDF's first heading is level 1, and each one after goes at most one level deeper than the heading it comes "
@@ -282,6 +284,8 @@ class Reviewers:
         # Decides whether reported problems are real, when set.
         self.judge = judge
         self._verdicts: dict[tuple[Place, str, int], list[Problem]] = {}
+        # How the rest of the document was when a page's problems were reported.
+        self._around: dict[tuple[Place, str, int], str] = {}
         # What each reader found wrong with each place when it last looked.
         self._found: dict[tuple[Place, int], list[Problem]] = {}
         # Problems a fresh reader decided were real, each with the state of its
@@ -359,10 +363,32 @@ class Reviewers:
         places = list(places)
         for reader in range(min(1, len(self.clients)) if first_only else len(self.clients)):
             await asyncio.gather(
-                *(self._read(reader, place) for place in places if reader not in self.verdicts(place))
+                *(
+                    self._read(reader, place) if reader not in self.verdicts(place) else self._look_again(reader, place)
+                    for place in places
+                )
             )
             if self.problems(places):
                 return
+
+    def _surroundings(self, place: Place) -> str:
+        """What a page's reader is shown of the rest of the document."""
+        if place is None:
+            return ""
+        plan = self.plan
+        return page_digest(self.outline(), plan.end_of_reading(place - 1), plan.start_of_reading(place + 1))
+
+    async def _look_again(self, reader: int, place: Place) -> None:
+        """Ask whether what was reported here still stands, if the page is as
+        it was then and the rest of the document isn't: the lines that were
+        headings on other pages, and not here, may be none now."""
+        key = (place, self._digest(place, found=True), reader)
+        now = self._surroundings(place)
+        if not self._verdicts.get(key) or self._around.get(key, now) == now:
+            return
+        left = await self.still_wrong(self._verdicts[key])
+        if key in self._verdicts:
+            self._verdicts[key], self._around[key] = left, now
 
     def score(self, places: Iterable[Place]) -> tuple[int, int]:
         found = self.problems(places)
@@ -465,8 +491,10 @@ class Reviewers:
         ]
 
     def as_it_is(self, problem: Problem) -> str:
-        """What the document's title or language is now. A report on it quotes
-        what it was, which may also be the words of a heading."""
+        """What the document's title, language or bookmarks are now. A report
+        on one quotes what it was, which may also be the words of a heading."""
+        if problem.kind == "bookmarks" and self.plan.bookmarks_are_the_headings():
+            return "Each bookmark now says exactly what its heading does."
         if problem.page is not None or problem.kind not in ("title", "language"):
             return ""
         now = self.plan.structure.get(problem.kind)
@@ -517,6 +545,7 @@ class Reviewers:
     async def _read(self, reader: int, place: Place) -> None:
         client = self.clients[reader]
         digests = {found: self._digest(place, found=found) for found in (True, False)}
+        around = self._surroundings(place)
         before = self._found.get((place, reader))
         if before is not None and reader > 0:
             found = await self.still_wrong(before)
@@ -553,6 +582,7 @@ class Reviewers:
             await self.confirm(found)
         if found is not None:
             self._verdicts[(place, digests[bool(found)], reader)] = found
+            self._around[(place, digests[bool(found)], reader)] = around
             self._found[(place, reader)] = found
 
     async def still_wrong(self, before: list[Problem]) -> list[Problem]:

@@ -4120,3 +4120,37 @@ async def test_both_a_fixer_and_a_reader_are_told_that_words_were_read_from_a_pi
     path = _pdf(tmp_path / "typed.pdf", [[(BODY, 12, 600)]])
     await _run(path, _structure([_element("paragraph", BODY, 600)]), fixer, [reader])
     assert not any("text recognition" in text for text in [*fixer.sent, *reader.sent])
+
+
+async def test_a_report_is_asked_about_again_once_the_rest_of_the_document_has_changed(tmp_path: Path) -> None:
+    """A page can come back to how it was when something was reported on it,
+    while what made that wrong, elsewhere, is gone."""
+    path = _pdf(tmp_path / "steps.pdf", [[("Step 1", 12, 600)], [("Step 2", 12, 600)]])
+    steps = [_element("heading", "Step 1", 600, level=1), _element("paragraph", "Step 2", 600, page=1)]
+    plan = await _compiled(path, _structure(steps))
+    problem = {"page": 2, "kind": "heading", "quote": "Step 2", "problem": "Step 1 is a heading"}
+    reader = Model("a", lambda text: _found(problem))
+    judge = Model("j", lambda text: _say(json.dumps({"real": "# Step 1" in text, "why": "as it is now"})))
+    reviewers = Reviewers(plan, [cast(Any, reader)], "low", cast(Any, judge))
+
+    await reviewers.review([1])
+    await reviewers.review([1])
+    assert reviewers.problems([1]) and not judge.sent
+
+    plan.handle_update_elements([{"id": 0, "type": "paragraph"}])
+    await plan.read_back()
+    await reviewers.review([1])
+    assert not reviewers.problems([1]) and len(judge.sent) == len(reader.sent) == 1
+
+
+async def test_words_can_be_added_from_a_box_that_runs_past_the_edge_of_their_picture(tmp_path: Path) -> None:
+    path = _scan(tmp_path / "inset.pdf")
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Contents = pdf.make_stream(b"q 306 0 0 396 0 396 cm /Im0 Do Q")
+        pdf.save(path)
+    plan = await _compiled(path, _structure([]))
+    # The picture is the page's upper left quarter.
+    assert plan.handle_speak_drawn_words(0, [50, 200, 700, 260], NOTICE, "paragraph")["ok"]
+    assert not plan.handle_speak_drawn_words(0, [550, 200, 700, 260], NOTICE, "paragraph")["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert plan.reading(0).count(NOTICE) == 1 and checked["visual_fidelity"]["zero_diff"]
