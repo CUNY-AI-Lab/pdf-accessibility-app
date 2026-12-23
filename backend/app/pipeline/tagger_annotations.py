@@ -425,7 +425,7 @@ def _tag_widget_annotations(
         place = (places or {}).get(field_key(box)) if box is not None else None
         parent = _struct_of(place, builder) if place is not None else None
         order = _widget_label_order(annotation, page_elements or [])
-        if place is not None and parent is None and place.element.get("type") == "table":
+        if place is not None and parent is None and (place.after or place.element.get("type") == "table"):
             # In a row the table has no words in, so not one of its cells.
             order = place.element.get("reading_order", 0) + 0.5
         with builder.at_reading_order(order):
@@ -438,7 +438,9 @@ def _tag_widget_annotations(
 
 
 def _struct_of(place: FieldPlace, builder: StructTreeBuilder) -> pikepdf.Object | None:
-    """The tag of the element or cell a field is in."""
+    """The tag of the element or cell a field is in, if it is in one."""
+    if place.after:
+        return None
     if place.element.get("type") != "table":
         return builder.source_element_struct(place.element)
     return builder._fragmented_table_cache.get(id(place.element), {}).get(place.cell) if place.cell else None

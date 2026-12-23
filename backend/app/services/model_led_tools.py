@@ -282,13 +282,13 @@ PAGE_TOOLS = [
         "update_form_fields",
         "Change form fields, by page and field index. `tooltip`: the name spoken for a field. `id`: the "
         "element it is announced in, right after the words printed to the left of it; for a table, "
-        "with the `row` and `col` of the cell.",
+        "with the `row` and `col` of the cell. `after_id`: the element it comes after, by itself.",
         {
             "updates": _list(
                 _object(
                     {
                         "page": PAGE, "index": PLACE, "tooltip": TEXT,
-                        "id": INTEGER, "row": PLACE, "col": PLACE,
+                        "id": INTEGER, "row": PLACE, "col": PLACE, "after_id": INTEGER,
                     },
                     "page",
                     "index",

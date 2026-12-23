@@ -20,19 +20,23 @@ from app.pipeline.tagger_geometry import (
 )
 from app.pipeline.tagger_ownership import _best_bbox_match, _is_visible, _word_break
 
-# On an element or a cell: the boxes of the fields a fixer said are heard in it.
+# On an element or a cell: the boxes of the fields a fixer said are heard in it,
+# or by themselves after it.
 ANNOUNCES = "announces"
+ANNOUNCED_AFTER = "announced_after"
 Box = dict[str, float]
 
 
 @dataclass
 class FieldPlace:
     """The element or cell a field is in, and where it comes among the parts
-    its words are in (see _number_parts), or None for after them all."""
+    its words are in (see _number_parts), or None for after them all. Or the
+    element it comes after, by itself."""
 
     element: dict
     cell: tuple[int, int] | None = None
     part: tuple[int, ...] | None = None
+    after: bool = False
 
 
 def field_key(box: Box) -> tuple[float, ...]:
@@ -76,7 +80,12 @@ def place_fields(
         if (home := homes.get(field_key(box))) is None:
             continue
         index, cell = home
-        places[field_key(box)] = FieldPlace(elements[index], cell)
+        # A heading is also a place to go to, by its words.
+        after = list(field_key(box)) in (elements[index].get(ANNOUNCED_AFTER) or [])
+        after = after or elements[index].get("type") == "heading"
+        places[field_key(box)] = FieldPlace(elements[index], cell, after=after)
+        if after:
+            continue
         spoken = _cell_at(elements[index], cell) if cell else elements[index]
         # Words replaced as a whole have no place among them.
         if words[home] and not str((spoken or {}).get("actual_text") or "").strip():
@@ -90,6 +99,8 @@ def _home_of(box: Box, elements: list[dict]) -> tuple[int, tuple[int, int] | Non
     """The element, by index, and the cell of it that a field is in: where a
     fixer put it, or else where it lies."""
     for index, element in enumerate(elements):
+        if list(field_key(box)) in (element.get(ANNOUNCED_AFTER) or []):
+            return index, None
         for cell in (None, *(element.get("cells") or [])):
             if list(field_key(box)) in ((element if cell is None else cell).get(ANNOUNCES) or []):
                 return index, None if cell is None else (int(cell["row"]), int(cell["col"]))

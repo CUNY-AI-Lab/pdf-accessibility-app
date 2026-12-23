@@ -125,6 +125,11 @@ JOINED_PIECES = (
     "Keep those in which one text goes on, as from one column into the next. Split those whose "
     "pieces are separate things, such as two labels side by side."
 )
+FIELD_NAMES = (
+    "A listener hears only a form field's name to know what goes in it, and the names in the file "
+    "are often codes, or part of a label. Write the `tooltip` of each of these form fields, as in "
+    "the rules, also where it stays the same: {numbers}. In a table, name its column and its row."
+)
 
 Place = int | None  # a zero-based page, or None for the document as a whole
 
@@ -697,6 +702,7 @@ class Fixers:
             _text(self._page_now(page, elements)),
             *([_text(MISSED_LINES.format(ids=_json(missed)))] if missed else []),
             *([_text(JOINED_PIECES.format(ids=_json(joined)))] if joined else []),
+            *([_text(FIELD_NAMES.format(numbers=_json(fields)))] if (fields := plan.fields_to_name(page)) else []),
         ]
 
     def _page_now(self, page: int, elements: list[dict[str, Any]]) -> str:

@@ -50,7 +50,7 @@ from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import SourceReading, TaggingResult, annotation_rect, tag_pdf
 from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
 from app.pipeline.tagger_bookmarks import _bookmark_plan_entries
-from app.pipeline.tagger_fields import ANNOUNCES
+from app.pipeline.tagger_fields import ANNOUNCED_AFTER, ANNOUNCES
 from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, ContentTarget, place_by_position
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy, headings_in
 from app.pipeline.tagger_ownership import _owner_of, _page_vertical_rules, _word_break
@@ -518,11 +518,12 @@ def _read_annotations_sync(
                         }
                     )
                 elif subtype == "/Widget":
-                    _, kind = spoken_field(annot) or ("", "hidden field, never spoken")
+                    spoken = spoken_field(annot)
                     fields.append(
                         {
                             "index": len(fields),
-                            "field_type": kind,
+                            "field_type": spoken[1] if spoken else "hidden field, never spoken",
+                            "hidden": spoken is None,
                             "field_name": str(inherited(annot, "/T") or ""),
                             "label": str(inherited(annot, "/TU") or "").strip(),
                             "rect": box,
@@ -1877,6 +1878,12 @@ class RemediationPlan:
             ]
         )
 
+    def fields_to_name(self, page: int) -> list[int]:
+        """The form fields of a page that no fixer has named yet, by number."""
+        named = {(k["page"], k["index"]) for k in self.structure.get("form_field_overrides") or []}
+        found = self.annotations[page]["fields"] if page < len(self.annotations) else []
+        return [item["index"] for item in found if not item["hidden"] and (page, item["index"]) not in named]
+
     def outline(self) -> list[dict[str, Any]]:
         """The compiled file's headings, in the order spoken (zero-based pages)."""
         return [
@@ -3057,10 +3064,11 @@ class RemediationPlan:
         return drawn, own if sticks_out else None
 
     def _announce(
-        self, page: int, fields_in: Iterable[tuple[dict[str, Any], Iterable[int]]]
+        self, page: int, fields_in: Iterable[tuple[dict[str, Any], Iterable[int]]], where: str = ANNOUNCES
     ) -> dict[str, Any]:
         """Have form fields of a page, by number, announced in the element or
-        the cell given with them, and in no other. Says which there are none of."""
+        the cell given with them, or after it, and nowhere else. Says which
+        there are none of."""
         known = self.annotations[page]["fields"] if 0 <= page < len(self.annotations) else []
         unknown = []
         for owner, numbers in fields_in:
@@ -3071,9 +3079,10 @@ class RemediationPlan:
                 box = known[number]["rect"]
                 for _, elem in self.page_elements(page):
                     for other in (elem, *(elem.get("cells") or [])):
-                        if box in (other.get(ANNOUNCES) or []):
-                            other[ANNOUNCES] = [held for held in other[ANNOUNCES] if held != box]
-                owner.setdefault(ANNOUNCES, []).append(box)
+                        for key in (ANNOUNCES, ANNOUNCED_AFTER):
+                            if box in (other.get(key) or []):
+                                other[key] = [held for held in other[key] if held != box]
+                owner.setdefault(where, []).append(box)
         return {"no_such_fields": f"Page {page + 1} has no form fields {unknown}."} if unknown else {}
 
     async def _write_cell(self, elem_id: int, row: int, col: int, html: str) -> str | Found:
@@ -3575,26 +3584,31 @@ class RemediationPlan:
         )
         updated, errors = named["updated"], named["errors"]
         for item in updates:
-            if "id" not in item:
+            after = "after_id" in item
+            if not after and "id" not in item:
                 if "tooltip" not in item:
                     errors.append(f"nothing to change was given for field {item.get('index')}")
                 continue
-            page, elem = int(item.get("page", -1)), self._by_id().get(item["id"])
+            eid = item["after_id"] if after else item["id"]
+            page, elem = int(item.get("page", -1)), self._by_id().get(eid)
             if elem is None or int(elem.get("page", 0)) != page:
-                errors.append(f"no element {item['id']} on page {page + 1}")
+                errors.append(f"no element {eid} on page {page + 1}")
                 continue
             owner = elem
-            if elem.get("type") == "table":
+            if after or elem.get("type") == "heading":
+                after = True
+            elif elem.get("type") == "table":
                 _fill_grid(elem)
                 row, col = item.get("row"), item.get("col")
                 owner = next((c for c in elem.get("cells") or [] if None not in (row, col) and _cell_is_at(c, row, col)), None)
                 if owner is None:
-                    errors.append(f"element {item['id']} is a table: give the row and column of one of its cells")
+                    errors.append(f"element {eid} is a table: give the row and column of one of its cells")
                     continue
             elif elem.get("type") not in LINK_TEXT_ELEMENT_TYPES:
-                errors.append(f"element {item['id']}, a {elem.get('type')}, holds no text a field could be among")
+                errors.append(f"element {eid}, a {elem.get('type')}, holds no text a field could be among")
                 continue
-            if refused := self._announce(page, [(owner, [int(item.get("index", -1))])]):
+            index = [int(item.get("index", -1))]
+            if refused := self._announce(page, [(owner, index)], ANNOUNCED_AFTER if after else ANNOUNCES):
                 errors.append(refused["no_such_fields"])
                 continue
             self._touched(page)
@@ -4151,6 +4165,7 @@ class RemediationPlan:
             new = copy.deepcopy(elem) | {"text": own_text}
             # Which part a form field is in shows from where it is printed.
             new.pop(ANNOUNCES, None)
+            new.pop(ANNOUNCED_AFTER, None)
             if number:
                 new["_id"] = self._new_id()
                 new.pop("figure_index", None)

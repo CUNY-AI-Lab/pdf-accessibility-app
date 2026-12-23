@@ -115,6 +115,23 @@ async def test_a_field_between_the_parts_of_one_text_is_among_its_words(tmp_path
     assert _heard(await _compiled(path, [text])) == "Action: Add [A] Drop [D] Swap"
 
 
+async def test_a_field_over_a_heading_comes_after_it(tmp_path: Path) -> None:
+    words = [("Awards received", 72, 700), ("Other talents", 72, 640)]
+    path = _form(tmp_path / "in.pdf", words, {"Awards": [72, 670, 300, 704]})
+    [title, text] = [_paragraph(text, x, y - 3, x + 6 * len(text), y + 9) for text, x, y in words]
+    plan = await _compiled(path, [title | {"type": "heading", "level": 1}, text])
+    assert _heard(plan) == "# Awards received [Awards] Other talents"
+    assert [entry["title"] for entry in plan.bookmarks] == ["Awards received"]
+
+    [_, last] = [eid for eid, _ in plan.page_elements(0)]
+    assert plan.fields_to_name(0) == [0]
+    change = {"page": 0, "index": 0, "after_id": last, "tooltip": "Awards you received"}
+    assert plan.handle_update_form_fields([change])["ok"]
+    await plan.handle_compile_and_verify()
+    assert _heard(plan) == "# Awards received Other talents [Awards you received]"
+    assert plan.fields_to_name(0) == []
+
+
 GRID = [("Name", 72, 700), ("Credits", 200, 700), ("First course", 72, 680), ("Second course", 72, 660)]
 CREDITS = {"Second credits": [200, 657, 260, 669], "First credits": [200, 677, 260, 689]}
 
