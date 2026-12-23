@@ -94,6 +94,11 @@ with a close-up and the file's own letters, because a model reads past an author
   of the old table that the new one doesn't have become elements of their own. Words the file has no text for, such as a check mark
   drawn as a shape or a row a scan's text recognition missed, are first made an element with
   `add_drawn_element` and then written in their cell like any others.
+- **Words.** `replace_words` changes some words of an element and `mark_language` marks some as
+  another language. The two work on the same words: a corrected word inside a French title is
+  read in French, where it stands. An element's `actual_text` replaces all its words as one
+  piece, so it is refused where it would swallow a link or a language mark, and the fixer is
+  told to use `replace_words`.
 - **Lists.** A list is whatever list items follow one another in the decided order. A heading or
   picture between two items ends one list and starts another.
   An item's level says how deep its list is, so a list can sit inside another.
