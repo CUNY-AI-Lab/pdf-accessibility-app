@@ -942,6 +942,36 @@ def _drawn_characters(
     return [(LINE_END_HYPHEN if char in {"\x02", "\ufffe"} else char, box, at) for char, box, at in drawn]
 
 
+def _recognized_sync(input_pdf: Path, page_index: int) -> list[tuple[CharBox, bool]]:
+    """The letters of a page, and whether each was read from a picture. Text
+    recognition puts what it reads behind the picture as text that is not
+    drawn (render mode 3, ISO 32000-1, 9.3.6). None at all where no letter was."""
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(str(input_pdf))
+        try:
+            page = doc[page_index].get_textpage()
+            letters = [
+                (page.get_charbox(i, loose=True), pdfium_c.FPDFTextObj_GetTextRenderMode(drawn) == 3)
+                for i in range(page.count_chars())
+                if not pdfium_c.FPDFText_IsGenerated(page.raw, i)
+                and _squeezed(chr(pdfium_c.FPDFText_GetUnicode(page.raw, i)))
+                and (drawn := pdfium_c.FPDFText_GetTextObject(page.raw, i))
+            ]
+        finally:
+            doc.close()
+    return letters if any(read for _, read in letters) else []
+
+
+def _changed_words(own: str, spoken: str) -> list[str]:
+    """Each stretch of words that differs, as it was and as it is now."""
+    had, says = own.split(), spoken.split()
+    return [
+        f'"{" ".join(had[i:j])}" is now "{" ".join(says[k:m])}"'
+        for same, i, j, k, m in SequenceMatcher(None, had, says, autojunk=False).get_opcodes()
+        if same != "equal"
+    ]
+
+
 def _glyphs_sync(input_pdf: Path, page_index: int, frame: PageFrame) -> list[Glyph]:
     """Every character drawn on a page, in the order the text runs, with its
     box in the plan's frame."""
@@ -1459,6 +1489,10 @@ class RemediationPlan:
         # Line -> id, so a line keeps its id however often the file is remade.
         self._line_ids: dict[tuple[object, ...], str] = {}
         self._images: dict[int, str] = {}
+        # See _recognized_sync, by page.
+        self._recognized: dict[int, list[tuple[CharBox, bool]]] = {}
+        # Tables whose recognized words a fixer has been asked to compare.
+        self._compared: set[int] = set()
         self._together: dict[tuple[int, ...], str] = {}
 
     def _new_id(self) -> int:
@@ -1500,8 +1534,56 @@ class RemediationPlan:
             return False
         return True
 
-    def _question(self, where: str, owner: dict[str, Any], spoken: str) -> str | None:
-        """Why a replacement may be wrong, the first time it is sent."""
+    def _recognized_on(self, page: int) -> list[tuple[CharBox, bool]]:
+        if page not in self._recognized:
+            self._recognized[page] = _recognized_sync(self.input_pdf, page)
+        return self._recognized[page]
+
+    def _was_recognized(self, elem: dict[str, Any]) -> bool:
+        """Whether most of an element's letters were read from a picture."""
+        page = elem.get("page")
+        if page is None or not (letters := self._recognized_on(int(page))):
+            return False
+        boxes = [self.frames()[int(page)].to_user_space(box) for box in _boxes_of(elem)]
+        held = [
+            read
+            for (left, bottom, right, top), read in letters
+            if any(b["l"] <= (left + right) / 2 <= b["r"] and b["b"] <= (bottom + top) / 2 <= b["t"] for b in boxes)
+        ]
+        return 2 * sum(held) > len(held)
+
+    def _recognized_elements(self, page: int) -> list[tuple[int, dict[str, Any]]]:
+        return [
+            (eid, elem)
+            for eid, elem in self.page_elements(page)
+            if elem.get("type") not in {"figure", "artifact", "formula"}
+            and not self._is_hidden(elem)
+            and self._was_recognized(elem)
+        ]
+
+    async def recognized_to_check(self, page: int) -> tuple[list[int], list[int]]:
+        """The elements of a page whose words text recognition read and no fixer
+        has given yet, and the tables among them, to ask about once."""
+        await to_thread(self._recognized_on, page)
+        found = self._recognized_elements(page)
+        tables = [eid for eid, elem in found if elem.get("type") == "table" and eid not in self._compared]
+        self._compared.update(tables)
+        return [
+            eid
+            for eid, elem in found
+            if elem.get("type") != "table" and not str(elem.get("actual_text") or "").strip()
+        ], tables
+
+    async def has_recognized_words(self, page: int) -> bool:
+        await to_thread(self._recognized_on, page)
+        return bool(self._recognized_elements(page))
+
+    def _question(self, where: str, elem: dict[str, Any], owner: dict[str, Any], spoken: str) -> str | None:
+        """Why a replacement of ``owner``'s words, an element or a part of it,
+        may be wrong, the first time it is sent. Words that text recognition
+        read are not the author's typing."""
+        if self._was_recognized(elem):
+            return None
         left_out = _left_out(str(owner.get("text") or ""), spoken)
         if not left_out or owner.get("type") == "formula" or (where, spoken) in self._questioned:
             return None
@@ -1810,7 +1892,8 @@ class RemediationPlan:
         owners = [
             owner
             for _, elem in self.page_elements(page)
-            if not self._is_hidden(elem)
+            # The reader is asked to compare all of those (has_recognized_words).
+            if not self._is_hidden(elem) and not self._was_recognized(elem)
             for owner in [elem, *(elem.get("cells") or [])]
         ]
         whole = [
@@ -2530,6 +2613,7 @@ class RemediationPlan:
         go_on: list[dict[str, Any]] = []
         items: list[dict[str, Any]] = []
         described: list[dict[str, Any]] = []
+        reread: dict[str, Any] = {}
         for ed in edits:
             eid = ed.get("id")
             if eid not in id_map:
@@ -2627,10 +2711,14 @@ class RemediationPlan:
                         "are wrong, use replace_words."
                     )
                     continue
-                if txt and (question := self._question(f"Element {eid}", elem, txt)):
+                if txt and (question := self._question(f"Element {eid}", elem, elem, txt)):
                     errors.append(question)
                     continue
                 if txt:
+                    if self._was_recognized(elem) and (
+                        changes := _changed_words(str(elem.get("actual_text") or elem.get("text") or ""), txt)
+                    ):
+                        reread[str(eid)] = changes[:60]
                     elem["actual_text"] = txt
                     if eid in self.wordless:
                         # What is drawn there is then what holds the words.
@@ -2676,7 +2764,11 @@ class RemediationPlan:
         held = [f"Element {eid} is level {changed[eid]}. {TO_GO_DEEPER}" for eid in leveled if eid in changed]
         return {"ok": not errors, "applied": applied, "errors": errors} | (
             {"joined": joined} if joined else {}
-        ) | ({"no_longer_heard": unheard} if unheard else {}) | ({"level_in_the_file": held} if held else {})
+        ) | ({"no_longer_heard": unheard} if unheard else {}) | ({"level_in_the_file": held} if held else {}) | (
+            {"changed_words": reread | {"check": "Each should be what the picture shows, misspellings included."}}
+            if reread
+            else {}
+        )
 
     def _link_holding(self, page: int, char: CharBox) -> int | None:
         """The link, by index, that holds the middle of a character in user
@@ -2939,7 +3031,7 @@ class RemediationPlan:
                         if (
                             key == "actual_text"
                             and value
-                            and (question := self._question(at, cell, value))
+                            and (question := self._question(at, elem, cell, value))
                         ):
                             errors.append(question)
                             continue
@@ -3560,7 +3652,7 @@ class RemediationPlan:
             # Printed words are tagged whole.
             now, then = (f"{place.before}{' '.join(text.split())}{place.after}" for text in (words, spoken))
             if place is places[0] and (
-                question := self._question(f'"{now[:80]}" in element {elem_id}', {"text": now}, then)
+                question := self._question(f'"{now[:80]}" in element {elem_id}', elem, {"text": now}, then)
             ):
                 return {"ok": False, "error": question}
             drawn_at = _in_frame(place.drawn_at, frame)

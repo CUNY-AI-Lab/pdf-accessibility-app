@@ -125,6 +125,17 @@ JOINED_PIECES = (
     "Keep those in which one text goes on, as from one column into the next. Split those whose "
     "pieces are separate things, such as two labels side by side."
 )
+RECOGNIZED = (
+    "The words of these elements were read from the picture by text recognition, which takes letters, "
+    "figures and marks for others and leaves some out: {ids}. When each holds what it should, read it "
+    "in the picture and write all its words as they are printed there as its `actual_text`, also "
+    "where nothing changes."
+)
+RECOGNIZED_TABLES = (
+    "The words in these tables were read from the picture by text recognition, which takes letters, "
+    "figures and marks for others: {ids}. Compare each cell with the picture, and give those that are "
+    "wrong their printed words as `actual_text` with update_cells."
+)
 ROW_HEADERS = (
     "No column of these tables is marked as a header: {ids}. A listener deep in a table is told "
     "the header of the row as well as of the column. Where a column says what each row is about, "
@@ -397,6 +408,12 @@ class Reviewers:
                 f"On page {page + 1} a table goes on from the page before, and this row of it is spoken as "
                 "column headers, though the table began with others. See in the picture whether it is a "
                 f"header row:\n{second}"
+            )
+        if await plan.has_recognized_words(page):
+            notes.append(
+                f"The words that page {page + 1} shows only as part of a picture were read from it by text "
+                "recognition, which takes letters, figures and marks for others. Compare each word that is "
+                "spoken with the picture, names and numbers too, and report those that differ."
             )
         if replaced := plan.replaced_note(page):
             notes.append(
@@ -704,6 +721,7 @@ class Fixers:
         plan = self.plan
         elements, boxed = await plan.page_view(page)
         missed, joined = plan.layout_guesses(page)
+        recognized, recognized_tables = await plan.recognized_to_check(page)
         return [
             _text(f"Page {page + 1}{', the last one' if page == plan.page_count - 1 else ''}, as it looks:"),
             _image(await plan.clean_image(page)),
@@ -712,6 +730,8 @@ class Fixers:
             _text(self._page_now(page, elements)),
             *([_text(MISSED_LINES.format(ids=_json(missed)))] if missed else []),
             *([_text(JOINED_PIECES.format(ids=_json(joined)))] if joined else []),
+            *([_text(RECOGNIZED.format(ids=_json(recognized)))] if recognized else []),
+            *([_text(RECOGNIZED_TABLES.format(ids=_json(recognized_tables)))] if recognized_tables else []),
             *([_text(ROW_HEADERS.format(ids=_json(tables)))] if (tables := plan.tables_without_row_headers(page)) else []),
             *([_text(FORMULAS.format(ids=_json(formulas)))] if (formulas := plan.formulas_not_in_words(page)) else []),
             *([_text(FIELD_NAMES.format(numbers=_json(fields)))] if (fields := plan.fields_to_name(page)) else []),

@@ -4073,3 +4073,50 @@ async def test_a_footer_silent_on_some_pages_only_is_told_to_whoever_sees_the_wh
     result = await _run(path, structure, Model("fixer", settle), [_happy("a")])
     spoken = [e["page"] for e in result.structure_json["elements"] if e["text"] == NOTICE and e["type"] != "artifact"]
     assert spoken == [0]
+
+
+def _read_scan(path: Path, lines: list[tuple[str, int]], typed: list[tuple[str, int]] = []) -> Path:
+    """A page that is a picture, with the words read from it behind it, and
+    maybe some words that were typed on it."""
+    _pdf(path, [[(text, 12, y) for text, y in typed]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[0]
+        image = pdf.make_stream(b"\xff" * 12)
+        image.Type, image.Subtype, image.ColorSpace = (pikepdf.Name(f"/{n}") for n in ("XObject", "Image", "DeviceRGB"))
+        image.Width, image.Height, image.BitsPerComponent = 2, 2, 8
+        page.Resources.XObject = pikepdf.Dictionary(Im=image)
+        read = "".join(f"q BT /F1 12 Tf 3 Tr 72 {y} Td ({text}) Tj ET Q\n" for text, y in lines)
+        page.contents_add(f"q 612 0 0 792 0 0 cm /Im Do Q\n{read}".encode(), prepend=True)
+        pdf.save(path)
+    return path
+
+
+async def test_words_read_from_a_picture_are_asked_for_and_can_be_corrected_at_once(tmp_path: Path) -> None:
+    misread, typed = "the Counci] of Presidants met", "Received by the Counci] office"
+    path = _read_scan(tmp_path / "scan.pdf", [(misread, 600)], [(typed, 400)])
+    plan = await _compiled(path, _structure([_element("paragraph", misread, 600), _element("paragraph", typed, 400)]))
+    assert await plan.recognized_to_check(0) == ([0], [])
+    assert await plan.has_recognized_words(0)
+
+    edits = [{"id": 0, "actual_text": "the Council of Presidents met"}, {"id": 1, "actual_text": "Received by the Council"}]
+    answer = plan.handle_update_elements(edits)
+
+    # What a person typed is asked about first, and what a machine read is shown again.
+    assert answer["applied"] == 1 and "office" in " ".join(answer["errors"])
+    assert answer["changed_words"]["0"] == ['"Counci]" is now "Council"', '"Presidants" is now "Presidents"']
+    assert await plan.recognized_to_check(0) == ([], [])
+    await plan.handle_compile_and_verify()
+    assert "the Council of Presidents met" in plan.reading(0) and typed in plan.reading(0)
+
+
+async def test_both_a_fixer_and_a_reader_are_told_that_words_were_read_from_a_picture(tmp_path: Path) -> None:
+    fixer, reader = Model("fixer", lambda text: _say("Done.")), Model("a", lambda text: _found())
+    path = _read_scan(tmp_path / "scan.pdf", [(BODY, 600)])
+    await _run(path, _structure([_element("paragraph", BODY, 600)]), fixer, [reader])
+    assert any("text recognition" in text for text in fixer.sent)
+    assert any("text recognition" in text for text in reader.sent)
+
+    fixer, reader = Model("fixer", lambda text: _say("Done.")), Model("a", lambda text: _found())
+    path = _pdf(tmp_path / "typed.pdf", [[(BODY, 12, 600)]])
+    await _run(path, _structure([_element("paragraph", BODY, 600)]), fixer, [reader])
+    assert not any("text recognition" in text for text in [*fixer.sent, *reader.sent])
