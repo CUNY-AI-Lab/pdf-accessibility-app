@@ -4,8 +4,8 @@ In this version a model decides how each page should be read aloud and changes t
 tools. Code still writes the PDF, and the result is read twice against the page's picture
 before a page passes.
 
-It is off by default. One upload can ask for it (`?pipeline=model_led`) when the Worker's
-`MODEL_LED_JOBS` is `on`. The upload page offers that to anyone who opens it with
+Uploads don't use it unless they ask. One upload can ask for it (`?pipeline=model_led`) while
+the Worker's `MODEL_LED_JOBS` is `on`, as it is in production for a trial. The upload page offers that to anyone who opens it with
 `?version=new`, and goes on offering it in that browser until opened with `?version=current`.
 The Worker hands out one such job at a time, so the runner's other slot stays free for everyone
 else. `USE_MODEL_LED_HARNESS=true` turns it on for every job of a runner.
@@ -146,7 +146,7 @@ with a close-up and the file's own letters, because a model reads past an author
 
 | Setting | Default | What it does |
 |---|---|---|
-| `MODEL_LED_JOBS` (Worker) | `off` | `on` lets an upload ask for this version |
+| `MODEL_LED_JOBS` (Worker) | off when unset; `on` in production | `on` lets an upload ask for this version |
 | `USE_MODEL_LED_HARNESS` | `false` | Turns this version on for every job |
 | `LLM_MODEL` | `inkling-2-small` | The fixer |
 | `LLM_HARNESS_REVIEW_MODELS` | `inkling-2-small,inkling-2-small` | Who reads each page, in turn. A model named twice reads twice |
