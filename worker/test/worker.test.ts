@@ -6,6 +6,7 @@ import { z } from "zod";
 import { JobBoard, LIMITS, MESSAGES } from "../src/board";
 import { jobBoard } from "../src/env";
 import { authenticate } from "../src/identity";
+import { handleApi } from "../src/user-api";
 import {
   alice,
   api,
@@ -209,6 +210,28 @@ describe("the runner", () => {
     expect((await claim())?.job_id).toBe(bob1);
     expect((await claim())?.job_id).toBe(alice2);
     expect((await claim())?.job_id).toBe(alice3);
+  });
+
+  it("gives the runner the way of working an upload asked for, and keeps it", async () => {
+    const plain = await createdJobId(await upload());
+    const asked = await createdJobId(await upload(undefined, "new.pdf", PDF, "&pipeline=model_led"));
+    expect((await claim())?.pipeline).toBe("standard");
+    const task = await claim();
+    expect([task?.job_id, task?.pipeline]).toEqual([asked, "model_led"]);
+    expect([(await job(plain)).pipeline, (await job(asked)).pipeline]).toEqual(["standard", "model_led"]);
+    if (task === null) return;
+    // An interrupted job is tried again the same way.
+    expect((await runner(`/tasks/${asked}/release`, { method: "POST", lease: task.lease })).status).toBe(204);
+    expect((await claim())?.pipeline).toBe("model_led");
+    expect((await upload(undefined, "x.pdf", PDF, "&pipeline=other")).status).toBe(422);
+  });
+
+  it("refuses the model-led way of working while it is off", async () => {
+    const response = await handleApi(
+      new Request(`${ORIGIN}/jobs?filename=a.pdf&pipeline=model_led`, { method: "POST", headers: { "content-length": "5" }, body: "%PDF-" }),
+      { ...env, MODEL_LED_JOBS: "off" }, "/jobs", { subject: alice, gatewayJwt: "token", gatewayExpiresAt: Date.now() + 24 * 3600_000 },
+    );
+    expect(response.status).toBe(409);
   });
 
   it("takes a job, relays its model calls as the person, and returns the result", async () => {

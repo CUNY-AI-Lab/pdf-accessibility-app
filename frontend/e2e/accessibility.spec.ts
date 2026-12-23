@@ -11,6 +11,7 @@ async function chooseFiles(page: Page, ...names: string[]) {
 const PAGES: { name: string; path: string; prepare?: (page: Page) => Promise<void> }[] = [
   { name: "upload", path: "/" },
   { name: "upload with files chosen", path: "/", prepare: (page) => chooseFiles(page, "a.pdf", "b.pdf") },
+  { name: "upload with the new version offered", path: "/?version=new" },
   { name: "dashboard", path: "/dashboard" },
   { name: "delete dialog", path: "/dashboard", prepare: (page) => page.getByRole("button", { name: /^Delete Introduction/ }).click() },
   { name: "running job", path: "/jobs/running" },

@@ -14,6 +14,7 @@ import {
   editRequestSchema,
   jsonValue,
   OUTPUT_READY_STATUSES,
+  pipelineSchema,
   type ReviewAction,
   reviseRequestSchema,
 } from "./contract";
@@ -37,6 +38,7 @@ const DETAILS = {
   global: "The server is already processing the maximum number of PDFs. Try again after current jobs finish.",
   signInEnding: "Your sign-in ends soon. Sign in again, then upload the PDF.",
   uploadExpired: "The upload did not finish in time. Try again.",
+  newVersionOff: "The new version is turned off right now. Upload the PDF without it.",
 };
 
 const ACTION_REPLIES = {
@@ -262,6 +264,9 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
   const length = Number(declared);
   if (!Number.isInteger(length) || length <= 0 || request.body === null) return detail(400, "File is empty");
   if (length > MAX_UPLOAD_BYTES) return detail(413, "File too large");
+  const pipeline = pipelineSchema.safeParse(new URL(request.url).searchParams.get("pipeline") ?? "standard");
+  if (!pipeline.success) return detail(422, "Unknown pipeline");
+  if (pipeline.data === "model_led" && env.MODEL_LED_JOBS !== "on") return detail(409, DETAILS.newVersionOff);
 
   const board = jobBoard(env);
   const admitted = await board.admit(person.subject, person.gatewayExpiresAt, now);
@@ -330,6 +335,7 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
       owner: person.subject,
       originalFilename: filename,
       fileSizeBytes: length,
+      pipeline: pipeline.data,
       gatewayJwt: person.gatewayJwt,
       gatewayExpiresAt: person.gatewayExpiresAt,
       now: Date.now(),

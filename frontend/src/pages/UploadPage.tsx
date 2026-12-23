@@ -1,8 +1,9 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useMachine } from "../hooks/useMachine";
+import { newVersionOffered } from "../state/newVersion";
 import { emptyUpload, retryableUploads, runUploadBatch, uploadTransition } from "../state/upload";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useCreateJobs } from "../api/jobs";
 import { announce } from "../state/announcer";
 import { formatBytes, pluralize } from "../utils/format";
@@ -24,6 +25,10 @@ export default function UploadPage() {
   const createJobs = useCreateJobs();
   const { state, send, read } = useMachine(emptyUpload, uploadTransition);
   const busy = state.requestId !== null;
+  const [params] = useSearchParams();
+  const [offered] = useState(() => newVersionOffered(params));
+  const [newVersion, setNewVersion] = useState(offered);
+  const pipeline = offered && newVersion ? "model_led" : "standard";
   const dropzone = useRef<FileDropzoneHandle>(null);
   const removeButtons = useRef(new Map<string, HTMLButtonElement>());
   const handleFiles = (files: File[]) => {
@@ -36,7 +41,7 @@ export default function UploadPage() {
     if (read().requestId !== null || retryableUploads(read()).length === 0) return;
     const { length } = retryableUploads(read());
     announce(`Uploading ${length} ${pluralize(length, "file")}.`);
-    const result = await runUploadBatch(read, send, (file) => createJobs.mutateAsync(file), crypto.randomUUID());
+    const result = await runUploadBatch(read, send, (file) => createJobs.mutateAsync({ file, pipeline }), crypto.randomUUID());
     // A refused file was never sent; it does not hold the user on this page.
     if (result.items.every((item) => item.outcome.status === "accepted" || item.outcome.status === "refused")) {
       const jobs = result.items.flatMap((item) => item.outcome.status === "accepted" ? item.outcome.jobs : []);
@@ -74,6 +79,29 @@ export default function UploadPage() {
           onFiles={handleFiles}
           disabled={busy}
         />
+
+        {offered && (
+          <div className="mt-6 flex items-start gap-3 px-4 py-3 rounded-xl bg-cream border border-ink/6">
+            <input
+              id="new-version"
+              type="checkbox"
+              checked={newVersion}
+              onChange={(event) => setNewVersion(event.target.checked)}
+              disabled={busy}
+              aria-describedby="new-version-help"
+              className="mt-1 w-4 h-4 accent-accent"
+            />
+            <div>
+              <label htmlFor="new-version" className="text-sm font-semibold text-ink">
+                Use the new version (trial)
+              </label>
+              <p id="new-version-help" className="text-sm text-ink-muted">
+                An AI model works through every page and checks how it would be read aloud.
+                It takes longer: several minutes for a short PDF, and up to an hour for a long one.
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* Selected files list */}
         {state.items.length > 0 && (
@@ -170,7 +198,7 @@ export default function UploadPage() {
             What to expect
           </h2>
           <p className="text-sm text-ink-muted leading-relaxed max-w-md mx-auto">
-            Processing typically takes 1&ndash;3 minutes. You'll get an accessible
+            {pipeline === "standard" && <>Processing typically takes 1&ndash;3 minutes. </>}You'll get an accessible
             PDF with proper structure tags, alt text for images, and a compliance report.
           </p>
         </div>
