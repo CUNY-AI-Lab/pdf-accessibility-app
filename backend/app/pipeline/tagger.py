@@ -321,7 +321,7 @@ from app.pipeline.tagger_tables import _set_list_numbering_attr as _set_list_num
 from app.pipeline.tagger_tables import _table_summary_text as _table_summary_text
 from app.services.pdf_objects import author_text, pdf_dictionary
 from app.services.pdf_objects import pdf_text as pdf_text
-from app.services.structure_text import PLAN_ID
+from app.services.structure_text import PLAN_CELL, PLAN_ID
 from app.services.thread_work import to_thread
 
 logger = logging.getLogger(__name__)
@@ -1124,6 +1124,14 @@ async def tag_pdf(
                     # A list item is its number or bullet as well as its words.
                     item = node["/P"] if node.get("/S") == "/LBody" else node
                     item[PLAN_ID] = int(elem["plan_id"])
+                if "plan_id" in elem and elem.get("type") == "table":
+                    tagged_cells = builder._fragmented_table_cache.get(id(elem), {})
+                    for cell in elem.get("cells") or []:
+                        node = tagged_cells.get((cell.get("row", 0), cell.get("col", 0)))
+                        if node is not None:
+                            node[PLAN_CELL] = pikepdf.Array([
+                                int(elem["plan_id"]), int(cell.get("_plan_row", cell.get("row", 0))), int(cell.get("col", 0)),
+                            ])
 
             # 6. Add bookmarks from headings
             if structure_json.get("plan_decided"):

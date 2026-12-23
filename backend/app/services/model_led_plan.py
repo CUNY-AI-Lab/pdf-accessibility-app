@@ -397,6 +397,8 @@ class ReadBack:
     held: dict[int, str]
     # Those with a bullet of their own, which is not among their words.
     bulleted: set[int]
+    # What each cell of its tables says, by the table's number, its row and column.
+    cells: dict[tuple[int, int, int], str]
 
 
 def _read_back_sync(pdf_path: Path, only_pages: Collection[int] | None = None) -> ReadBack:
@@ -404,10 +406,14 @@ def _read_back_sync(pdf_path: Path, only_pages: Collection[int] | None = None) -
     links: dict[tuple[int, int], str] = {}
     owners: dict[tuple[int, int], int] = {}
     bulleted: set[int] = set()
-    readings, in_figures, marked = screen_reader_page_markdown(pdf_path, only_pages, held, links, owners, bulleted)
+    cells: dict[tuple[int, int, int], str] = {}
+    readings, in_figures, marked = screen_reader_page_markdown(
+        pdf_path, only_pages, held, links, owners, bulleted, cells
+    )
     return ReadBack(
         held=held,
         bulleted=bulleted,
+        cells=cells,
         readings=readings,
         silent=unspoken_lines(pdf_path, in_figures, marked, only_pages),
         annotations=_read_annotations_sync(pdf_path, links, owners),
@@ -1060,6 +1066,10 @@ def _given_in(owner: dict[str, Any]) -> list[dict[str, str]]:
     elif drawn := owner.get("drawn"):
         given += [{"words": piece["text"], "spoken": piece["text"], "fix": DRAWN} for piece in drawn]
     return given
+
+
+def _in_boxes(bbox: dict[str, float] | None, boxes: list[dict[str, float]]) -> bool:
+    return isinstance(bbox, dict) and any(_share_of(bbox, box) >= 0.5 for box in boxes)
 
 
 def _marked_words(owner: dict[str, Any]) -> list[str]:
@@ -3926,17 +3936,26 @@ class RemediationPlan:
             and self._given_words(elem)
         ]
 
-    def _replaced_but_unsaid(self, elem: dict[str, Any], held: str | None) -> list[dict[str, str]]:
+    def _replaced_but_unsaid(
+        self, elem: dict[str, Any], read_back: ReadBack, headers_repeated: dict[int, list[dict[str, float]]]
+    ) -> list[dict[str, str]]:
         """The words this element or its cells were given that the file does not
-        say: in the element, or on its page where it is not read alone."""
-        heard = self.readings[int(elem.get("page", 0))] if held is None else held
-        # What is in a cell is written out as HTML.
-        heard = _squeezed(unescape(without_marks(heard)))
+        say: in the element or the cell itself, or on its page where it is not
+        read alone. A header printed again where its table goes on is silent on
+        purpose (see _take_in)."""
+        eid, page = elem["_id"], self.readings[int(elem.get("page", 0))]
+        said = [(elem, read_back.held.get(eid, page))]
+        said += [
+            (cell, read_back.cells.get((eid, cell["row"], cell["col"]), page))
+            for cell in elem.get("cells") or []
+            if not _in_boxes(cell.get("bbox"), headers_repeated.get(int(elem.get("page", 0)), []))
+        ]
         return [
             given
-            for owner in (elem, *(elem.get("cells") or []))
+            for owner, heard in said
             for given in _given_in(owner)
-            if _squeezed(given["spoken"]) not in heard
+            # What is in a cell is written out as HTML.
+            if _squeezed(given["spoken"]) not in _squeezed(unescape(without_marks(heard)))
         ]
 
     def _unsaid_on(self, page: int) -> list[tuple[int, dict[str, str]]]:
@@ -4677,7 +4696,7 @@ class RemediationPlan:
             eid: unsaid
             for eid, elem in self._by_id().items()
             if eid not in elsewhere and made_from.get(eid) == _held_by(elem)
-            and (unsaid := self._replaced_but_unsaid(elem, read_back.held.get(eid)))
+            and (unsaid := self._replaced_but_unsaid(elem, read_back, tagged.headers_repeated))
         }
         self._read_revision = revision
         for page in made:
@@ -4717,7 +4736,7 @@ class RemediationPlan:
             # A table's header row printed again where it goes on is silent on
             # purpose (see tagger_table_structure): its headers were given once.
             boxes = (headers_repeated or {}).get(line.page, [])
-            if line.kind == "unexplained" and any(_share_of(line.bbox, box) >= 0.5 for box in boxes):
+            if line.kind == "unexplained" and _in_boxes(line.bbox, boxes):
                 return replace(line, kind="repeated_header")
             return line
 

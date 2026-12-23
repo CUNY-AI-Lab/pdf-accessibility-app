@@ -848,6 +848,13 @@ async def test_a_header_row_printed_again_where_a_table_goes_on_is_not_missing(t
     assert plan.reading(1).startswith("<table continued>")
     assert not plan.undecided_lines(1)
     assert "No." in plan.silent_note(1) and "header row" in plan.silent_note(1)
+    # Nor are words given to its cells, though those of the row below are heard.
+    [table] = [eid for eid, elem in plan.page_elements(1) if elem["type"] == "table"]
+    named = [{"row": row, "col": 0, "actual_text": words} for row, words in ((0, "Number"), (1, "Third"))]
+    assert plan.handle_update_cells(table, named)["ok"]
+    await plan.read_back()
+    assert "Third" in plan.reading(1) and "Number" not in plan.reading(1)
+    assert not plan.unfinished([1])
 
 
 @pytest.mark.parametrize("decided", [(0,), (0, 1)])

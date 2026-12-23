@@ -250,6 +250,8 @@ def screen_reader_text_with_pages(pdf_path: Path) -> tuple[str, list[str]]:
 # What a structure element made for an element of a plan is marked with, in a
 # file made only to be read back.
 PLAN_ID = "/PlanId"
+# The same for a table's cell: the number of its table, its row and its column.
+PLAN_CELL = "/PlanCell"
 # A bullet, or a dash used as one. An empty box is not: it may be there to tick.
 _BULLET_MARK = r"(?:[\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?|[\u2013\u2014-] )"
 _BULLET = re.compile(rf"^((?: {{2}})*- (?:<lang [^>]+>)?){_BULLET_MARK}", re.MULTILINE)
@@ -384,6 +386,7 @@ def screen_reader_page_markdown(
     links: dict[tuple[int, int], str] | None = None,
     link_owners: dict[tuple[int, int], int] | None = None,
     bulleted: set[int] | None = None,
+    cells: dict[tuple[int, int, int], str] | None = None,
 ) -> tuple[list[str], list[set[int]], list[set[int]]]:
     """What a listener hears on each page, in order: headings as ``#`` lines,
     list items as ``-`` lines, tables as HTML and pictures as their description.
@@ -402,8 +405,10 @@ def screen_reader_page_markdown(
     the other pages are left empty. ``held`` is given what each element of the
     plan speaks, for those that carry its number (see TaggingResult), ``links``
     the words of the page's own each link annotation speaks, by its object number,
-    ``link_owners`` the number of the plan's element each is spoken in, and
-    ``bulleted`` the numbers of those whose bullet the page prints."""
+    ``link_owners`` the number of the plan's element each is spoken in,
+    ``bulleted`` the numbers of those whose bullet the page prints, and
+    ``cells`` what each cell of the plan's tables speaks, by its table's number,
+    its row and its column."""
     _, pages, in_figures, marked = _screen_reader_text(
         pdf_path,
         markdown=True,
@@ -413,6 +418,7 @@ def screen_reader_page_markdown(
         held=held,
         links=links,
         link_owners=link_owners,
+        cells=cells,
     )
     for number, text in (held or {}).items():
         if bulleted is not None and _BULLET.match(_tidied(text.replace(_MARKED, ""))):
@@ -441,6 +447,7 @@ def _screen_reader_text(
     only_pages: Collection[int] | None = None, held: dict[int, str] | None = None,
     links: dict[tuple[int, int], str] | None = None,
     link_owners: dict[tuple[int, int], int] | None = None,
+    cells: dict[tuple[int, int, int], str] | None = None,
 ) -> tuple[str, list[str], list[set[int]], list[set[int]]]:
     with PdfGlyphReader(pdf_path) as glyphs, inspection_pdf(pdf_path) as pdf:
         page_index = {page.obj.objgen: index for index, page in enumerate(pdf.pages)}
@@ -617,6 +624,9 @@ def _screen_reader_text(
                 within.pop()
             if held is not None and planned:
                 held[int(node[PLAN_ID])] = "".join(out[begun:own_end])
+            if cells is not None and isinstance(node, pikepdf.Dictionary) and PLAN_CELL in node:
+                table, row, column = map(int, node[PLAN_CELL])
+                cells[table, row, column] = "".join(out[begun:])
 
         def item_parts(node) -> tuple[list[tuple[Any, str | None]], list[tuple[Any, str | None]]]:
             """A list item's own words (its label, and its body up to the first

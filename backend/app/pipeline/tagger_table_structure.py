@@ -395,7 +395,7 @@ def _mark_table_continuation(root: dict, table: dict, elements: list[dict]) -> b
         # Its first row is then the header, which is no other row's rest.
         table["row_continues"] = False
     if repeated and apart:
-        table["cells"] = [{**c, "row": c.get("row", 0) - repeated} for c in kept]
+        table["cells"] = [{**c, "row": c.get("row", 0) - repeated, "_plan_row": c.get("row", 0)} for c in kept]
         table["num_rows"] = table.get("num_rows", 0) - repeated
         elements.append(
             {
