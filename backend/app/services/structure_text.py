@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import html
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
+from typing import Any
 
 import pikepdf
 
@@ -250,7 +252,7 @@ def screen_reader_text_with_pages(pdf_path: Path) -> tuple[str, list[str]]:
 PLAN_ID = "/PlanId"
 # A bullet, or a dash used as one. An empty box is not: it may be there to tick.
 _BULLET_MARK = r"(?:[\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25e6\u2043\u2219\u00b7\uf0a7\uf0b7] ?|[\u2013\u2014-] )"
-_BULLET = re.compile(rf"^((?: {{2}})*- ){_BULLET_MARK}", re.MULTILINE)
+_BULLET = re.compile(rf"^((?: {{2}})*- (?:<lang [^>]+>)?){_BULLET_MARK}", re.MULTILINE)
 
 
 # The reader's own marks are characters that Unicode keeps for a program's
@@ -543,6 +545,15 @@ def _screen_reader_text(
                 return None
             return language
 
+        def with_language(language: str, inside: str) -> str:
+            """Words with the language they are in, a heading's or item's mark before it."""
+            lead = inside[: len(inside) - len(inside.lstrip())]
+            tail = inside[len(inside.rstrip()) :]
+            if prefix := re.match(rf"{_MARKED}(#{{1,6}}|-) ", inside.strip()):
+                lead += prefix[0]
+            words = inside.strip().removeprefix(prefix[0] if prefix else "")
+            return f"{lead}<lang {language}>{words}</lang>{tail}" if words else ""
+
         def link_annotations(node) -> list[pikepdf.Dictionary]:
             return [
                 annotation
@@ -607,24 +618,39 @@ def _screen_reader_text(
             if held is not None and planned:
                 held[int(node[PLAN_ID])] = "".join(out[begun:own_end])
 
-        def item_parts(node) -> tuple[list, list]:
+        def item_parts(node) -> tuple[list[tuple[Any, str | None]], list[tuple[Any, str | None]]]:
             """A list item's own words (its label, and its body up to the first
             block after the body's first part), and the blocks from there on:
-            its later paragraphs, pictures and lists (ISO 32000-1 14.8.4.3.3)."""
-            own: list = []
-            later: list = []
+            its later paragraphs, pictures and lists (ISO 32000-1 14.8.4.3.3).
+            Each part of the body comes with the body's language, if that is another."""
+            own: list[tuple[Any, str | None]] = []
+            later: list[tuple[Any, str | None]] = []
             for kid in _kids(node):
                 is_body = isinstance(kid, pikepdf.Dictionary) and _standard_role(kid, role_map) == "LBody"
                 # A body with /ActualText is spoken as that, whatever is in it.
                 if not is_body or "/ActualText" in kid:
-                    (later if later else own).append(kid)
+                    (later if later else own).append((kid, None))
                     continue
+                language = other_language(kid) if figure_descriptions else None
                 for place, part in enumerate(_kids(kid)):
                     is_block = isinstance(part, pikepdf.Dictionary) and (
                         _standard_role(part, role_map) in BLOCK_ROLES | {"L", "Figure", "Table", "Div"}
                     )
-                    (later if later or (place and is_block) else own).append(part)
+                    (later if later or (place and is_block) else own).append((part, language))
             return own, later
+
+        def words_of(parts: Iterable[tuple[Any, str | None]], page) -> str:
+            """What parts of a list item say, those of each language together."""
+            said_there = []
+            for language, group in groupby(parts, key=lambda part: part[1]):
+                words: list[str] = []
+                marked.append(language or marked[-1])
+                for part, _ in group:
+                    walk(part, page, words)
+                marked.pop()
+                inside = "".join(words)
+                said_there.append(with_language(language, inside) if language else inside)
+            return " ".join("".join(said_there).split())
 
         def field_number(page: int, field: pikepdf.Object) -> int:
             """Which of its page's form fields one is, counted from 0."""
@@ -671,17 +697,8 @@ def _screen_reader_text(
                 marked.append(language)
                 walk(node, page, parts)
                 marked.pop()
-                inside = "".join(parts)
-                lead = inside[: len(inside) - len(inside.lstrip())]
-                tail = inside[len(inside.rstrip()) :]
-                if prefix := re.match(rf"{_MARKED}(#{{1,6}}|-) ", inside.strip()):
-                    lead += prefix[0]
-                words = inside.strip().removeprefix(prefix[0] if prefix else "")
-                if words:
-                    emit(
-                        f"{lead}<lang {language}>{words}</lang>{tail}",
-                        page if page is not None else first_page(node), out,
-                    )
+                if words := with_language(language, "".join(parts)):
+                    emit(words, page if page is not None else first_page(node), out)
                 return
             if figure_descriptions and role == "Link":
                 parts = []
@@ -729,26 +746,17 @@ def _screen_reader_text(
                 return
             if markdown and role == "LI":
                 set_in = "  " * max(0, lists_around[0] - 1)
-                own, later = ([node], []) if "/ActualText" in node else item_parts(node)
-                parts = []
-                for part in own:
-                    if part is node:
-                        parts.append(inline(node, page))
-                    else:
-                        walk(part, page, parts)
-                text = " ".join("".join(parts).split())
-                if text:
+                own, later = ([], []) if "/ActualText" in node else item_parts(node)
+                if text := inline(node, page) if "/ActualText" in node else words_of(own, page):
                     emit(f"\n{set_in}{_MARKED}- {text}\n\n", page if page is not None else first_page(node), out)
                 # The item's words end a block, as its body's end would.
                 reader.last_read = None
                 own_end = len(out)
-                for block in later:
+                for block, language in later:
                     if isinstance(block, pikepdf.Dictionary) and _standard_role(block, role_map) == "L":
                         walk(block, page, out)
                         continue
-                    parts = []
-                    walk(block, page, parts)
-                    if words := " ".join("".join(parts).split()):
+                    if words := words_of([(block, language)], page):
                         where = first_page(block) if isinstance(block, pikepdf.Dictionary) else None
                         emit(f"\n{set_in}{_ITEM_SET_IN}{words}\n\n", where if where is not None else page, out)
                 return own_end

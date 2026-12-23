@@ -2056,6 +2056,19 @@ async def test_lines_that_others_are_printed_between_take_no_words_of_those(tmp_
     assert "read_as_one" not in made and "extra_bboxes" not in plan._by_id()[made["id"]]
 
 
+async def test_the_reading_says_what_language_a_list_item_is_in(tmp_path: Path) -> None:
+    """A fixer marked every item, the reading left it out, and it was asked again."""
+    lines = [(BODY, 600), ("1. Traiga un documento", 560), ("2. Bring a pen", 540)]
+    path = _pdf(tmp_path / "flyer.pdf", [[(line, 12, y) for line, y in lines]])
+    plan = await _compiled(path, _structure([
+        _element("paragraph", BODY, 600), *(_element("list_item", line, y) for line, y in lines[1:]),
+    ]))
+    assert "<lang" not in plan.reading(0)
+    plan.handle_update_elements([{"id": 1, "lang": "es"}])
+    await plan.read_back()
+    assert plan.reading(0).split("\n\n")[1:] == ["- <lang es>1. Traiga un documento</lang>", "- 2. Bring a pen"]
+
+
 async def test_a_link_on_a_picture_is_read_after_it_and_apart(tmp_path: Path) -> None:
     """A book's cover is a link, and its box touches the paragraph below."""
     path = _pdf(
