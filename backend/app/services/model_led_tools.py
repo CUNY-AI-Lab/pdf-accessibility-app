@@ -55,9 +55,9 @@ PAGE_TOOLS = [
     ),
     _tool(
         "update_elements",
-        "Change what elements are. `type`: `artifact` is silent; `reason` then says why a listener "
-        "loses nothing, for a reviewer; `toc_item` is an entry of a table of contents, spoken without "
-        "the row of dots before its page number. `level`: how deep a heading, a contents entry or a "
+        "Change what elements are. `type`: `artifact` is silent; `toc_item` is an entry of a table of contents, spoken without "
+        "the row of dots before its page number. `silent_because`: makes an element silent, and says to a "
+        "reviewer why a listener loses nothing. `level`: how deep a heading, a contents entry or a "
         "list item is (1 in a main list, 2 in a list inside one of its items), or for a paragraph, "
         "figure or formula, the level of the list item it belongs inside. `begins_list`: whether a new "
         "list begins with a list item, or it goes on in the list of the item before it, on this page "
@@ -78,7 +78,7 @@ PAGE_TOOLS = [
                     {
                         "id": INTEGER,
                         "type": TYPE,
-                        "reason": TEXT,
+                        "silent_because": TEXT,
                         "level": LEVEL,
                         "begins_list": FLAG,
                         "alt_text": TEXT,
@@ -368,7 +368,7 @@ DOCUMENT_TOOLS = [
                 }
             ),
             "set": _object(
-                {"type": TYPE, "reason": TEXT, "level": LEVEL, "decorative": FLAG, "alt_text": TEXT}
+                {"type": TYPE, "silent_because": TEXT, "level": LEVEL, "decorative": FLAG, "alt_text": TEXT}
             ),
         },
         "filter",

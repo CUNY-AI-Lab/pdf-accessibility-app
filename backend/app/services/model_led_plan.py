@@ -1435,6 +1435,14 @@ def _page_keys(
     return [page_digest(structure.get("language"), page) for page in pages]
 
 
+def _but_for_reasons(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """A page's snapshot without why its silent things are silent."""
+    return snapshot | {
+        "elements": [{key: held for key, held in e.items() if key != "silent_because"} for e in snapshot["elements"]],
+        "silent": set(snapshot["silent"]),
+    }
+
+
 class RemediationPlan:
     """Mutable semantic plan + deterministic tool handlers for one PDF job."""
 
@@ -1726,6 +1734,28 @@ class RemediationPlan:
                 },
             }
         )
+
+    def differs(self, page: int, was: dict[str, Any]) -> bool:
+        """Whether a page is not as it was in an earlier snapshot. Why something
+        is silent is for a reviewer: another reason alone changes nothing."""
+        return _but_for_reasons(self.page_snapshot(page)) != _but_for_reasons(was)
+
+    def what_changed(self, page: int, was: dict[str, Any], said: str) -> dict[str, Any]:
+        """What is different on a page since an earlier snapshot and reading:
+        its elements, as they are now, and what is spoken."""
+        before, after = (
+            {e["_id"]: (e, shot["figures"].get(e["_id"])) for e in shot["elements"]}
+            for shot in (_but_for_reasons(was), _but_for_reasons(self.page_snapshot(page)))
+        )
+        lines, spoken = said.splitlines(), self.reading(page).splitlines()
+        moves = [m for m in SequenceMatcher(None, lines, spoken, autojunk=False).get_opcodes() if m[0] != "equal"]
+        different = {
+            "elements": [e for e in self.serialize_page_elements(page) if after.get(e["id"]) != before.get(e["id"])],
+            "elements_gone": sorted(before.keys() - after.keys()),
+            "no_longer_spoken": [line for _, i, j, _, _ in moves for line in lines[i:j] if line],
+            "now_spoken": [line for _, _, _, i, j in moves for line in spoken[i:j] if line],
+        }
+        return {key: value for key, value in different.items() if value}
 
     def restore_page(self, page: int, snapshot: dict[str, Any]) -> None:
         snapshot = copy.deepcopy(snapshot)
@@ -2732,6 +2762,14 @@ class RemediationPlan:
                 continue
             elem = id_map[eid]
             self.edited_pages.add(int(elem.get("page", 0)))
+            if silent := str(ed.get("silent_because") or "").strip():
+                if ed.get("type") not in (None, "artifact"):
+                    errors.append(
+                        f"element {eid} can't be a {ed['type']}, which is spoken, and silent too: give its type, or "
+                        "silent_because"
+                    )
+                    continue
+                ed = ed | {"type": "artifact"}
             if "type" in ed and ed["type"] in VALID_TYPES:
                 if error := self._cannot_be(elem, ed["type"], str(ed.get("actual_text") or "").strip()):
                     errors.append(error)
@@ -2741,14 +2779,8 @@ class RemediationPlan:
                 applied += 1
             if elem.get("type") != "artifact":
                 elem.pop("silent_because", None)
-                if str(ed.get("reason") or "").strip() and "type" not in ed:
-                    errors.append(
-                        f"element {eid} is a {elem['type']}, which is spoken, so its reason was not kept: a reason "
-                        "is for an artifact, the type that is silent"
-                    )
-            elif reason := str(ed.get("reason") or "").strip():
-                elem["silent_because"] = reason
-                applied += 1
+            elif silent:
+                elem["silent_because"] = silent
             if "level" in ed and isinstance(ed["level"], int) and 1 <= ed["level"] <= 6:
                 if not self._set_level(elem, ed["level"]):
                     errors.append(f"element {eid} can have no level")
@@ -3106,6 +3138,7 @@ class RemediationPlan:
         as_it_was = elem["cells"]
         _fill_grid(elem)
         changed: list[dict[str, Any]] = []
+        emptied: list[dict[str, Any]] = []
         errors: list[str] = []
         for ed in edits:
             row, col = (None if ed.get(key) == EVERY else ed.get(key) for key in ("row", "col"))
@@ -3159,6 +3192,8 @@ class RemediationPlan:
                             cell.pop(key, None)
                 if cell not in changed:
                     changed.append(cell)
+                if ed.get("actual_text") == "" and not any(ed[key] for key in ed.keys() - {"row", "col"}):
+                    emptied.append(cell)
         if changed:
             self._touched(int(elem.get("page", 0)))
         else:
@@ -3170,6 +3205,13 @@ class RemediationPlan:
                 for c in changed[:60]
             ],
         }
+        if own := [cell for cell in emptied if str(cell.get("text") or "").strip()]:
+            result["still_spoken"] = {
+                "cells": [{"row": c.get("row"), "col": c.get("col"), "says": str(c["text"])[:60]} for c in own[:60]],
+                "why": "Without an actual_text a cell says its own words. To silence a row, such as one that is "
+                "printed again, use take_apart_table with the type artifact. To silence words in a cell, use "
+                "replace_words with an empty spoken.",
+            }
         if errors:
             result["error"] = " ".join(errors)
         return result
@@ -3641,13 +3683,29 @@ class RemediationPlan:
             }
         return result
 
+    def _why_no_words(self, elem_id: int, elem: dict[str, Any] | None) -> str:
+        """Why an element has no words of its own to change, and what does."""
+        if elem is None:
+            return f"unknown id {elem_id}"
+        if elem.get("type") == "artifact":
+            return f"Element {elem_id} is an artifact, so none of its words are spoken."
+        inside = self.lines_in_pictures.get(elem_id, {}) | self.lines_behind_pictures.get(elem_id, {})
+        lines = {key: line.text for key, line in inside.items() if key not in self._claimed}
+        if not lines or elem.get("text_in_description"):
+            return f"Element {elem_id} is a picture: what is spoken for it is its alt_text."
+        return (
+            f"Element {elem_id} is a picture. The lines in it, spoken after its description, are no element yet: "
+            f"{json.dumps(lines, ensure_ascii=False)}. Make one of those lines with add_element, and change the "
+            "words of that."
+        )
+
     async def handle_mark_language(
         self, elem_id: int, words: str, lang: str, row: int | None = None, col: int | None = None
     ) -> dict[str, Any]:
         """Mark some words of an element, or of one table cell, as another language."""
         elem = self._by_id().get(elem_id)
         if not elem or elem.get("type") in {"figure", "artifact"}:
-            return {"ok": False, "error": f"Element {elem_id} holds no text that is spoken"}
+            return {"ok": False, "error": self._why_no_words(elem_id, elem)}
         if elem["type"] == "formula":
             return {"ok": False, "error": "A formula is spoken as one piece. Give all its words with actual_text."}
         owner = elem
@@ -3705,7 +3763,7 @@ class RemediationPlan:
         or, to be silent, an artifact. Its own words again undo that."""
         elem = self._by_id().get(elem_id)
         if not elem or elem.get("type") in {"figure", "artifact"}:
-            return {"ok": False, "error": f"Element {elem_id} holds no text that is spoken"}
+            return {"ok": False, "error": self._why_no_words(elem_id, elem)}
         if elem["type"] == "formula":
             return {"ok": False, "error": "A formula is spoken as one piece. Give all its words with actual_text."}
         owner = elem

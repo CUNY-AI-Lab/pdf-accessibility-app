@@ -283,7 +283,7 @@ async def test_an_element_can_be_silenced_with_its_reason(tmp_path: Path) -> Non
     assert problem.quote == NOTICE
 
     reason = "It is on every page of the paper copy."
-    assert plan.handle_update_elements([{"id": footer, "type": "artifact", "reason": reason}])["ok"]
+    assert plan.handle_update_elements([{"id": footer, "silent_because": reason}])["ok"]
     assert not plan.found_by_checks()
     assert reason in plan.silent_note(0)
 
@@ -462,6 +462,24 @@ async def test_a_table_taken_for_a_picture_can_be_written_as_a_table(tmp_path: P
     await plan.read_back()
     assert re.sub(r"\s+", "", plan.reading(0)).endswith(re.sub(r"\s+", "", html))
     assert not plan.lines_behind_pictures
+
+
+async def test_a_stray_mark_inside_a_picture_can_be_silenced(tmp_path: Path) -> None:
+    """The words in a picture are no element's until they are made one."""
+    path = _pdf(tmp_path / "icon.pdf", [[("~ Follow us online", 12, 600), (BODY, 12, 200)]], shapes="72 560 300 60 re S\n")
+    icon = {"type": "figure", "text": "", "page": 0, "figure_index": 0,
+            "bbox": {"l": 70.0, "b": 558.0, "r": 374.0, "t": 622.0}}
+    plan = await _compiled(path, _structure([icon, _element("paragraph", BODY, 200)]))
+    [picture] = [e for e in plan.serialize_page_elements(0) if e["type"] == "figure"]
+    [line] = picture["text_inside"]
+    refused = await plan.handle_replace_words(picture["id"], "~", "")
+    assert not refused["ok"] and line["line_id"] in refused["error"] and "add_element" in refused["error"]
+
+    made = plan.handle_speak_text([line["line_id"]], "paragraph")
+    assert (await plan.handle_replace_words(made["id"], "~", ""))["ok"]
+    await plan.read_back()
+    assert "Follow us online" in plan.reading(0) and "~" not in plan.reading(0)
+    assert "alt_text" in (await plan.handle_replace_words(picture["id"], "~", ""))["error"]
 
 
 async def test_the_end_of_a_headline_a_photo_covers_can_join_the_rest(tmp_path: Path) -> None:
@@ -652,16 +670,22 @@ async def test_a_box_to_tick_is_heard_and_a_bullet_is_the_list_mark(tmp_path: Pa
     assert plan.reading(0).strip() == heard
 
 
-async def test_a_reason_alone_does_not_pass_for_silencing_text(tmp_path: Path) -> None:
+async def test_a_reason_for_silence_silences(tmp_path: Path) -> None:
     plan = await _compiled(*_report(tmp_path))
-    why = {"reason": "A banner that repeats."}
-    result, _ = await run_tool(plan, "update_elements", {"edits": [{"id": 1} | why]})
-    assert not result["ok"] and "changed_nothing" not in result
-    result, _ = await run_tool(plan, "update_elements", {"edits": [{"id": 1, "type": "artifact"} | why]})
-    assert result["ok"]
-    # One that is silent already can be given another.
-    result, _ = await run_tool(plan, "update_elements", {"edits": [{"id": 1, "reason": "It repeats on every page."}]})
-    assert result["ok"] and "changed_nothing" not in result
+    kind = plan.elements[1]["type"]
+
+    async def edit(**fields: Any) -> dict[str, Any]:
+        return (await run_tool(plan, "update_elements", {"edits": [{"id": 1} | fields]}))[0]
+
+    # A model fills in every field a tool has.
+    assert (await edit(silent_because="", lang="en"))["ok"] and plan.elements[1]["type"] == kind
+    # What is said to be spoken and silent at once is neither.
+    assert not (await edit(type="heading", silent_because="A banner."))["ok"] and plan.elements[1]["type"] == kind
+    assert (await edit(silent_because="A banner."))["ok"] and plan.elements[1]["type"] == "artifact"
+    # What is silent already can be given another reason.
+    again = await edit(type="artifact", silent_because="It repeats on every page.")
+    assert again["ok"] and "changed_nothing" not in again
+    assert plan.elements[1]["silent_because"] == "It repeats on every page."
 
 
 async def test_a_split_gives_each_part_the_words_of_its_own_boxes(tmp_path: Path) -> None:
@@ -1740,6 +1764,19 @@ async def test_a_cell_can_say_words_that_are_only_drawn(tmp_path: Path) -> None:
     assert plan.handle_take_apart_table(table, [1])["ok"]
     await plan.read_back()
     assert plan.reading(0).split("</table>")[1].split() == ["Final", "Ready", "No"]
+
+
+async def test_emptying_a_cell_says_what_it_still_speaks(tmp_path: Path) -> None:
+    plan, table = await _compared(tmp_path)
+
+    async def edit(**fields: Any) -> dict[str, Any]:
+        return (await run_tool(plan, "update_cells", {"id": table, "cells": [{"row": 0, "col": 0} | fields]}))[0]
+
+    own = plan._by_id()[table]["cells"][0]["text"]
+    assert own and [cell["says"] for cell in (await edit(actual_text=""))["still_spoken"]["cells"]] == [own]
+    # A model fills in every field a tool has.
+    assert "still_spoken" not in await edit(actual_text="", header="column")
+    assert "still_spoken" not in await edit(actual_text="Other words")
 
 
 @pytest.mark.parametrize("words", ["Archive", "Yes"], ids=["said nowhere", "said in another cell"])
@@ -3923,6 +3960,54 @@ async def test_a_page_fixer_cannot_use_the_documents_tools(tmp_path: Path) -> No
     assert [e["type"] for e in result.structure_json["elements"]] == ["paragraph", "paragraph"]
 
 
+async def test_the_documents_fixer_is_shown_what_it_changed_and_no_more(tmp_path: Path) -> None:
+    """One change can be to every page, and a long document has many."""
+    path = _pdf(tmp_path / "pages.pdf", [[(BODY, 12, 600), (NOTICE, 12, 40)] for _ in range(3)])
+    structure = _structure(
+        [
+            element
+            for page in range(3)
+            for element in (_element("paragraph", BODY, 600, page=page), _element("paragraph", NOTICE, 40, page=page))
+        ],
+        pages=3,
+    )
+
+    def silence(why: str) -> dict[str, Any]:
+        return _call(("bulk_update_elements", {"filter": {"text_exact": NOTICE}, "set": {"silent_because": why}}))
+
+    plan = await _compiled(path, structure)
+    fixer = Model("fixer", _script(silence("A footer."), silence("It repeats."), _call(("finish", {"summary": "Done."}))))
+    problems = [Problem(id=f"P{n}", page=None, kind="order", quote=NOTICE, problem="Repeated.", fix="") for n in (1, 2)]
+    await Fixers(plan, fixer, Reviewers(plan, [], "low"), "", "low").fix((None,), problems)  # type: ignore[arg-type]
+
+    opening, silenced, another_reason = fixer.sent
+    told = silenced.removeprefix(opening)
+    assert "What is different on page 3" in told and "no_longer_spoken" in told and NOTICE in told
+    assert BODY not in told
+    told = another_reason.removeprefix(silenced)
+    assert "What is different" not in told and "The document, as it is now" not in told
+
+
+async def test_a_conversation_the_model_will_not_take_starts_again(tmp_path: Path) -> None:
+    """One that has grown past what the model can hold, say."""
+    plan = await _compiled(*_report(tmp_path))
+    refused = httpx.HTTPStatusError("too long", request=httpx.Request("POST", "http://x"), response=httpx.Response(400))
+    kinds = iter(["heading", "note", "note"])
+
+    def fix(text: str) -> dict[str, Any]:
+        if '"ok"' in text:
+            raise refused
+        look = ("read_page", {"page": 1})
+        return _call(("update_elements", {"edits": [{"id": 1, "type": next(kinds)}]}), look)
+
+    fixer = Model("fixer", fix)
+    run = await Fixers(plan, fixer, Reviewers(plan, [], "low"), "", "low").fix((0,))  # type: ignore[arg-type]
+    # It goes on from how things stand, for as long as something comes of it.
+    assert plan.elements[1]["type"] == "note" and next(kinds, None) is None
+    assert "You have already been working on this" in fixer.sent[2] and '"ok"' not in fixer.sent[2]
+    assert run.ended == "failed"
+
+
 async def test_a_review_nobody_gave_holds_the_document(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
     silence = _call(("keep_silent", {"line_ids": ["1:0"], "reason": "It is a repeated notice."}))
@@ -4258,7 +4343,7 @@ async def test_a_footer_silent_on_some_pages_only_is_told_to_whoever_sees_the_wh
 
     def settle(text: str) -> dict[str, Any]:
         uneven = "The document, as it is now" in text and "spoken on 3; silent on 2, 4" in text
-        change = {"filter": {"text_exact": NOTICE, "min_page": 2}, "set": {"type": "artifact", "reason": "footer"}}
+        change = {"filter": {"text_exact": NOTICE, "min_page": 2}, "set": {"silent_because": "footer"}}
         return _call(*([("bulk_update_elements", change)] if uneven else []), ("finish", {"summary": "done"}))
 
     reader = _happy("a")

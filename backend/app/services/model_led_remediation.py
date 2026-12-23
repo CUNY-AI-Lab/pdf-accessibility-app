@@ -32,6 +32,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from app.config import Settings
 from app.pipeline.alt_text import AltTextResult
 from app.services.llm_client import (
@@ -82,6 +84,8 @@ MAX_IMAGES = 16
 # The Gateway refuses a request over 16 MiB; this leaves room for the rest of one.
 PICTURE_BYTES = 12_000_000
 EMPTY_REPLIES = 3
+# A request that is wrong as it stands, or too large.
+REFUSED_AS_SENT = {400, 413}
 # Tries after a model says it is too busy. Requests wait their turn at a pace it
 # accepts, so being refused this often means the service is down.
 BUSY_RETRIES = 10
@@ -114,6 +118,8 @@ HELD_LEVELS = (
     "under, so these can be no deeper where they are read now. If a heading that belongs above one is read after "
     "it, the order is what is wrong:"
 )
+
+NOTHING_READS_DIFFERENTLY = "After your changes, everything is read exactly as it was before them."
 
 SPOKEN_AGAIN = "Printed in the same place on several pages, and spoken on some but silent on others:"
 
@@ -213,6 +219,8 @@ class FixerRun:
     turns: int = 0
     ended: str = "finished"  # or "repeating", "silent", "failed"
     summary: str = ""
+    # The document as the fixer was last shown it.
+    document_shown: str = ""
 
 
 # Pages one fixer looks after together, or (None,) for the document as a whole.
@@ -800,14 +808,23 @@ class Fixers:
             ]
         )
 
-    async def _after_changes(self, places: Section, digests: dict[int, str]) -> str:
-        """How things read now that a fixer has changed them."""
-        await self.plan.read_back()
-        changed = [p for p, was in digests.items() if self.plan.plan_digest([p]) != was]
-        notes = [self._page_now(p, self.plan.serialize_page_elements(p)) for p in changed]
-        if None in places:
-            notes.append(self._document_now())
-        return "After your changes:\n\n" + "\n\n".join(notes)
+    async def _after_changes(self, run: FixerRun, before: dict[int, tuple[dict[str, Any], str]]) -> str:
+        """How things read now that a fixer has changed them: its own pages as
+        they are, and on others only what is different, as one change can be to
+        every page there is. ``before`` has each page's snapshot and reading."""
+        plan = self.plan
+        changed = [page for page, (was, _) in before.items() if plan.differs(page, was)]
+        await plan.read_back()
+        notes = []
+        for page in changed:
+            if page in run.places:
+                notes.append(self._page_now(page, plan.serialize_page_elements(page)))
+            elif different := plan.what_changed(page, *before[page]):
+                notes.append(f"What is different on page {page + 1}:\n{_json(pages_from_one(different))}")
+        if None in run.places and (now := self._document_now()) != run.document_shown:
+            notes.append(now)
+            run.document_shown = now
+        return "\n\n".join(["After your changes:", *notes]) if notes else NOTHING_READS_DIFFERENTLY
 
     async def _document_brief(self, *, with_image: bool) -> list[dict[str, Any]]:
         blocks = [_text(self._document_now())]
@@ -907,6 +924,7 @@ class Fixers:
         offered = {tool["function"]["name"] for tool in tools}
 
         async def opening(*, restarted: bool) -> list[dict[str, Any]]:
+            run.document_shown = self._document_now() if None in run.places else ""
             return [
                 {"role": "system", "content": FIXER_PROMPT},
                 {
@@ -919,14 +937,28 @@ class Fixers:
 
         messages = await opening(restarted=False)
         opening_images = count_images(messages)
+        opened_with, opened_at = len(messages), self.plan.revision
         seen: Counter[tuple[str, str, str]] = Counter()
         empty = 0
         while True:
             if count_images(messages) >= opening_images + MAX_IMAGES:
-                messages = await opening(restarted=True)
-            response = await chat(
-                self.client, messages, effort=self.effort, tools=tools, tool_choice="auto"
-            )
+                messages, opened_at = await opening(restarted=True), self.plan.revision
+            try:
+                response = await chat(
+                    self.client, messages, effort=self.effort, tools=tools, tool_choice="auto"
+                )
+            except httpx.HTTPStatusError as exc:
+                # It took the opening, so what has been added since is what it
+                # will not take, such as more than the model can hold.
+                if (
+                    exc.response.status_code not in REFUSED_AS_SENT
+                    or len(messages) == opened_with
+                    or self.plan.revision == opened_at
+                ):
+                    raise
+                logger.warning("The conversation about %s was refused; starting again from how it is now", run.places)
+                messages, opened_at = await opening(restarted=True), self.plan.revision
+                continue
             run.turns += 1
             message = response["choices"][0]["message"]
             calls = message.get("tool_calls") or []
@@ -950,7 +982,7 @@ class Fixers:
             upheld = False
             before = self.plan.revision
             mine = sorted(scope) if scope is not None else range(self.plan.page_count)
-            digests = {page: self.plan.plan_digest([page]) for page in mine}
+            shown = {page: (self.plan.page_snapshot(page), self.plan.reading(page)) for page in mine}
             for call in calls:
                 name = call["function"]["name"]
                 raw = call["function"].get("arguments") or "{}"
@@ -991,7 +1023,7 @@ class Fixers:
                 return
             news = images
             if self.plan.revision != before:
-                news = [*news, _text(await self._after_changes(run.places, digests))]
+                news = [*news, _text(await self._after_changes(run, shown))]
             open_problems = [p for p in problems if not self.reviewers.closed(p)]
             if len(problems) > 1 and open_problems and finished is None and names <= COMPLETE_IN_ONE_TURN:
                 listed = "\n".join(f"- {p.id}: {p.problem}" for p in open_problems)
