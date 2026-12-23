@@ -243,15 +243,17 @@ _BULLET_MARK = r"(?:[\u2022\u2023\u25aa-\u25ab\u25cb\u25cf\u25a0\u25e6\u2043\u22
 _BULLET = re.compile(rf"^((?: {{2}})*- ){_BULLET_MARK}", re.MULTILINE)
 
 
+# The reader's own marks are characters that Unicode keeps for a program's
+# use, so that no file's text holds them (Unicode Standard, 23.7).
 # Set in before a list item's later paragraph by the reader, apart from any
 # blanks in the file's own text, which are made one.
-_ITEM_SET_IN = "\ue000"
+_ITEM_SET_IN = "\ufdd0"
 # Before a line's mark as a heading or list item, until the page is whole. A
 # line that begins with a dash or # and lacks it has those printed.
-_MARKED = "\ue001"
+_MARKED = "\ufdd1"
 # Before words on another page than those before them in the same paragraph,
 # heading or list item: the number of that page.
-_TURN = re.compile("\ue002(\\d+)\ue002")
+_TURN = re.compile("\ufdd2(\\d+)\ufdd2")
 _OPEN_OR_CLOSED = re.compile(r"<(/?)(link|lang)\b[^>]*>")
 _OPEN_OR_CLOSED_IN_CELL = re.compile(r"<(/?)(link|lang|ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td)\b[^>]*>")
 # A row of a table inside a cell of which nothing is said before the page turns.
@@ -450,7 +452,7 @@ def _screen_reader_text(
             """The text, with a mark before it where its block goes on on this page."""
             if page is not None and figure_descriptions and block_page and (cut_row[0] or not in_cell[0]):
                 if block_page[-1] not in (None, page):
-                    text = f"\ue002{page}\ue002{text}"
+                    text = f"\ufdd2{page}\ufdd2{text}"
                 block_page[-1] = page
             return text
 

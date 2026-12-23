@@ -1238,11 +1238,11 @@ async def test_text_that_runs_over_a_page_is_shown_on_each_page_it_is_on(tmp_pat
 
 
 def test_a_link_or_language_that_runs_over_a_page_is_marked_on_both() -> None:
-    assert _by_page("Ver <lang es><link>el \ue0024\ue002sitio</link></lang> hoy", 3) == [
+    assert _by_page("Ver <lang es><link>el \ufdd24\ufdd2sitio</link></lang> hoy", 3) == [
         (3, "Ver <lang es><link>el </link></lang>"),
         (4, "<lang es><link>sitio</link></lang> hoy"),
     ]
-    assert _by_page("<lang es>\ue0024\ue002hoy</lang>", 3) == [(3, ""), (4, "<lang es>hoy</lang>")]
+    assert _by_page("<lang es>\ufdd24\ufdd2hoy</lang>", 3) == [(3, ""), (4, "<lang es>hoy</lang>")]
 
 
 async def test_part_of_a_paragraph_can_be_split_off_or_made_something_else(tmp_path: Path) -> None:

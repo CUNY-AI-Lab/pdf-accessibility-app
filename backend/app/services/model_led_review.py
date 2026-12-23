@@ -108,7 +108,8 @@ printed, and <li> each item, <h1> to <h6> a heading there, <table> a table print
 inside it, and <p> each of its paragraphs when it has several;
 [Picture: ...] is a picture's description; [Field 0: ...] is a form field, with its number on the
 page, which is not spoken, its name and what kind it is, at the place where it is announced. The
-file has each of them, also where the page draws no box or line for one; <link> marks a link; <lang es> marks a passage,
+file has each of them, also where the page draws no box or line for one; \u25af is a character
+the file gives no meaning, so that nothing is heard for it; <link> marks a link; <lang es> marks a passage,
 and lang="es" a table, row or cell, as being in that language. The words come from the file
 itself. Except on a scanned page, its letters and digits are what the author typed, whatever
 small print seems to show in the picture. Files garble symbols, and now and then lose letters."""
@@ -129,7 +130,6 @@ NOT_PROBLEMS = """\
   a PDF has to keep every link in reach
 - where a link can be clicked and where it goes: those are the author's. A link may cover only
   part of an address, and underlined words may not be a link in the file
-- \u25af in the spoken text: a symbol a later step repairs
 - letters, signs and subscripts inside a sentence of math, when each of them is spoken
 - a mistake the author made, such as a misspelling, a wrong number or a broken cross-reference,
   being spoken as it is printed: only the author can correct it
@@ -227,7 +227,8 @@ Reply with only JSON: {{"real": true or false, "undoes": true or false, "why": "
 fixed. "undoes" is true if fixing
 it would undo an earlier change you are told about."""
 
-_UNREADABLE_SYMBOL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd\ufffe\ufeff\ue000-\uf8ff]+")
+NO_MEANING = "\u25af"
+UNREADABLE_SYMBOL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd\ufffe\ufeff\ue000-\uf8ff]+")
 
 
 @dataclass
@@ -269,8 +270,9 @@ def _words(text: str) -> str:
 
 
 def spoken_for_review(text: str) -> str:
-    """The spoken text with symbols the font step repairs later shown as one mark."""
-    return _UNREADABLE_SYMBOL.sub("\u25af", text)
+    """The spoken text with characters that have no meaning, which would be
+    invisible to a model as well, shown as one mark."""
+    return UNREADABLE_SYMBOL.sub(NO_MEANING, text)
 
 
 # The marks the screen reader text (structure_text.py) adds of its own: the

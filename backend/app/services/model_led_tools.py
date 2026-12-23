@@ -222,9 +222,9 @@ PAGE_TOOLS = [
         "Speak other words in place of some words of an element as the file has them, such as "
         "garbled characters, a lost letter or a symbol said aloud. The rest of the element, and its "
         "links, stay as they are. If the `words` are there more than once, `occurrence` says which, "
-        "counting from 1. For a table, give the cell's row and column. An empty `spoken` makes those words silent; the same words again "
+        f"counting from 1, or {EVERY} for all of them. For a table, give the cell's row and column. An empty `spoken` makes those words silent; the same words again "
         "as `spoken` undo a replacement.",
-        {"id": INTEGER, "words": TEXT, "spoken": TEXT, "row": PLACE, "col": PLACE, "occurrence": {"type": "integer", "minimum": 1}},
+        {"id": INTEGER, "words": TEXT, "spoken": TEXT, "row": PLACE, "col": PLACE, "occurrence": {"type": "integer", "minimum": EVERY}},
         "id",
         "words",
         "spoken",

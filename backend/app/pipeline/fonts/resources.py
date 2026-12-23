@@ -188,6 +188,7 @@ class _FontResourceWalker:
         self.object_key = object_key
         self.seen_resources = set()
         self.seen_appearances = set()
+        self.inside_forms = set()
 
     def _font_mapping(self, obj):
         return (
@@ -226,10 +227,14 @@ class _FontResourceWalker:
                 subtype = xobject_dict.get("/Subtype")
             if subtype != pikepdf.Name("/Form"):
                 continue
-            child_resources = _resolve_dictionary(xobject_dict.get("/Resources"))
-            if self.policy.inherit_resources:
-                child_resources = child_resources or resources
-            yield from self._walk_resources(child_resources)
+            # A form with no resources of its own uses these, whose fonts are
+            # already given. One can be listed among its own.
+            form_key = self.object_key(xobject_dict)
+            if form_key and form_key in self.inside_forms:
+                continue
+            self.inside_forms.add(form_key)
+            yield from self._walk_resources(_resolve_dictionary(xobject_dict.get("/Resources")))
+            self.inside_forms.discard(form_key)
 
     def _walk_appearance_object(self, obj, fallback_resources=None) -> Iterator[object]:
         appearance_obj = _resolve_dictionary(obj)

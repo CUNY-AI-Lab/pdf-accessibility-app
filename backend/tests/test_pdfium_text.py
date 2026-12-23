@@ -46,6 +46,9 @@ def _page_text(tmp_path: Path, content: bytes, box: dict[str, float] = WHOLE_PAG
         (b"BT /F1 12 Tf 20 250 Td [(M) -111.5 (\xa8) 444.5 (obius)] TJ ET", "Möbius"),
         (b"BT /F1 12 Tf 20 250 Td [(cafe) 444.5 (\xb4) -111.5 ( noir)] TJ ET", "café noir"),
         (b"BT /F1 12 Tf 20 250 Td (Don\xb4t) Tj ET", "Don´t"),
+        # A slash over a relation, as TeX negates one, and beside one.
+        (b"BT /F1 12 Tf 20 250 Td [(a) -300 (=) 431 (/) -453 (b)] TJ ET", "a ≠ b"),
+        (b"BT /F1 12 Tf 20 250 Td (a/=b) Tj ET", "a/=b"),
         # A space drawn by itself in a line set tight, between words and after a hyphen that breaks one.
         (b"BT /F1 12 Tf 20 250 Td (years) Tj 29.35 0 Td ( ) Tj 1.2 0 Td (in) Tj ET", "years in"),
         (b"BT /F1 12 Tf 20 250 Td (evalu-) Tj 33 0 Td ( ) Tj -33 -14 Td (ated) Tj ET", "evaluated"),

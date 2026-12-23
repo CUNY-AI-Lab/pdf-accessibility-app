@@ -67,7 +67,14 @@ from app.pipeline.tagger_table_structure import (
 from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
 from app.services.form_fields import spoken_field
-from app.services.model_led_review import Problem, page_digest, spoken_for_review, without_marks
+from app.services.model_led_review import (
+    NO_MEANING,
+    UNREADABLE_SYMBOL,
+    Problem,
+    page_digest,
+    spoken_for_review,
+    without_marks,
+)
 from app.services.page_letters import letters_at
 from app.services.pdf_inspection import inspection_pdf
 from app.services.structure_text import screen_reader_page_markdown
@@ -972,7 +979,7 @@ def _replaced_words(owner: dict[str, Any]) -> list[dict[str, str]]:
     if str(owner.get("actual_text") or "").strip():
         return []
     return [
-        {"words": p["words"], "spoken": p["spoken"]}
+        {"words": spoken_for_review(p["words"]), "spoken": p["spoken"]}
         for p in owner.get("passages") or []
         if _is_replaced(p)
     ]
@@ -1124,12 +1131,17 @@ class WordPlace:
     drawn_at: dict[str, list[dict[str, float]]]
 
 
+def _around_unreadable(reading: str) -> list[str]:
+    """Each character with no meaning in what is spoken, with the words around it."""
+    spoken = " ".join(without_marks(reading).split())
+    return [spoken[max(at.start() - 20, 0) : at.end() + 20].strip() for at in re.finditer(NO_MEANING, spoken)]
+
+
 def _word_places_sync(
     input_pdf: Path, page_index: int, boxes: list[dict[str, float]], words: str
 ) -> list[WordPlace]:
     """Each place these words stand inside the boxes, in the order the page's
-    text runs: as words of their own if they are there, else within others. A
-    word broken at the end of a line may be given with its hyphen or without."""
+    text runs, as words of their own or within others. A word broken at the end of a line may be given with its hyphen or without."""
     drawn = _drawn_characters(input_pdf, page_index)
     # Each squeezed letter with its character's box and number, and whether a word starts there.
     letters: list[tuple[str, CharBox, bool, int]] = []
@@ -1149,9 +1161,8 @@ def _word_places_sync(
         letters += [(letter, box, starts and at == 0, number) for at, letter in enumerate(squeezed)]
         previous = box
     text = "".join(LINE_END_HYPHEN if drawn[number][0] == LINE_END_HYPHEN else letter for letter, *_, number in letters)
-    wanted = f"{LINE_END_HYPHEN}?".join(
-        f"[-{LINE_END_HYPHEN}]" if letter == "-" else re.escape(letter) for letter in _squeezed(words)
-    )
+    marks = {"-": f"[-{LINE_END_HYPHEN}]", NO_MEANING: UNREADABLE_SYMBOL.pattern}
+    wanted = f"{LINE_END_HYPHEN}?".join(marks.get(letter) or re.escape(letter) for letter in _squeezed(words))
     places = []
     for match in re.finditer(wanted, text) if wanted else ():
         start, end = match.start(), match.end()
@@ -1168,10 +1179,10 @@ def _word_places_sync(
                 drawn_at=_drawn_at(drawn, {number for *_, number in held}),
                 before=_shown("".join(char for char, *_ in drawn[first : letters[match.start()][3]])).strip(),
                 after=_shown("".join(char for char, *_ in drawn[letters[match.end() - 1][3] + 1 : last + 1])).strip(),
-                around=" ".join(around.split()),
+                around=" ".join(spoken_for_review(around).split()),
             )
         )
-    return [place for place in places if not place.before and not place.after] or places
+    return places
 
 
 def _in_frame(drawn_at: dict[str, list[dict[str, float]]], frame: PageFrame) -> dict[str, list[dict[str, float]]]:
@@ -2299,7 +2310,7 @@ class RemediationPlan:
                 entry["level"] = level
             if eid in begin_lists:
                 entry["begins_list"] = True
-            entry["text"] = str(elem.get("text") or "")[:400]
+            entry["text"] = spoken_for_review(str(elem.get("text") or "")[:400])
             if isinstance(elem.get("bbox"), dict):
                 entry["box"] = self._box_shown(page, elem["bbox"])
             if elem.get("extra_bboxes"):
@@ -3492,10 +3503,10 @@ class RemediationPlan:
         taken_back = [
             p
             for p in owner.get("passages") or []
-            if _is_replaced(p) and _squeezed(p["words"]) == _squeezed(words) == _squeezed(spoken)
+            if _is_replaced(p) and _squeezed(spoken_for_review(p["words"])) == _squeezed(words) == _squeezed(spoken)
         ]
-        if len(taken_back) == 1:
-            owner["passages"] = [p for p in owner["passages"] if p is not taken_back[0]]
+        if len(taken_back) == 1 or (taken_back and occurrence == EVERY):
+            owner["passages"] = [p for p in owner["passages"] if not any(p is again for again in taken_back)]
             self._touched(page)
             return {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}
         frame = self.frames()[page]
@@ -3518,44 +3529,54 @@ class RemediationPlan:
         if not found:
             return {"ok": False, "error": f'"{words[:80]}" is not in its text as the file has it.'}
         # As a word of its own, where it is one: "o" as a bullet, not every o.
-        found = [place for place in found if not (place.before or place.after)] or found
-        if occurrence is not None and not 1 <= occurrence <= len(found):
+        # A sign is one wherever it stands.
+        own = [place for place in found if not any(char.isalnum() for char in place.before + place.after)]
+        inside = 0
+        if own and any(char.isalnum() for char in words):
+            found, inside = own, len(found) - len(own)
+        if occurrence not in (None, EVERY) and not 1 <= occurrence <= len(found):
             return {"ok": False, "error": f'"{words[:80]}" is in its text {len(found)} times, not {occurrence}.'}
         if occurrence is None and len(found) > 1:
             listed = "; ".join(f'{n}: "…{place.around}…"' for n, place in enumerate(found, 1))
             return {
                 "ok": False,
                 "error": f'"{words[:80]}" is in its text {len(found)} times. Give `occurrence` to say '
-                f"which: {listed}",
+                f"which, or {EVERY} for all of them: {listed}",
             }
-        place = found[(occurrence or 1) - 1]
-        chars = place.chars
-        holders = {self._link_holding(page, char) for char in chars}
-        if len(holders) > 1:
-            inside = ", ".join(str(link) for link in sorted(h for h in holders if h is not None))
+        places = found if occurrence == EVERY else [found[(occurrence or 1) - 1]]
+        for holders in ({self._link_holding(page, char) for char in place.chars} for place in places):
+            if len(holders) < 2:
+                continue
+            links = ", ".join(str(link) for link in sorted(h for h in holders if h is not None))
             return {
                 "ok": False,
-                "error": f'"{words[:80]}" is partly the words of link {inside} and partly not, so '
+                "error": f'"{words[:80]}" is partly the words of link {links} and partly not, so '
                 "this was not applied: the link would be left with none of its own words. Replace "
                 "words wholly inside the link, or wholly outside it. Where whole printed words "
                 "can't be split that way, these tools can't change them.",
             }
-        words, spoken = (
-            f"{place.before}{' '.join(text.split())}{place.after}" for text in (words, spoken)
-        )
-        if question := self._question(f'"{words[:80]}" in element {elem_id}', {"text": words}, spoken):
-            return {"ok": False, "error": question}
-        drawn_at = _in_frame(place.drawn_at, frame)
-        passages = [
-            p
-            for p in owner.get("passages") or []
-            if not (_is_replaced(p) and all(p.get(kind) == drawn_at.get(kind) for kind in ("boxes", "letters")))
-        ]
-        if spoken != words:
-            passages.append({"words": words, "spoken": spoken, "silent": not spoken} | drawn_at)
+        passages = list(owner.get("passages") or [])
+        for place in places:
+            # Printed words are tagged whole.
+            now, then = (f"{place.before}{' '.join(text.split())}{place.after}" for text in (words, spoken))
+            if place is places[0] and (
+                question := self._question(f'"{now[:80]}" in element {elem_id}', {"text": now}, then)
+            ):
+                return {"ok": False, "error": question}
+            drawn_at = _in_frame(place.drawn_at, frame)
+            passages = [
+                p
+                for p in passages
+                if not (_is_replaced(p) and all(p.get(kind) == drawn_at.get(kind) for kind in ("boxes", "letters")))
+            ]
+            if then != now:
+                passages.append({"words": now, "spoken": then, "silent": not then} | drawn_at)
         owner["passages"] = passages
         self._touched(page)
-        return {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}
+        done = {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}
+        if inside:
+            done["left"] = f'"{words[:80]}" is also part of {inside} longer words here, which stay as they are.'
+        return done
 
     def _set_labels(
         self, store: str, kind: str, field: str, updates: list[dict[str, Any]]
@@ -4600,6 +4621,20 @@ class RemediationPlan:
             )
             for page in range(self.page_count)
             for eid in self._unheard(page)
+        ]
+        problems += [
+            Problem(
+                page=page,
+                kind="wrong_words",
+                quote="; ".join(places[:10]),
+                problem=f"The file gives {len(places)} of the printed characters here no meaning, shown as "
+                f"{NO_MEANING}, so nothing is heard for them.",
+                fix="Give each the words or the sign that the page prints there, with replace_words, or silence it "
+                "there if it only decorates.",
+                models={CHECKS},
+            )
+            for page in range(self.page_count)
+            if (places := _around_unreadable(self.reading(page)))
         ]
         problems += [
             Problem(

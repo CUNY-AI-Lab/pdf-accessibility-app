@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from enum import StrEnum
 from functools import lru_cache
 from io import BytesIO
@@ -11,7 +11,12 @@ from pathlib import Path
 import pikepdf
 
 from app.pipeline.fonts.names import FONT_NAME_RE, _base_font_name
-from app.pipeline.fonts.symbols import _symbol_family, _symbol_font_unicode_map
+from app.pipeline.fonts.symbols import (
+    _symbol_family,
+    _symbol_font_unicode_map,
+    _symbol_tables,
+    can_be_said,
+)
 
 SAFE_IMPLICIT_STANDARD_BASEFONTS = frozenset(
     {
@@ -32,6 +37,12 @@ SAFE_IMPLICIT_STANDARD_BASEFONTS = frozenset(
 
 
 HEX_STR_RE = re.compile(r"<([0-9A-Fa-f]+)>")
+# To the next mark of any kind: some files leave out or mix up the ends.
+_BF_SECTION = re.compile(r"begin(bfchar|bfrange)(.*?)(?=(?:begin|end)bf(?:char|range)|\Z)", re.DOTALL)
+_BF_ENTRY = {
+    "bfchar": re.compile(r"<[^<>]*>\s*<[^<>]*>"),
+    "bfrange": re.compile(r"<[^<>]*>\s*<[^<>]*>\s*(?:<[^<>]*>|\[[^\]]*\])"),
+}
 
 
 MAX_TOUNICODE_BFRANGE_SPAN = 65536
@@ -137,6 +148,9 @@ def _glyph_name_to_unicode(glyph_name: str | None) -> str | None:
     if not text:
         tex_names = _tex_glyph_names()
         text = tex_names.get(raw) or tex_names.get(base) or ""
+    if text and not can_be_said(text):
+        # Adobe's list has private codes for the pieces of a tall brace.
+        text = _symbol_tables()["symbol"]["names"].get(raw, text)
     return text if _is_valid_unicode_text(text) else None
 
 
@@ -172,6 +186,8 @@ def _named_simple_encoding_map(encoding_name) -> dict[int, str]:
                 continue
             if _is_valid_unicode_text(text):
                 mapping[code] = text
+        # ISO 32000-1, Annex D.2: here it has the space and the hyphen again.
+        mapping |= {0xA0: " ", 0xAD: "-"}
         return mapping
 
     return {}
@@ -564,6 +580,17 @@ def _sanitize_text_showing_zero_bytes(
     return new_operands, 0
 
 
+def _cmap_lines(text: str) -> Iterator[str]:
+    """The sections of a CMap that map codes, one entry to a line. PostScript
+    puts line breaks, and spaces inside a hexadecimal string, anywhere."""
+    text = "\n".join(line.split("%", 1)[0] for line in text.splitlines())
+    for section in _BF_SECTION.finditer(text):
+        yield f"begin{section[1]}"
+        for entry in _BF_ENTRY[section[1]].findall(section[2]):
+            yield "".join(entry.split())
+        yield f"end{section[1]}"
+
+
 def _parse_tounicode_map(stream_obj) -> dict[int, str]:
     mapping, _ = _parse_tounicode_map_details(stream_obj)
     return mapping
@@ -598,10 +625,7 @@ def _parse_tounicode_map_details(
             return None
         return span
 
-    for raw_line in text.splitlines():
-        line = raw_line.split("%", 1)[0].strip()
-        if not line:
-            continue
+    for line in _cmap_lines(text):
         lower = line.lower()
         if lower.endswith("beginbfchar"):
             mode = _tounicode_transition(mode, "beginbfchar")

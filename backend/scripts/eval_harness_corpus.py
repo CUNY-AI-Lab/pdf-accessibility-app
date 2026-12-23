@@ -24,6 +24,7 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS.parent))
 
 from app.config import Settings  # noqa: E402
+from app.pipeline.fonts.tounicode import with_readable_characters  # noqa: E402
 from app.pipeline.tagger import tag_pdf  # noqa: E402
 from app.pipeline.validator import validate_pdf  # noqa: E402
 from app.services.llm_client import LlmClient, track_llm_usage  # noqa: E402
@@ -135,7 +136,7 @@ async def run_one(
         try:
             structure = json.loads((inputs_dir / "structure.json").read_text())
             args = json.loads((inputs_dir / "arguments.json").read_text())
-            input_pdf = inputs_dir / "input.pdf"
+            input_pdf = await with_readable_characters(inputs_dir / "input.pdf", out_sub / f"{stem}.readable.pdf")
             with track_llm_usage() as usage:
                 result = await remediate_with_harness(
                     input_pdf=input_pdf,

@@ -137,6 +137,7 @@ from app.pipeline.fonts.rules import FONT_RULE_FRAGMENT as FONT_RULE_FRAGMENT
 from app.pipeline.fonts.rules import FONT_UNICODE_RULE_MARKERS as FONT_UNICODE_RULE_MARKERS
 from app.pipeline.fonts.tounicode import _repair_pdf_tounicode as _repair_pdf_tounicode
 from app.pipeline.fonts.tounicode import _repair_pdf_tounicode_sync as _repair_pdf_tounicode_sync
+from app.pipeline.fonts.tounicode import with_readable_characters
 from app.pipeline.fonts.unembedded import unembedded_fonts
 from app.pipeline.language import bcp47_to_tesseract, tesseract_languages_to_bcp47
 from app.pipeline.llm_operations import (
@@ -2248,6 +2249,9 @@ async def _run_pipeline(
                 job_manager.emit_progress(job_id, step="ocr", status="skipped")
 
             raise_if_model_access_refused()
+            if _model_led(settings):
+                # Models can only judge and mend the words they are shown.
+                working_pdf = await with_readable_characters(working_pdf, job_dir / "readable.pdf")
 
             # ── Step 3: Structure Extraction ──
             current_step = "structure"

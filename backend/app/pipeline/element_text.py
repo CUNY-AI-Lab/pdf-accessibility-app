@@ -31,6 +31,9 @@ SPACING_ACCENTS = {
     "˘": "\u0306",  # breve
     "˙": "\u0307",  # dot above
     "˝": "\u030b",  # double acute
+    # The slash TeX draws over a relation to negate it: "not equal", "not in".
+    "/": "\u0338",
+    "\u0338": "\u0338",
 }
 # Letters TeX draws without their dot, to put an accent there.
 DOTLESS = {"ı": "i", "ȷ": "j"}
@@ -52,7 +55,8 @@ def readable(text: str) -> str:
 def accented(letter: str, accent: str) -> str | None:
     """The letter with this accent on it, if there is such a letter."""
     composed = unicodedata.normalize("NFC", DOTLESS.get(letter, letter) + SPACING_ACCENTS[accent])
-    return composed if letter.isalpha() and len(composed) == 1 else None
+    is_base = letter.isalpha() or SPACING_ACCENTS[accent] == "\u0338"
+    return composed if is_base and len(composed) == 1 else None
 
 
 def accounts_for(glyph_text: str, reference: str) -> bool:
