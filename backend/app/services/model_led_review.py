@@ -107,7 +107,8 @@ cut inside a list begins with <ul continued> or <ol continued>, inside an item o
 printed, and <li> each item, <h1> to <h6> a heading there, <table> a table printed
 inside it, and <p> each of its paragraphs when it has several;
 [Picture: ...] is a picture's description; [Field 0: ...] is a form field, with its number on the
-page, which is not spoken, its name and what kind it is, at the place where it is announced; <link> marks a link; <lang es> marks a passage,
+page, which is not spoken, its name and what kind it is, at the place where it is announced. The
+file has each of them, also where the page draws no box or line for one; <link> marks a link; <lang es> marks a passage,
 and lang="es" a table, row or cell, as being in that language. The words come from the file
 itself. Except on a scanned page, its letters and digits are what the author typed, whatever
 small print seems to show in the picture. Files garble symbols, and now and then lose letters."""
