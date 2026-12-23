@@ -2698,14 +2698,13 @@ class RemediationPlan:
             if not elem or not isinstance(elem.get("bbox"), dict):
                 return {"ok": False, "error": f"Element {elem_id} not found or has no box"}, []
             page, part, name = int(elem.get("page", 0)), elem["bbox"], f"Element {elem_id}"
-        elif page is not None and box is not None:
-            found = self._part_of_page(page, box)
+        elif page is None:
+            return {"ok": False, "error": "`page` is missing."}, []
+        else:
+            found = self._part_of_page(page, box or [0, 0, 1000, 1000])
             if isinstance(found, str):
                 return {"ok": False, "error": found}, []
-            part, name = found, f"Part {[round(side) for side in box]}"
-        else:
-            missing = "box" if box is None else "page"
-            return {"ok": False, "error": f"`{missing}` is missing. Give the page, and an element's id or a box."}, []
+            part, name = found, f"Part {[round(side) for side in box]}" if box else "All"
         padding = 24 if elem_id is not None else 0
         uri = await to_thread(_render_part_sync, self.input_pdf, page, part, padding)
         return {"ok": True, "page": page}, [

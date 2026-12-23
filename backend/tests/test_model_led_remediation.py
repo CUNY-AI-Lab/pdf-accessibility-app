@@ -3108,9 +3108,11 @@ async def test_any_part_of_a_page_can_be_seen_enlarged(tmp_path: Path, rotate: i
     assert share > 0.97 and enlarged > 3 * on_page
     # Whoever works on one page need not name it.
     assert (await run_tool(plan, "zoom", {"box": box}, pages=[0]))[1][1] == part[1]
-    for unclear in ({"page": 1}, {"box": box}):
-        refused, none = await run_tool(plan, "zoom", unclear)
-        assert not refused["ok"] and not none
+    refused, none = await run_tool(plan, "zoom", {"box": box})
+    assert not refused["ok"] and not none
+    # A page with no part named is all of it, at least as large as it is first shown.
+    result, all_of_it = await run_tool(plan, "zoom", {"page": 1})
+    assert result["ok"] and on_page <= dark(all_of_it)[1] < enlarged
 
 
 async def test_a_fixer_that_only_repeats_itself_is_ended(tmp_path: Path) -> None:
