@@ -37,6 +37,8 @@ as they are.
    any page, and change only its own. A table that runs
    over pages has one header row, the one it began with, and one header column, as a fixer of any
    of its pages last said.
+   After a change, a fixer is shown its own pages again as they are now, and on any other page only
+   what is different. One change here can be to every page of a long document.
 
 ## When it stops
 
@@ -167,6 +169,9 @@ wrong or more, and thought for longer (December 2026). `zoom` draws an element, 
 page, just as large. A conversation holds up to 17 or so, so the Worker relays requests of up to
 16 MiB, the Gateway's own limit. Above `LLM_MAX_REQUEST_BYTES` the client shrinks every picture in
 a request, which blurs them.
+
+A conversation with 16 more pictures than it began with, or one the model refuses, starts again from
+how things are now. Inkling 2 Small refuses one of more than about a million tokens.
 
 ## Where the code is
 
