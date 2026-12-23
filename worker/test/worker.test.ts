@@ -314,7 +314,7 @@ describe("the runner", () => {
     const inConversation = await runner(`/tasks/${id}/v1/chat/completions`, {
       method: "POST",
       lease: task.lease,
-      headers: { "x-cail-session-id": "page-3" },
+      headers: { "x-pdf-conversation": "page-3" },
       body: JSON.stringify({ model: "qwen3-vl", messages: [] }),
     });
     expect(relayedSchema.parse(await inConversation.json()).seen.conversation).toBe("page-3");

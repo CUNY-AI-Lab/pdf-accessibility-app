@@ -75,6 +75,8 @@ export async function upload(as?: Headers, name = "syllabus.pdf", bytes: Uint8Ar
 
 export function runner(path: string, init: RequestInit & { lease?: string } = {}): Promise<Response> {
   const headers = new Headers(init.headers);
+  // Doorway lets none of these in.
+  for (const name of [...headers.keys()]) if (name.startsWith("x-cail-")) headers.delete(name);
   if (!headers.has("x-pdf-runner-token")) headers.set("x-pdf-runner-token", "runner-secret");
   if (init.lease !== undefined) headers.set("x-pdf-job-token", init.lease);
   return SELF.fetch(`${ORIGIN}/pdf-accessibility/runner${path}`, { ...init, headers });

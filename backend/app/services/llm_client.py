@@ -213,6 +213,8 @@ class ModelEndpoint:
     # Calls with the same scope reach the same Gateway, so a model's format
     # capabilities learned in one job hold for the next. Empty means base_url.
     capability_scope: str = ""
+    # What carries a conversation's name there. This is the Gateway's own header.
+    conversation_header: str = "x-cail-session-id"
 
 
 def settings_model_endpoint(settings: Any) -> ModelEndpoint:
@@ -577,6 +579,7 @@ class LlmClient:
         cache_breakpoints: bool = False,
         rpm_limit: int = 0,
         thinking_seconds: float | None = None,
+        conversation_header: str = ModelEndpoint.conversation_header,
     ):
         if headers is None:
             token = api_key.strip()
@@ -601,6 +604,7 @@ class LlmClient:
         # Whether structured requests start with response_format json_schema.
         self.json_schema = json_schema
         self.cache_breakpoints = cache_breakpoints
+        self.conversation_header = conversation_header
         self.model = model
         self.max_request_bytes = max_request_bytes
         self.rpm_limit = max(0, int(rpm_limit))
@@ -675,7 +679,7 @@ class LlmClient:
             # Everything a job asks shares its access; without one, a client is a job.
             sent_at = await pacer.acquire(self.rpm_limit, id(_MODEL_ACCESS.get() or self))
             body = {"model": self.model, "messages": messages, **kwargs}
-            headers = {} if conversation is None else {"x-cail-session-id": conversation}
+            headers = {} if conversation is None else {self.conversation_header: conversation}
             if self.thinking_seconds is None:
                 response = await self.client.post("/chat/completions", json=body, headers=headers)
                 return self._taken(response, pacer, sent_at)
@@ -748,6 +752,7 @@ def make_llm_client_with_overrides(
         api_key="",
         headers=endpoint.headers,
         capability_scope=endpoint.capability_scope,
+        conversation_header=endpoint.conversation_header,
         json_schema=bool(getattr(settings, "llm_json_schema", False)),
         cache_breakpoints=bool(getattr(settings, "llm_cache_breakpoints", False)),
         model=resolved_model,
