@@ -172,9 +172,11 @@ def install_llm_cassette(directory: Path | None, mode: str = "replay") -> None:
         raise ValueError(f"cassette mode must be one of {CASSETTE_MODES}")
     call = llm_client.LlmClient._do_chat_completion
 
-    async def taped_call(self, messages: list[dict], **kwargs) -> dict:
+    async def taped_call(
+        self, messages: list[dict], *, conversation: str | None = None, **kwargs
+    ) -> dict:
         if directory is None:
-            payload = await call(self, messages, **kwargs)
+            payload = await call(self, messages, conversation=conversation, **kwargs)
             count_usage(payload)
             return payload
         key = cassette_key(self.model, messages, kwargs)
@@ -188,7 +190,7 @@ def install_llm_cassette(directory: Path | None, mode: str = "replay") -> None:
             ledger.cassette["missing"] += 1
             raise CassetteMiss(f"no recorded response for request {key[:12]} ({self.model})")
         else:
-            payload = await call(self, messages, **kwargs)
+            payload = await call(self, messages, conversation=conversation, **kwargs)
             recorded = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             entry = {"model": self.model, "recorded": recorded, "response": payload}
             write_atomically(path, json.dumps(entry).encode())

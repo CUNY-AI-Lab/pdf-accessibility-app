@@ -33,7 +33,7 @@ def test_llm_client_honors_retry_after_header(monkeypatch):
     attempts = {"count": 0}
     sleeps: list[float] = []
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         attempts["count"] += 1
         request = client.client.build_request("POST", path, json=json)
         if attempts["count"] == 1:
@@ -68,7 +68,7 @@ def test_a_model_missing_from_the_catalog_is_asked_again(monkeypatch, code, answ
     )
     remaining = list(answers)
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         request = client.client.build_request("POST", path, json=json)
         if (status := remaining.pop(0)) == 200:
             return _ok_response(request)
@@ -108,7 +108,7 @@ def test_llm_client_retries_transport_error_then_succeeds(monkeypatch):
     attempts = {"count": 0}
     sleeps: list[float] = []
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         attempts["count"] += 1
         request = client.client.build_request("POST", path, json=json)
         if attempts["count"] < 3:
@@ -140,7 +140,7 @@ def test_llm_client_limits_concurrency(monkeypatch):
     )
     state = {"active": 0, "max_seen": 0}
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         state["active"] += 1
         state["max_seen"] = max(state["max_seen"], state["active"])
         try:
@@ -175,7 +175,7 @@ def test_llm_client_tracks_usage_cost(monkeypatch):
         max_concurrency=1,
     )
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         request = client.client.build_request("POST", path, json=json)
         return _ok_response(
             request,
@@ -218,7 +218,7 @@ def test_a_read_timeout_is_not_repeated(monkeypatch):
     )
     attempts = {"count": 0}
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         attempts["count"] += 1
         request = client.client.build_request("POST", path, json=json)
         raise httpx.ReadTimeout("no answer in time", request=request)
@@ -243,7 +243,7 @@ def _refusing_client(monkeypatch, response: httpx.Response, *, max_retries: int 
     )
     posts: list[str] = []
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         posts.append(path)
         response.request = client.client.build_request("POST", path, json=json)
         return response
@@ -388,6 +388,25 @@ def test_job_endpoint_replaces_the_settings_key():
     assert job_client.client.headers["x-pdf-job-token"] == "lease"
     asyncio.run(app_client.close())
     asyncio.run(job_client.close())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thinking_seconds", [None, 5])
+async def test_a_conversation_is_named_to_the_gateway_and_not_to_the_model(thinking_seconds):
+    sent = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append((request.headers.get("x-cail-session-id"), json.loads(request.content)))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    client = LlmClient("https://gw.example/v1", "", "writer", thinking_seconds=thinking_seconds)
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="https://gw.example/v1")
+    await client.chat_completion([], conversation="page 3", temperature=1)
+    await client.chat_completion([], temperature=1)
+    await client.close()
+
+    assert [name for name, _ in sent] == ["page 3", None]
+    assert sent[0][1] == sent[1][1] and "conversation" not in sent[0][1]
 
 
 def _streaming_client(events: list[tuple[float, dict | str]], thinking_seconds: float) -> LlmClient:

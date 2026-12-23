@@ -99,6 +99,8 @@ flowchart LR
   call to the Gateway with the person's own leg, so spend lands on the
   person's budget and the Gateway rechecks membership and quota on every
   call. A refused credential fails the job instead of being papered over.
+  A request may name its conversation in `X-CAIL-Session-Id`, which the
+  Worker passes on.
 - **Time.** Work is not queued when the person's Gateway leg has under an
   hour left. A task's deadline is the earlier of three hours and the leg's
   expiry; a lease lasts three minutes and is renewed by progress. A job

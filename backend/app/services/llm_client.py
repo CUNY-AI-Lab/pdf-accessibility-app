@@ -615,7 +615,12 @@ class LlmClient:
             self.max_request_bytes,
         )
 
-    async def chat_completion(self, messages: list[dict], **kwargs) -> dict:
+    async def chat_completion(
+        self, messages: list[dict], *, conversation: str | None = None, **kwargs
+    ) -> dict:
+        """One answer. Requests that name the same ``conversation`` are sent to the
+        same copy of the model where they can be, which has already read what they
+        begin with and charges less to read it again."""
         attempt = RequestAttempt(self.max_retries + 1)
         try:
             raise_if_model_access_refused()
@@ -626,7 +631,9 @@ class LlmClient:
                 raise_if_model_access_refused()
                 attempt.transition(RequestState.REQUESTING)
                 try:
-                    response = await self._do_chat_completion(messages, **prepared)
+                    response = await self._do_chat_completion(
+                        messages, conversation=conversation, **prepared
+                    )
                 except Exception as exc:
                     busy = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429
                     if busy:
@@ -658,7 +665,9 @@ class LlmClient:
             attempt.transition(RequestState.FAILED)
             raise
 
-    async def _do_chat_completion(self, messages: list[dict], **kwargs) -> dict:
+    async def _do_chat_completion(
+        self, messages: list[dict], *, conversation: str | None = None, **kwargs
+    ) -> dict:
         raise_if_model_access_refused()
         async with self._semaphore:
             raise_if_model_access_refused()
@@ -666,10 +675,12 @@ class LlmClient:
             # Everything a job asks shares its access; without one, a client is a job.
             sent_at = await pacer.acquire(self.rpm_limit, id(_MODEL_ACCESS.get() or self))
             body = {"model": self.model, "messages": messages, **kwargs}
+            headers = {} if conversation is None else {"x-cail-session-id": conversation}
             if self.thinking_seconds is None:
-                return self._taken(await self.client.post("/chat/completions", json=body), pacer, sent_at)
+                response = await self.client.post("/chat/completions", json=body, headers=headers)
+                return self._taken(response, pacer, sent_at)
             body |= {"stream": True, "stream_options": {"include_usage": True}}
-            async with self.client.stream("POST", "/chat/completions", json=body) as response:
+            async with self.client.stream("POST", "/chat/completions", json=body, headers=headers) as response:
                 streamed = response.headers.get("content-type", "").startswith("text/event-stream")
                 if response.is_error or not streamed:
                     await response.aread()

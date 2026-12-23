@@ -37,8 +37,10 @@ as they are.
    any page, and change only its own. A table that runs
    over pages has one header row, the one it began with, and one header column, as a fixer of any
    of its pages last said.
-   After a change, a fixer is shown its own pages again as they are now, and on any other page only
-   what is different. One change here can be to every page of a long document.
+   After a change, a fixer is shown only what is different, as lines gone and lines new, and can ask
+   for the whole page with `inspect_pages`. All that it was shown stays in the conversation and is
+   paid for again with every turn. In December 2026 trials sending a changed page whole took about
+   2.5 times the text.
 
 ## When it stops
 
@@ -164,13 +166,20 @@ then about 80 a minute. Each answer took about 2 seconds however many were open,
 document's time is mostly its number of requests over that rate. When Cloudflare does refuse a
 request, every request to that model waits before trying again. 
 
+Everything asked about one page, by its fixers and its readers, goes under one name in
+`X-CAIL-Session-Id`. The Gateway turns it into Cloudflare's session affinity, so those requests
+reach the same copy of the model, and what it has already read costs a third as much. Without a
+name, four of 18 turns in a December 2026 test were charged in full; with one, none were.
+
 Answers are streamed. A model still thinking after four minutes, with nothing of its answer
 begun, is asked again to think less, which for Inkling 2 Small is only a request. An answer that
 has begun may take as long as it needs: writing out a page of large tables takes most of a minute.
 
 Pictures of pages are 2,200 pixels on their longer side. From one that size Inkling 2 Small copied
 every number we asked for from two dense pages of tables; at 1,210 it got a third of the rows
-wrong or more, and thought for longer (December 2026). `zoom` draws an element, or any part of a
+wrong or more, and thought for longer (December 2026). The picture with each element numbered has
+to be that size too: at 1,100 it put 7% of a table's and a program's numbers on the wrong words,
+against none. `zoom` draws an element, or any part of a
 page, just as large. A conversation holds up to 17 or so, so the Worker relays requests of up to
 16 MiB, the Gateway's own limit. Above `LLM_MAX_REQUEST_BYTES` the client shrinks every picture in
 a request, which blurs them.

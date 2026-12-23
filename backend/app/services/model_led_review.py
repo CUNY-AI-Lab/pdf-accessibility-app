@@ -407,12 +407,18 @@ async def chat(
 
 
 async def ask(
-    client: LlmClient, system: str, content: list[dict[str, Any]], *, effort: str
+    client: LlmClient,
+    system: str,
+    content: list[dict[str, Any]],
+    *,
+    effort: str,
+    conversation: str | None = None,
 ) -> str:
     response = await chat(
         client,
         [{"role": "system", "content": system}, {"role": "user", "content": content}],
         effort=effort,
+        conversation=conversation,
     )
     return str(response["choices"][0]["message"].get("content") or "")
 
@@ -427,6 +433,7 @@ async def review_with(
     *,
     pages: list[int] | None,
     effort: str,
+    conversation: str | None = None,
 ) -> list[Problem] | None:
     """One reviewer's problems, or None when it gave no usable answer."""
     for attempt in range(READ_ATTEMPTS):
@@ -435,7 +442,7 @@ async def review_with(
             {"type": "text", "text": "Reply with only the JSON object described, and nothing else."},
         ]
         try:
-            answer = await ask(client, system, blocks, effort=effort)
+            answer = await ask(client, system, blocks, effort=effort, conversation=conversation)
             problems = parse_problems(answer, pages=pages, model=client.model)
         except (ModelAccessRefused, asyncio.CancelledError):
             raise
@@ -502,14 +509,20 @@ class Opinion:
 
 
 async def arbitrate(
-    client: LlmClient, content: list[dict[str, Any]], *, effort: str, whole: bool = False
+    client: LlmClient,
+    content: list[dict[str, Any]],
+    *,
+    effort: str,
+    whole: bool = False,
+    conversation: str | None = None,
 ) -> Opinion:
     """Whether a disputed problem, on a page or in the ``whole`` document, is
     real. No readable answer keeps it."""
     prompt = _arbiter_prompt(whole=whole)
     for _ in range(READ_ATTEMPTS):
         try:
-            parsed = read_json(await ask(client, prompt, content, effort=effort))
+            answer = await ask(client, prompt, content, effort=effort, conversation=conversation)
+            parsed = read_json(answer)
         except (ModelAccessRefused, asyncio.CancelledError):
             raise
         except Exception as exc:  # noqa: BLE001

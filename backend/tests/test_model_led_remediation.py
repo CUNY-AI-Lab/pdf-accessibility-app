@@ -13,6 +13,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast
 
@@ -163,9 +164,14 @@ class Model:
         self.model = name
         self.answer = answer
         self.sent: list[str] = []
+        # The conversation that each of them was sent in.
+        self.conversations: list[str | None] = []
 
-    async def chat_completion(self, messages: list[dict[str, Any]], **_: Any) -> dict[str, Any]:
+    async def chat_completion(
+        self, messages: list[dict[str, Any]], *, conversation: str | None = None, **_: Any
+    ) -> dict[str, Any]:
         self.sent.append(_shown(messages))
+        self.conversations.append(conversation)
         return self.answer(self.sent[-1])
 
     async def close(self) -> None: ...
@@ -3067,6 +3073,30 @@ async def test_a_fixer_that_goes_on_sees_what_its_changes_did(tmp_path: Path) ->
 
     assert f"## {NOTICE}" not in fixer.sent[0]
     assert f"## {NOTICE}" in fixer.sent[1]
+
+
+async def test_a_fixer_is_shown_again_only_what_is_different(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+    turns = [
+        _call(("add_element", {"line_ids": ["1:0"], "type": "paragraph"})),
+        _call(("update_elements", {"edits": [{"id": 1, "actual_text": BODY.upper()}]}), ("zoom", {"page": 1, "id": 1})),
+    ]
+    fixer = Model("fixer", _script(*turns))
+    await _run(path, structure, fixer, [_happy("a")])
+
+    first, second = (now[len(before):].splitlines() for before, now in pairwise(fixer.sent[:3]))
+    assert f"+{NOTICE}" in first and not any(line.startswith("+") and BODY in line for line in first)
+    assert f"- {BODY}" in second and f"+{BODY.upper()}" in second
+    assert not any(line.startswith("+") and NOTICE in line for line in second)
+
+
+async def test_everything_about_a_page_is_asked_in_one_conversation(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+    fixer, reader = Model("fixer", _script()), _happy("a")
+    await _run(path, structure, fixer, [reader, _happy("b")])
+
+    page = {name for sent, name in zip(reader.sent, reader.conversations, strict=True) if not _is_document_review(sent)}
+    assert page == set(fixer.conversations) and len(page) == 1 and None not in page
 
 
 async def test_bookmarks_are_the_headings_unless_the_fixer_lists_them(tmp_path: Path) -> None:
