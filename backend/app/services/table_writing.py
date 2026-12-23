@@ -91,7 +91,8 @@ class Cell:
     tables: list[dict[str, Any]] = field(default_factory=list)
     # Which of its lists are ordered, by the numbers they have in those places.
     ordered: frozenset[int] = frozenset()
-    # Whether its first piece is the rest of one that began on the page before.
+    # Whether its first piece, or the table it begins with, is the rest of one
+    # that began on the page before.
     goes_on: bool = False
     # The numbers of the form fields written in it.
     fields: tuple[int, ...] = ()
@@ -114,6 +115,10 @@ class Table:
     num_cols: int
     # The rows at which each table begins, when several were written at once.
     starts: list[int] = field(default_factory=lambda: [0])
+    # Whether the first was written as the rest of one that began on the page
+    # before, and its first row as the rest of a row.
+    goes_on: bool = False
+    row_goes_on: bool = False
 
 
 @dataclass
@@ -140,6 +145,8 @@ class _Reader(HTMLParser):
         self.inside: list[tuple[str, int]] = []
         self.last_item: dict[int, int] = {}
         self.made = 0
+        # Whether the first table was said to go on from the page before, and its first row.
+        self.goes_on = self.row_goes_on = False
 
     def _open(self, role: str) -> None:
         # Only a list or an item of one, or a table's cell, can hold others.
@@ -195,9 +202,14 @@ class _Reader(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         inner = self._inner_rows()
-        if self.cell is not None and tag in {"li", "p"} and "continued" in dict(attrs):
-            # As the rest of what the page before began is written where a page is read.
-            self.cell["goes_on"] |= all(word.startswith(_HERE) for word in self.cell["text"].split())
+        # The rest of what the page before began is written as it is where a page is read.
+        if "continued" in dict(attrs) and len(self.rows) < 2:
+            if self.cell is None:
+                self.goes_on |= tag in {"table", "tr"} and not self.rows
+                self.row_goes_on |= tag == "tr" and not self.rows
+            elif all(word.startswith(_HERE) for word in self.cell["text"].split()):
+                self.cell["goes_on"] |= tag in {"li", "p", "table"}
+                self.goes_on = self.row_goes_on = True
         if tag == "table" and self.cell is None:
             self.starts.append(len(self.rows))
         elif tag == "table":
@@ -206,6 +218,8 @@ class _Reader(HTMLParser):
                 self.cell["tables"].setdefault(self.inside[-1][1], [])
         elif tag == "tr" and inner is not None:
             self._close({"TD"})
+            if "continued" in dict(attrs) and not inner:
+                self.cell["cut_rows"].add(next(n for role, n in reversed(self.inside) if role == "Table"))
             inner.append([])
         elif tag == "tr":
             self.cell = None
@@ -228,7 +242,9 @@ class _Reader(HTMLParser):
             }
             rows[-1].append(made)
             if inner is None:
-                self.cell = made | {"text": "", "goes_on": False, "places": [], "tables": {}, "ordered": set()}
+                self.cell = made | {
+                    "text": "", "goes_on": False, "places": [], "tables": {}, "cut_rows": set(), "ordered": set(),
+                }
                 rows[-1][-1] = self.cell
                 self.inside, self.last_item, self.made = [], {}, 0
             else:
@@ -343,7 +359,7 @@ def parse_table(html: str) -> Table:
         )
         for r, col, row_span, made, header in laid_out
     ]
-    return Table(cells, len(rows), num_cols, starts)
+    return Table(cells, len(rows), num_cols, starts, reader.goes_on, reader.row_goes_on)
 
 
 def _inner_tables(cell: dict[str, Any]) -> list[dict[str, Any]]:
@@ -358,7 +374,7 @@ def _inner_tables(cell: dict[str, Any]) -> list[dict[str, Any]]:
         rows = [row for row in rows if row]
         laid_out, num_cols = _laid_out(rows, [0])
         tables.append({
-            "number": number, "num_rows": len(rows), "num_cols": num_cols,
+            "number": number, "num_rows": len(rows), "num_cols": num_cols, "row_continues": number in cell["cut_rows"],
             "cells": [
                 {
                     "number": made["number"], "row": r, "col": col, "row_span": row_span, "col_span": made["cols"],

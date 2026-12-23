@@ -11,7 +11,12 @@ from app.pipeline.tagger_geometry import _as_positive_int, _obj_key
 from app.pipeline.tagger_layout_tables import BULLET, MARKER
 from app.pipeline.tagger_link_labels import _infer_link_contents
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy
-from app.pipeline.tagger_table_structure import GO_IN_LIST_ITEMS
+from app.pipeline.tagger_table_structure import (
+    GO_IN_LIST_ITEMS,
+    associate_columns,
+    join_cut_row,
+    say_how_many_rows,
+)
 from app.pipeline.tagger_tables import (
     _complete_table_grid_cells,
     _set_list_numbering_attr,
@@ -52,10 +57,10 @@ def _is_list(node: pikepdf.Object) -> bool:
     return _tag_name(node) == "/L"
 
 
-def _goes_on_as_table(above: pikepdf.Object, below: pikepdf.Object) -> bool:
+def _goes_on_as_table(above: pikepdf.Object, below: pikepdf.Object, said: bool) -> bool:
     """Whether the tables that end and begin the two halves of a cell cut by a
     page break are one: they have the same columns, and the second none of its
-    own column headers."""
+    own column headers, unless it was ``said`` to go on."""
     if not all(isinstance(node, pikepdf.Dictionary) and node.get("/S") == "/Table" for node in (above, below)):
         return False
 
@@ -63,7 +68,7 @@ def _goes_on_as_table(above: pikepdf.Object, below: pikepdf.Object) -> bool:
         return [cell.get("/A") or pikepdf.Dictionary() for cell in table.K[0].K] if len(table.K) else []
 
     columns, more = (sum(int(cell.get("/ColSpan", 1)) for cell in first_row(table)) for table in (above, below))
-    return columns == more and not any(cell.get("/Scope") == "/Column" for cell in first_row(below))
+    return columns == more and (said or not any(cell.get("/Scope") == "/Column" for cell in first_row(below)))
 
 
 def group_lists_in_order(elements: list[dict], decorative_figures: set[int]) -> None:
@@ -194,6 +199,8 @@ class StructTreeBuilder:
         self._replaced_by_span: dict[tuple[int, int], pikepdf.Object] = {}
         # Spans inside an element, by the element and what each is for.
         self._inside: dict[tuple[Any, ...], pikepdf.Object] = {}
+        # The tables inside a cell whose first row is the rest of a cut one.
+        self._begin_with_cut_row: set[tuple[int, int]] = set()
         # The parts of an element that its file draws in another order than it
         # is read, by where each comes (see _number_parts), and of the fields
         # that come among them.
@@ -980,8 +987,9 @@ class StructTreeBuilder:
     def _join_content(self, part: pikepdf.Object, into: pikepdf.Object, goes_on: bool) -> None:
         """Put what a tag holds at the end of another. A list or table that
         ends the one and begins the other is one, and so, with ``goes_on``, is
-        an item or a paragraph. What was called a paragraph after the break
-        goes on in the last item, if a list ends the page before."""
+        an item or a paragraph, and a table with column headers. What was
+        called a paragraph after the break goes on in the last item, if a list
+        ends the page before."""
         self._give_content(part, into)
         rest = list(part.K)
         if goes_on and rest and len(into.K) and _is_list(into.K[-1]) and _tag_name(rest[0]) == "/P":
@@ -989,9 +997,14 @@ class StructTreeBuilder:
             goes_on = False
         if len(into.K) and rest:
             above, below = into.K[-1], rest[0]
-            if (
+            if _goes_on_as_table(above, below, goes_on):
+                if below.objgen in self._begin_with_cut_row:
+                    join_cut_row(self, above, below)
+                self._join_content(rest.pop(0), above, False)
+                associate_columns(above)
+                say_how_many_rows(above)
+            elif (
                 (_is_list(above) and _is_list(below))
-                or _goes_on_as_table(above, below)
                 or (goes_on and _tag_name(above) == _tag_name(below) and _tag_name(above) in {"/LI", "/LBody", "/P"})
             ):
                 self._join_content(rest.pop(0), above, goes_on)
@@ -1344,6 +1357,8 @@ class StructTreeBuilder:
                 for cell in tables[key]["cells"]:
                     self._inside[key[0], "TD", cell["number"]] = cells[cell["row"], cell["col"]]
                 self._inside[key] = next(iter(cells.values())).P.P
+                if tables[key].get("row_continues"):
+                    self._begin_with_cut_row.add(self._inside[key].objgen)
             if key not in self._inside:
                 made = self.pdf.make_indirect(pikepdf.Dictionary({
                     "/Type": pikepdf.Name.StructElem, "/S": pikepdf.Name(f"/{role}"),

@@ -66,7 +66,8 @@ PAGE_TOOLS = [
         "it, its `text_inside`, which is otherwise spoken after the description. `lang`: a BCP-47 "
         "code, for an element in another language. `continued_from_page_before`: whether an element is "
         "the rest of the paragraph or item that the page before breaks off; `continues_on_next_page`: "
-        "whether the next page has the rest of this one. The two parts are then one element, of the "
+        "whether a later page has the rest of this one. The rest is the first text after its page that is "
+        "not said to begin there, with `continued_from_page_before` false. The two parts are then one element, of the "
         "first one's type. A new item or paragraph is never the rest of the one before it. `actual_text`: spoken in "
         "place of all the element's own characters, exactly as written, such as a formula said "
         "aloud; an empty string removes it. It stands for everything in the element, links "
@@ -186,7 +187,7 @@ PAGE_TOOLS = [
         "are all the elements that hold its words, those add_drawn_element made of words that are "
         "only drawn among them; words of theirs outside the table become elements of their own. `html` is the whole table as this page prints "
         "it, or several <table>s if it is really more than one, with <table>, <tr>, <th>, <td>, colspan and rowspan; on a <th> that heads its row, put "
-        'scope="row". A cell can hold lists (<ul> or <ol>, with <li>, without their bullets), lists inside their items, headings (<h1> to <h6>), a <p> for each paragraph when it has several, and a <table> printed inside it. In a row that a page break cut, <li continued> or <p continued> is the rest of an item or paragraph that began on the page before. Copy every word into its cell and leave empty cells empty. A form field goes in its cell as [Field 0], with its index. What is spoken is '
+        'scope="row". A cell can hold lists (<ul> or <ol>, with <li>, without their bullets), lists inside their items, headings (<h1> to <h6>), a <p> for each paragraph when it has several, and a <table> printed inside it. <table continued> is the rest of a table that began on the page before, and <tr continued> its first row, if the page break cut that row; in its cells, <p continued>, <li continued> or <table continued> is the rest of what each cell broke off. Copy every word into its cell and leave empty cells empty. A form field goes in its cell as [Field 0], with its index. What is spoken is '
         "still the file's own text: your words only show which cell each belongs in.",
         {"ids": {**_list(INTEGER), "minItems": 1}, "html": TEXT},
         "ids",

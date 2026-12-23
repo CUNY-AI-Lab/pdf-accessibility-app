@@ -700,7 +700,7 @@ TO_GO_DEEPER = "It can go deeper only under a heading heard before it, so if one
 IN_THE_SAME_COLUMNS = (
     "A table goes on in the same columns: write one of them again with write_table, with an empty cell where a "
     "column has nothing. The rest of a table printed inside a cell is written the same way: a row in the columns "
-    "of the table around it, with a <table> in its cell."
+    "of the table around it, with a <table continued> in its cell."
 )
 
 
@@ -841,6 +841,12 @@ def _can_be_one_text(first: dict[str, Any], rest: dict[str, Any]) -> bool:
     return len(kinds) == 1 or kinds == {"paragraph", "list_item"}
 
 
+def _are_one_text(first: dict[str, Any], rest: dict[str, Any]) -> bool:
+    """Whether two parts that could be one text are: nobody said that the
+    first ends on its page, or that the other begins on its own."""
+    return not first.get("ends_here") and not rest.get("starts_here") and _can_be_one_text(first, rest)
+
+
 def _join_continued(elements: list[dict[str, Any]]) -> None:
     """Say which parts of text that runs over pages are still one element, of
     the type its first part has: a part that was split off, or made something
@@ -848,15 +854,17 @@ def _join_continued(elements: list[dict[str, Any]]) -> None:
     groups: dict[Any, list[list[dict[str, Any]]]] = {}
     for elem in sorted(elements, key=lambda e: int(e.get("page", 0))):
         ref = elem.get("continued_ref")
-        starts = elem.pop("starts_here", False)
         for cell in elem.get("cells") or []:
             cell.pop("joined", None)
         if not ref or elem.get("type") == "artifact":
             continue
         runs = groups.setdefault(ref, [])
-        if starts or not runs or not _can_be_one_text(runs[-1][0], elem):
+        if not runs or not _are_one_text(runs[-1][-1], elem) or not _can_be_one_text(runs[-1][0], elem):
             runs.append([])
         runs[-1].append(elem)
+    for elem in elements:
+        elem.pop("starts_here", None)
+        elem.pop("ends_here", None)
     for ref, runs in groups.items():
         for number, run in enumerate(runs):
             for place, elem in enumerate(run):
@@ -2236,48 +2244,57 @@ class RemediationPlan:
                 part["continued_ref"] = mine
             return
         merged["continued_ref"] = ref
-        if elem.get("starts_here"):
-            merged["starts_here"] = True
+        merged.update({key: True for key in ("starts_here", "ends_here") if elem.get(key)})
 
     def _join_to_page_before(self, elem: dict[str, Any], join: bool) -> str | None:
-        """Make text the rest of the last text on the page before, or no longer
+        """Make text the rest of the last text before its page, or no longer
         that, or say why it can't be."""
         eid, before = elem["_id"], self._parts_around(elem)[0]
         if not join:
-            if before is None:
+            if before is None and not elem.get("page"):
                 return f"element {eid} does not continue from the page before"
             elem["starts_here"] = True
             return None
         if error := self._no_text_to_join(elem):
             return error
-        page, kinds = int(elem.get("page", 0)), self._joined_with(elem)
-        if before is None or before.get("type") not in kinds:
-            texts = [e for e in self._texts(page - 1, kinds) if e is not elem]
-            if not texts:
-                return f"The page before has no text for element {eid} to go on from."
-            before = texts[-1]
+        if before is not None and _are_one_text(before, elem):
+            return None
+        if (before := self._text_it_can_join(elem, -1)) is None:
+            return f"The page before has no text for element {eid} to go on from."
         return self._join_text(before, elem)
 
     def _join_to_next_page(self, elem: dict[str, Any], join: bool) -> str | None:
-        """Make the first text on the next page the rest of this text, or no
+        """Make the first text after its page the rest of this text, or no
         longer that, or say why it can't be."""
         eid, rest = elem["_id"], self._parts_around(elem)[1]
-        if not join:
-            if rest is None or rest.get("starts_here"):
-                return f"element {eid} does not continue on the next page"
-            rest["starts_here"] = True
-            return None
-        if error := self._no_text_to_join(elem):
-            return error
         page = int(elem.get("page", 0))
         if page == self.page_count - 1:
             return f"Page {page + 1} is the last page, so element {eid} ends where the file does."
-        if rest is None or int(rest.get("page", 0)) != page + 1:
-            texts = self._texts(page + 1, self._joined_with(elem))
-            if not texts:
-                return f"The next page has no text for element {eid} to go on to."
-            rest = texts[0]
+        if not join:
+            elem["ends_here"] = True
+            return None
+        if error := self._no_text_to_join(elem):
+            return error
+        if rest is not None and _are_one_text(elem, rest):
+            return None
+        if (rest := self._text_it_can_join(elem, 1)) is None:
+            return f"The next page has no text for element {eid} to go on to."
         return self._join_text(elem, rest)
+
+    def _text_it_can_join(self, elem: dict[str, Any], step: int) -> dict[str, Any] | None:
+        """The first text after an element's page (``step`` 1), or the last
+        before it (-1), but for any said to begin, or end, where it is. A
+        page with nothing else is passed over, as text can go on after a
+        picture that fills a page."""
+        parted = "starts_here" if step > 0 else "ends_here"
+        page = int(elem.get("page", 0)) + step
+        while 0 <= page < self.page_count:
+            texts = [e for e in self._texts(page, LINK_TEXT_ELEMENT_TYPES - {"formula"}) if not e.get(parted)]
+            if texts:
+                kinds = self._joined_with(elem)
+                return next((e for e in texts[::step] if e["type"] in kinds), None)
+            page += step
+        return None
 
     def _no_text_to_join(self, elem: dict[str, Any]) -> str | None:
         if elem.get("type") in LINK_TEXT_ELEMENT_TYPES - {"formula"}:
@@ -2300,17 +2317,22 @@ class RemediationPlan:
         return parts[at - 1] if at else None, parts[at + 1] if at + 1 < len(parts) else None
 
     def _join_text(self, first: dict[str, Any], rest: dict[str, Any]) -> str | None:
-        """Make one text of two on pages that follow each other, of the first one's type."""
+        """Make one text of two on different pages, of the first one's type."""
         ref = first.get("continued_ref") or f"joined-{first['_id']}"
-        page = int(rest.get("page", 0))
-        if taken := next((e for e in self._parts(ref) if e is not rest and int(e.get("page", 0)) == page), None):
-            return f"Element {taken['_id']} is already the rest of that text."
         parts = self._parts(rest["continued_ref"]) if rest.get("continued_ref") else [rest]
+        parts = parts[next(i for i, part in enumerate(parts) if part is rest) :]
+        own = self._parts(ref) or [first]
+        after = own[next(i for i, part in enumerate(own) if part is first) + 1 :]
+        if after and after[0] is not rest and _are_one_text(first, after[0]):
+            return f"Element {after[0]['_id']} is already the rest of that text."
+        for part in after:
+            part["continued_ref"] = f"apart-{after[0]['_id']}"
         first["continued_ref"] = ref
-        for part in parts[next(i for i, part in enumerate(parts) if part is rest) :]:
+        for part in parts:
             part["continued_ref"] = ref
             self._set_type(part, first["type"])
             self._set_level(part, first.get("level") or first.get("list_level"))
+        first.pop("ends_here", None)
         rest.pop("starts_here", None)
         return None
 
@@ -2325,8 +2347,8 @@ class RemediationPlan:
             )
         else:
             first, rest = self._parts_around(elem)
-            before = first is not None and not elem.get("starts_here") and _can_be_one_text(first, elem)
-            after = rest is not None and not rest.get("starts_here") and _can_be_one_text(elem, rest)
+            before = first is not None and _are_one_text(first, elem)
+            after = rest is not None and _are_one_text(elem, rest)
         return {
             key: True
             for key, joined in (("continued_from_page_before", before), ("continues_on_next_page", after))
@@ -2666,9 +2688,14 @@ class RemediationPlan:
                 if ed[key]:
                     before, after = self._parts_around(elem)
                     first, rest = (before, elem) if key == "continued_from_page_before" else (elem, after)
-                    joined.append(
-                        {"id": eid, "page_ends": _words_of(first)[-80:], "next_page_begins": _words_of(rest)[:80]}
-                    )
+                    made = {
+                        "id": eid, "joined_to": (rest if first is elem else first)["_id"],
+                        "page_ends": _words_of(first)[-80:], "next_page_begins": _words_of(rest)[:80],
+                    }
+                    begun, goes_on = (int(part.get("page", 0)) for part in (first, rest))
+                    if goes_on - begun > 1:
+                        made["passed_over_pages"] = [page + 1 for page in range(begun + 1, goes_on)]
+                    joined.append(made)
                 applied += 1
             if failed:
                 continue
@@ -3422,8 +3449,10 @@ class RemediationPlan:
         )
         written: list[dict[str, Any]] = []
         for start, end in zip(table.starts, [*table.starts[1:], table.num_rows], strict=True):
+            # A cell with nothing in it, such as one a page break cut, says nothing about headers.
             own_cells = [
-                c | {"row": c["row"] - start, "header_given": self.revision + 1}
+                c | {"row": c["row"] - start}
+                | ({"header_given": self.revision + 1} if c["text"] or c.get("is_header") else {})
                 for c in cells
                 if start <= c["row"] < end
             ]
@@ -3494,6 +3523,15 @@ class RemediationPlan:
         result: dict[str, Any] = {"ok": True} | (
             made_now[0] if len(made_now) == 1 else {"tables": made_now}
         ) | _heard_otherwise(found) | no_field
+        if table.goes_on:
+            # Written as the rest of the page before's, as a page that begins inside a table is read.
+            joined = self.handle_update_table(
+                written[0]["_id"], continued_from_page_before=True,
+                row_continued_from_page_before=table.row_goes_on or None,
+            )
+            result |= {key: value for key, value in joined.items() if key.startswith("joined_to")}
+            if not joined["ok"]:
+                result["not_joined"] = joined["error"]
         if found.missing:
             result["not_in_the_file"] = (
                 f"The file has no such words there, so they are not spoken: {_some(found.missing)}. "
@@ -4311,6 +4349,8 @@ class RemediationPlan:
                 if new.get("continued_ref"):
                     # The first part belongs to the page before, the rest to the next.
                     new["starts_here"] = True
+            if number < len(parts) - 1:
+                new.pop("ends_here", None)
             _set_boxes(new, share)
             self._set_type(new, str(part["type"]))
             self._set_level(new, part.get("level"))

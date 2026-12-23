@@ -990,6 +990,78 @@ async def test_a_table_in_a_cell_cut_by_a_page_break_is_one_table(tmp_path: Path
         assert all(row.P.objgen == kid.objgen for kid in inner for row in kid.K)
 
 
+async def test_a_table_in_a_cell_is_joined_as_it_is_written(tmp_path: Path) -> None:
+    """The rest of a table inside a cell, and of the row the break cut, are
+    written as a page is read, and whatever headers its first row was given."""
+    import pikepdf
+
+    head = [["Dates", "Week", "Topic"], ["", "One", "Boats, and"]]
+    tail = [["", "", "docks"], ["", "Two", "Ferries"], ["Help", "Ask early", ""]]
+    path = _draw_grid(tmp_path / "t.pdf", head)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf, pikepdf.open(
+        _draw_grid(tmp_path / "rest.pdf", tail)
+    ) as rest:
+        pdf.pages.extend(rest.pages)
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_grid(head), _grid(tail, page=1)], pages=2))
+    began = (
+        '<table><tr><th scope="row">Dates</th><td><table><tr><th>Week</th><th>Topic</th></tr>'
+        "<tr><td>One</td><td>Boats, and</td></tr></table></td></tr></table>"
+    )
+    rest_of_it = (
+        "<table continued><tr continued><td></td><td><table continued><tr continued><td></td><th>docks</th></tr>"
+        "<tr><td>Two</td><td>Ferries</td></tr></table></td></tr>"
+        '<tr><th scope="row">Help</th><td>Ask early</td></tr></table>'
+    )
+    assert (await plan.handle_write_table([0], began))["ok"]
+    done = await plan.handle_write_table([1], rest_of_it)
+    assert done["ok"] and "cells_heard_as_one" in done["joined_to_page_before"]
+    checked = await plan.handle_compile_and_verify()
+    assert not checked["verapdf"]["failed_rules"] and checked["visual_fidelity"]["zero_diff"]
+    assert f"<td>Boats, and {CONTINUES}</td></tr> {CONTINUES}</table>" in plan.reading(0)
+    heard = re.sub(r"\s*(<[^>]*>)\s*", r"\1", plan.reading(1))
+    assert heard.startswith(
+        f"<table continued><tr continued><th></th><td>{CONTINUED}<table continued><tr continued><td></td>"
+        f"<td>{CONTINUED}docks</td></tr>"
+        "<tr><td>Two</td><td>Ferries</td></tr></table></td></tr>"
+    )
+    made = tmp_path / "made.pdf"
+    await tag_pdf(path, made, plan.export_clean_plan()[0], [], language="en")
+    with pikepdf.open(made) as pdf:
+        [document] = pdf.Root.StructTreeRoot.K
+        [table] = [node for node in document.K if node.S == "/Table"]
+        [inner] = [kid for kid in table.K[0].K[1].K if kid.get("/S") == "/Table"]
+        assert [len(row.K) for row in inner.K] == [2, 2, 2]
+        names = [str(cell.ID) for cell in inner.K[0].K]
+        assert [str(name) for cell in inner.K[2].K for name in cell.A.Headers] == names
+
+
+@pytest.mark.parametrize("html", ["<table><tr continued><td>a</td></tr></table>", "<table continued><tr><td>a</td></tr></table>"])
+async def test_a_table_said_to_go_on_from_nowhere_is_made_and_the_fixer_told(tmp_path: Path, html: str) -> None:
+    path = _draw_grid(tmp_path / "t.pdf", [["a"]])
+    plan = await _compiled(path, _structure([_grid([["a"]])]))
+    done = await plan.handle_write_table([0], html)
+    assert done["ok"] and done["rows"] == 1 and "first page" in done["not_joined"]
+
+
+async def test_what_was_said_last_of_a_cut_cell_counts_for_all_of_it(tmp_path: Path) -> None:
+    """Whoever sees its rest can say it heads nothing, though the row begins
+    on another page. An empty part that is only written out says nothing."""
+    path, structure = _table_over_two_pages(tmp_path, (True, True))
+    plan = await _compiled(path, structure)
+    assert plan.handle_update_table(0, header_rows=1, header_cols=1)["ok"]
+    assert plan.handle_update_table(1, row_continued_from_page_before=True)["ok"]
+    assert plan.handle_update_cells(1, [{"row": 1, "col": 0, "header": "row"}])["ok"]
+    await plan.read_back()
+    assert "<th>Library" in plan.reading(0)
+    assert plan.handle_update_cells(1, [{"row": 0, "col": 0, "header": "none"}])["ok"]
+    await plan.read_back()
+    assert "<td>Library" in plan.reading(0) and "<th>Studio</th>" in plan.reading(1)
+    assert plan.handle_update_cells(0, [{"row": 1, "col": 0, "header": "row"}])["ok"]
+    await plan.read_back()
+    assert "<th>Library" in plan.reading(0)
+
+
 def _table_over_two_pages(tmp_path: Path, headed: tuple[bool, bool]) -> tuple[Path, dict[str, Any]]:
     """Opening hours that go on over a page, and whether each page's part has
     the names in its first column as headers."""

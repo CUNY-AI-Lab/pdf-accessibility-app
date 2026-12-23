@@ -22,6 +22,7 @@ from __future__ import annotations
 import html
 import re
 from collections.abc import Collection
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pikepdf
@@ -255,9 +256,10 @@ _MARKED = "\ufdd1"
 # heading or list item: the number of that page.
 _TURN = re.compile("\ufdd2(\\d+)\ufdd2")
 _OPEN_OR_CLOSED = re.compile(r"<(/?)(link|lang)\b[^>]*>")
-_OPEN_OR_CLOSED_IN_CELL = re.compile(r"<(/?)(link|lang|ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td)\b[^>]*>")
-# A row of a table inside a cell of which nothing is said before the page turns.
-_ROW_NOT_BEGUN = re.compile(rf"(<tr\b[^>]*>(?:\s*<(?!/?t(?:r|able)\b)[^>]*>)*)\s*({_TURN.pattern})")
+# In a table's cell: a page turned to, or a tag, and whether it ends one.
+_IN_CELL = re.compile(
+    rf"{_TURN.pattern}|<(/?)(link|lang|ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td)\b[^>]*>"
+)
 CONTINUES = "<continues on a later page>"
 CONTINUED = "<continued from an earlier page>"
 NEW_LIST = "<new list>"
@@ -266,17 +268,14 @@ CONTENTS_ENTRY = "<contents entry>"
 _PRINTED_MARK = re.compile(rf"^([ \t]*{_ITEM_SET_IN}?)(?=(?:#{{1,6}}|-) )", re.MULTILINE)
 
 
-def _by_page(
-    text: str, page: int, marks: re.Pattern[str] = _OPEN_OR_CLOSED
-) -> list[tuple[int, str]]:
-    """What is said on each page of text that begins on ``page``. A link, a
-    language or another of ``marks`` that runs over is closed on one page and
-    opened on the next. A row begins where its first words are."""
-    pieces = _TURN.split(_ROW_NOT_BEGUN.sub(r"\2\1", text))
+def _by_page(text: str, page: int) -> list[tuple[int, str]]:
+    """What is said on each page of text that begins on ``page``. A link or a
+    language that runs over is closed on one page and opened on the next."""
+    pieces = _TURN.split(text)
     parts, inside = [], []
     opened = ""
     for number, piece in zip([page, *map(int, pieces[1::2])], pieces[::2], strict=True):
-        for tag in marks.finditer(piece):
+        for tag in _OPEN_OR_CLOSED.finditer(piece):
             if not tag[1]:
                 inside.append(tag[0])
             elif inside:
@@ -285,14 +284,69 @@ def _by_page(
         open_here = list(inside)
         while open_here and piece.rstrip().endswith(open_here[-1]):
             piece = piece.rstrip().removesuffix(open_here.pop())
-        closed = "".join(
-            f"{CONTINUES if tag.startswith('<table') else ''}</{re.split('[<> ]', tag)[1]}>" for tag in reversed(open_here)
-        )
-        words = marks.sub("", piece).strip()
+        closed = "".join(f"</{re.split('[<> ]', tag)[1]}>" for tag in reversed(open_here))
+        words = _OPEN_OR_CLOSED.sub("", piece).strip()
         parts.append((number, f"{opened}{piece}{closed}" if words or len(pieces) == 1 else ""))
-        goes_on = re.sub(r"<(table|tr|ul|ol|li|p|h[1-6])>", r"<\1 continued>", "".join(open_here))
-        opened = goes_on + "".join(inside[len(open_here) :])
+        opened = "".join(inside)
     return parts
+
+
+@dataclass
+class _InCell:
+    """A tag in a table's cell with all it holds, and the pages its words are on."""
+
+    name: str
+    tag: str
+    pages: set[int]
+    kids: list[_InCell | tuple[int, str]] = field(default_factory=list)
+
+    def on(self, page: int) -> str:
+        """What is said of it on one page."""
+        inside = "".join(kid.on(page) if isinstance(kid, _InCell) else kid[1] * (kid[0] == page) for kid in self.kids)
+        before, after = min(self.pages) < page, max(self.pages) > page
+        tag = self.tag
+        if self.name in {"td", "th"}:
+            # It keeps its place in its row, though it can be silent here.
+            inside = _marked_as_cut(inside, before, after) if page in self.pages else ""
+        elif page not in self.pages:
+            return ""
+        elif before:
+            tag = re.sub(r"^<(table|tr|ul|ol|li|p|h[1-6])>$", r"<\1 continued>", tag)
+        return f"{tag}{inside}{f' {CONTINUES}' if after and self.name == 'table' else ''}</{self.name}>"
+
+
+def _marked_as_cut(words: str, before: bool, after: bool) -> str:
+    """The words of a cell on one page, when it says others on pages before or after."""
+    if not (words := words.strip()):
+        return ""
+    return f"{f'{CONTINUED} ' if before else ''}{words}{f' {CONTINUES}' if after else ''}"
+
+
+def _cell_by_page(text: str, page: int) -> dict[int, str]:
+    """What a table's cell that begins on ``page`` says on each page, in the
+    lists, tables and so on that its words are in."""
+    cell = _InCell("", "", set())
+    inside, at = [cell], 0
+    for found in (*_IN_CELL.finditer(text), None):
+        if words := text[at : found.start() if found else None]:
+            inside[-1].kids.append((page, words))
+            if words.strip():
+                for part in inside:
+                    part.pages.add(page)
+        if found is None:
+            break
+        at = found.end()
+        if found[1]:
+            page = int(found[1])
+        elif found[2]:
+            ended = inside.pop() if len(inside) > 1 else cell
+            # What says nothing is where it stands, such as a blank row.
+            ended.pages = ended.pages or {page}
+        else:
+            inside.append(_InCell(found[3], found[0], set()))
+            inside[-2].kids.append(inside[-1])
+    return {number: "".join(k.on(number) if isinstance(k, _InCell) else k[1] * (k[0] == number) for k in cell.kids)
+            for number in cell.pages}
 
 
 def _as_shown(text: str) -> str:
@@ -707,7 +761,7 @@ def _screen_reader_text(
                     in_cell[0] = was
                     if cut_row[0]:
                         block_page.pop()
-                        on = dict(_by_page(text, cut_row[0][0], _OPEN_OR_CLOSED_IN_CELL))
+                        on = _cell_by_page(text, cut_row[0][0])
                         cut_cells.append((f"<{tag}{_cell_spans(node)}{spoken_in}>", f"</{tag}>", on))
                         marked.pop()
                         return
@@ -733,11 +787,7 @@ def _screen_reader_text(
                             rest = "" if number == on_pages[0] else " continued"
                             emit(f"\n<{tag}{rest}{spoken_in}>", number, out)
                             for opened, closed, on in cut_cells:
-                                words = on.get(number, "").strip()
-                                if words and any(on.get(n) for n in on_pages if n < number):
-                                    words = f"{CONTINUED} {words}"
-                                if words and any(on.get(n) for n in on_pages if n > number):
-                                    words = f"{words} {CONTINUES}"
+                                words = _marked_as_cut(on.get(number, ""), min(on, default=0) < number, max(on, default=0) > number)
                                 emit(f"{opened}{words}{closed}", number, out)
                             emit(f"</{tag}>\n", number, out)
                         marked.pop()

@@ -24,7 +24,7 @@ header rows stripped.
 
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from statistics import median
 from typing import TYPE_CHECKING
 
@@ -222,7 +222,8 @@ def share_header_columns(pages: dict[int, list[dict]], frames: list[PageFrame]) 
     """Give a table that goes on over pages one header column. Each
     of its pages may have been decided on apart from the others, so what was
     said last about a column counts on all of them, and a guess gives way to
-    it. A column whose cells were told apart stays as it is."""
+    it. A column whose cells were told apart stays as it is. A cell that a
+    page break cut is one cell too, and what was said last of a part counts."""
     tables: list[list[dict]] = []
     for number in sorted(pages):
         if number - 1 not in pages:
@@ -236,6 +237,10 @@ def share_header_columns(pages: dict[int, list[dict]], frames: list[PageFrame]) 
         else:
             tables.append([before, part])
     for table in tables:
+        cut = [(above, below) for above, below in zip(table, table[1:], strict=False) if below.get("row_continues")]
+        # Both ways, as a row can run over more than two pages.
+        for above, below in [*cut, *reversed(cut)]:
+            _share_header_of_cut_row(above, below)
         for column in range(table[0].get("num_cols", 0)):
             held = [(part, names) for part in table if (names := _row_names(part, column))]
             said = [
@@ -249,6 +254,22 @@ def share_header_columns(pages: dict[int, list[dict]], frames: list[PageFrame]) 
             for part, names in held:
                 if len(set(map(heads_row, names))) == 1 or not all(c.get("header_given") for c in names):
                     _set_header_column(part, column, headers)
+
+
+def _share_header_of_cut_row(above: dict, below: dict) -> None:
+    last = above.get("num_rows", 0) - 1
+    begun = {
+        c.get("col", 0): c for c in _cells(above) if c.get("row", 0) <= last < c.get("row", 0) + c.get("row_span", 1)
+    }
+    for cell in _cells(below):
+        if cell.get("row", 0) or not (other := begun.get(cell.get("col", 0))):
+            continue
+        said, unsaid = sorted((cell, other), key=lambda part: part.get("header_given") or 0, reverse=True)
+        if said.get("header_given"):
+            for key in (*HEADER_FLAGS, "author_scope", "header_given"):
+                unsaid.pop(key, None)
+                if key in said:
+                    unsaid[key] = said[key]
 
 
 def heads_row(cell: dict) -> bool:
@@ -480,7 +501,7 @@ def _placed_cells(node) -> Iterator[tuple[int, int, int, int, pikepdf.Object]]:
             col += width
 
 
-def _associate_columns(node) -> None:
+def associate_columns(node) -> None:
     headers = []
     for _, col, _, width, cell in _placed_cells(node):
         attrs = cell.get("/A", {})
@@ -497,9 +518,19 @@ def _associate_columns(node) -> None:
                 cell.A = attrs
 
 
-def _join_cut_row(builder: "StructTreeBuilder", node, more, table: dict) -> bool:
-    """Put the first row of ``more``, the tag of ``table``, in the last row of
-    the table ``node``, cell by cell: a page break cut the row in two."""
+def say_how_many_rows(node) -> None:
+    """Correct the summary of a table that others were joined to."""
+    attrs = node.get("/A", {})
+    if attrs.get("/Summary"):
+        attrs["/Summary"] = pikepdf.String(
+            re.sub(r"^Table with \d+ rows? and", f"Table with {len(node.K)} rows and", str(attrs["/Summary"]))
+        )
+
+
+def join_cut_row(builder: "StructTreeBuilder", node, more, cut: Collection[tuple[int, int]] = ()) -> bool:
+    """Put the first row of the table ``more`` in the last row of the table
+    ``node``, cell by cell: a page break cut the row in two. Those of its cells
+    in ``cut`` begin with the rest of an item or paragraph."""
     last = len(node.K) - 1
     above = {
         c: (row, height, cell)
@@ -510,11 +541,14 @@ def _join_cut_row(builder: "StructTreeBuilder", node, more, table: dict) -> bool
     rest = [placed for placed in _placed_cells(more) if placed[0] == 0]
     if last < 0 or any(col not in above for _, col, _, _, _ in rest):
         return False
-    cut = {
-        builder.table_cell(table, cell).objgen
-        for cell in table.get("cells") or []
-        if any(piece.get("goes_on") for piece in cell.get("items") or [])
-    }
+    names = {str(cell.ID) for *_, cell in rest if "/ID" in cell}
+    for *_, cell in _placed_cells(more):
+        if held := (attrs := cell.get("/A", {})).get("/Headers"):
+            # The cells of the cut row are no cells of their own any more.
+            if left := [name for name in held if str(name) not in names]:
+                attrs["/Headers"] = pikepdf.Array(left)
+            else:
+                del attrs["/Headers"]
     for _, col, height, _, cell in rest:
         row, reaches, whole = above[col]
         if last - row + height > reaches:
@@ -582,7 +616,7 @@ def _finish_table_structure(builder: "StructTreeBuilder", pages: dict[int, list[
                     h["page_index"] == e["page"] and h["text"] == e.get("text") for e in headings
                 )
             ]
-            _associate_columns(node)
+            associate_columns(node)
     # The rows of a continued table (see _continued_table) join the Table it
     # continues, before model decisions set that Table's headers.
     merged = 0
@@ -594,7 +628,12 @@ def _finish_table_structure(builder: "StructTreeBuilder", pages: dict[int, list[
             if a is None or b is None or a == b:
                 continue
             table["_joined_row_offset"] = len(a.K)
-            if table.get("row_continues") and _join_cut_row(builder, a, b, table):
+            cut = {
+                builder.table_cell(table, cell).objgen
+                for cell in table.get("cells") or []
+                if any(piece.get("goes_on") for piece in cell.get("items") or [])
+            }
+            if table.get("row_continues") and join_cut_row(builder, a, b, cut):
                 table["_joined_row_offset"] -= 1
                 cached = builder._fragmented_table_cache[id(table)]
                 for place in [place for place in cached if place[0] == 0]:
@@ -611,15 +650,7 @@ def _finish_table_structure(builder: "StructTreeBuilder", pages: dict[int, list[
             changed[a.objgen] = a
             table["_joined_table"] = True
             merged += 1
-            _associate_columns(a)
+            associate_columns(a)
     for node in changed.values():
-        attrs = node.get("/A", {})
-        if attrs.get("/Summary"):
-            attrs["/Summary"] = pikepdf.String(
-                re.sub(
-                    r"^Table with \d+ rows? and",
-                    f"Table with {len(node.K)} rows and",
-                    str(attrs["/Summary"]),
-                )
-            )
+        say_how_many_rows(node)
     return merged

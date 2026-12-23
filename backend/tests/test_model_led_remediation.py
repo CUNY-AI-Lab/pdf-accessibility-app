@@ -1289,6 +1289,35 @@ async def test_text_wrongly_joined_to_the_page_before_can_stand_on_its_own(tmp_p
     assert not plan.handle_update_elements([{"id": ids[first], "continued_from_page_before": False}])["ok"]
 
 
+@pytest.mark.parametrize("source", ["", "Source: the harbor office, 2024."])
+@pytest.mark.parametrize("side", [0, 2])
+async def test_text_can_go_on_past_a_page_with_none_of_it(tmp_path: Path, side: int, source: str) -> None:
+    """Such as one filled by a chart, with or without a line on where it is from."""
+    first, rest = "The boats were counted in May, and", "again in June when the ferries came."
+    lines = [[(first, 12, 80)], [(source, 12, 80)] if source else [], [(rest, 12, 700), (BODY, 12, 600)]]
+    path = _pdf(tmp_path / "chart.pdf", lines)
+    elements = [
+        _element("paragraph", text, y, page=page) for page, texts in enumerate(lines) for text, _, y in texts
+    ]
+    plan = await _compiled(path, _structure(elements, pages=3))
+    ids = {elem["text"]: eid for page in range(3) for eid, elem in plan.page_elements(page)}
+    edit = {"id": ids[first], "continues_on_next_page": True} if side == 0 else {
+        "id": ids[rest], "continued_from_page_before": True
+    }
+    if source:
+        # Until someone says that what is there stands alone, it is the next text.
+        [joined] = plan.handle_update_elements([edit])["joined"]
+        assert joined["joined_to"] == ids[source]
+        apart = {"id": ids[source], "continued_from_page_before": False, "continues_on_next_page": False}
+        assert plan.handle_update_elements([apart])["ok"]
+    [joined] = plan.handle_update_elements([edit])["joined"]
+    assert (joined["page_ends"], joined["next_page_begins"]) == (first, rest) and joined["passed_over_pages"] == [2]
+    checked = await plan.handle_compile_and_verify()
+    assert plan.reading(0).endswith(f"{first} {CONTINUES}") and plan.reading(2).startswith(f"{CONTINUED} {rest}")
+    assert plan.reading(1) == source
+    assert not checked["verapdf"]["failed_rules"]
+
+
 async def test_text_can_be_joined_to_the_page_before(tmp_path: Path) -> None:
     """A layout step that parted a reference at the end of a page leaves two."""
     first, rest = "Benbunan-Fich, R. The ethics of online research: from A/B", "testing to C/D experimentation."
@@ -1320,7 +1349,7 @@ async def test_text_can_be_joined_to_the_page_before(tmp_path: Path) -> None:
     # The rest of a list item is a part of that item, whatever it was taken for.
     plan.handle_update_elements([{"id": 1, "type": "list_item"}])
     done = plan.handle_update_elements([{"id": 2, "continued_from_page_before": True}])
-    assert done["joined"] == [{"id": 2, "page_ends": first, "next_page_begins": rest}]
+    assert done["joined"] == [{"id": 2, "joined_to": 1, "page_ends": first, "next_page_begins": rest}]
     await plan.read_back()
     assert f"- {first} {CONTINUES}" in plan.reading(0) and f"{CONTINUED} {rest}" in plan.reading(1)
 
@@ -1329,7 +1358,7 @@ async def test_text_can_be_joined_to_the_page_before(tmp_path: Path) -> None:
     await plan.read_back()
     assert CONTINUES not in plan.reading(0) and CONTINUED not in plan.reading(1)
     [joined] = plan.handle_update_elements([{"id": 1, "continues_on_next_page": True}])["joined"]
-    assert joined == {"id": 1, "page_ends": first, "next_page_begins": rest}
+    assert joined == {"id": 1, "joined_to": 2, "page_ends": first, "next_page_begins": rest}
     await plan.read_back()
     assert f"- {first} {CONTINUES}" in plan.reading(0) and f"{CONTINUED} {rest}" in plan.reading(1)
     assert not plan.handle_update_elements([{"id": 3, "continues_on_next_page": True}])["ok"]
