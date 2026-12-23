@@ -1079,10 +1079,18 @@ async def test_header_cells_and_layout_tables(tmp_path: Path) -> None:
     assert plan.handle_update_table(table_id, header_rows=1)["ok"]
     await plan.handle_compile_and_verify()
     assert "<th" in plan.reading(0) and "Alice" in plan.reading(0)
+    assert plan.tables_without_row_headers(0) == [table_id]
+    for header_cols in (0, 1):
+        assert plan.handle_update_table(table_id, header_cols=header_cols)["ok"]
+        assert plan.tables_without_row_headers(0) == []
+    for cell in plan.page_elements(0)[0][1]["cells"]:
+        cell.pop("row_header")
+        cell.pop("header_given")
 
     assert plan.handle_update_table(table_id, is_layout_table=True)["ok"]
     await plan.handle_compile_and_verify()
     assert "<th" not in plan.reading(0) and "Alice" in plan.reading(0)
+    assert plan.tables_without_row_headers(0) == []
 
 
 async def test_single_cells_can_be_changed(tmp_path: Path) -> None:
@@ -3950,6 +3958,9 @@ async def test_a_formula_is_given_all_its_words_at_once(tmp_path: Path) -> None:
     plan = await _compiled(path, _structure([_element("formula", "x = y2", 700)]))
     refused = await plan.handle_replace_words(0, "y2", "y squared")
     assert not refused["ok"] and "actual_text" in refused["error"]
+    assert plan.formulas_not_in_words(0) == [0]
+    plan.handle_update_elements([{"id": 0, "actual_text": "x equals y squared"}])
+    assert plan.formulas_not_in_words(0) == []
 
 
 async def test_whoever_works_on_a_page_is_told_how_the_page_before_ends(tmp_path: Path) -> None:

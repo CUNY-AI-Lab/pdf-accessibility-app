@@ -58,6 +58,7 @@ from app.pipeline.tagger_semantics import _is_weak_figure_alt_text
 from app.pipeline.tagger_structure import group_lists_in_order
 from app.pipeline.tagger_table_structure import (
     GO_IN_LIST_ITEMS,
+    heads_row,
     other_header,
     share_header_columns,
     table_continued_in,
@@ -1883,6 +1884,26 @@ class RemediationPlan:
         named = {(k["page"], k["index"]) for k in self.structure.get("form_field_overrides") or []}
         found = self.annotations[page]["fields"] if page < len(self.annotations) else []
         return [item["index"] for item in found if not item["hidden"] and (page, item["index"]) not in named]
+
+    def tables_without_row_headers(self, page: int) -> list[int]:
+        """The tables of a page where no column is a header and no fixer has
+        said that none is."""
+        return [
+            eid
+            for eid, elem in self.page_elements(page)
+            if elem.get("type") == "table"
+            and (cells := elem.get("cells"))
+            and not elem.get("table_llm_decisions")
+            and not any(heads_row(cell) or cell.get("header_given") for cell in cells)
+        ]
+
+    def formulas_not_in_words(self, page: int) -> list[int]:
+        """The formulas of a page that no fixer has written out to be read aloud."""
+        return [
+            eid
+            for eid, elem in self.page_elements(page)
+            if elem.get("type") == "formula" and not str(elem.get("actual_text") or "").strip()
+        ]
 
     def outline(self) -> list[dict[str, Any]]:
         """The compiled file's headings, in the order spoken (zero-based pages)."""

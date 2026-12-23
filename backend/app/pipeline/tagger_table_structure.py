@@ -239,19 +239,19 @@ def share_header_columns(pages: dict[int, list[dict]], frames: list[PageFrame]) 
         for column in range(table[0].get("num_cols", 0)):
             held = [(part, names) for part in table if (names := _row_names(part, column))]
             said = [
-                (max(cell["header_given"] for cell in names), _heads_row(names[0]))
+                (max(cell["header_given"] for cell in names), heads_row(names[0]))
                 for _, names in held
-                if all(cell.get("header_given") for cell in names) and len(set(map(_heads_row, names))) == 1
+                if all(cell.get("header_given") for cell in names) and len(set(map(heads_row, names))) == 1
             ]
             if not said:
                 continue
             _, headers = max(said)
             for part, names in held:
-                if len(set(map(_heads_row, names))) == 1 or not all(c.get("header_given") for c in names):
+                if len(set(map(heads_row, names))) == 1 or not all(c.get("header_given") for c in names):
                     _set_header_column(part, column, headers)
 
 
-def _heads_row(cell: dict) -> bool:
+def heads_row(cell: dict) -> bool:
     return _scope(cell) in {"Row", "Both"}
 
 
@@ -390,7 +390,7 @@ def _mark_table_continuation(root: dict, table: dict, elements: list[dict]) -> b
         )
     for column in range(root.get("num_cols", 0)):
         names, here = _row_names(root, column), _row_names(table, column)
-        if names and all(map(_heads_row, names)) and not any(cell.get("header_given") for cell in here):
+        if names and all(map(heads_row, names)) and not any(cell.get("header_given") for cell in here):
             _set_header_column(table, column, True)
     table["_continues_table"] = root
     return True

@@ -125,6 +125,16 @@ JOINED_PIECES = (
     "Keep those in which one text goes on, as from one column into the next. Split those whose "
     "pieces are separate things, such as two labels side by side."
 )
+ROW_HEADERS = (
+    "No column of these tables is marked as a header: {ids}. A listener deep in a table is told "
+    "the header of the row as well as of the column. Where a column says what each row is about, "
+    "set `header_cols`, and 0 where none does."
+)
+FORMULAS = (
+    "These formulas are spoken as the file's loose characters, which lose what is a power, an "
+    "index, a fraction or a bar over a letter: {ids}. Write the `actual_text` of each from the "
+    "picture, in words, as a person would read it aloud in the document's language."
+)
 FIELD_NAMES = (
     "A listener hears only a form field's name to know what goes in it, and the names in the file "
     "are often codes, or part of a label. Write the `tooltip` of each of these form fields, as in "
@@ -702,6 +712,8 @@ class Fixers:
             _text(self._page_now(page, elements)),
             *([_text(MISSED_LINES.format(ids=_json(missed)))] if missed else []),
             *([_text(JOINED_PIECES.format(ids=_json(joined)))] if joined else []),
+            *([_text(ROW_HEADERS.format(ids=_json(tables)))] if (tables := plan.tables_without_row_headers(page)) else []),
+            *([_text(FORMULAS.format(ids=_json(formulas)))] if (formulas := plan.formulas_not_in_words(page)) else []),
             *([_text(FIELD_NAMES.format(numbers=_json(fields)))] if (fields := plan.fields_to_name(page)) else []),
         ]
 
