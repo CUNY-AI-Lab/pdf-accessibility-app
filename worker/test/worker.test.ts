@@ -29,7 +29,12 @@ import {
 } from "./helpers";
 
 const relayedSchema = z.object({
-  seen: z.object({ url: z.string(), credential: z.string(), authorization: z.string().nullable() }),
+  seen: z.object({
+    url: z.string(),
+    credential: z.string(),
+    authorization: z.string().nullable(),
+    conversation: z.string().nullable(),
+  }),
 });
 
 beforeEach(async () => {
@@ -304,6 +309,15 @@ describe("the runner", () => {
     expect(seen.url).toBe(`${ORIGIN}/v1/chat/completions`);
     expect(seen.authorization).toBeNull();
     expect(seen.credential).toBe(person.get("x-cail-gateway-identity-jwt"));
+    expect(seen.conversation).toBeNull();
+
+    const inConversation = await runner(`/tasks/${id}/v1/chat/completions`, {
+      method: "POST",
+      lease: task.lease,
+      headers: { "x-cail-session-id": "page-3" },
+      body: JSON.stringify({ model: "qwen3-vl", messages: [] }),
+    });
+    expect(relayedSchema.parse(await inConversation.json()).seen.conversation).toBe("page-3");
 
     expect((await finishProcess(task)).status).toBe(204);
     const finished = await job(id);

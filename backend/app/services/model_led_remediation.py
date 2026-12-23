@@ -26,9 +26,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
+from difflib import unified_diff
 from pathlib import Path
 from typing import Any
 
@@ -117,6 +119,8 @@ HELD_LEVELS = (
     "it, the order is what is wrong:"
 )
 
+# How much of a line a fixer has seen before it is shown again, in characters.
+SEEN_BEFORE = 80
 NOTHING_READS_DIFFERENTLY = "After your changes, everything is read exactly as it was before them."
 
 SPOKEN_AGAIN = "Printed in the same place on several pages, and spoken on some but silent on others:"
@@ -217,8 +221,8 @@ class FixerRun:
     turns: int = 0
     ended: str = "finished"  # or "repeating", "silent", "failed"
     summary: str = ""
-    # The document as the fixer was last shown it.
-    document_shown: str = ""
+    # Each of its places, as the fixer was last shown it.
+    shown: dict[Place, str] = field(default_factory=dict)
 
 
 # Pages one fixer looks after together, or (None,) for the document as a whole.
@@ -258,6 +262,28 @@ def _image(uri: str) -> dict[str, Any]:
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def _shorten(line: str) -> str:
+    return line if len(line) <= SEEN_BEFORE else f"{line[:SEEN_BEFORE]}…"
+
+
+def _by_line(items: Iterable[Any]) -> str:
+    """Each on a line of its own, so that a change to one changes one line."""
+    return "\n".join(map(_json, items))
+
+
+def _difference(name: str, was: str, now: str) -> str:
+    """How a text differs from what it was, or the whole of it when that is
+    shorter. What a fixer has been shown already is only named by how it begins."""
+    changes = [*unified_diff(was.splitlines(), now.splitlines(), n=1, lineterm="")][2:]
+    different = "\n".join(line if line.startswith("+") else _shorten(line) for line in changes)
+    if len(different) >= len(now):
+        return now
+    return (
+        f"What is different in {name}. A line that begins with + is new, and one with - is gone. "
+        f"Only the start of a line you have seen before is shown:\n{different}"
+    )
 
 
 @dataclass
@@ -309,6 +335,12 @@ class Reviewers:
         self.worked_on: list[Problem] = []
         # What has been decided, by page, so it is not reported again.
         self.decisions: list[tuple[Place, str]] = []
+        self._session = uuid.uuid4().hex
+
+    def conversation(self, place: Place) -> str:
+        """The name that everything asked about a place goes under. A fixer sends
+        the same page again with every turn, and so do the readers after it."""
+        return f"{self._session}-{'document' if place is None else place}"
 
     def closed(self, problem: Problem) -> bool:
         """Whether a problem has been decided, or left for a person."""
@@ -568,7 +600,12 @@ class Reviewers:
             readings = await asyncio.gather(
                 *(
                     review_with(
-                        client, DOCUMENT_REVIEW_PROMPT, content, pages=None, effort=self.effort
+                        client,
+                        DOCUMENT_REVIEW_PROMPT,
+                        content,
+                        pages=None,
+                        effort=self.effort,
+                        conversation=self.conversation(None),
                     )
                     for content in contents
                 )
@@ -585,6 +622,7 @@ class Reviewers:
                 [*await self.page_content(place), *map(_text, self.changed(place))],
                 pages=[place],
                 effort=self.effort,
+                conversation=self.conversation(place),
             )
         if found and before is None and reader > 0:
             # The first reader saw nothing wrong here. In December 2026 trials
@@ -720,7 +758,13 @@ class Reviewers:
         content.append(_text("\n\n".join([claim, *notes])))
         if problem.page is not None and problem.kind in WORD_KINDS:
             content += await self.plan.close_up(problem.page, problem.quote)
-        return await arbitrate(client, content, effort=self.effort, whole=problem.page is None)
+        return await arbitrate(
+            client,
+            content,
+            effort=self.effort,
+            whole=problem.page is None,
+            conversation=self.conversation(problem.page),
+        )
 
     async def confirm(self, problems: Iterable[Problem]) -> None:
         """Get a second opinion on problems only one model has vouched for, and
@@ -782,7 +826,7 @@ class Fixers:
     def _page_now(self, page: int, elements: list[dict[str, Any]]) -> str:
         plan = self.plan
         notes = [
-            f"Page {page + 1}'s elements, in reading order:\n{_json(pages_from_one(elements))}",
+            f"Page {page + 1}'s elements, in reading order:\n{_by_line(pages_from_one(elements))}",
             *([f"How page {page} ends, as it is spoken, for what goes on from it:\n{before}"]
               if (before := plan.end_of_reading(page - 1)) else []),
             f"Spoken now on page {page + 1}:\n{plan.reading(page) or '(nothing)'}",
@@ -790,38 +834,48 @@ class Fixers:
               if (after := plan.start_of_reading(page + 1)) else []),
         ]
         if unspoken := plan.undecided_note(page):
-            notes.append(f"On page {page + 1} but never spoken:\n{_json(pages_from_one(unspoken))}")
+            notes.append(f"On page {page + 1} but never spoken:\n{_by_line(pages_from_one(unspoken))}")
         if annotations := plan.annotation_note(page):
             notes.append(f"Links and form fields on page {page + 1}:\n{annotations}")
         return "\n\n".join([*notes, *self.reviewers.decided(page)])
 
     def _document_now(self) -> str:
+        document = "\n".join(
+            f"{key}:\n{_by_line(value)}" if isinstance(value, list) and value else f"{key}: {_json(value)}"
+            for key, value in pages_from_one(self.plan.handle_get_document_map()).items()
+        )
         return "\n\n".join(
             [
-                f"The document, as it is now:\n{_json(pages_from_one(self.plan.handle_get_document_map()))}",
+                f"The document, as it is now:\n{document}",
                 "Bookmarks:\n"
-                + (SAME_BOOKMARKS if self.plan.bookmarks_are_the_headings() else _json(pages_from_one(self.plan.bookmarks))),
+                + (SAME_BOOKMARKS if self.plan.bookmarks_are_the_headings() else _by_line(pages_from_one(self.plan.bookmarks))),
                 *([f"{SPOKEN_AGAIN}\n{again}"] if (again := _spoken_again(self.plan)) else []),
                 *self.reviewers.decided(None),
             ]
         )
 
+    def _now(self, place: Place) -> str:
+        if place is None:
+            return self._document_now()
+        return self._page_now(place, self.plan.serialize_page_elements(place))
+
     async def _after_changes(self, run: FixerRun, before: dict[int, tuple[dict[str, Any], str]]) -> str:
-        """How things read now that a fixer has changed them: its own pages as
-        they are, and on others only what is different, as one change can be to
-        every page there is. ``before`` has each page's snapshot and reading."""
+        """What is different now that a fixer has changed things. All that it
+        was shown stays before it and is paid for again with every turn, so it
+        is not shown the rest again. ``before`` has each page's snapshot and
+        reading."""
         plan = self.plan
         changed = [page for page, (was, _) in before.items() if plan.differs(page, was)]
         await plan.read_back()
         notes = []
         for page in changed:
-            if page in run.places:
-                notes.append(self._page_now(page, plan.serialize_page_elements(page)))
-            elif different := plan.what_changed(page, *before[page]):
+            if page not in run.places and (different := plan.what_changed(page, *before[page])):
                 notes.append(f"What is different on page {page + 1}:\n{_json(pages_from_one(different))}")
-        if None in run.places and (now := self._document_now()) != run.document_shown:
-            notes.append(now)
-            run.document_shown = now
+        for place in run.places:
+            if (now := self._now(place)) != run.shown[place]:
+                name = "the document" if place is None else f"what you were shown of page {place + 1}"
+                notes.append(_difference(name, run.shown[place], now))
+                run.shown[place] = now
         return "\n\n".join(["After your changes:", *notes]) if notes else NOTHING_READS_DIFFERENTLY
 
     async def _document_brief(self, *, with_image: bool) -> list[dict[str, Any]]:
@@ -922,7 +976,7 @@ class Fixers:
         offered = {tool["function"]["name"] for tool in tools}
 
         async def opening(*, restarted: bool) -> list[dict[str, Any]]:
-            run.document_shown = self._document_now() if None in run.places else ""
+            run.shown = {place: self._now(place) for place in run.places}
             return [
                 {"role": "system", "content": FIXER_PROMPT},
                 {
@@ -943,7 +997,12 @@ class Fixers:
                 messages, opened_at = await opening(restarted=True), self.plan.revision
             try:
                 response = await chat(
-                    self.client, messages, effort=self.effort, tools=tools, tool_choice="auto"
+                    self.client,
+                    messages,
+                    effort=self.effort,
+                    conversation=self.reviewers.conversation(run.places[0]),
+                    tools=tools,
+                    tool_choice="auto",
                 )
             except httpx.HTTPStatusError as exc:
                 # It took the opening, so what has been added since is what it

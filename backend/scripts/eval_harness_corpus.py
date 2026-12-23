@@ -63,6 +63,7 @@ def record_model_calls() -> None:
             "at": round(started, 1),
             "job": str(messages[0].get("content"))[:40],
             "messages": len(messages),
+            "conversation": kwargs.get("conversation"),
             "newest": _without_pictures(messages[-1].get("content")),
         }
         try:

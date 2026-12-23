@@ -20,6 +20,9 @@ export const RUNNER_TOKEN_HEADER = "x-pdf-runner-token";
 export const JOB_TOKEN_HEADER = "x-pdf-job-token";
 const MAX_RUNNER_FILE_BYTES = 500 * 1024 * 1024;
 const RELAYED_HEADERS = ["content-type", "retry-after", "x-should-retry"];
+// Requests that name the same conversation reach the same copy of the model,
+// which charges less for what it has already read.
+const CONVERSATION_HEADER = "x-cail-session-id";
 
 function leaseLost(): Response {
   const response = detail(409, "This task is no longer held by the runner");
@@ -83,10 +86,13 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
       if (allowed.status === 409) return leaseLost();
       return Response.json({ error: { code: "job_request_limit", message: "This PDF reached its model request limit." } }, { status: 429, headers: { "x-should-retry": "false" } });
     }
+    const asked = new Headers({ "content-type": "application/json", "x-cail-identity-jwt": allowed.jwt });
+    const conversation = request.headers.get(CONVERSATION_HEADER);
+    if (conversation !== null) asked.set(CONVERSATION_HEADER, conversation);
     const upstream = await env.GATEWAY.fetch(
       new Request(`${env.CAIL_API_BASE}/v1/chat/completions`, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-cail-identity-jwt": allowed.jwt },
+        headers: asked,
         body,
       }),
     );
