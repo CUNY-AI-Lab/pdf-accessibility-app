@@ -809,6 +809,11 @@ class StructTreeBuilder:
             }))
             table_elem["/K"].append(row_elem)
             self._struct_elems_created += 1
+            if isinstance(table_data.get("page"), int) and not any(
+                str(cell.get("text") or "").strip() for cell in rows.get(row_idx, [])
+            ):
+                # A blank row, such as one to fill in, has no content to say which page it is on.
+                row_elem["/Pg"] = self.pdf.pages[table_data["page"]].obj
 
             for cell in sorted(rows.get(row_idx, []), key=lambda c: c.get("col", 0)):
                 col_idx = _as_positive_int(cell.get("col", 0), default=0)

@@ -1036,6 +1036,28 @@ async def test_a_table_in_a_cell_is_joined_as_it_is_written(tmp_path: Path) -> N
         assert [str(name) for cell in inner.K[2].K for name in cell.A.Headers] == names
 
 
+async def test_blank_rows_to_fill_in_are_heard_on_their_own_page(tmp_path: Path) -> None:
+    """A row with no words has nothing in the file to say where it is."""
+    import pikepdf
+
+    head, tail = [["Place", "Ranking"], ["", ""]], [["", ""], ["Other", ""]]
+    path = _draw_grid(tmp_path / "t.pdf", head)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf, pikepdf.open(
+        _draw_grid(tmp_path / "rest.pdf", tail)
+    ) as rest:
+        pdf.pages.extend(rest.pages)
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_grid(head), _grid(tail, page=1)], pages=2))
+    assert plan.handle_update_table(0, header_rows=1)["ok"]
+    assert plan.handle_update_table(1, continued_from_page_before=True)["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert not checked["verapdf"]["failed_rules"] and checked["visual_fidelity"]["zero_diff"]
+    blank = "<tr><td></td><td></td></tr>"
+    first, second = (re.sub(r"\s*(<[^>]*>)\s*", r"\1", plan.reading(page)) for page in (0, 1))
+    assert first == f"<table><tr><th>Place</th><th>Ranking</th></tr>{blank}{CONTINUES}</table>"
+    assert second == f"<table continued>{blank}<tr><td>Other</td><td></td></tr></table>"
+
+
 @pytest.mark.parametrize("html", ["<table><tr continued><td>a</td></tr></table>", "<table continued><tr><td>a</td></tr></table>"])
 async def test_a_table_said_to_go_on_from_nowhere_is_made_and_the_fixer_told(tmp_path: Path, html: str) -> None:
     path = _draw_grid(tmp_path / "t.pdf", [["a"]])

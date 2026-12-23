@@ -121,6 +121,15 @@ def _kids(node: pikepdf.Dictionary) -> list:
     return list(kids) if isinstance(kids, pikepdf.Array) else [kids]
 
 
+def _holds_content(node: pikepdf.Dictionary) -> bool:
+    """Whether anything on a page, or a field or link, is in a structure element."""
+    return any(
+        isinstance(kid, int)
+        or (isinstance(kid, pikepdf.Dictionary) and (kid.get("/Type") in {"/MCR", "/OBJR"} or _holds_content(kid)))
+        for kid in _kids(node)
+    )
+
+
 def _is_one_of_several(node: pikepdf.Dictionary) -> bool:
     """Whether a structure element's parent holds more than it."""
     parent = node.get("/P")
@@ -757,7 +766,9 @@ def _screen_reader_text(
                     was, in_cell[0] = in_cell[0], True
                     if cut_row[0]:
                         block_page.append(cut_row[0][0])
-                    text = inline(node, page)
+                    # Words given for what is not there replace nothing.
+                    silent = figure_descriptions and "/ActualText" in node and not _holds_content(node)
+                    text = "" if silent else inline(node, page)
                     in_cell[0] = was
                     if cut_row[0]:
                         block_page.pop()
@@ -793,6 +804,9 @@ def _screen_reader_text(
                         marked.pop()
                         return
                     elif tag == "tr":
+                        # A blank row has nothing to say where it is, and is
+                        # heard after the row before it.
+                        where = where if where is not None else table_page[0]
                         row_page[0] = where
                         if figure_descriptions and where is not None:
                             turn_table(where, out)

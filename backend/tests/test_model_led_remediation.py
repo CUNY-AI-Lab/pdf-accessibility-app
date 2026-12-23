@@ -1735,12 +1735,14 @@ async def test_a_cell_can_say_words_that_are_only_drawn(tmp_path: Path) -> None:
     assert plan.reading(0).split("</table>")[1].split() == ["Final", "Ready", "No"]
 
 
-async def test_words_a_cell_was_given_that_nothing_there_says_are_reported(tmp_path: Path) -> None:
+@pytest.mark.parametrize("where", [(2, 0), (1, 3)], ids=["in a blank row", "beside words"])
+async def test_words_a_cell_was_given_that_nothing_there_says_are_reported(tmp_path: Path, where: tuple[int, int]) -> None:
     plan, table = await _compared(tmp_path)
     cells = plan._by_id()[table]["cells"]
-    cells.append({"row": 2, "col": 0, "text": "", "bbox": {"l": 70.0, "b": 530.0, "r": 120.0, "t": 550.0}})
-    plan._by_id()[table]["num_rows"] = 3
-    assert plan.handle_update_cells(table, [{"row": 2, "col": 0, "actual_text": "Archive"}])["ok"]
+    row, column = where
+    cells.append({"row": row, "col": column, "text": "", "bbox": {"l": 70.0, "b": 530.0, "r": 120.0, "t": 550.0}})
+    plan._by_id()[table].update(num_rows=3, num_cols=4)
+    assert plan.handle_update_cells(table, [{"row": row, "col": column, "actual_text": "Archive"}])["ok"]
     await plan.read_back()
     [left] = plan.unfinished([0])
     assert "Archive" in left
