@@ -7,6 +7,8 @@ import pikepdf
 
 from app.services.pdf_objects import author_text, pdf_text
 
+# Of an annotation (ISO 32000-1, table 165).
+HIDDEN = 1 << 1
 BUTTON_FLAG_RADIO = 1 << 15
 BUTTON_FLAG_PUSHBUTTON = 1 << 16
 CHOICE_FLAG_COMBO = 1 << 17
@@ -113,6 +115,22 @@ def _field_type_name(ft_value: Any, ff_value: Any) -> str:
     if ft == "/Sig":
         return "signature"
     return ft.lstrip("/") or "unknown"
+
+
+_SPOKEN_TYPES = {"text": "text field", "signature": "signature field", "push_button": "button", "unknown": "field"}
+
+
+def spoken_field(annotation: Any) -> tuple[str, str] | None:
+    """A form field's name and its kind, as a screen reader says them, unless
+    it is hidden or no field."""
+    if not isinstance(annotation, pikepdf.Dictionary) or annotation.get("/Subtype") != "/Widget":
+        return None
+    if int(annotation.get("/F", 0)) & HIDDEN:
+        return None
+    lineage = _iter_field_lineage(annotation)
+    kind = _field_type_name(_lineage_attr(lineage, "/FT"), _lineage_attr(lineage, "/Ff"))
+    name = _normalize_text(_lineage_attr(lineage, "/TU")) or _normalize_text(_lineage_attr(lineage, "/T"))
+    return name, _SPOKEN_TYPES.get(kind, kind.replace("_", " "))
 
 
 def is_technical_field_name(value: str) -> bool:

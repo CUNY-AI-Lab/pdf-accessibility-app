@@ -440,8 +440,9 @@ class ContentTarget:
     # cell, outermost first, each a structure type and its number there.
     item: tuple[int, tuple[tuple[str, int], ...]] | None = None
     # Where the box comes among its owner's, set where the file draws them in
-    # another order (see _number_parts).
-    part: tuple[int, int] | None = None
+    # another order (see _number_parts) or a form field is among its words
+    # (see tagger_fields).
+    part: tuple[int, ...] | None = None
 
 
 def _glyph_key(glyph: MeasuredGlyph) -> tuple:

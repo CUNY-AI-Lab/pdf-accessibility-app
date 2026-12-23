@@ -2629,8 +2629,8 @@ async def test_labels_reach_the_link_and_field_they_were_written_for(tmp_path: P
     assert [link["target"] for link in plan.annotations[0]["links"]] == ["https://example.edu/boats"]
 
     assert plan.handle_set_link_labels([{"page": 0, "index": 0, "label": "Boat counts"}])["ok"]
-    assert plan.handle_set_form_field_labels([{"page": 0, "index": 1, "tooltip": "Boat name"}])["ok"]
-    assert not plan.handle_set_form_field_labels([{"page": 0, "index": 9, "tooltip": "None"}])["ok"]
+    assert plan.handle_update_form_fields([{"page": 0, "index": 1, "tooltip": "Boat name"}])["ok"]
+    assert not plan.handle_update_form_fields([{"page": 0, "index": 9, "tooltip": "None"}])["ok"]
     await plan.handle_compile_and_verify()
 
     assert plan.annotations[0]["links"][0]["label"] == "Boat counts"

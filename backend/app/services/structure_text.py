@@ -28,6 +28,7 @@ import pikepdf
 
 from app.pipeline.page_glyphs import MeasuredGlyph, PdfGlyphReader, StreamKey
 from app.pipeline.pdfium_text import PageText, read_page_text
+from app.services.form_fields import spoken_field
 from app.services.pdf_inspection import inspection_pdf
 from app.services.pdf_objects import pdf_integer, pdf_name, pdf_page_key
 
@@ -372,6 +373,7 @@ def _screen_reader_text(
 ) -> tuple[str, list[str], list[set[int]], list[set[int]]]:
     with PdfGlyphReader(pdf_path) as glyphs, inspection_pdf(pdf_path) as pdf:
         page_index = {page.obj.objgen: index for index, page in enumerate(pdf.pages)}
+        fields_of: dict[int, dict[tuple[int, int], int]] = {}
         page_blocks: list[list[str]] = [[] for _ in pdf.pages]
         replaced: list[set[int]] = [set() for _ in pdf.pages]
         root = pdf.Root.get("/StructTreeRoot")
@@ -555,6 +557,18 @@ def _screen_reader_text(
                     (later if later or (place and is_block) else own).append(part)
             return own, later
 
+        def field_number(page: int, field: pikepdf.Object) -> int:
+            """Which of its page's form fields one is, counted from 0."""
+            if page not in fields_of:
+                fields_of[page] = {
+                    annotation.objgen: number
+                    for number, annotation in enumerate(
+                        a for a in pdf.pages[page].get("/Annots") or []
+                        if isinstance(a, pikepdf.Dictionary) and a.get("/Subtype") == "/Widget"
+                    )
+                }
+            return fields_of[page].get(field.objgen, len(fields_of[page]))
+
         def turn_table(page: int, out: list[str]) -> None:
             """End the table's part on one page and begin the next, when a row is on another."""
             if page != table_page[0]:
@@ -574,10 +588,14 @@ def _screen_reader_text(
                 return
             if not isinstance(node, pikepdf.Dictionary):
                 return
-            if node.get("/Type") == "/OBJR":
-                return
             if (page_key := pdf_page_key(node.get("/Pg"))) is not None:
                 page = page_index.get(page_key, page)
+            if node.get("/Type") == "/OBJR":
+                if figure_descriptions and (field := spoken_field(annotation := node.get("/Obj"))):
+                    apart = " " if in_cell[0] or block_page else "\n\n"
+                    named = ", ".join(filter(None, field)).replace("[", "(").replace("]", ")")
+                    emit(f"{apart}[Field {field_number(page, annotation)}: {said(named)}]{apart}", page, out)
+                return
             role = _standard_role(node, role_map)
             if figure_descriptions and (language := other_language(node)) and role not in TABLE_HTML:
                 parts: list[str] = []

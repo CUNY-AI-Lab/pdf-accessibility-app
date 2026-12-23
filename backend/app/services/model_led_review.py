@@ -106,10 +106,11 @@ cut inside a list begins with <ul continued> or <ol continued>, inside an item o
 <ul> marks a list in a cell, <ol> one with numbers or letters, which are spoken as they are
 printed, and <li> each item, <h1> to <h6> a heading there, <table> a table printed
 inside it, and <p> each of its paragraphs when it has several;
-[Picture: ...] is a picture's description; <link> marks a link; <lang es> marks a passage, and
-lang="es" a table, row or cell, as being in that language. The words come from the file itself.
-Except on a scanned page, its letters and digits are what the author typed, whatever small print
-seems to show in the picture. Files garble symbols, and now and then lose letters."""
+[Picture: ...] is a picture's description; [Field 0: ...] is a form field, with its number on the
+page, which is not spoken, its name and what kind it is, at the place where it is announced; <link> marks a link; <lang es> marks a passage,
+and lang="es" a table, row or cell, as being in that language. The words come from the file
+itself. Except on a scanned page, its letters and digits are what the author typed, whatever
+small print seems to show in the picture. Files garble symbols, and now and then lose letters."""
 
 NOT_PROBLEMS = """\
 - page numbers, and headers or footers listed as repeating, being silent
@@ -275,7 +276,7 @@ def spoken_for_review(text: str) -> str:
 # tags of tables, of lists in cells, of links and of languages, those where
 # text runs over a page, and the marks that begin heading and list lines.
 _BLOCK_MARK = re.compile(r"\s*</?(?:ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued|new|list)\b[^>]*>\s*")
-_INLINE_MARK = re.compile(r"</?link>|<lang [^>]*>|</lang>")
+_INLINE_MARK = re.compile(r"</?link>|<lang [^>]*>|</lang>| ?\[Field \d+: [^\]]*\]")
 _LINE_MARK = re.compile(r"^[ \t]*(?:(?:#{1,6}|-) |\\(?=(?:#{1,6}|-) ))", re.MULTILINE)
 
 

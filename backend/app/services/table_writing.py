@@ -8,6 +8,7 @@ beside it and by the row and column the rest of the table puts it in.
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from bisect import bisect_right
 from collections import defaultdict
@@ -40,6 +41,8 @@ _HERE = "\ufdd0"
 Place = tuple[tuple[str, int], ...]
 # A run of a cell's words that are in one place, and its number in the cell.
 Piece = tuple[int, Place]
+# A form field in a cell, written as it is where a page is read.
+_FIELD = re.compile(r"\[Field (\d+)[^\]]*\]")
 _HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 
 
@@ -90,6 +93,8 @@ class Cell:
     ordered: frozenset[int] = frozenset()
     # Whether its first piece is the rest of one that began on the page before.
     goes_on: bool = False
+    # The numbers of the form fields written in it.
+    fields: tuple[int, ...] = ()
     # What the page has for it: the characters, line by line, and as text.
     lines: list[list[Glyph]] = field(default_factory=list)
     spoken: str = ""
@@ -327,12 +332,14 @@ def parse_table(html: str) -> Table:
     if not rows:
         raise ValueError("There are no rows in that: write <table>, with <tr>, <th> and <td>.")
     for made in (made for row in rows for made in row):
+        made["fields"] = tuple(map(int, _FIELD.findall(made["text"])))
+        made["text"] = _FIELD.sub(" ", made["text"])
         made["words"], made["pieces"] = _words_and_pieces(made["text"], made["places"], made["goes_on"])
     laid_out, num_cols = _laid_out(rows, starts)
     cells = [
         Cell(
             r, col, row_span, made["cols"], " ".join(made["words"]), header, made["pieces"],
-            _inner_tables(made), frozenset(made["ordered"]), made["goes_on"],
+            _inner_tables(made), frozenset(made["ordered"]), made["goes_on"], made["fields"],
         )
         for r, col, row_span, made, header in laid_out
     ]

@@ -140,6 +140,7 @@ from app.pipeline.tagger_content_geometry import (
     _text_runs_look_like_hidden_ocr_layer as _text_runs_look_like_hidden_ocr_layer,
 )
 from app.pipeline.tagger_content_geometry import _update_text_pos as _update_text_pos
+from app.pipeline.tagger_fields import FieldPlace, place_fields
 from app.pipeline.tagger_figure_text import (
     _covered_text_targets,
     _figure_text_elements,
@@ -911,6 +912,7 @@ async def tag_pdf(
                 page_tagged_elements: list[dict] = []
                 first_page_kid = len(builder.doc_elem.get("/K") or [])
                 link_words: dict[tuple[int, int], str] = {}
+                field_places: dict[tuple[float, ...], FieldPlace] = {}
                 nonsemantic_page = page_index in nonsemantic_pages
                 has_words = any(op.glyphs for ops in page_glyphs.ops.values() for op in ops)
                 has_semantics = any(
@@ -951,6 +953,7 @@ async def tag_pdf(
                     )
                     builder.rest_of_link |= rest_of_link
                     _note_whole_links(page_word_owners, builder)
+                    field_places = place_fields(page, measured_ops, page_word_owners, page_elems)
                     text_in_figures |= {
                         page_elems[index]["_inside"]: _line_boxes(
                             measured, page_word_owners, index, stream_starts
@@ -1076,7 +1079,7 @@ async def tag_pdf(
 
                 # Widgets and links participate in page order; other OBJRs are
                 # attached after ordering. Finalize before adding bookmarks.
-                _tag_widget_annotations(page, page.obj, builder, page_widgets, page_tagged_elements)
+                _tag_widget_annotations(page, page.obj, builder, page_widgets, page_tagged_elements, field_places)
                 links_tagged += _tag_link_annotations(
                     page,
                     page.obj,

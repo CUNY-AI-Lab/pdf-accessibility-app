@@ -50,6 +50,7 @@ from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import SourceReading, TaggingResult, annotation_rect, tag_pdf
 from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
 from app.pipeline.tagger_bookmarks import _bookmark_plan_entries
+from app.pipeline.tagger_fields import ANNOUNCES
 from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, ContentTarget, place_by_position
 from app.pipeline.tagger_normalization import _normalize_heading_hierarchy, headings_in
 from app.pipeline.tagger_ownership import _owner_of, _page_vertical_rules, _word_break
@@ -64,6 +65,7 @@ from app.pipeline.tagger_table_structure import (
 )
 from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
+from app.services.form_fields import spoken_field
 from app.services.model_led_review import Problem, page_digest, spoken_for_review, without_marks
 from app.services.page_letters import letters_at
 from app.services.pdf_inspection import inspection_pdf
@@ -407,9 +409,6 @@ def _read_back_sync(pdf_path: Path, only_pages: Collection[int] | None = None) -
     )
 
 
-_FIELD_TYPES = {"/Tx": "text", "/Btn": "button", "/Ch": "choice", "/Sig": "signature"}
-
-
 def _links_as_tagged(pdf: pikepdf.Pdf) -> tuple[set[tuple[int, int]], dict[tuple[int, int], tuple[int, int]]]:
     """Link annotations whose tag holds some of the page's words as well, and
     those that are only the rest of another, whose tag they share."""
@@ -519,10 +518,11 @@ def _read_annotations_sync(
                         }
                     )
                 elif subtype == "/Widget":
+                    _, kind = spoken_field(annot) or ("", "hidden field, never spoken")
                     fields.append(
                         {
                             "index": len(fields),
-                            "field_type": _FIELD_TYPES.get(str(inherited(annot, "/FT") or ""), "field"),
+                            "field_type": kind,
                             "field_name": str(inherited(annot, "/T") or ""),
                             "label": str(inherited(annot, "/TU") or "").strip(),
                             "rect": box,
@@ -1871,7 +1871,7 @@ class RemediationPlan:
                     ][:80]
                 ),
                 *(
-                    f'- form field {item["index"]} ({item["field_type"]}): spoken "{item["label"]}"'
+                    f'- form field {item["index"]}, a {item["field_type"]}: its name is "{item["label"]}"'
                     for item in found.get("fields", [])[:80]
                 ),
             ]
@@ -3056,22 +3056,45 @@ class RemediationPlan:
             drawn += letters_of(piece["text"], piece["bbox"], number)
         return drawn, own if sticks_out else None
 
+    def _announce(
+        self, page: int, fields_in: Iterable[tuple[dict[str, Any], Iterable[int]]]
+    ) -> dict[str, Any]:
+        """Have form fields of a page, by number, announced in the element or
+        the cell given with them, and in no other. Says which there are none of."""
+        known = self.annotations[page]["fields"] if 0 <= page < len(self.annotations) else []
+        unknown = []
+        for owner, numbers in fields_in:
+            for number in numbers:
+                if not 0 <= number < len(known):
+                    unknown.append(number)
+                    continue
+                box = known[number]["rect"]
+                for _, elem in self.page_elements(page):
+                    for other in (elem, *(elem.get("cells") or [])):
+                        if box in (other.get(ANNOUNCES) or []):
+                            other[ANNOUNCES] = [held for held in other[ANNOUNCES] if held != box]
+                owner.setdefault(ANNOUNCES, []).append(box)
+        return {"no_such_fields": f"Page {page + 1} has no form fields {unknown}."} if unknown else {}
+
     async def _write_cell(self, elem_id: int, row: int, col: int, html: str) -> str | Found:
         """Set out a cell's words in the lists, headings and paragraphs a model
         wrote, or say why not. They stay the file's own, and the cell's."""
         elem = self._by_id().get(elem_id) or {}
         where = f"the cell at row {row}, column {col} of {elem_id}"
+        _fill_grid(elem)
         cell = next((c for c in elem.get("cells") or [] if (c.get("row", 0), c.get("col", 0)) == (row, col)), None)
         if cell is None:
             return f"There is no {where.removeprefix('the ')}."
         table = parse_table(f"<table><tr><td>{html}</td></tr></table>")
         if len(table.cells) != 1:
             return "`html` is what one cell holds, without <td> or <tr>. For more of the table, use write_table."
+        page = int(elem.get("page", 0))
         if not _boxes_of(cell):
             if not table.cells[0].text.strip():
+                self._announce(page, [(cell, table.cells[0].fields)])
+                self._touched(page)
                 return Found()
             return f"There are no words in {where}. If another cell holds them, write both in one call."
-        page = int(elem.get("page", 0))
         glyphs = await to_thread(_glyphs_sync, self.input_pdf, page, self.frames()[page])
         drawn, roomier = self._letters_in(elem, cell, page, glyphs)
         found = place_words(table, drawn, all_its_own=True)
@@ -3105,6 +3128,7 @@ class RemediationPlan:
             cell.pop("actual_text", None)
         else:
             cell.pop("items", None)
+        self._announce(page, [(cell, table.cells[0].fields)])
         self._touched(page)
         return found
 
@@ -3252,6 +3276,7 @@ class RemediationPlan:
                 made["drawn"] = inside
             _set_boxes(made, own)
             cells.append(made)
+        no_field = self._announce(page, zip(cells, (cell.fields for cell in table.cells), strict=True))
         _share_passages(
             [
                 passage
@@ -3335,7 +3360,7 @@ class RemediationPlan:
         made_now = [{"id": e["_id"], "rows": e["num_rows"], "columns": e["num_cols"]} for e in written]
         result: dict[str, Any] = {"ok": True} | (
             made_now[0] if len(made_now) == 1 else {"tables": made_now}
-        ) | _heard_otherwise(found)
+        ) | _heard_otherwise(found) | no_field
         if found.missing:
             result["not_in_the_file"] = (
                 f"The file has no such words there, so they are not spoken: {_some(found.missing)}. "
@@ -3543,8 +3568,38 @@ class RemediationPlan:
     def handle_set_link_labels(self, updates: list[dict[str, Any]]) -> dict[str, Any]:
         return self._set_labels("link_label_overrides", "links", "label", updates)
 
-    def handle_set_form_field_labels(self, updates: list[dict[str, Any]]) -> dict[str, Any]:
-        return self._set_labels("form_field_overrides", "fields", "tooltip", updates)
+    def handle_update_form_fields(self, updates: list[dict[str, Any]]) -> dict[str, Any]:
+        """Name form fields, and say which element or cell each is announced in."""
+        named = self._set_labels(
+            "form_field_overrides", "fields", "tooltip", [item for item in updates if "tooltip" in item]
+        )
+        updated, errors = named["updated"], named["errors"]
+        for item in updates:
+            if "id" not in item:
+                if "tooltip" not in item:
+                    errors.append(f"nothing to change was given for field {item.get('index')}")
+                continue
+            page, elem = int(item.get("page", -1)), self._by_id().get(item["id"])
+            if elem is None or int(elem.get("page", 0)) != page:
+                errors.append(f"no element {item['id']} on page {page + 1}")
+                continue
+            owner = elem
+            if elem.get("type") == "table":
+                _fill_grid(elem)
+                row, col = item.get("row"), item.get("col")
+                owner = next((c for c in elem.get("cells") or [] if None not in (row, col) and _cell_is_at(c, row, col)), None)
+                if owner is None:
+                    errors.append(f"element {item['id']} is a table: give the row and column of one of its cells")
+                    continue
+            elif elem.get("type") not in LINK_TEXT_ELEMENT_TYPES:
+                errors.append(f"element {item['id']}, a {elem.get('type')}, holds no text a field could be among")
+                continue
+            if refused := self._announce(page, [(owner, [int(item.get("index", -1))])]):
+                errors.append(refused["no_such_fields"])
+                continue
+            self._touched(page)
+            updated += 1
+        return {"ok": updated > 0, "updated": updated, "errors": errors}
 
     def handle_set_page_labels(self, ranges: list[dict[str, Any]]) -> dict[str, Any]:
         pc = self.page_count
@@ -4094,6 +4149,8 @@ class RemediationPlan:
         made = []
         for number, (part, own_text, share) in enumerate(zip(parts, texts, shares, strict=True)):
             new = copy.deepcopy(elem) | {"text": own_text}
+            # Which part a form field is in shows from where it is printed.
+            new.pop(ANNOUNCES, None)
             if number:
                 new["_id"] = self._new_id()
                 new.pop("figure_index", None)

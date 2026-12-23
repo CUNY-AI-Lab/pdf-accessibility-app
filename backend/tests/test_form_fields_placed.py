@@ -1,0 +1,180 @@
+"""Form fields are announced where they are on the page: among the words of
+their line, or in their cell of a table."""
+
+import re
+from pathlib import Path
+from typing import Any
+
+import pikepdf
+import pytest
+
+from app.config import Settings
+from app.pipeline.validator import ValidationResult
+from app.services import model_led_plan
+from app.services.model_led_plan import RemediationPlan
+
+Fields = dict[str, list[float]]
+
+
+@pytest.fixture(autouse=True)
+def _standard_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def passes(**_: Any) -> ValidationResult:
+        return ValidationResult(compliant=True, violations=[], raw_report={})
+
+    monkeypatch.setattr(model_led_plan, "validate_pdf", passes)
+
+
+def _form(path: Path, words: list[tuple[str, float, float]], fields: Fields) -> Path:
+    """A page with these words, each at its left end and baseline, and fields."""
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(612, 792))
+        font = pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1,
+            BaseFont=pikepdf.Name.Courier, Encoding=pikepdf.Name.WinAnsiEncoding,
+        )
+        page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+        page.Contents = pdf.make_stream(
+            "".join(f"BT /F1 10 Tf {x} {y} Td ({text}) Tj ET\n" for text, x, y in words).encode()
+        )
+        page.Annots = pikepdf.Array(
+            pdf.make_indirect(
+                pikepdf.Dictionary(
+                    Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Widget, FT=pikepdf.Name.Tx,
+                    T=pikepdf.String(name), TU=pikepdf.String(name), Rect=rect,
+                )
+            )
+            for name, rect in fields.items()
+        )
+        pdf.Root.AcroForm = pdf.make_indirect(pikepdf.Dictionary(Fields=page.Annots))
+        pdf.save(path)
+    return path
+
+
+async def _compiled(path: Path, elements: list[dict[str, Any]]) -> RemediationPlan:
+    structure = {"page_count": 1, "title": "Form", "language": "en", "elements": elements}
+    plan = RemediationPlan(path, structure, path.name, Settings(llm_api_key="test-key"))
+    await plan.handle_compile_and_verify(adopt=True)
+    return plan
+
+
+def _paragraph(text: str, left: float, bottom: float, right: float, top: float, **more: Any) -> dict[str, Any]:
+    box = {"l": left, "b": bottom, "r": right, "t": top}
+    return {"type": "paragraph", "text": text, "page": 0, "bbox": box, **more}
+
+
+def _heard(plan: RemediationPlan) -> str:
+    """The page as read, with each field as its name in brackets."""
+    named = re.sub(r"\[Field \d+: ([^,\]]+), text field\]", r"[\1]", plan.reading(0))
+    return " ".join(named.split())
+
+
+# Courier's letters are each 6 points wide at this size.
+LINE = "City ____ State ____ Zip"
+BLANKS = {"State": [168, 696, 192, 710], "City": [102, 696, 126, 710]}
+
+
+async def test_each_field_on_a_line_comes_after_its_own_label(tmp_path: Path) -> None:
+    path = _form(tmp_path / "in.pdf", [(LINE, 72, 700)], BLANKS)
+    plan = await _compiled(path, [_paragraph(LINE, 72, 696, 218, 710)])
+    assert _heard(plan) == "City [City] ____ State [State] ____ Zip"
+
+
+async def test_a_field_does_not_cut_the_blank_printed_for_it(tmp_path: Path) -> None:
+    path = _form(tmp_path / "in.pdf", [(LINE, 72, 700)], {"City": [111, 696, 130, 710]})
+    plan = await _compiled(path, [_paragraph(LINE, 72, 696, 218, 710)])
+    assert _heard(plan) == "City [City] ____ State ____ Zip"
+
+
+async def test_a_field_inside_a_paragraph_is_heard_at_its_words(tmp_path: Path) -> None:
+    lines = [("I hereby    do    do not waive", 72, 700), ("my right to see this letter.", 72, 688)]
+    path = _form(tmp_path / "in.pdf", lines, {"Waive": [126, 698, 136, 708], "Keep": [162, 698, 172, 708]})
+    text = "I hereby do do not waive my right to see this letter."
+    plan = await _compiled(path, [_paragraph(text, 72, 684, 254, 710)])
+    assert _heard(plan) == "I hereby [Waive] do [Keep] do not waive my right to see this letter."
+
+
+async def test_a_field_comes_after_words_that_are_replaced(tmp_path: Path) -> None:
+    path = _form(tmp_path / "in.pdf", [(LINE, 72, 700)], {"City": BLANKS["City"]})
+    plan = await _compiled(path, [_paragraph(LINE, 72, 696, 218, 710, actual_text="City, state and zip code")])
+    assert _heard(plan) == "City, state and zip code [City]"
+
+
+GRID = [("Name", 72, 700), ("Credits", 200, 700), ("First course", 72, 680), ("Second course", 72, 660)]
+CREDITS = {"Second credits": [200, 657, 260, 669], "First credits": [200, 677, 260, 689]}
+
+
+def _grid(rows: int) -> dict[str, Any]:
+    """A table as the layout step gives it: only the cells with words in them."""
+    texts = [(0, 0, *GRID[0]), (0, 1, *GRID[1]), (1, 0, *GRID[2]), (2, 0, *GRID[3])]
+    cells = [
+        {"row": row, "col": col, "text": text, "column_header": row == 0,
+         "bbox": {"l": x, "b": y - 3.0, "r": x + 6 * len(text), "t": y + 9.0}}
+        for row, col, text, x, y in texts
+        if row < rows
+    ]
+    return {
+        "type": "table", "page": 0, "bbox": {"l": 70, "b": 655, "r": 262, "t": 712},
+        "num_rows": rows, "num_cols": 2, "cells": cells,
+    }
+
+
+def _cells(plan: RemediationPlan) -> list[str]:
+    return [cell.strip() for cell in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", _heard(plan))]
+
+
+async def test_a_field_is_in_the_empty_cell_it_is_printed_in(tmp_path: Path) -> None:
+    path = _form(tmp_path / "in.pdf", GRID, CREDITS)
+    plan = await _compiled(path, [_grid(3)])
+    assert _cells(plan) == ["Name", "Credits", "First course", "[First credits]", "Second course", "[Second credits]"]
+
+
+async def test_a_fixer_puts_a_field_in_a_cell_or_among_other_words(tmp_path: Path) -> None:
+    note = "Shown at the end:"
+    path = _form(tmp_path / "in.pdf", [*GRID, (note, 72, 620)], CREDITS)
+    plan = await _compiled(path, [_grid(3), _paragraph(note, 72, 616, 180, 630)])
+    [table, last] = [eid for eid, _ in plan.page_elements(0)]
+
+    moved = plan.handle_update_form_fields([{"page": 0, "index": 0, "id": last}])
+    assert moved == {"ok": True, "updated": 1, "errors": []}
+    await plan.handle_compile_and_verify()
+    assert "[Second credits]" not in _cells(plan)
+    assert _heard(plan).endswith(f"{note} [Second credits]") or _heard(plan).endswith(f"[Second credits] {note}")
+
+    assert plan.handle_update_form_fields([{"page": 0, "index": 0, "id": table, "row": 0, "col": 1}])["ok"]
+    await plan.handle_compile_and_verify()
+    assert _cells(plan)[1] in {"Credits [Second credits]", "[Second credits] Credits"}
+    assert _heard(plan).count("[Second credits]") == 1
+
+    assert not plan.handle_update_form_fields([{"page": 0, "index": 0, "id": table}])["ok"]
+    assert not plan.handle_update_form_fields([{"page": 0, "index": 7, "id": last}])["ok"]
+
+
+async def test_a_table_is_written_with_a_row_that_holds_only_fields(tmp_path: Path) -> None:
+    fields = {"Name one": [72, 637, 132, 649], "Credits one": [200, 637, 260, 649]}
+    path = _form(tmp_path / "in.pdf", GRID[:2], fields)
+    table = _grid(1) | {"bbox": {"l": 70, "b": 635, "r": 262, "t": 712}}
+    plan = await _compiled(path, [table])
+    assert _cells(plan) == ["Name", "Credits"] and _heard(plan).endswith("</table> [Name one] [Credits one]")
+
+    [table_id] = [eid for eid, _ in plan.page_elements(0)]
+    html = (
+        "<table><tr><th>Name</th><th>Credits</th></tr>"
+        "<tr><td>[Field 0: Name one, text field]</td><td>[Field 1]</td></tr></table>"
+    )
+    made = await plan.handle_write_table([table_id], html)
+    assert made["ok"] and "not_in_the_file" not in made
+    await plan.handle_compile_and_verify()
+    assert _cells(plan) == ["Name", "Credits", "[Name one]", "[Credits one]"]
+
+    html = html.replace("[Field 1]", "[Field 8]")
+    assert "8" in (await plan.handle_write_table([table_id], html))["no_such_fields"]
+
+
+async def test_a_field_is_written_into_one_cell(tmp_path: Path) -> None:
+    path = _form(tmp_path / "in.pdf", GRID, CREDITS)
+    plan = await _compiled(path, [_grid(3)])
+    [table_id] = [eid for eid, _ in plan.page_elements(0)]
+    edits = [{"row": 1, "col": 1, "html": "[Field 0]"}, {"row": 2, "col": 1, "html": "[Field 1]"}]
+    assert (await plan.handle_write_cells(table_id, edits))["ok"]
+    await plan.handle_compile_and_verify()
+    assert _cells(plan)[3] == "[Second credits]" and _cells(plan)[5] == "[First credits]"

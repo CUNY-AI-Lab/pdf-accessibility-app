@@ -195,8 +195,10 @@ class StructTreeBuilder:
         # Spans inside an element, by the element and what each is for.
         self._inside: dict[tuple[Any, ...], pikepdf.Object] = {}
         # The parts of an element that its file draws in another order than it
-        # is read, by where each comes (see _number_parts).
-        self._parts: dict[tuple[int, int], tuple[pikepdf.Object, dict[tuple, tuple[int, int]]]] = {}
+        # is read, by where each comes (see _number_parts), and of the fields
+        # that come among them.
+        self._parts: dict[tuple[int, int], tuple[pikepdf.Object, dict[tuple, tuple[int, ...]]]] = {}
+        self._field_parts: dict[tuple[int, int], tuple[int, ...]] = {}
         # Links that are the rest of another, by which.
         self.rest_of_link: dict[tuple[int, int], tuple[int, int]] = {}
         # Links that cover the whole element they are in.
@@ -375,7 +377,7 @@ class StructTreeBuilder:
         self._added_to = {}
 
     def note_part(
-        self, owner: pikepdf.Object, mcid: int, part: tuple[int, int], elem: pikepdf.Object | None = None
+        self, owner: pikepdf.Object, mcid: int, part: tuple[int, ...], elem: pikepdf.Object | None = None
     ) -> None:
         """Note where an element's just-allocated text fragment comes in it.
         Without ``elem``, that is the tag the fragment is in now."""
@@ -388,15 +390,16 @@ class StructTreeBuilder:
         items inside it. Whatever has no place of its own stays after what it
         followed, and what an earlier page has stays first."""
 
-        def sort(node: pikepdf.Object, parts: dict[tuple, tuple[int, int]]) -> tuple[int, int] | None:
+        def sort(node: pikepdf.Object, parts: dict[tuple, tuple[int, ...]]) -> tuple[int, ...] | None:
             kids = node.get("/K")
-            places, last = [], (-1, -1)
+            last: tuple[int, ...] = (-1, -1)
+            places: list[tuple[tuple[int, ...] | None, tuple[int, ...], pikepdf.Object]] = []
             for kid in kids if isinstance(kids, pikepdf.Array) else [kids]:
                 at = None
                 if isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/MCR":
                     at = parts.get((_obj_key(kid.get("/Stm") or kid.Pg), int(kid.MCID)))
                 elif isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/StructElem":
-                    at = sort(kid, parts)
+                    at = self._field_parts.get(kid.objgen) or sort(kid, parts)
                 places.append((at, last := at or last, kid))
             known = [at for at, _, _ in places if at is not None]
             if known and isinstance(kids, pikepdf.Array):
@@ -406,6 +409,7 @@ class StructTreeBuilder:
         for elem, parts in self._parts.values():
             sort(elem, parts)
         self._parts = {}
+        self._field_parts = {}
 
     def _put_lists_inside(self) -> None:
         """Move each list that the page drew before the one around it."""
@@ -1096,6 +1100,30 @@ class StructTreeBuilder:
         paragraphs of that item go in."""
         return self._last_body.get(list_group_ref) if list_group_ref else None
 
+    def _set_replacement_apart(self, parent: pikepdf.Object) -> pikepdf.Object | None:
+        """ActualText replaces an element's whole subtree for a screen reader.
+        Before a link or a form field goes in the element, put the text it
+        replaces in a child of its own."""
+        if "/ActualText" not in parent:
+            return None
+        span = self.pdf.make_indirect(pikepdf.Dictionary({
+            "/Type": pikepdf.Name.StructElem, "/S": pikepdf.Name.Span,
+            "/P": parent, "/K": parent.K, "/ActualText": parent.ActualText,
+        }))
+        kids = list(span.K) if isinstance(span.K, pikepdf.Array) else [span.K]
+        for kid in kids:
+            if isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/StructElem":
+                kid["/P"] = span
+        for entry in self._content_owner_entries.values():
+            entry["mcids"] = [(mcid, span if elem is not None and elem.objgen == parent.objgen else elem)
+                              for mcid, elem in entry["mcids"]]
+        del parent["/ActualText"]
+        parent["/K"] = pikepdf.Array([span])
+        self._replacement_spans[parent.objgen] = span
+        self._replaced_by_span[span.objgen] = parent
+        self._struct_elems_created += 1
+        return span
+
     def add_link_annotation(
         self,
         page_ref: pikepdf.Object,
@@ -1118,27 +1146,8 @@ class StructTreeBuilder:
             return True
         if parent is None:
             parent = self.doc_elem
-        whole: pikepdf.Object | None = None
-        # ActualText replaces an element's whole subtree for a screen reader,
-        # so give the replacement text and the interactive annotation separate children.
-        if "/ActualText" in parent:
-            span = self.pdf.make_indirect(pikepdf.Dictionary({
-                "/Type": pikepdf.Name.StructElem, "/S": pikepdf.Name.Span,
-                "/P": parent, "/K": parent.K, "/ActualText": parent.ActualText,
-            }))
-            kids = list(span.K) if isinstance(span.K, pikepdf.Array) else [span.K]
-            for kid in kids:
-                if isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/StructElem":
-                    kid["/P"] = span
-            for entry in self._content_owner_entries.values():
-                entry["mcids"] = [(mcid, span if elem is not None and elem.objgen == parent.objgen else elem)
-                                  for mcid, elem in entry["mcids"]]
-            del parent["/ActualText"]
-            parent["/K"] = pikepdf.Array([span])
-            self._replacement_spans[parent.objgen] = span
-            self._replaced_by_span[span.objgen] = parent
-            self._struct_elems_created += 1
-            whole = span if annotation.objgen in self.whole_links else None
+        span = self._set_replacement_apart(parent)
+        whole = span if annotation.objgen in self.whole_links else None
         annotation["/P"] = page_ref
         if not pdf_text(annotation.get("/Contents")).strip():
             annotation["/Contents"] = pikepdf.String(_infer_link_contents(annotation))
@@ -1354,8 +1363,11 @@ class StructTreeBuilder:
                 entries[index] = (mcid, parent)
                 break
 
-    def add_widget_annotation(self, page_ref: pikepdf.Object, annotation: pikepdf.Object, *, parent=None) -> bool:
-        """Attach a /Form StructElem to a widget annotation via OBJR."""
+    def add_widget_annotation(
+        self, page_ref: pikepdf.Object, annotation: pikepdf.Object, *, parent=None, part: tuple[int, ...] | None = None
+    ) -> bool:
+        """Attach a /Form StructElem to a widget annotation via OBJR, at its
+        place among the parts of ``parent``."""
         try:
             if annotation.get("/Subtype") != pikepdf.Name("/Widget"):
                 return False
@@ -1367,6 +1379,7 @@ class StructTreeBuilder:
         annotation["/P"] = page_ref
 
         parent = self.doc_elem if parent is None else parent
+        self._set_replacement_apart(parent)
         form_elem = self.pdf.make_indirect(pikepdf.Dictionary({
             "/Type": pikepdf.Name("/StructElem"),
             "/S": pikepdf.Name("/Form"),
@@ -1379,6 +1392,8 @@ class StructTreeBuilder:
             }),
         }))
         self._append_child(parent, form_elem)
+        if part is not None:
+            self._field_parts[form_elem.objgen] = part
         self._object_parent_entries.append((annotation, form_elem))
         self._struct_elems_created += 1
         return True

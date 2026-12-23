@@ -95,7 +95,7 @@ COMPLETE_IN_ONE_TURN = {
     "replace_words",
     "keep_silent",
     "set_link_labels",
-    "set_form_field_labels",
+    "update_form_fields",
     "set_title",
     "set_language",
     "bulk_update_elements",

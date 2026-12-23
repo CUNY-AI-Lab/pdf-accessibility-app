@@ -8,6 +8,7 @@ import pikepdf
 from docling_core.types.doc.page import TextCellUnit
 from docling_parse.pdf_parsers import DecodePageConfig
 
+from app.pipeline.tagger_fields import FieldPlace, field_box, field_key
 from app.pipeline.tagger_geometry import (
     LINK_TEXT_ELEMENT_TYPES,
     ContentTarget,
@@ -377,8 +378,10 @@ def _tag_widget_annotations(
     builder: StructTreeBuilder,
     docling_page_widgets: list[dict[str, Any]] | None = None,
     page_elements: list[dict[str, Any]] | None = None,
+    places: dict[tuple[float, ...], FieldPlace] | None = None,
 ) -> int:
-    """Tag widget annotations as /Form struct elements using OBJR."""
+    """Tag widget annotations as /Form struct elements using OBJR, each where
+    ``places`` has it or else after its label."""
     annots = page.get("/Annots")
     if not isinstance(annots, pikepdf.Array):
         return 0
@@ -411,11 +414,27 @@ def _tag_widget_annotations(
             except Exception:
                 continue
 
-        with builder.at_reading_order(_widget_label_order(annotation, page_elements or [])):
-            if builder.add_widget_annotation(page_ref, annotation, parent=_annotation_parent(annotation, page_elements, builder)):
+        box = field_box(annotation)
+        place = (places or {}).get(field_key(box)) if box is not None else None
+        parent = _struct_of(place, builder) if place is not None else None
+        order = _widget_label_order(annotation, page_elements or [])
+        if place is not None and parent is None and place.element.get("type") == "table":
+            # In a row the table has no words in, so not one of its cells.
+            order = place.element.get("reading_order", 0) + 0.5
+        with builder.at_reading_order(order):
+            if builder.add_widget_annotation(
+                page_ref, annotation, parent=parent, part=place.part if place is not None and parent is not None else None
+            ):
                 tagged += 1
 
     return tagged
+
+
+def _struct_of(place: FieldPlace, builder: StructTreeBuilder) -> pikepdf.Object | None:
+    """The tag of the element or cell a field is in."""
+    if place.element.get("type") != "table":
+        return builder.source_element_struct(place.element)
+    return builder._fragmented_table_cache.get(id(place.element), {}).get(place.cell) if place.cell else None
 
 
 def _tag_generic_annotations(
