@@ -226,6 +226,23 @@ describe("the runner", () => {
     expect((await upload(undefined, "x.pdf", PDF, "&pipeline=other")).status).toBe(422);
   });
 
+  it("runs one model-led job at a time, and other jobs beside it", async () => {
+    const first = await createdJobId(await upload(undefined, "1.pdf", PDF, "&pipeline=model_led"));
+    const second = await createdJobId(await upload(await signedIn(bob), "2.pdf", PDF, "&pipeline=model_led"));
+    const plain = await createdJobId(await upload(await signedIn(bob), "3.pdf"));
+    await runInDurableObject(jobBoard(env), (_board, state) => {
+      for (const [order, id] of [first, second, plain].entries()) {
+        state.storage.sql.exec("UPDATE jobs SET task_queued_at = ? WHERE id = ?", 1_000 + order, id);
+      }
+    });
+    const running = await claim();
+    expect(running?.job_id).toBe(first);
+    expect((await claim())?.job_id).toBe(plain);
+    expect(await claim()).toBeNull();
+    await runner(`/tasks/${first}/fail`, { method: "POST", lease: running?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
+    expect((await claim())?.job_id).toBe(second);
+  });
+
   it("refuses the model-led way of working while it is off", async () => {
     const response = await handleApi(
       new Request(`${ORIGIN}/jobs?filename=a.pdf&pipeline=model_led`, { method: "POST", headers: { "content-length": "5" }, body: "%PDF-" }),

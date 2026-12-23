@@ -652,6 +652,10 @@ export class JobBoard extends DurableObject<Env> {
    * fewest tasks running, oldest first. One person's batch cannot hold every
    * slot while someone else's upload waits behind it.
    */
+  /**
+   * The next task. A model-led job can hold one of the runner's two slots for
+   * an hour, so only one runs at a time and the other slot stays free.
+   */
   async claim(now: number, reviewActions: string[] = []): Promise<ClaimedTask | null> {
     const lease = randomToken();
     const leaseHash = await sha256Hex(lease);
@@ -661,6 +665,8 @@ export class JobBoard extends DurableObject<Env> {
            AND (COALESCE(json_extract(queued.task_action_json, '$.type'), '') NOT IN ('batch_edit', 'check_repair')
              OR json_extract(queued.task_action_json, '$.type') IN (SELECT value FROM json_each(?)))
            AND (? OR NOT EXISTS (SELECT 1 FROM json_each(queued.files_json) WHERE value = 'repair.pdf'))
+           AND NOT (queued.task_kind = 'process' AND queued.pipeline = 'model_led' AND EXISTS (
+             SELECT 1 FROM jobs AS running WHERE running.task_state = 'claimed' AND running.task_kind = 'process' AND running.pipeline = 'model_led'))
            ORDER BY queued.task_kind = 'process',
              (SELECT COUNT(*) FROM jobs AS running WHERE running.owner = queued.owner AND running.task_state = 'claimed'),
              queued.task_queued_at
