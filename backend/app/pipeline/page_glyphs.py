@@ -106,6 +106,46 @@ class MeasuredGlyph:
     at: tuple[float, float] | None = None
 
 
+def _upright(box: dict[str, float], turn: int) -> dict[str, float]:
+    """A user-space box turned so that text running `turn` quarter turns
+    counterclockwise (see MeasuredGlyph.turn) runs left to right."""
+    left, bottom, right, top = box["l"], box["b"], box["r"], box["t"]
+    if turn == 1:
+        return {"l": bottom, "b": -right, "r": top, "t": -left}
+    if turn == 2:
+        return {"l": -right, "b": -top, "r": -left, "t": -bottom}
+    if turn == 3:
+        return {"l": -top, "b": left, "r": -bottom, "t": right}
+    return box
+
+
+# pdfminer's word rule (LAParams.word_margin): characters farther apart than
+# this share of the larger one's size are separate words.
+WORD_MARGIN = 0.1
+
+
+def _word_break(before: dict[str, float], after: dict[str, float]) -> bool:
+    """Whether a word ends between two glyphs drawn one after the other: the
+    second is on another line, or past the first by more than WORD_MARGIN of
+    its size, or well back from it."""
+    if not after["b"] <= (before["b"] + before["t"]) / 2 <= after["t"]:
+        return True
+    size = max(before["r"] - before["l"], before["t"] - before["b"])
+    gap = after["l"] - before["r"]
+    return gap > WORD_MARGIN * size or gap < -size
+
+
+def word_ends_between(before: MeasuredGlyph, after: MeasuredGlyph) -> bool:
+    """Whether two letters are of separate words: a space is one of them, or
+    they are drawn apart."""
+    return (
+        not before.text.strip()
+        or not after.text.strip()
+        or before.turn != after.turn
+        or _word_break(_upright(before.bbox, after.turn), _upright(after.bbox, after.turn))
+    )
+
+
 def code_spans(font, string: bytes) -> list[tuple[int, int]]:
     """The byte span of each glyph code in a string, as the font reads it:
     one byte for a simple font, two for an Identity CMap, and otherwise

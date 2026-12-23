@@ -13,7 +13,14 @@ import regex
 
 from app.pipeline.element_text import beside_leaders, in_leaders
 from app.pipeline.page_frame import PageFrame
-from app.pipeline.page_glyphs import MeasuredGlyph, MeasuredTextOp, is_in_passage, union_bbox
+from app.pipeline.page_glyphs import (
+    MeasuredGlyph,
+    MeasuredTextOp,
+    _upright,
+    _word_break,
+    is_in_passage,
+    union_bbox,
+)
 from app.pipeline.tagger_content_geometry import (
     _extract_form_invocations,
     _extract_text_show_runs,
@@ -124,19 +131,6 @@ def mostly_in(passage: dict, other: dict) -> bool:
     return held > sum(map(_bbox_area, passage["boxes"])) / 2
 
 
-def _upright(box: dict[str, float], turn: int) -> dict[str, float]:
-    """A user-space box turned so that text running `turn` quarter turns
-    counterclockwise (see MeasuredGlyph.turn) runs left to right."""
-    left, bottom, right, top = box["l"], box["b"], box["r"], box["t"]
-    if turn == 1:
-        return {"l": bottom, "b": -right, "r": top, "t": -left}
-    if turn == 2:
-        return {"l": -right, "b": -top, "r": -left, "t": -bottom}
-    if turn == 3:
-        return {"l": -top, "b": left, "r": -bottom, "t": right}
-    return box
-
-
 def _owner_of(
     box: dict[str, float], targets: list[ContentTarget], turn: int = 0, at: tuple[float, float] | None = None
 ) -> ContentTarget | None:
@@ -201,22 +195,6 @@ def _owner_of(
                 if target.passage is not None:
                     best = dataclasses.replace(best, passage=target.passage, around=target.around)
     return best
-
-
-# pdfminer's word rule (LAParams.word_margin): characters farther apart than
-# this share of the larger one's size are separate words.
-WORD_MARGIN = 0.1
-
-
-def _word_break(before: dict[str, float], after: dict[str, float]) -> bool:
-    """Whether a word ends between two glyphs drawn one after the other: the
-    second is on another line, or past the first by more than WORD_MARGIN of
-    its size, or well back from it."""
-    if not after["b"] <= (before["b"] + before["t"]) / 2 <= after["t"]:
-        return True
-    size = max(before["r"] - before["l"], before["t"] - before["b"])
-    gap = after["l"] - before["r"]
-    return gap > WORD_MARGIN * size or gap < -size
 
 
 def _measured_words(

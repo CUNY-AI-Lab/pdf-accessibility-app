@@ -22,6 +22,7 @@ from app.pipeline.fonts.resources import _has_embedded_font as _has_embedded_fon
 from app.pipeline.fonts.resources import _iter_pdf_fonts as _iter_pdf_fonts
 from app.pipeline.form_xobjects import unique_form_instances
 from app.pipeline.page_frame import PageFrame
+from app.pipeline.page_glyphs import WORD_MARGIN as WORD_MARGIN
 from app.pipeline.page_glyphs import MeasuredGlyph as MeasuredGlyph
 from app.pipeline.page_glyphs import MeasuredTextOp as MeasuredTextOp
 from app.pipeline.page_glyphs import PageGlyphs, PdfGlyphReader
@@ -252,7 +253,6 @@ from app.pipeline.tagger_normalization import headings_in
 from app.pipeline.tagger_ownership import LIST_LABEL_MAX_LINE_HEIGHTS as LIST_LABEL_MAX_LINE_HEIGHTS
 from app.pipeline.tagger_ownership import SCAN_PICTURE_MIN_PAGE_SHARE as SCAN_PICTURE_MIN_PAGE_SHARE
 from app.pipeline.tagger_ownership import UNOWNED_MARGIN_BAND as UNOWNED_MARGIN_BAND
-from app.pipeline.tagger_ownership import WORD_MARGIN as WORD_MARGIN
 from app.pipeline.tagger_ownership import _axis_gap as _axis_gap
 from app.pipeline.tagger_ownership import _best_bbox_match as _best_bbox_match
 from app.pipeline.tagger_ownership import _beyond_cells

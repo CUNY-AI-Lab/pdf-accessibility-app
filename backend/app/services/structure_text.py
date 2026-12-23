@@ -29,7 +29,7 @@ from typing import Any
 
 import pikepdf
 
-from app.pipeline.page_glyphs import MeasuredGlyph, PdfGlyphReader, StreamKey
+from app.pipeline.page_glyphs import MeasuredGlyph, PdfGlyphReader, StreamKey, word_ends_between
 from app.pipeline.pdfium_text import PageText, read_page_text
 from app.services.form_fields import spoken_field
 from app.services.pdf_inspection import inspection_pdf
@@ -175,7 +175,22 @@ class MarkedContentReader:
         self.pages_text = pages_text
         self.marked: dict[int, dict[tuple[StreamKey, int], list[MeasuredGlyph | str]]] = {}
         self.form_paths: dict[int, dict[tuple[int, int], StreamKey]] = {}
-        self.last_read: tuple[int, int] | None = None
+        # The page, PDFium's index for the letter (None if it leaves it out),
+        # and the letter as the file places it.
+        self.last_read: tuple[int, int | None, MeasuredGlyph | None] | None = None
+
+    def _parted(self, page: int, first: int | None, letter: MeasuredGlyph | None) -> bool:
+        """Whether a word ends between what was read last and this letter.
+        PDFium leaves out a letter its font can't draw, and then the places
+        the file gives the two letters say."""
+        if self.last_read is None:
+            return False
+        last_page, last, before = self.last_read
+        if last_page != page:
+            return True
+        if last is not None and first is not None:
+            return self.pages_text[page].breaks_between(last, first)
+        return before is not None and letter is not None and word_ends_between(before, letter)
 
     def read(self, page: int, stream: pikepdf.Object | None, mcid: int) -> str | None:
         parts: list[str] = []
@@ -198,16 +213,14 @@ class MarkedContentReader:
                 parts.append(" ".join(actual_texts))
                 self.last_read = None
             return "".join(parts) if actual_texts else None
-        previous = self.last_read
-        if previous is not None and (
-            previous[0] != page or page_text.breaks_between(previous[1], indices[0])
-        ):
+        letters = self._letters(page, (path, mcid))
+        if self._parted(page, indices[0], letters[0] if letters else None):
             parts.append(" ")
         actual_texts = [
             item for item in self.marked[page].get((path, mcid), []) if isinstance(item, str)
         ]
         parts.append(page_text.text(indices, actual_texts))
-        self.last_read = (page, indices[-1])
+        self.last_read = (page, indices[-1], letters[-1] if letters else None)
 
         return "".join(parts)
 
@@ -215,7 +228,7 @@ class MarkedContentReader:
         """Words spoken in place of the marked content ``refs`` draw within a
         line, with a space before them where the page breaks a word there, as
         for any marked content. The text after them is judged the same way."""
-        drawn: list[tuple[int, int]] = []
+        drawn: list[tuple[int, list[int], list[MeasuredGlyph]]] = []
         for page, stream, mcid in refs:
             if page is None:
                 continue
@@ -223,13 +236,22 @@ class MarkedContentReader:
                 self.marked[page] = self.glyphs.page(page).marked
                 self.form_paths[page] = _form_paths(self.pdf.pages[page].obj)
             path = () if stream is None else self.form_paths[page].get(stream.objgen)
-            drawn += [(page, i) for i in self.pages_text[page].marked.get((path, mcid), [])] if path is not None else []
-        previous, self.last_read = self.last_read, (drawn[-1] if drawn else None)
-        if previous is None or not drawn:
+            if path is None:
+                continue
+            indices, letters = self.pages_text[page].marked.get((path, mcid), []), self._letters(page, (path, mcid))
+            if indices or letters:
+                drawn.append((page, indices, letters))
+        if not drawn:
+            self.last_read = None
             return text
-        page, first = drawn[0]
-        apart = previous[0] != page or self.pages_text[page].breaks_between(previous[1], first)
+        page, indices, letters = drawn[0]
+        apart = self._parted(page, indices[0] if indices else None, letters[0] if letters else None)
+        page, indices, letters = drawn[-1]
+        self.last_read = (page, indices[-1] if indices else None, letters[-1] if letters else None)
         return f" {text}" if apart else text
+
+    def _letters(self, page: int, content: tuple[StreamKey, int]) -> list[MeasuredGlyph]:
+        return [item for item in self.marked[page].get(content, []) if isinstance(item, MeasuredGlyph)]
 
 
 def screen_reader_text(pdf_path: Path, *, figure_text: bool = False, markdown: bool = False) -> str:
