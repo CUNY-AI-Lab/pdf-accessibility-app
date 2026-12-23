@@ -2588,11 +2588,14 @@ async def _run_pipeline(
                     auto_approve=settings.auto_approve_generated_alt_text,
                 )
                 await db.commit()
+                figure_change_specs = figure_applied_change_specs(
+                    figures=structure.figures, alt_texts=harness_result.alt_texts,
+                )
                 harness_step_result = _alt_text_step_result(
                     count=len(harness_result.alt_texts),
                     approved=figure_outcomes["approved"],
                     rejected=figure_outcomes["rejected"],
-                    reviewable_changes=len(harness_result.alt_texts),
+                    reviewable_changes=len(figure_change_specs),
                     reclassified=figure_outcomes["reclassified"],
                     auto_approve_enabled=settings.auto_approve_generated_alt_text,
                     llm_usage=alt_text_llm_usage,
@@ -2611,7 +2614,8 @@ async def _run_pipeline(
                     result=harness_step_result,
                 )
                 await run_tagging_and_validation(
-                    job_id, db, settings, job_manager, working_pdf, structure.document_json
+                    job_id, db, settings, job_manager, working_pdf, structure.document_json,
+                    pre_applied_change_specs=figure_change_specs,
                 )
                 return
 

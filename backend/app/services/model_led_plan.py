@@ -4438,7 +4438,8 @@ class RemediationPlan:
                     status=status,
                     suggested_action=action,
                     confidence=confidence,
-                    reviewable=True,
+                    # The others are listed too, and a person can change them.
+                    reviewable=status is FigureStatus.NEEDS_DESCRIPTION,
                 )
             )
         clean_structure["figures_count"] = sum(

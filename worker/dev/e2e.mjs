@@ -214,6 +214,7 @@ try {
   const pending = await apiJson(`/jobs/${id}/applied-changes`);
   const figures = await apiJson(`/jobs/${id}/figure-changes`);
   console.log(`  ${tasks.length} review tasks, ${pending.length} changes to review, ${figures.length} figure decisions`);
+  for (const task of tasks) console.log(`    ${task.blocking ? "blocking" : "to check"}: ${task.title}. ${task.detail}`);
   for (const task of tasks) {
     for (const page of task.metadata?.pages_to_check ?? []) {
       check((await api(`/jobs/${id}/pages/${page}/preview`)).ok, `preview of page ${page} for "${task.title}"`);
