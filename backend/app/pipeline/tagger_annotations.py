@@ -427,7 +427,7 @@ def _tag_widget_annotations(
         order = _widget_label_order(annotation, page_elements or [])
         if place is not None and parent is None and (place.after or place.element.get("type") == "table"):
             # In a row the table has no words in, so not one of its cells.
-            order = place.element.get("reading_order", 0) + 0.5
+            order = place.element.get("reading_order", 0) + 1 - 0.5 / (1 + place.turn)
         with builder.at_reading_order(order):
             if builder.add_widget_annotation(
                 page_ref, annotation, parent=parent, part=place.part if place is not None and parent is not None else None

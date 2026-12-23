@@ -132,6 +132,18 @@ async def test_a_field_over_a_heading_comes_after_it(tmp_path: Path) -> None:
     assert plan.fields_to_name(0) == []
 
 
+async def test_fields_put_in_one_place_come_in_the_order_given(tmp_path: Path) -> None:
+    words = [("Courses taken:", 72, 700), ("High school", 72, 560)]
+    boxes = {name: [x, y, x + 90, y + 14] for name, x, y in (("A", 72, 650), ("B", 200, 650), ("C", 72, 620), ("D", 200, 620))}
+    path = _form(tmp_path / "in.pdf", words, boxes)
+    plan = await _compiled(path, [_paragraph(text, x, y - 3, x + 6 * len(text), y + 9) for text, x, y in words])
+    [first, _] = [eid for eid, _ in plan.page_elements(0)]
+    for place, given in (("id", [0, 1, 2, 3]), ("id", [0, 2, 1, 3]), ("after_id", [0, 2, 1, 3]), ("after_id", [3, 2, 1, 0])):
+        assert plan.handle_update_form_fields([{"page": 0, "index": index, place: first} for index in given])["ok"]
+        await plan.handle_compile_and_verify()
+        assert _heard(plan) == " ".join(["Courses taken:", *(f"[{'ABCD'[index]}]" for index in given), "High school"])
+
+
 GRID = [("Name", 72, 700), ("Credits", 200, 700), ("First course", 72, 680), ("Second course", 72, 660)]
 CREDITS = {"Second credits": [200, 657, 260, 669], "First credits": [200, 677, 260, 689]}
 

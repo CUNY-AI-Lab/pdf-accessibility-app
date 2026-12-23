@@ -31,12 +31,14 @@ Box = dict[str, float]
 class FieldPlace:
     """The element or cell a field is in, and where it comes among the parts
     its words are in (see _number_parts), or None for after them all. Or the
-    element it comes after, by itself."""
+    element it comes after, by itself. ``turn`` is its place among those a
+    fixer put there."""
 
     element: dict
     cell: tuple[int, int] | None = None
     part: tuple[int, ...] | None = None
     after: bool = False
+    turn: int = 0
 
 
 def field_key(box: Box) -> tuple[float, ...]:
@@ -81,14 +83,16 @@ def place_fields(
             continue
         index, cell = home
         # A heading is also a place to go to, by its words.
-        after = list(field_key(box)) in (elements[index].get(ANNOUNCED_AFTER) or [])
+        spoken = (_cell_at(elements[index], cell) if cell else elements[index]) or {}
+        put = [*(spoken.get(ANNOUNCED_AFTER) or []), *(spoken.get(ANNOUNCES) or [])]
+        after = list(field_key(box)) in (spoken.get(ANNOUNCED_AFTER) or [])
         after = after or elements[index].get("type") == "heading"
-        places[field_key(box)] = FieldPlace(elements[index], cell, after=after)
+        turn = put.index(list(field_key(box))) if list(field_key(box)) in put else len(put)
+        places[field_key(box)] = FieldPlace(elements[index], cell, after=after, turn=turn)
         if after:
             continue
-        spoken = _cell_at(elements[index], cell) if cell else elements[index]
         # Words replaced as a whole have no place among them.
-        if words[home] and not str((spoken or {}).get("actual_text") or "").strip():
+        if words[home] and not str(spoken.get("actual_text") or "").strip():
             among[home].append((_heard_before(box, words[home]), box))
     for home, held in among.items():
         _part_words_at(held, words[home], owners, places)
@@ -201,10 +205,10 @@ def _part_words_at(
 ) -> None:
     """Number an owner's words by how many fields come before them."""
 
-    def order(field: tuple[int, Box]) -> tuple[int, int, float]:
+    def order(field: tuple[int, Box]) -> tuple[int, int, int, float]:
         at, box = field
         height = (box["b"] + box["t"]) / 2
-        return at, sum(other["b"] >= height for _, other in held), box["l"]
+        return at, places[field_key(box)].turn, sum(other["b"] >= height for _, other in held), box["l"]
 
     def part_of(at: int) -> tuple[int, ...]:
         return owners[_glyph_key(glyphs[at])].part or (0, 0)
