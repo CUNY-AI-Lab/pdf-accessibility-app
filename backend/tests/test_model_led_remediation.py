@@ -1002,6 +1002,13 @@ async def test_elements_joined_keep_what_each_was_spoken_as(tmp_path: Path) -> N
     spoken = " ".join(plan.reading(0).split())
     assert BODY in spoken and "Notice:" in spoken and f"<lang es>{spanish}</lang>" in spoken
 
+    # One joined to itself is still there.
+    plan = await made()
+    before = plan.reading(0)
+    assert not plan.handle_merge_elements([1, 1], "list_item")["ok"]
+    await plan.read_back()
+    assert plan.reading(0) == before
+
     # Text in place of one of them does not take the place of the others.
     plan = await made()
     plan.structure["elements"][1]["actual_text"] = "A notice."

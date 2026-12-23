@@ -67,6 +67,15 @@ def _repair_pdf_tounicode_sync(
         text, whole = existing.get(code, ""), unicodedata.normalize("NFKC", named)
         return len(text) < len(whole) and whole.startswith(text)
 
+    def said_twice(existing: dict[int, str]) -> dict[int, str]:
+        """The letters of mathematics a font has twice over for one glyph, each
+        once: Word's equations come out of Acrobat saying "yy" for "y"."""
+        return {
+            code: text[0]
+            for code, text in existing.items()
+            if len(text) == 2 and text[0] == text[1] and ord(text[0]) > 0xFFFF
+        }
+
     def _cid_to_gid_mapping(cid_font) -> tuple[dict[int, int] | None, bool]:
         cid_to_gid = cid_font.get("/CIDToGIDMap")
         if cid_to_gid is None:
@@ -325,6 +334,7 @@ def _repair_pdf_tounicode_sync(
                 for code, text in generated.items()
                 if is_missing(existing_map, code) or is_cut_short(existing_map, code, text)
             }
+        generated = said_twice(existing_map) | generated
         merged_map, overwritten = _merge_tounicode_maps(existing_map, generated)
         if not merged_map:
             return False, 0, len(generated), invalid_entries, overwritten
@@ -565,7 +575,8 @@ def _repair_pdf_tounicode_sync(
 
 async def with_readable_characters(input_path: Path, output_path: Path) -> Path:
     """The file with a character for each glyph that had none a voice can say,
-    or only the first of its letters, and that its font explains, written to
+    or only the first of its letters, and that its font explains, and with one
+    for each letter of mathematics that had two of it, written to
     ``output_path``, or the file as it is if there are none. A formula's font
     that names no characters has its sums read as "X" and its "not equal" as
     "6=", and "fi" drawn as one can leave a "frst"."""

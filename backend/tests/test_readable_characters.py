@@ -68,6 +68,30 @@ def _told(path: Path) -> dict[int, str]:
         return _parse_tounicode_map(pdf.pages[0].Resources.Font.F1.ToUnicode)
 
 
+async def test_a_letter_of_mathematics_said_twice_is_said_once(tmp_path: Path) -> None:
+    """As Word's equations come out of Acrobat. Two letters drawn as one stay two."""
+    told = {1: "\U0001d466\U0001d466", 2: "ff", 3: "\U0001d465", 4: "="}
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page(page_size=(612, 792))
+    entries = "".join(f"<{code:04X}> <{char.encode('utf-16-be').hex()}>\n" for code, char in told.items())
+    letters = pikepdf.Dictionary(
+        Type=pikepdf.Name.Font, Subtype=pikepdf.Name.CIDFontType2, BaseFont=pikepdf.Name.CambriaMath, DW=600,
+        CIDSystemInfo=pikepdf.Dictionary(Registry=b"Adobe", Ordering=b"Identity", Supplement=0),
+        FontDescriptor=pikepdf.Dictionary(Type=pikepdf.Name.FontDescriptor, FontName=pikepdf.Name.CambriaMath, Flags=4),
+    )
+    page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type0, BaseFont=pikepdf.Name.CambriaMath,
+        Encoding=pikepdf.Name("/Identity-H"), DescendantFonts=pikepdf.Array([pdf.make_indirect(letters)]),
+        ToUnicode=pdf.make_stream(
+            f"1 begincodespacerange <0000> <FFFF> endcodespacerange\n4 beginbfchar\n{entries}endbfchar".encode()
+        ),
+    ))))
+    page.Contents = pdf.make_stream(b"BT /F1 12 Tf 72 600 Td <0001000400030002> Tj ET")
+    pdf.save(tmp_path / "in.pdf")
+    made = await with_readable_characters(tmp_path / "in.pdf", tmp_path / "out.pdf")
+    assert _told(made) == told | {1: "\U0001d466"}
+
+
 async def test_only_what_cannot_be_said_is_filled_in(tmp_path: Path) -> None:
     letters = {ord(char): char for char in "forxyzandtke ,.>"}
     # The font calls the apostrophe something else than the file does, and the file is right.

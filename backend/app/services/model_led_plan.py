@@ -4497,8 +4497,12 @@ class RemediationPlan:
     def handle_merge_elements(
         self, ids: list[int], new_type: str | None = None, level: int | None = None
     ) -> dict[str, Any]:
+        ids = list(dict.fromkeys(ids))
         if len(ids) < 2:
-            return {"ok": False, "error": "Need >=2 ids"}
+            return {
+                "ok": False,
+                "error": "Give the ids of two or more different elements. What a single one is, is set with update_elements.",
+            }
         id_map = self._by_id()
         if any(i not in id_map for i in ids):
             return {"ok": False, "error": "Unknown id in merge"}
