@@ -1,5 +1,6 @@
 """Rebuild ToUnicode maps and remove eligible zero-byte text residue."""
 
+import unicodedata
 from pathlib import Path
 
 from app.pipeline.fonts.encoding import (
@@ -59,6 +60,12 @@ def _repair_pdf_tounicode_sync(
     def is_missing(existing: dict[int, str], code: int) -> bool:
         text = existing.get(code, "")
         return not (can_be_said(text) if unreadable_only else _is_valid_unicode_text(text))
+
+    def is_cut_short(existing: dict[int, str], code: int, named: str) -> bool:
+        """Whether a glyph the font names for several letters, as "fi", is said
+        to be the first of them only."""
+        text, whole = existing.get(code, ""), unicodedata.normalize("NFKC", named)
+        return len(text) < len(whole) and whole.startswith(text)
 
     def _cid_to_gid_mapping(cid_font) -> tuple[dict[int, int] | None, bool]:
         cid_to_gid = cid_font.get("/CIDToGIDMap")
@@ -313,7 +320,11 @@ def _repair_pdf_tounicode_sync(
             # Its own cmap gives each glyph the Latin letter it is typed with.
             generated = symbols_from_private_codes(type0_font, generated | existing_map)
         if unreadable_only:
-            generated = {code: text for code, text in generated.items() if is_missing(existing_map, code)}
+            generated = {
+                code: text
+                for code, text in generated.items()
+                if is_missing(existing_map, code) or is_cut_short(existing_map, code, text)
+            }
         merged_map, overwritten = _merge_tounicode_maps(existing_map, generated)
         if not merged_map:
             return False, 0, len(generated), invalid_entries, overwritten
@@ -337,7 +348,7 @@ def _repair_pdf_tounicode_sync(
 
         missing_used_codes = {code for code in used_codes if is_missing(existing_map, code)}
 
-        if not missing_used_codes and invalid_entries <= 0:
+        if not missing_used_codes and invalid_entries <= 0 and not unreadable_only:
             return False, len(existing_map), 0, 0, 0, 0
 
         descriptor = _resolve_dictionary(font_dict.get("/FontDescriptor"))
@@ -363,7 +374,11 @@ def _repair_pdf_tounicode_sync(
                 **target_map,
             }
         if unreadable_only:
-            found = {code: text for code, text in generated.items() if code in missing_used_codes}
+            found = {
+                code: text
+                for code, text in generated.items()
+                if code in used_codes and (code in missing_used_codes or is_cut_short(existing_map, code, text))
+            }
             target_map = {**existing_map, **found}
         if not target_map and not invalid_entries:
             return False, 0, len(generated), 0, 0, 0
@@ -549,10 +564,11 @@ def _repair_pdf_tounicode_sync(
 
 
 async def with_readable_characters(input_path: Path, output_path: Path) -> Path:
-    """The file with a character for each glyph that had none a voice can say
-    and that its font explains, written to ``output_path``, or the file as it
-    is if there are none. A formula's font that names no characters has its
-    sums read as "X" and its "not equal" as "6="."""
+    """The file with a character for each glyph that had none a voice can say,
+    or only the first of its letters, and that its font explains, written to
+    ``output_path``, or the file as it is if there are none. A formula's font
+    that names no characters has its sums read as "X" and its "not equal" as
+    "6=", and "fi" drawn as one can leave a "frst"."""
     repaired, _, _ = await _repair_pdf_tounicode(input_path, output_path, unreadable_only=True)
     return output_path if repaired else input_path
 

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pikepdf
+import pypdfium2 as pdfium
 import pytest
 
 from app.pipeline.fonts.encoding import _parse_tounicode_map
@@ -77,6 +78,14 @@ async def test_only_what_cannot_be_said_is_filled_in(tmp_path: Path) -> None:
 
     assert _told(readable) == told | {0x0F: "ϵ"}
     assert _told(source) == told
+
+
+async def test_letters_drawn_as_one_are_all_said(tmp_path: Path) -> None:
+    told = {0x1E: "f", 0x1F: "f", **{ord(char): char for char in "rst ta"}}
+    source = _pdf(tmp_path / "in.pdf", "\x1erst sta\x1f", told, {0x1E: "fi", 0x1F: "f_f"})
+    repaired = await with_readable_characters(source, tmp_path / "out.pdf")
+    with pdfium.PdfDocument(str(repaired)) as pdf:
+        assert pdf[0].get_textpage().get_text_range() == "first staff"
 
 
 async def test_a_file_whose_characters_can_all_be_said_is_used_as_it_is(tmp_path: Path) -> None:
