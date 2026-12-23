@@ -244,13 +244,13 @@ try {
     check(edit.job_status === "processing", "edit re-runs tagging");
     const rerun = await finished(id);
     check(rerun.status !== "failed", `re-run finished as ${rerun.status}${rerun.notice ? ` (notice: ${rerun.notice})` : ""}`);
-    // The edit reaches the figure's alt text, which the report lists. The
-    // re-run drops pending change records (v1 behavior), so the figure's
-    // latest recorded decision is the original one, marked undone.
+    // The edit reaches the figure's alt text, which the report lists, and
+    // takes the place of the decision it changed.
     const reportHtml = await (await api(`/jobs/${id}/download/report.html`)).text();
     check(reportHtml.includes(text), "the report lists the edited description");
     const edited = await apiJson(`/jobs/${id}/figure-changes`);
-    check(edited.find((item) => item.id === figure.id)?.review_status === "undone", "the edited decision shows as undone");
+    const now = edited.filter((item) => item.metadata.figure_index === figure.metadata.figure_index);
+    check(now.length === 1 && now[0].after.edited_text === text, "the figure's decision is the edited one");
   }
 
   await apiJson(`/jobs/${id}`, { method: "DELETE" }).catch(() => null);
