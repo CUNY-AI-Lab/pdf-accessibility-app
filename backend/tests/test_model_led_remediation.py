@@ -32,6 +32,7 @@ from app.services.llm_client import ModelAccessRefused, make_llm_client_with_ove
 from app.services.model_led_plan import RemediationPlan
 from app.services.model_led_remediation import Fixers, Reviewers, remediate_with_harness
 from app.services.model_led_review import (
+    NO_MEANING,
     Problem,
     merge_problems,
     parse_problems,
@@ -2450,6 +2451,23 @@ async def test_a_link_that_speaks_the_pages_words_takes_no_label(tmp_path: Path)
     assert plan.handle_set_link_labels([{"page": 0, "index": 1, "label": "Map of the boats"}])["ok"]
     await plan.handle_compile_and_verify()
     assert "<link>Map of the boats</link>" in plan.reading(0)
+
+
+async def test_words_among_a_long_row_of_characters_with_no_meaning_are_found(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "leader.pdf", [[(f"Fees {'~' * 40} page nine", 12, 600)]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Resources.Font.F1.ToUnicode = pdf.make_stream(
+            b"begincmap 1 begincodespacerange <00> <FF> endcodespacerange "
+            b"2 beginbfrange <20> <7D> <0020> <7E> <7E> <E001> endbfrange endcmap end"
+        )
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", f"Fees {chr(0xE001) * 40} page nine", 600)]))
+    row = NO_MEANING * 20
+    # Nothing on the page has these words, which takes the longest to find out. The search used not to end.
+    assert not (await plan.handle_replace_words(0, f"{row} page ten", "page ten"))["ok"]
+    assert (await plan.handle_replace_words(0, f"{row} page nine", "page nine"))["ok"]
+    await plan.read_back()
+    assert plan.reading(0) == "Fees page nine"
 
 
 async def test_a_link_is_listed_by_the_words_it_speaks_and_a_replacement_cannot_take_them(
