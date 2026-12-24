@@ -2470,6 +2470,34 @@ async def test_words_among_a_long_row_of_characters_with_no_meaning_are_found(tm
     assert plan.reading(0) == "Fees page nine"
 
 
+@pytest.mark.parametrize("row", ["-" * 40, f"{NO_MEANING}-" * 20], ids=["hyphens", "marks-and-hyphens"])
+def test_a_long_row_of_line_end_hyphens_does_not_hold_up_the_search(row: str) -> None:
+    """The character is a hyphen and has no meaning too, so a row of them can be divided in more ways
+    than can be tried. PDFium is not known to give two in a row."""
+    text = "\x02" * 60 + "pagenine"
+    # The text does not have the first words, which takes the longest to find out.
+    assert not list(model_led_plan._spans(f"{row}pageten", text))
+    assert [end for _, end in model_led_plan._spans(f"{row}pagenine", text)] == [len(text)]
+
+
+@pytest.mark.parametrize(
+    ("words", "text", "spans"),
+    [
+        ("harbor", "har\x02bor", [(0, 7)]),
+        ("har-bor", "har\x02bor", [(0, 7)]),
+        ("a--b", "a--\x02b", [(0, 5)]),
+        (f"a{NO_MEANING}{NO_MEANING}b", "a\ufffd\ufffd\ufffdb", [(0, 5)]),
+        (NO_MEANING, "a\ufffd\ufffdb\ufffd", [(1, 3), (4, 5)]),
+        ("aa", "aaaaa", [(0, 2), (2, 4)]),
+        ("", "a", []),
+    ],
+)
+def test_words_are_found_with_or_without_a_line_end_hyphen(
+    words: str, text: str, spans: list[tuple[int, int]]
+) -> None:
+    assert list(model_led_plan._spans(words, text)) == spans
+
+
 async def test_a_link_is_listed_by_the_words_it_speaks_and_a_replacement_cannot_take_them(
     tmp_path: Path,
 ) -> None:
