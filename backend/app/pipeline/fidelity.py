@@ -1953,6 +1953,17 @@ def _coverage_margin_position(word: str, box, width: float, height: float):
     return None
 
 
+def _passed_review(inputs: _FidelityInputs, page: int) -> bool:
+    """Whether the models that compared this page (1-based) with its picture,
+    and saw which of its lines are not spoken, left nothing wrong on it."""
+    if not _reviewed(inputs):
+        return False
+    audit = inputs.structure_json["model_led_harness_audit"]
+    return page not in (audit.get("unreviewed_pages") or []) and not any(
+        problem.get("page") == page for problem in audit.get("unresolved") or []
+    )
+
+
 def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     try:
         heard_text, heard_pages, replaced, marked = screen_reader_coverage_text(
@@ -2021,6 +2032,8 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
 
         pages = []
         overall_raw: Counter = Counter()
+        # Words of pages no reviewer has passed. Only these can hold the file.
+        unpassed_raw: Counter = Counter()
         overall_heard = Counter(_coverage_words(heard_text))
         for number, (words, heard) in enumerate(zip(raw_pages, heard_pages, strict=True), start=1):
             eligible = Counter(word for word, pos in words if pos is None or repeated[pos] < 3)
@@ -2047,6 +2060,8 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
                 }
             )
             overall_raw.update(eligible)
+            if not _passed_review(inputs, number):
+                unpassed_raw.update(eligible)
         total = overall_raw.total()
         matched = (overall_raw & overall_heard).total()
         coverage = matched / total if total else 1.0
@@ -2058,9 +2073,17 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
             page for page in pages
             if page["eligible_words"] >= min_page and page["missing_words"] >= min_missing
         ]
-        failing_pages = [page["page"] for page in substantial_pages if page["coverage"] < fail]
+        low_pages = [page["page"] for page in substantial_pages if page["coverage"] < fail]
+        # A scan's text layer can be mostly noise. Whoever saw the picture knows
+        # better than a count of its words whether something is missing.
+        reviewed_pages = [page for page in low_pages if _passed_review(inputs, page)]
+        failing_pages = [page for page in low_pages if page not in reviewed_pages]
         warning_pages = [page["page"] for page in pages if page["coverage"] < warn]
-        blocking = (coverage < fail and total - matched >= min_missing) or bool(failing_pages)
+        unpassed_total = unpassed_raw.total()
+        unpassed_matched = (unpassed_raw & overall_heard).total()
+        blocking = (
+            unpassed_total - unpassed_matched >= min_missing and unpassed_matched < fail * unpassed_total
+        ) or bool(failing_pages)
         advisory = coverage < warn or bool(warning_pages)
         metrics = {
             "coverage": coverage,
@@ -2082,6 +2105,7 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
             "min_missing_words": min_missing,
             "blocking_pages": failing_pages,
             "advisory_pages": warning_pages,
+            "low_pages_passed_in_review": reviewed_pages,
             "pages": pages,
         }
     except Exception as exc:
