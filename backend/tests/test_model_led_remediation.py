@@ -392,6 +392,29 @@ async def test_the_words_in_a_picture_are_not_sent_again_when_it_is_described(tm
     assert "Numbers in 24 rows." in changed and " | ".join(rows[3]) not in changed
 
 
+async def test_a_reviewer_sees_the_whole_row_a_description_leaves_a_number_out_of(tmp_path: Path) -> None:
+    """A description said "all other counts are 0" of a table with a 5 in it.
+    The reviewers were shown the words it left out, once each and run together,
+    and passed it."""
+    plan, rows = await _page_of_numbers(tmp_path)
+    left_out, others = rows[7], [row for row in rows if row != rows[7]]
+    said = " ".join(word for row in others for word in row)
+    assert plan.handle_update_elements([{"id": 1, "type": "figure"}])["ok"]
+    await plan.read_back()
+    described = {"id": 1, "alt_text": f"A table of numbers. {said}", "text_in_description": True}
+    [told] = plan.handle_update_elements([described])["no_longer_heard"]
+    await plan.read_back()
+    for shown in (told, plan.silent_note(0)):
+        assert " | ".join(left_out) in shown
+        assert not any(" | ".join(row) in shown for row in others)
+
+    # Once that row is spoken on its own, nothing is left out.
+    inside = plan.serialize_page_elements(0)[1]["text_inside"]
+    speak = {"line_ids": [ids for ids, text in inside.items() if text == " | ".join(left_out)], "type": "paragraph"}
+    assert (await run_tool(plan, "add_element", speak))[0]["ok"]
+    assert "leaves out" not in plan.silent_note(0)
+
+
 async def test_text_kept_silent_needs_a_reason_that_reviewers_see(tmp_path: Path) -> None:
     plan = await _compiled(*_report(tmp_path))
     [line] = plan.undecided_lines()

@@ -2073,25 +2073,24 @@ class RemediationPlan:
         return self._all_lines().get(line_id)
 
     def _left_out_of_description(self, elem: dict[str, Any]) -> str:
-        """Which words the file has in a picture are not in the description
-        that is heard in their place."""
+        """What the file has in a picture that is not in the description heard
+        in its place: each printed row with a word the description lacks, whole,
+        as a number says nothing without the rest of its row."""
         eid = elem["_id"]
-        lines = self.lines_in_pictures.get(eid, {}) | self.lines_behind_pictures.get(eid, {})
         described = str(self.figure_overrides.get(eid, {}).get("text") or "")
         said = Counter(_word_key(word) for word in described.split())
-        unsaid = []
-        for word in (word for line in lines.values() for word in line.text.split()):
-            if not (key := _word_key(word)):
-                continue
-            if said[key] > 0:
-                said[key] -= 1
-            else:
-                unsaid.append(word)
-        if not unsaid:
+        left_out = []
+        for row in _by_row(self._lines_inside(eid)).values():
+            words = Counter(key for word in row.split() if (key := _word_key(word)))
+            if words - said:
+                left_out.append(row)
+            said -= words
+        if not left_out:
             return ""
+        rows = "\", \"".join(left_out)
         return (
             f'The description "{described[:60]}…" leaves out words that the file\'s own text has in that '
-            f"picture: {_some(list(dict.fromkeys(unsaid)))}. A machine may have read that text off the "
+            f'picture, in these printed rows: "{rows}". A machine may have read that text off the '
             "picture, and wrongly. What the picture shows decides whether a listener misses any."
         )
 
