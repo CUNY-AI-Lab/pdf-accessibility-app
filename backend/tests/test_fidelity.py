@@ -2247,3 +2247,48 @@ def test_words_corrected_in_the_text_are_not_taken_for_lost_ones(tmp_path):
         tagging_metrics={"tables_tagged": 0}, classification="ocr_scan",
     )
     assert _check(report, "text_drift")["status"] == "pass"
+
+
+def test_words_read_again_are_not_compared_with_the_misread_ones(tmp_path):
+    """The misread text of page 2 was replaced on purpose; page 1 is still compared."""
+    import pikepdf
+
+    def written(name, first, second):
+        words = [first, second]
+        paths = [_text_pdf(tmp_path / f"{index}-{name}", text) for index, text in enumerate(words)]
+        with pikepdf.open(paths[0]) as pdf, pikepdf.open(paths[1]) as other:
+            pdf.pages.append(other.pages[0])
+            pdf.save(tmp_path / name)
+        return tmp_path / name
+
+    kept, misread, right = (
+        [words] * 30 for words in ("the committee met", "zq xv wj kk pq vvx", "a budget was approved")
+    )
+    source = written("in.pdf", kept, misread)
+
+    def drift(output):
+        report, _ = assess_fidelity(
+            input_pdf=source, output_pdf=output,
+            structure_json={"elements": [], "reread_ocr_pages": [2]}, alt_entries=[],
+            validation_report=_validation_report(compliant=True, violations=[]),
+            tagging_metrics={"tables_tagged": 0}, classification="digital",
+        )
+        return _check(report, "text_drift")["status"]
+
+    assert drift(written("out.pdf", kept, right)) == "pass"
+    assert drift(written("lost.pdf", right, right)) != "pass"
+
+
+@pytest.mark.parametrize(
+    "changed,status", [({ord("A"): None}, "pass"), (str.maketrans("aeiou", "zqxjw"), "warning")]
+)
+def test_a_few_letters_changed_are_not_a_different_text(tmp_path, changed, status):
+    lines = ["A Two pencils, an eraser and a calculator without a text memory"] * 30
+    source = _text_pdf(tmp_path / "in.pdf", lines)
+    output = _text_pdf(tmp_path / "out.pdf", [line.translate(changed) for line in lines])
+    report, _ = assess_fidelity(
+        input_pdf=source, output_pdf=output, structure_json={"elements": []}, alt_entries=[],
+        validation_report=_validation_report(compliant=True, violations=[]),
+        tagging_metrics={"tables_tagged": 0}, classification="digital",
+    )
+    assert _check(report, "text_drift")["status"] == status

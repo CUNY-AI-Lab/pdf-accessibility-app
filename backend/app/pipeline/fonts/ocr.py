@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 # Forced OCR rasterizes the page and replaces all of its text, and OCR of clean
 # drawn letters gets about 2% of characters wrong (issue #92). A page with a
 # smaller share of undecodable characters than that loses more than it gains.
+# The models are told of each one left (see tounicode.with_readable_characters).
 _FORCED_OCR_MIN_UNDECODABLE_SHARE = 0.02
 
 

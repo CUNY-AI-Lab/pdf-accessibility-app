@@ -159,7 +159,7 @@ from app.pipeline.llm_operations import (
 from app.pipeline.llm_operations import (
     pretag_llm_operation_timeout_seconds as _pretag_llm_operation_timeout_seconds,
 )
-from app.pipeline.ocr import FORCED_OCR_PAGES_KEY, run_ocr
+from app.pipeline.ocr import FORCED_OCR_PAGES_KEY, REREAD_PAGES_KEY, read_again, run_ocr
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.structure import (
@@ -2182,14 +2182,35 @@ async def _run_pipeline(
             working_pdf = input_path
             # 1-based pages whose text forced OCR recovered from drawn letters.
             forced_ocr_pages: list[int] = []
+            # 1-based pages whose misread OCR layer was replaced.
+            reread_ocr_pages: list[int] = []
+            ocr_output = job_dir / "ocred.pdf"
+            needs_ocr = classification.type in ("scanned", "mixed")
 
-            if classification.type in ("scanned", "mixed"):
+            if needs_ocr or classification.misread_pages:
                 await _update_step(db, job_id, "ocr", "running")
                 job_manager.emit_progress(job_id, step="ocr", status="running")
 
-                ocr_output = job_dir / "ocred.pdf"
-                ocr_result = await run_ocr(
+            if classification.misread_pages:
+                reread = await read_again(
                     input_path,
+                    job_dir / "reread.pdf" if needs_ocr else ocr_output,
+                    job.ocr_language or settings.ocr_language,
+                    classification.misread_pages,
+                    rotate_pages=settings.ocr_rotate_pages,
+                    timeout_seconds=settings.subprocess_timeout_ocr,
+                    engine=settings.ocr_engine,
+                )
+                if reread.success:
+                    working_pdf = reread.output_path
+                    reread_ocr_pages = [page + 1 for page in classification.misread_pages]
+                else:
+                    # The document is no worse than it came, so it goes on.
+                    logger.warning("Kept the misread OCR text of job %s: %s", job_id, reread.message)
+
+            if needs_ocr:
+                ocr_result = await run_ocr(
+                    working_pdf,
                     ocr_output,
                     job.ocr_language or settings.ocr_language,
                     # Pages whose text is in their images also have native
@@ -2228,6 +2249,23 @@ async def _run_pipeline(
                     raise RuntimeError(
                         f"OCR failed for {classification.type} document: {ocr_result.message}"
                     )
+            elif classification.misread_pages:
+                await _update_step(
+                    db,
+                    job_id,
+                    "ocr",
+                    "complete",
+                    result={
+                        "skipped": not reread_ocr_pages,
+                        "message": (
+                            f"Read page(s) {', '.join(map(str, reread_ocr_pages))} again; "
+                            "their OCR text had been read sideways."
+                            if reread_ocr_pages
+                            else "Kept the existing OCR text, because it could not be read again."
+                        ),
+                    },
+                )
+                job_manager.emit_progress(job_id, step="ocr", status="complete")
             elif classification.type == "ocr_scan":
                 await _update_step(
                     db,
@@ -2259,7 +2297,7 @@ async def _run_pipeline(
             await _update_step(db, job_id, "structure", "running")
             job_manager.emit_progress(job_id, step="structure", status="running")
 
-            ocr_text = classification.type in OCR_TEXT_CLASSIFICATIONS
+            ocr_text = classification.type in OCR_TEXT_CLASSIFICATIONS or bool(reread_ocr_pages)
             structure = await extract_structure(
                 working_pdf,
                 job_dir,
@@ -2491,6 +2529,8 @@ async def _run_pipeline(
             if forced_ocr_pages:
                 # Fidelity asks for a spot-check of these pages' OCR text.
                 structure.document_json[FORCED_OCR_PAGES_KEY] = forced_ocr_pages
+            if reread_ocr_pages:
+                structure.document_json[REREAD_PAGES_KEY] = reread_ocr_pages
             elements = structure.document_json.get("elements", [])
             headings_count = sum(1 for el in elements if el.get("type") == "heading")
             tables_count = sum(1 for el in elements if el.get("type") == "table")

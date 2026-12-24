@@ -2,7 +2,6 @@
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pikepdf
 import pytest
@@ -12,6 +11,7 @@ from app.config import Settings
 from app.models import Base, Job, JobStep
 from app.pipeline import orchestrator
 from app.pipeline.alt_text import AltTextResult, FigureStatus
+from app.pipeline.classify import ClassificationResult
 from app.pipeline.structure import StructureResult
 from app.pipeline.validator import ValidationResult
 from app.services.applied_changes import list_figure_changes
@@ -63,10 +63,9 @@ async def test_a_person_can_rewrite_a_description_the_models_settled(
         ]
     )
 
-    async def classify(path: Path) -> SimpleNamespace:
-        return SimpleNamespace(
+    async def classify(path: Path) -> ClassificationResult:
+        return ClassificationResult(
             type="digital", total_pages=1, detected_language="en", confidence=1, pages_with_text=1,
-            image_heavy_pages=0, total_image_pixels=1, ocr_scan_like=False,
         )
 
     async def extract(*args: object, **kwargs: object) -> StructureResult:

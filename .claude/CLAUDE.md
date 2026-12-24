@@ -51,7 +51,7 @@ tagging/validation to detect content issues the validator can't catch.
 Key checks: text drift, reading order, table coverage, form labels, font fidelity.
 
 **Text drift** uses classification-aware comparison:
-- **Digital PDFs**: strict symmetric similarity via `SequenceMatcher` (threshold 0.82)
+- **Digital PDFs**: strict symmetric similarity via `rapidfuzz` (`Indel`, threshold 0.82)
 - **Mixed/Scanned PDFs**: asymmetric metrics via `rapidfuzz` — measures *containment*
   (is original text preserved in output?) and *preservation* (were original characters
   corrupted?) rather than penalizing OCR-added text. This avoids false positives when

@@ -590,6 +590,12 @@ Each change was measured on the whole suite before it was kept.
   OCR'd with `--redo-ocr --pages`, which leaves printable vector text alone,
   unless the page already carries an invisible OCR layer, which `--redo-ocr`
   would replace.
+- **A scan that was read sideways is read again.** An OCR layer that runs
+  sideways to the page and not the way Tesseract finds the page printed is
+  mostly symbols. Those pages are turned the way they are printed and OCR'd
+  again on their own. A layer that follows a table printed sideways stays.
+  Tesseract's best guess at the orientation was right on 79 of 80 pages from
+  the test files, so it is used without a confidence cutoff.
 
 Tried and dropped: requiring the glyph text to keep every digit in Docling's
 text. It restored a list number hanging outside its item's box on one

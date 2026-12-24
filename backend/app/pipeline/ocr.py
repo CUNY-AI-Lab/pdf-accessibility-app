@@ -6,13 +6,15 @@ import logging
 import math
 import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pikepdf
 
 from app.config import get_settings
-from app.pipeline.page_orientation import upright_copy
+from app.pipeline.page_orientation import turned_copy, upright_copy
 from app.pipeline.subprocess_utils import (
     SubprocessTimeout,
     communicate_with_timeout,
@@ -36,6 +38,9 @@ GATEWAY_PAGE_FALLBACK_SECONDS = 60
 # text was drawn as shapes, so all of it comes from OCR (see fidelity's
 # _check_forced_ocr_text).
 FORCED_OCR_PAGES_KEY = "forced_ocr_pages"
+# The structure key holding the 1-based pages whose misread OCR layer this step
+# replaced: their text is not in the source to compare with.
+REREAD_PAGES_KEY = "reread_ocr_pages"
 
 
 @dataclass
@@ -210,6 +215,19 @@ async def run_ocr(
         note = f"Turned sideways page(s) {sorted(i + 1 for i in turned)} upright to read them"
         result.message = "; ".join(filter(None, [note, result.message]))
     return result
+
+
+async def read_again(
+    input_path: Path, output_path: Path, language: str, misread: Mapping[int, int], **options: Any
+) -> OcrResult:
+    """Replace the misread OCR layers of the pages (0-based) in ``misread``,
+    each with the /Rotate that shows its print upright, which it is read at and
+    keeps. OCRmyPDF does not do this to a file with a form or a signature."""
+    with tempfile.TemporaryDirectory(prefix="ocr-turned-") as directory:
+        turned = await to_thread(turned_copy, input_path, Path(directory), misread)
+        return await run_ocr(
+            turned, output_path, language, mode="redo", pages=sorted(misread), **options
+        )
 
 
 async def _run_ocr_process(

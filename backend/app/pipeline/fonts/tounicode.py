@@ -368,6 +368,11 @@ def _repair_pdf_tounicode_sync(
             if _simple_font_auto_unicode_policy(font_dict, font_bytes=font_bytes) != "blocked"
             else {}
         )
+        if unreadable_only and font_dict.get("/Subtype") == pikepdf.Name("/Type3"):
+            # A glyph drawn by the document itself, with nothing to say what it
+            # is, would otherwise be read as the letter of its code.
+            named = existing_map | _simple_font_unicode_map(font_dict, None)
+            generated = {code: "\ufffd" for code in used_codes - named.keys()} | generated
         if not generated and not invalid_entries:
             return False, 0, 0, 0, 0, 0
 
@@ -579,7 +584,9 @@ async def with_readable_characters(input_path: Path, output_path: Path) -> Path:
     for each letter of mathematics that had two of it, written to
     ``output_path``, or the file as it is if there are none. A formula's font
     that names no characters has its sums read as "X" and its "not equal" as
-    "6=", and "fi" drawn as one can leave a "frst"."""
+    "6=", and "fi" drawn as one can leave a "frst". A glyph of a Type 3 font
+    that nothing explains gets the replacement mark, so that it is seen to need
+    words."""
     repaired, _, _ = await _repair_pdf_tounicode(input_path, output_path, unreadable_only=True)
     return output_path if repaired else input_path
 
