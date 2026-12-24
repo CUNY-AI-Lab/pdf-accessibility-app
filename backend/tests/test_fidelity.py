@@ -1711,6 +1711,33 @@ def test_artifact_body_is_advisory_unless_catastrophic(tmp_path, invisible, word
     assert coverage_task["metadata"]["pages_to_check"] == [1]
 
 
+@pytest.mark.parametrize(
+    ("audit", "held"),
+    [
+        ({"review": "passed"}, []),
+        ({"review": "unresolved", "unresolved": [{"page": None}]}, []),
+        ({"review": "unresolved", "unresolved": [{"page": 1}]}, [1]),
+        ({"review": "incomplete", "unreviewed_pages": [2]}, [2]),
+        ({"review": "off"}, [1, 2]),
+        (None, [1, 2]),
+    ],
+    ids=["passed", "document-problem", "page-problem", "page-unreviewed", "off", "not-model-led"],
+)
+def test_missing_words_hold_only_pages_the_reviewers_did_not_pass(tmp_path, audit, held):
+    path = tagged_text_pages(
+        tmp_path / "scan.pdf", pages=2, tagged_words=20, hidden_words=100, invisible=True
+    )
+    report, tasks = _assess_real(path, path, "scanned", model_led_harness_audit=audit)
+    check = _check(report, "tagged_text_coverage")
+    assert check["metrics"]["blocking_pages"] == held
+    assert check["metrics"]["low_pages_passed_in_review"] == [page for page in (1, 2) if page not in held]
+    assert check["status"] == ("fail" if held else "warning")
+    task = next(task for task in tasks if task["metadata"].get("check") == "tagged_text_coverage")
+    assert task["blocking"] is bool(held)
+    # The person is still told of every page where words seem to be missing.
+    assert task["metadata"]["pages_to_check"] == [1, 2]
+
+
 def test_repeated_running_head_and_page_numbers_are_allowed_artifacts(tmp_path):
     path = tagged_text_pages(tmp_path / "heads.pdf", pages=4, running_head=True, tagged_words=3)
     report, tasks = _assess_real(path, path)
