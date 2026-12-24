@@ -1293,7 +1293,10 @@ def _word_places_sync(
         previous = box
     text = "".join(LINE_END_HYPHEN if drawn[number][0] == LINE_END_HYPHEN else letter for letter, *_, number in letters)
     marks = {"-": f"[-{LINE_END_HYPHEN}]", NO_MEANING: UNREADABLE_SYMBOL.pattern}
-    wanted = f"{LINE_END_HYPHEN}?".join(marks.get(letter) or re.escape(letter) for letter in _squeezed(words))
+    # A mark stands for any number of characters with no meaning, so a row of marks is one. Looked
+    # for one by one, they would be tried against such a run in every way it can be divided.
+    one_mark = re.sub(f"{NO_MEANING}+", NO_MEANING, _squeezed(words))
+    wanted = f"{LINE_END_HYPHEN}?".join(marks.get(letter) or re.escape(letter) for letter in one_mark)
     places = []
     for match in re.finditer(wanted, text) if wanted else ():
         start, end = match.start(), match.end()

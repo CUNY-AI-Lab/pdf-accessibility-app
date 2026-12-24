@@ -32,6 +32,7 @@ from app.services.llm_client import ModelAccessRefused, make_llm_client_with_ove
 from app.services.model_led_plan import RemediationPlan
 from app.services.model_led_remediation import Fixers, Reviewers, remediate_with_harness
 from app.services.model_led_review import (
+    NO_MEANING,
     Problem,
     merge_problems,
     parse_problems,
@@ -2452,6 +2453,23 @@ async def test_a_link_that_speaks_the_pages_words_takes_no_label(tmp_path: Path)
     assert "<link>Map of the boats</link>" in plan.reading(0)
 
 
+async def test_words_among_a_long_row_of_characters_with_no_meaning_are_found(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "leader.pdf", [[(f"Fees {'~' * 40} page nine", 12, 600)]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Resources.Font.F1.ToUnicode = pdf.make_stream(
+            b"begincmap 1 begincodespacerange <00> <FF> endcodespacerange "
+            b"2 beginbfrange <20> <7D> <0020> <7E> <7E> <E001> endbfrange endcmap end"
+        )
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", f"Fees {chr(0xE001) * 40} page nine", 600)]))
+    row = NO_MEANING * 20
+    # Nothing on the page has these words, which takes the longest to find out. The search used not to end.
+    assert not (await plan.handle_replace_words(0, f"{row} page ten", "page ten"))["ok"]
+    assert (await plan.handle_replace_words(0, f"{row} page nine", "page nine"))["ok"]
+    await plan.read_back()
+    assert plan.reading(0) == "Fees page nine"
+
+
 async def test_a_link_is_listed_by_the_words_it_speaks_and_a_replacement_cannot_take_them(
     tmp_path: Path,
 ) -> None:
@@ -2887,12 +2905,13 @@ async def test_bookmarks_that_are_the_headings_are_not_listed_beside_them(tmp_pa
     assert not plan.bookmarks_are_the_headings()
 
 
+@pytest.mark.parametrize(("limit", "allowed"), [("PICTURE_BYTES", 1), ("PICTURES_IN_A_REQUEST", 3)])
 async def test_the_document_reviewer_sees_every_page_however_many_there_are(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str, allowed: int
 ) -> None:
-    """A request can carry only so much, so the pages are read in parts, and a
-    problem is judged with the part that has its page."""
-    monkeypatch.setattr(model_led_remediation, "PICTURE_BYTES", 1)
+    """A request can carry only so much, and so many pictures, so the pages are
+    read in parts, and a problem is judged with the part that has its page."""
+    monkeypatch.setattr(model_led_remediation, limit, allowed)
     names = [f"Section {n}" for n in range(1, 19)]
     path = _pdf(tmp_path / "long.pdf", [[(name, 20, 700), (BODY, 12, 600)] for name in names])
     structure = _structure(
