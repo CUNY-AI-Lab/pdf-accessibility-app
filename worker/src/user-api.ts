@@ -64,6 +64,7 @@ export async function handleApi(request: Request, env: Env, path: string, person
   const parts = path.split("/").filter((part) => part !== "");
   const method = request.method;
   if (path === "/budget" && method === "GET") return budget(env, person);
+  if (path === "/options" && method === "GET") return json({ email_when_done: env.PDF_NOTICES !== undefined });
   if (parts[0] !== "jobs") return detail(404, "Not Found");
   const now = Date.now();
 
@@ -378,6 +379,7 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
       fileSizeBytes: length,
       pipeline: pipeline.data,
       pages: pages.success ? pages.data : null,
+      emailWhenDone: env.PDF_NOTICES !== undefined && new URL(request.url).searchParams.get("email") === "1",
       gatewayJwt: person.gatewayJwt,
       gatewayExpiresAt: person.gatewayExpiresAt,
       now: Date.now(),

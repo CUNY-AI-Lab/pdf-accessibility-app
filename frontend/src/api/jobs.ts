@@ -118,8 +118,8 @@ export function useEditAppliedChange(jobId: string) {
 export function useCreateJobs() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ file, pipeline, pages }: { file: File; pipeline: Pipeline; pages?: number | null }) => apiFetch<{ jobs: Job[] }>(
-      `/jobs?filename=${encodeURIComponent(file.name)}${pipeline === "standard" ? "" : `&pipeline=${pipeline}`}${pages ? `&pages=${pages}` : ""}`,
+    mutationFn: ({ file, pipeline, pages, email }: { file: File; pipeline: Pipeline; pages?: number | null; email: boolean }) => apiFetch<{ jobs: Job[] }>(
+      `/jobs?filename=${encodeURIComponent(file.name)}${pipeline === "standard" ? "" : `&pipeline=${pipeline}`}${pages ? `&pages=${pages}` : ""}${email ? "&email=1" : ""}`,
       { method: "POST", headers: { "Content-Type": "application/pdf" }, body: file },
     ),
     onSettled: () => Promise.all([
@@ -132,6 +132,11 @@ export function useCreateJobs() {
 /** Read once files are chosen. Without an answer the page just doesn't mention the budget. */
 export function useBudget(enabled: boolean) {
   return useQuery({ queryKey: ["budget"], queryFn: () => apiFetch<Budget>("/budget"), enabled, retry: false, staleTime: 60_000 }).data;
+}
+
+/** What this installation of the app offers. */
+export function useOptions() {
+  return useQuery({ queryKey: ["options"], queryFn: () => apiFetch<{ email_when_done: boolean }>("/options"), retry: false, staleTime: Infinity }).data;
 }
 
 export function useDeleteJob() {

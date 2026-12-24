@@ -4,7 +4,7 @@ import { useMachine } from "../hooks/useMachine";
 import { newVersionOffered } from "../state/newVersion";
 import { emptyUpload, MAX_UPLOAD_BYTES, retryableUploads, runUploadBatch, uploadKey, uploadTransition } from "../state/upload";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { useBudget, useCreateJobs } from "../api/jobs";
+import { useBudget, useCreateJobs, useOptions } from "../api/jobs";
 import { announce } from "../state/announcer";
 import { budgetNotice } from "../state/budget";
 import { formatBytes, pluralize } from "../utils/format";
@@ -41,6 +41,9 @@ export default function UploadPage() {
   const notice = busy || !counted ? null : budgetNotice(budget, unsent.map(({ id }) => pageCounts.get(id) ?? null), pipeline === "model_led");
   const warning = notice?.level === "warning" ? notice.text : null;
   useEffect(() => { if (warning) announce(warning); }, [warning]);
+  const emailOffered = useOptions()?.email_when_done === true;
+  const [wantsEmail, setWantsEmail] = useState(true);
+  const email = emailOffered && wantsEmail;
   const dropzone = useRef<FileDropzoneHandle>(null);
   const removeButtons = useRef(new Map<string, HTMLButtonElement>());
   const handleFiles = (files: File[]) => {
@@ -61,7 +64,7 @@ export default function UploadPage() {
     if (read().requestId !== null || retryableUploads(read()).length === 0) return;
     const { length } = retryableUploads(read());
     announce(`Uploading ${length} ${pluralize(length, "file")}.`);
-    const result = await runUploadBatch(read, send, (file) => createJobs.mutateAsync({ file, pipeline, pages: pageCounts.get(uploadKey(file)) }), crypto.randomUUID());
+    const result = await runUploadBatch(read, send, (file) => createJobs.mutateAsync({ file, pipeline, pages: pageCounts.get(uploadKey(file)), email }), crypto.randomUUID());
     // A refused file was never sent; it does not hold the user on this page.
     if (result.items.every((item) => item.outcome.status === "accepted" || item.outcome.status === "refused")) {
       const jobs = result.items.flatMap((item) => item.outcome.status === "accepted" ? item.outcome.jobs : []);
@@ -176,6 +179,27 @@ export default function UploadPage() {
                 {notice.level === "warning" && <strong>Check your budget. </strong>}
                 {notice.text}
               </p>
+            )}
+            {emailOffered && (
+              <div className="pt-3 flex items-start gap-3 px-4">
+                <input
+                  id="email-when-done"
+                  type="checkbox"
+                  checked={wantsEmail}
+                  onChange={(event) => setWantsEmail(event.target.checked)}
+                  disabled={busy}
+                  aria-describedby="email-when-done-help"
+                  className="mt-1 w-4 h-4 accent-accent"
+                />
+                <div>
+                  <label htmlFor="email-when-done" className="text-sm font-semibold text-ink">
+                    Email me when they're done
+                  </label>
+                  <p id="email-when-done-help" className="text-sm text-ink-muted">
+                    You can close this page. We'll send one email for all of them to the address you use for CUNY AI Lab.
+                  </p>
+                </div>
+              </div>
             )}
 
             {/* Upload button */}
