@@ -4520,9 +4520,13 @@ async def test_refused_model_access_stops_the_job(tmp_path: Path) -> None:
 
 
 BUDGET_USED_UP = ModelAccessRefused(429, "quota_exceeded", "budget")
+OUT_OF_TIME = ModelAccessRefused(429, "job_time_limit", "time")
 
 
-async def test_pages_that_passed_are_kept_when_the_budget_runs_out(tmp_path: Path) -> None:
+@pytest.mark.parametrize("limit", [BUDGET_USED_UP, OUT_OF_TIME])
+async def test_pages_that_passed_are_kept_when_the_budget_or_the_time_runs_out(
+    tmp_path: Path, limit: ModelAccessRefused
+) -> None:
     path = _pdf(tmp_path / "report.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)], [("The second page", 12, 600)]])
     structure = _structure(
         [
@@ -4539,11 +4543,11 @@ async def test_pages_that_passed_are_kept_when_the_budget_runs_out(tmp_path: Pat
             if "Your job is page 1." in _shown(messages):
                 return await super().chat_completion(messages, **options)
             await passed.wait()
-            raise BUDGET_USED_UP
+            raise limit
 
     fixer = RunsOut("fixer", _script(_call(("add_element", {"line_ids": ["1:0"], "type": "paragraph"}))))
     with llm_client.job_model_access() as access:
-        access.refuse(BUDGET_USED_UP)
+        access.refuse(limit)
         result = await remediate_with_harness(
             path, structure, path.name, _settings(), llm_client=fixer, review_clients=[_happy("a")],  # type: ignore[arg-type]
             on_progress=lambda told: passed.set() if told["message"].startswith("1 of 2") else None,
@@ -4552,7 +4556,8 @@ async def test_pages_that_passed_are_kept_when_the_budget_runs_out(tmp_path: Pat
         llm_client.raise_if_model_access_refused()
 
     assert (result.audit["review"], result.audit["unreviewed_pages"]) == ("incomplete", [2])
-    assert result.audit["stopped"] == BUDGET_USED_UP.user_message
+    assert result.audit["stopped"] == limit.user_message
+    assert OUT_OF_TIME.user_message != BUDGET_USED_UP.user_message
     assert not result.audit["unresolved"]
     assert any(e["type"] == "paragraph" and NOTICE in e["text"] for e in result.structure_json["elements"])
 

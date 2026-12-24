@@ -99,16 +99,20 @@ flowchart LR
   call to the Gateway with the person's own leg, so spend lands on the
   person's budget and the Gateway rechecks membership and quota on every
   call. A refused credential fails the job instead of being papered over,
-  but for a budget that runs out in the model-led version after some pages
-  have passed: those are kept, and the job is held with the others named.
+  but for a budget or a time limit that runs out in the model-led version
+  after some pages have passed: those are kept, and the job is held with the
+  others named. There is no limit on the number of calls.
   A request may name its conversation in `x-pdf-conversation`, which the
   Worker passes on as the Gateway's `X-CAIL-Session-Id`. The runner cannot
   send that one itself: Doorway strips every `x-cail-` header.
 - **Time.** Work is not queued when the person's Gateway leg has under an
-  hour left. A task's deadline is the earlier of three hours and the leg's
-  expiry; a lease lasts three minutes and is renewed by progress. A job
-  whose runner goes quiet is retried once. Jobs and files are deleted 12
-  hours after their last change, and never while they wait.
+  hour left. Models may work on a PDF until three hours after the claim or
+  ten minutes before the leg expires, whichever is earlier; the relay then
+  answers 429 `job_time_limit`. The runner has one more hour, the task's
+  deadline, to write, check and send the file. A lease lasts three minutes
+  and is renewed by progress. A job whose runner goes quiet is retried once.
+  Jobs and files are deleted 12 hours after their last change, and never
+  while they wait.
 
 The runner contract (paths, headers, payloads) is defined on both sides,
 `worker/src/contract.ts` and `backend/app/runner/client.py`; change them

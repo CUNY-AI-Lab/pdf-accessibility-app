@@ -348,6 +348,33 @@ describe("the runner", () => {
     expect(refused.headers.get("x-should-retry")).toBe("false");
   });
 
+  it("stops model calls when their time is over, and still takes the finished file", async () => {
+    const id = await createdJobId(await upload());
+    const task = await claim();
+    if (task === null) throw new Error("no task");
+    const modelsEnd = (ms: number) => runInDurableObject(jobBoard(env), (_board, state) => {
+      state.storage.sql.exec("UPDATE jobs SET deadline = ? WHERE id = ?", Date.now() + ms + LIMITS.finishMaxMs, id);
+    });
+    const ask = () => runner(`/tasks/${id}/v1/chat/completions`, {
+      method: "POST",
+      lease: task.lease,
+      body: JSON.stringify({ model: "qwen3-vl", messages: [] }),
+    });
+    await modelsEnd(60_000);
+    expect((await ask()).status).toBe(200);
+
+    await modelsEnd(0);
+    const refused = await ask();
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("x-should-retry")).toBe("false");
+    expect(await refused.json()).toMatchObject({ error: { code: "job_time_limit" } });
+
+    await jobBoard(env).sweep(Date.now());
+    expect((await finishProcess(task)).status).toBe(204);
+    expect((await job(id)).status).toBe("manual_remediation");
+    expect((await api(`/jobs/${id}/download`)).status).toBe(200);
+  });
+
   it("refuses a wrong lease, and refuses everything once the job is deleted", async () => {
     const id = await createdJobId(await upload());
     const task = await claim();
@@ -1000,7 +1027,7 @@ describe("attempt artifacts and durable deletion", () => {
     const board = jobBoard(env);
     expect(await board.beginArtifactUpload(id, task.lease, Date.now())).toBeTruthy();
     await board.deleteJob(alice, id);
-    await board.sweep(Date.now() + LIMITS.jobMaxMs + 1);
+    await board.sweep(Date.now() + LIMITS.modelsMaxMs + LIMITS.finishMaxMs + 1);
     await runInDurableObject(board, (_board, state) => {
       expect(state.storage.sql.exec("SELECT id FROM upload_writes").toArray()).toHaveLength(0);
       expect(state.storage.sql.exec("SELECT prefix FROM cleanup").toArray()).toHaveLength(0);

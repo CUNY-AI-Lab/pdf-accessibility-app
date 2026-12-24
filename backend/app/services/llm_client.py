@@ -230,7 +230,8 @@ class ModelAccessRefused(Exception):
 
     401 means the credential was not accepted, 403 that the person's access no
     longer covers model use, and a 429 marked ``x-should-retry: false`` that the
-    person's budget or the Lab's ceiling is used up.
+    person's budget or the Lab's ceiling is used up, or, from the Worker, that
+    the time for models to work on this PDF is over.
     """
 
     def __init__(self, status_code: int, code: str, provider_message: str):
@@ -245,13 +246,20 @@ class ModelAccessRefused(Exception):
         return self.status_code == 429
 
     @property
+    def out_of_time(self) -> bool:
+        return self.code == "job_time_limit"
+
+    @property
     def user_message(self) -> str:
         if self.code == "lease_lost":
             return "The runner no longer holds this PDF processing task."
         if self.code == "runner_auth":
             return "The processing service could not authenticate its runner."
-        if self.code == "job_request_limit":
-            return "This PDF reached its model request limit."
+        if self.out_of_time:
+            return (
+                "This PDF reached the time limit, so it could not be finished. "
+                "Splitting it into shorter PDFs may help."
+            )
         if self.status_code == 401:
             return (
                 "The CAIL Gateway did not accept this job's sign-in. "

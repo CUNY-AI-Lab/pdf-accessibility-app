@@ -173,8 +173,9 @@ Design (2026-10-27), in [architecture.md](architecture.md#version-2):
   report with the new statuses.
 - **Limits and deadlines:** uploads stream to R2 one file per request (100
   MB); the page and image preflight runs on the runner before any work. A
-  job's deadline is the earlier of three hours after claim and its Gateway
-  leg's expiry less ten minutes; the Worker refuses to queue work when the
+  job's models may work until the earlier of three hours after claim and its
+  Gateway leg's expiry less ten minutes, and its deadline is an hour after
+  that, to finish the file; the Worker refuses to queue work when the
   leg has under an hour left. Leases last three minutes and are renewed by
   progress; a job whose host disappears is retried once, then failed. Up to 50
   files a person wait in one line and take turns with other people's (see
