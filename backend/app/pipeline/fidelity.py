@@ -3200,10 +3200,13 @@ def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) 
         out.add_task(
             "review:independent_review:incomplete",
             task_type="content_fidelity",
-            title="Some pages were not reviewed",
+            title="Some pages were not reviewed" if unreviewed else "The document as a whole was not reviewed",
             detail=(
                 "The models that check each page did not give an answer for all of it. Uploading "
                 "the PDF again should finish the review, or check these pages by hand."
+                if unreviewed
+                else "Every page was reviewed. The last check, of the title, language, headings and "
+                "bookmarks together, got no answer. Check those by hand; the pages need no second review."
             ),
             severity="high",
             metadata={"check": "independent_review", "pages_to_check": unreviewed},

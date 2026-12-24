@@ -1,6 +1,9 @@
 import asyncio
 import io
 import json
+import os
+import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -2043,6 +2046,64 @@ async def test_runner_stops_with_an_error_when_a_task_leaves_a_thread_running(
     assert exited.value.code != 0
     assert "thread" in str(exited.value.code)
     assert client.closed
+
+
+def test_a_runner_frozen_by_one_call_ends_itself_and_says_where():
+    # The search holds Python's global lock, so nothing inside Python can stop it.
+    script = """
+import asyncio, re, sys
+from types import SimpleNamespace
+from app.runner import __main__ as runner_main
+
+class Client:
+    base_url = "http://worker"
+    alive_file = last_contact = None
+    task = SimpleNamespace(kind="process", job_id="job", attempt=1)
+    async def claim(self, runner):
+        task, self.task = self.task, None
+        return task
+    async def release(self, task): pass
+    async def close(self): pass
+
+def endless_search():
+    re.match("(a+)+$", "a" * 60 + "b")
+
+async def run_task(client, task, settings):
+    if sys.argv[1] == "frozen":
+        await asyncio.to_thread(endless_search)
+    await asyncio.sleep(6)
+    runner_main.os.kill(runner_main.os.getpid(), runner_main.signal.SIGTERM)
+
+runner_main.get_settings = lambda: SimpleNamespace(
+    runner_worker_url="http://worker", runner_token="token", runner_id="", runner_slots=1,
+    runner_alive_file="", runner_contact_timeout_seconds=60, runner_poll_seconds=0.1,
+    runner_drain_seconds=1,
+)
+runner_main.ensure_dirs = lambda: None
+runner_main.cleanup_abandoned_attempts = lambda settings: None
+runner_main.WorkerClient = lambda *args: Client()
+runner_main.run_task = run_task
+real = runner_main._end_if_frozen
+runner_main._end_if_frozen = lambda seconds: real(float(sys.argv[2]))
+asyncio.run(runner_main.main())
+print("stopped when asked")
+"""
+
+    def run(kind, limit):
+        return subprocess.run(
+            [sys.executable, "-c", script, kind, limit],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, "LLM_API_KEY": "none"},
+        )
+
+    frozen = run("frozen", "2")
+    assert frozen.returncode == 1
+    assert "endless_search" in frozen.stderr
+    # A runner that is only slow is left alone.
+    slow = run("slow", "4")
+    assert (slow.returncode, slow.stdout.strip()) == (0, "stopped when asked"), slow.stderr
 
 
 async def test_run_task_bounds_the_thread_join(tmp_path, monkeypatch):

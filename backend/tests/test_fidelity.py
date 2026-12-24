@@ -1820,6 +1820,21 @@ def test_a_table_reviewed_by_models_needs_no_header_it_is_not_printed_with(tmp_p
     assert any(task["task_type"] == "table_semantics" for task in tasks) is (review == "off")
 
 
+@pytest.mark.parametrize(
+    ("unreviewed", "title"),
+    [([3], "Some pages were not reviewed"), ([], "The document as a whole was not reviewed")],
+)
+def test_an_unfinished_review_says_what_was_not_reviewed(tmp_path, unreviewed, title):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    audit = {"review": "incomplete", "unreviewed_pages": unreviewed}
+    report, tasks = _assess_real(path, path, model_led_harness_audit=audit)
+    assert report["passed"] is False
+    assert _check(report, "independent_review")["status"] == "fail"
+    task = next(task for task in tasks if task["metadata"].get("check") == "independent_review")
+    assert task["title"] == title
+    assert ("Uploading the PDF again" in task["detail"]) is bool(unreviewed)
+
+
 def test_visual_gap_on_unreadable_pdf_records_error_and_holds_document(tmp_path):
     path = tmp_path / "truncated.pdf"
     path.write_bytes(b"%PDF-1.7\ntruncated")
