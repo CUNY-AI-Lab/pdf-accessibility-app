@@ -28,6 +28,14 @@ function leaseLost(): Response {
   return response;
 }
 
+/** No more model calls for this PDF. The task is still the runner's, to finish with what it has. */
+function outOfTime(): Response {
+  return Response.json(
+    { error: { code: "job_time_limit", message: "The time for model calls about this PDF is over." } },
+    { status: 429, headers: { "x-should-retry": "false" } },
+  );
+}
+
 export async function handleRunner(request: Request, env: Env, path: string): Promise<Response> {
   if (!(await sameSecret(request.headers.get(RUNNER_TOKEN_HEADER) ?? "", env.RUNNER_TOKEN))) {
     const response = detail(401, "Runner credential required");
@@ -56,7 +64,8 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
   const action = parts.slice(2).join("/");
 
   if (action === "v1/chat/completions" && request.method === "POST") {
-    if (!(await board.canRelay(jobId, lease, now))) return leaseLost();
+    const allowed = await board.authorizeRelay(jobId, lease, now);
+    if ("refused" in allowed) return allowed.refused === "lease_lost" ? leaseLost() : outOfTime();
     // The Gateway's own limit. A conversation about a page holds many pictures of it.
     const limit = 16 * 1024 * 1024;
     const reader = request.body?.getReader();
@@ -79,11 +88,6 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
     try { parsed = JSON.parse(body); } catch { return detail(400, "Invalid model request"); }
     const payload = z.object({ model: z.string() }).safeParse(parsed);
     if (!payload.success || !(env.PDF_RELAY_MODELS ?? "inkling-2-small").split(",").includes(payload.data.model)) return detail(403, "Model unavailable for PDF processing");
-    const allowed = await board.authorizeRelay(jobId, lease, Date.now());
-    if ("status" in allowed) {
-      if (allowed.status === 409) return leaseLost();
-      return Response.json({ error: { code: "job_request_limit", message: "This PDF reached its model request limit." } }, { status: 429, headers: { "x-should-retry": "false" } });
-    }
     const asked = new Headers({ "content-type": "application/json", "x-cail-identity-jwt": allowed.jwt });
     // Requests that name the same conversation reach the same copy of the model,
     // which charges less for what it has already read.

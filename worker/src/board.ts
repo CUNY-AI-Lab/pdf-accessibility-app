@@ -48,7 +48,13 @@ export const LIMITS = {
   modelLedAtOnce: 3,
   attempts: 2,
   leaseMs: 3 * MINUTE,
-  jobMaxMs: 3 * HOUR,
+  /** How long models may work on one PDF. After that the runner keeps what is finished. */
+  modelsMaxMs: 3 * HOUR,
+  /**
+   * How long it then has to write, check and send the file. That took just over
+   * two minutes at most in 243 jobs, so this only ends a job that is stuck.
+   */
+  finishMaxMs: HOUR,
   syncMaxMs: 15 * MINUTE,
   ...CREDENTIAL_LIMITS,
   retentionMs: 12 * HOUR,
@@ -425,10 +431,9 @@ export class JobBoard extends DurableObject<Env> {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, expires INTEGER NOT NULL, state TEXT NOT NULL)`);
     if (!this.sql.exec("PRAGMA table_info(upload_writes)").toArray().some(column => column["name"] === "expires")) {
       this.sql.exec("ALTER TABLE upload_writes ADD COLUMN expires INTEGER");
-      this.sql.exec("UPDATE upload_writes SET expires = ? WHERE id NOT IN (SELECT id FROM uploads)", Date.now() + LIMITS.jobMaxMs);
+      this.sql.exec("UPDATE upload_writes SET expires = ? WHERE id NOT IN (SELECT id FROM uploads)", Date.now() + LIMITS.modelsMaxMs + LIMITS.finishMaxMs);
     }
     if (!this.sql.exec("PRAGMA table_info(uploads)").toArray().some(column => column["name"] === "owner")) this.sql.exec("ALTER TABLE uploads ADD COLUMN owner TEXT");
-    if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "relay_calls")) this.sql.exec("ALTER TABLE jobs ADD COLUMN relay_calls INTEGER NOT NULL DEFAULT 0");
     if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "pipeline")) this.sql.exec("ALTER TABLE jobs ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'standard'");
     this.sql.exec("CREATE INDEX IF NOT EXISTS jobs_owner ON jobs (owner, created_at)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS jobs_queue ON jobs (task_state, task_queued_at)");
@@ -722,7 +727,7 @@ export class JobBoard extends DurableObject<Env> {
         continue;
       }
       const deadline = needsGateway
-        ? Math.min(now + LIMITS.jobMaxMs, gatewayExp - LIMITS.gatewayMarginMs)
+        ? Math.min(now + LIMITS.modelsMaxMs, gatewayExp - LIMITS.gatewayMarginMs) + LIMITS.finishMaxMs
         : now + LIMITS.syncMaxMs;
       const status = kind === "process" ? "processing" : row.status;
       // One bad row must not stall the queue: retire it and claim the next.
@@ -794,28 +799,21 @@ export class JobBoard extends DurableObject<Env> {
     };
   }
 
-  /** The person's Gateway leg, for a model call the job's runner makes. */
-  private gatewayToken(id: string, leaseHash: string, now: number): string | null {
-    const row = this.sql.exec<{ task_kind: string; gateway_jwt: string; gateway_exp: number | null }>(
-      `SELECT task_kind, gateway_jwt, gateway_exp FROM jobs WHERE id = ? AND task_state = 'claimed'
+  /**
+   * The person's Gateway leg, for a model call the job's runner makes. There is
+   * none once the runner has lost the task or the time for models is over.
+   */
+  async authorizeRelay(id: string, lease: string, now: number): Promise<{ jwt: string } | { refused: "lease_lost" | "out_of_time" }> {
+    const row = this.sql.exec<{ task_kind: string; gateway_jwt: string; gateway_exp: number | null; deadline: number }>(
+      `SELECT task_kind, gateway_jwt, gateway_exp, deadline FROM jobs WHERE id = ? AND task_state = 'claimed'
         AND lease_hash = ? AND lease_expires > ? AND deadline > ? AND task_kind != 'sync' AND gateway_jwt IS NOT NULL`,
-      id, leaseHash, now, now,
+      id, await sha256Hex(lease), now, now,
     ).toArray()[0];
-    if (!row) return null;
-    const eligibility = credentialEligibility(row.task_kind ?? "process", row.gateway_jwt, row.gateway_exp, now);
-    if (eligibility === "queue_eligible" || eligibility === "claim_eligible" || eligibility === "relay_only") return row.gateway_jwt;
-    return null;
-  }
-
-  async canRelay(id: string, lease: string, now: number): Promise<boolean> {
-    return this.gatewayToken(id, await sha256Hex(lease), now) !== null;
-  }
-
-  async authorizeRelay(id: string, lease: string, now: number): Promise<{ jwt: string } | { status: 409 | 429 }> {
-    const jwt = this.gatewayToken(id, await sha256Hex(lease), now);
-    if (jwt === null) return { status: 409 };
-    const result = this.sql.exec("UPDATE jobs SET relay_calls = relay_calls + 1 WHERE id = ? AND relay_calls < 4096", id);
-    return result.rowsWritten > 0 ? { jwt } : { status: 429 };
+    if (!row) return { refused: "lease_lost" };
+    if (row.deadline - LIMITS.finishMaxMs <= now) return { refused: "out_of_time" };
+    const eligibility = credentialEligibility(row.task_kind, row.gateway_jwt, row.gateway_exp, now);
+    if (eligibility === "queue_eligible" || eligibility === "claim_eligible" || eligibility === "relay_only") return { jwt: row.gateway_jwt };
+    return { refused: "lease_lost" };
   }
 
   async release(id: string, lease: string, now: number): Promise<boolean> {

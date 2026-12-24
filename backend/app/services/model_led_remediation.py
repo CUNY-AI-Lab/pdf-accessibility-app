@@ -11,8 +11,9 @@
    outline. What it finds is checked by the first model and then fixed. The
    first model reads the result, and says whether each problem is gone.
 
-If the person's model budget runs out, the pages that have passed are kept, and
-the others go to a person as they are. A document with none that passed fails.
+If the person's model budget or the time for the PDF runs out, the pages that
+have passed are kept, and the others go to a person as they are. A document with
+none that passed fails.
 
 There is no limit on turns or rounds. Work stops only when it stops helping: a
 fixer that keeps repeating the same call from the same state is ended, and a
@@ -1378,7 +1379,8 @@ async def remediate_with_harness(
         # What was changed last has not been read back.
         await plan.handle_compile_and_verify()
         go_on_without_models()
-        tell("complete", "The model budget is used up. Keeping the pages that are finished")
+        limit = "The time limit was reached" if used_up.out_of_time else "The model budget is used up"
+        tell("complete", f"{limit}. Keeping the pages that are finished")
 
     structure, _, alt_results = plan.export_clean_plan()
     audit = _audit(plan, reviewers, fixers, work.rounds, used_up)

@@ -262,6 +262,7 @@ def _refusing_client(monkeypatch, response: httpx.Response, *, max_retries: int 
         (401, {}, "invalid_credential"),
         (403, {}, "insufficient_scope"),
         (429, {"x-should-retry": "false"}, "quota_exceeded"),
+        (429, {"x-should-retry": "false"}, "job_time_limit"),
     ],
 )
 def test_refused_credential_ends_the_jobs_model_calls(monkeypatch, status, headers, code):
