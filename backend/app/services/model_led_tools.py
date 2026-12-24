@@ -376,11 +376,14 @@ DOCUMENT_TOOLS = [
     ),
     _tool(
         "inspect_bookmarks",
-        "The bookmarks the author made. Without a plan of your own, bookmarks follow the headings.",
+        "The bookmarks the author made. They are not in the file now: its bookmarks are the headings, or a list of yours.",
     ),
     _tool(
         "set_bookmark_plan",
-        "Replace the bookmarks, when following the headings isn't enough.",
+        "Make the bookmarks something other than the headings. Without a list of your own they are the headings, and "
+        "change whenever those do. In your list, an entry with a heading's exact words belongs to that heading: it "
+        "says what the heading comes to say, and goes if that is no longer a heading. An empty list makes them the "
+        "headings again.",
         {
             "entries": _list(
                 _object({"title": TEXT, "page": PAGE, "level": LEVEL}, "title", "page", "level")

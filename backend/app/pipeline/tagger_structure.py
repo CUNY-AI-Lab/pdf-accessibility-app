@@ -1,6 +1,7 @@
 """Build structure elements, MCIDs, annotations and the ParentTree."""
 
 import re
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
@@ -239,6 +240,21 @@ class StructTreeBuilder:
     def headings(self) -> list[dict]:
         """The heading entries recorded for bookmark planning."""
         return list(self._headings)
+
+    def name_headings(self, owners: dict[tuple[int, int], str]) -> None:
+        """Give each heading a key that stays its own when its words change:
+        what it is, or is in, among the ``owners``, and which one of that's
+        headings it is."""
+        nodes = {id(entry): objgen for objgen, entry in self._heading_entries.items()}
+        found: Counter[str] = Counter()
+        for entry in self._headings:
+            node = self.pdf.get_object(nodes[id(entry)])
+            while isinstance(node, pikepdf.Dictionary) and node.objgen not in owners:
+                node = node.get("/P")
+            if isinstance(node, pikepdf.Dictionary):
+                owner = owners[node.objgen]
+                entry["heading"] = f"{owner}.{found[owner]}"
+                found[owner] += 1
 
     @property
     def struct_elems_created(self) -> int:

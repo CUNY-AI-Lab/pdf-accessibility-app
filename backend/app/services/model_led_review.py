@@ -18,7 +18,7 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from itertools import batched
 from typing import Any
@@ -275,10 +275,28 @@ def spoken_for_review(text: str) -> str:
     return UNREADABLE_SYMBOL.sub(NO_MEANING, text)
 
 
+# A table cell with nothing in it, and a row of them, said over and over.
+_EMPTY_CELLS = re.compile(r"(?P<one><(?P<tag>t[dh])></(?P=tag)>)(?P=one)+")
+_EMPTY_ROWS = re.compile(r"(?P<one><tr>(?:<(?P<tag>t[dh])></(?P=tag)>|<!-- \d+ more empty cells -->)+</tr>\n+)(?P=one)+")
+
+
+def with_empties_counted(text: str) -> str:
+    """The spoken text with each run of the same empty cell or row given once
+    and its others counted, where that is shorter."""
+    def counted(kind: str) -> Callable[[re.Match[str]], str]:
+        def short(run: re.Match[str]) -> str:
+            one, more = run["one"], len(run[0]) // len(run["one"]) - 1
+            after = one[len(one.rstrip()):]
+            return min(run[0], f"{one}<!-- {more} more empty {kind} -->{after}", key=len)
+        return short
+
+    return _EMPTY_ROWS.sub(counted("rows"), _EMPTY_CELLS.sub(counted("cells"), text))
+
+
 # The marks the screen reader text (structure_text.py) adds of its own: the
 # tags of tables, of lists in cells, of links and of languages, those where
 # text runs over a page, and the marks that begin heading and list lines.
-_BLOCK_MARK = re.compile(r"\s*</?(?:ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued|new|list)\b[^>]*>\s*")
+_BLOCK_MARK = re.compile(r"\s*</?(?:ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued|new|list)\b[^>]*>\s*|<!-- \d+ more empty (?:cells|rows) -->")
 _INLINE_MARK = re.compile(r"</?link>|<lang [^>]*>|</lang>| ?\[Field \d+: [^\]]*\]")
 _LINE_MARK = re.compile(r"^[ \t]*(?:(?:#{1,6}|-) |\\(?=(?:#{1,6}|-) ))", re.MULTILINE)
 

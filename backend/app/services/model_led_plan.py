@@ -49,11 +49,11 @@ from app.pipeline.pdfium_text import LINE_END_HYPHEN, PdfiumText, dropped_spaces
 from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import SourceReading, TaggingResult, annotation_rect, tag_pdf
 from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
-from app.pipeline.tagger_bookmarks import _bookmark_plan_entries
+from app.pipeline.tagger_bookmarks import _bookmark_plan_entries, follow_headings
 from app.pipeline.tagger_fields import ANNOUNCED_AFTER, ANNOUNCES
 from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, ContentTarget, place_by_position
 from app.pipeline.tagger_layout_tables import MARKER
-from app.pipeline.tagger_normalization import _normalize_heading_hierarchy, headings_in
+from app.pipeline.tagger_normalization import _normalize_heading_hierarchy, placed_headings
 from app.pipeline.tagger_ownership import (
     _owner_of,
     _page_vertical_rules,
@@ -80,6 +80,7 @@ from app.services.model_led_review import (
     Problem,
     page_digest,
     spoken_for_review,
+    with_empties_counted,
     without_marks,
 )
 from app.services.page_letters import letters_at
@@ -1846,7 +1847,7 @@ class RemediationPlan:
         return page_digest(levels, spoken, self.silent_note(page), self.annotation_note(page))
 
     def reading(self, page: int) -> str:
-        return spoken_for_review(self.readings[page]) if page < len(self.readings) else ""
+        return with_empties_counted(spoken_for_review(self.readings[page])) if page < len(self.readings) else ""
 
     def end_of_reading(self, page: int) -> str:
         """The last few things spoken on a page, for what the next begins with."""
@@ -2168,30 +2169,42 @@ class RemediationPlan:
 
         return listed(headings) == listed(self.bookmarks)
 
-    def _levels_the_file_changes(self) -> dict[int, str]:
+    def _levels_the_file_changes(self) -> list[tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, str]]:
         """The headings that come out at another level than the plan gives them,
-        by id, and why. The standard has no heading before the first level 1,
-        and no skipped levels."""
-        headings = headings_in(
+        each with the element it is, or is in, its cell, and that level and why.
+        The standard has no heading before the first level 1, and no skipped
+        levels."""
+        headings = placed_headings(
             e for e in sorted(self.elements, key=lambda e: int(e.get("page", 0)))
             if not e.get("continuation") and not self._is_hidden(e)
         )
-        written = [dict(e) for e in headings]
+        written = [dict(heading) for heading, _, _ in headings]
         _normalize_heading_hierarchy(written)
         above = {1: "no level 1 heading is read before it"}
-        return {
-            planned["_id"]: f"{out['level']}, because "
-            + above.get(out["level"], f"the heading it comes under is level {out['level'] - 1}")
-            for planned, out in zip(headings, written, strict=True)
-            if "_id" in planned and planned.get("level") != out["level"]
-        }
+        return [
+            (
+                heading, elem, cell,
+                f"{out['level']}, because "
+                + above.get(out["level"], f"the heading it comes under is level {out['level'] - 1}"),
+            )
+            for (heading, elem, cell), out in zip(headings, written, strict=True)
+            if heading.get("level") != out["level"]
+        ]
+
+    def _held_among(self, edited: Sequence[dict[str, Any]]) -> list[str]:
+        """The same for a fixer who has just given these elements or cells their levels."""
+        return [
+            (f"The heading at row {cell.get('row', 0)}, column {cell.get('col', 0)} of" if cell else "Element")
+            + f" {elem['_id']} is level {why}. {TO_GO_DEEPER}"
+            for _, elem, cell, why in (self._levels_the_file_changes() if edited else [])
+            if any(one is (cell or elem) for one in edited)
+        ]
 
     def held_levels_note(self) -> str:
         """The headings that can be no deeper where they are heard, and why, for a reviewer."""
-        by_id = self._by_id()
         return "\n".join(
-            f'- "{" ".join(_words_of(by_id[eid]).split())}" (page {int(by_id[eid].get("page", 0)) + 1}): level {why}'
-            for eid, why in self._levels_the_file_changes().items()
+            f'- "{" ".join(_words_of(heading).split())}" (page {int(elem.get("page", 0)) + 1}): level {why}'
+            for heading, elem, _, why in self._levels_the_file_changes()
         )
 
     def _adopt_author_tags(self) -> None:
@@ -2328,18 +2341,20 @@ class RemediationPlan:
         pc = self.page_count
         headings, figures, tables = [], [], []
         text_pages: dict[str, set[int]] = {}
-        changed_levels = self._levels_the_file_changes()
+        held = {id(heading): why for heading, _, _, why in self._levels_the_file_changes()}
 
         for e in self.elements:
             p = int(e.get("page", 0))
             t = str(e.get("type", ""))
             txt = str(e.get("text") or "").strip()
-            if t == "heading":
-                heading = {"id": e["_id"], "page": p, "level": e.get("level"), "text": txt}
-                if e["_id"] in changed_levels:
-                    heading["level_in_the_file"] = changed_levels[e["_id"]]
-                headings.append(heading)
-            elif t == "figure":
+            for heading, _, cell in placed_headings([e]):
+                headings.append(
+                    {"id": e["_id"]}
+                    | ({"row": cell.get("row", 0), "col": cell.get("col", 0)} if cell else {})
+                    | {"page": p, "level": heading.get("level"), "text": _words_of(heading).strip()}
+                    | ({"level_in_the_file": held[id(heading)]} if id(heading) in held else {})
+                )
+            if t == "figure":
                 ov = self.figure_overrides.get(e["_id"], {})
                 figures.append(
                     {
@@ -2587,6 +2602,10 @@ class RemediationPlan:
         items = []
         same_on_pages = self._same_on_pages(page)
         begin_lists = self._begin_lists(page)
+        held: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for heading, elem, cell, why in self._levels_the_file_changes():
+            at = {"row": cell.get("row", 0), "col": cell.get("col", 0), "level": heading.get("level")} if cell else {}
+            held[elem["_id"]].append(at | {"level_in_the_file": why})
         for eid, elem in self.page_elements(page):
             ov = self.figure_overrides.get(eid, {})
             entry: dict[str, Any] = {"id": eid, "type": elem.get("type")}
@@ -2630,6 +2649,10 @@ class RemediationPlan:
             if elem.get("type") == "table":
                 entry["num_rows"] = elem.get("num_rows")
                 entry["num_cols"] = elem.get("num_cols")
+                if eid in held:
+                    entry["headings_in_cells"] = held[eid]
+            elif eid in held:
+                entry |= held[eid][0]
             items.append(entry)
         return items
 
@@ -2975,8 +2998,7 @@ class RemediationPlan:
             self.edits_count += applied
             self.revision += 1
         unheard = [told for elem in described if (told := self._left_out_of_description(elem))]
-        changed = self._levels_the_file_changes() if leveled else {}
-        held = [f"Element {eid} is level {changed[eid]}. {TO_GO_DEEPER}" for eid in leveled if eid in changed]
+        held = self._held_among([id_map[eid] for eid in leveled])
         return {"ok": not errors, "applied": applied, "errors": errors} | (
             {"joined": joined} if joined else {}
         ) | ({"no_longer_heard": unheard} if unheard else {}) | ({"level_in_the_file": held} if held else {}) | (
@@ -3273,6 +3295,8 @@ class RemediationPlan:
                 for c in changed[:60]
             ],
         }
+        if held := self._held_among([cell for cell in changed if cell.get("items")]):
+            result["level_in_the_file"] = held
         if own := [cell for cell in emptied if str(cell.get("text") or "").strip()]:
             result["still_spoken"] = {
                 "cells": [{"row": c.get("row"), "col": c.get("col"), "says": str(c["text"])[:60]} for c in own[:60]],
@@ -4451,6 +4475,19 @@ class RemediationPlan:
         self.revision += 1
         return {"ok": True, "count": len(cleaned)}
 
+    def _headings_now(self) -> list[dict[str, Any]]:
+        return [h for page in sorted(self._headings) for h in self._headings[page]]
+
+    def _settle_bookmarks(self) -> None:
+        """Have the planned bookmarks say what the headings they name do now.
+        A plan that is only the headings is no plan of its own, so that later
+        headings are among the bookmarks too."""
+        if not (planned := self.structure.get("bookmark_plan")):
+            return
+        headings = self._headings_now()
+        entries = follow_headings(planned, headings)
+        self.structure["bookmark_plan"] = [] if _as_bookmarks(entries) == _as_bookmarks(headings) else entries
+
     def handle_take_apart_table(
         self,
         elem_id: int,
@@ -4807,6 +4844,7 @@ class RemediationPlan:
                 only |= _read_with(only, structure["elements"], alts)
             if only == set():
                 self._read_revision = revision
+                self._settle_bookmarks()
                 self.bookmarks = self._bookmarks_now()
                 return
             tagged = await tag(only)
@@ -4862,6 +4900,7 @@ class RemediationPlan:
         self._read_revision = revision
         for page in made:
             self._headings[page] = [h for h in tagged.headings if h["page_index"] == page]
+        self._settle_bookmarks()
         # A file with only some pages made has only their headings for bookmarks.
         whole = len(made) == self.page_count
         self.bookmarks = read_back.bookmarks if whole else self._bookmarks_now()
@@ -4871,8 +4910,7 @@ class RemediationPlan:
 
     def _bookmarks_now(self) -> list[dict[str, Any]]:
         return _as_bookmarks(
-            _bookmark_plan_entries(self.structure.get("bookmark_plan"), self.page_count)
-            or [h for page in sorted(self._headings) for h in self._headings[page]]
+            _bookmark_plan_entries(self.structure.get("bookmark_plan"), self.page_count) or self._headings_now()
         )
 
     async def _check(self, out_pdf: Path) -> tuple[ValidationResult, dict[str, Any]]:
