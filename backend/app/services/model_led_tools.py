@@ -490,6 +490,8 @@ async def run_tool(
     if _lowest_page(args) < 1:
         raise ToolError(f"Pages count from 1, up to {plan.page_count}.")
     args = _renumbered(args, -1)
+    if isinstance(args.get("line_ids"), list):
+        args = args | {"line_ids": plan.lines_named(args["line_ids"])}
     before = None if name in _CHANGES_NOTHING else plan.plan_digest(pages)
     result, pictures = await _run(plan, name, args, pages)
     if before is not None and result.get("ok") and plan.plan_digest(pages) == before:
