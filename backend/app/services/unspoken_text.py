@@ -19,6 +19,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from app.pipeline.page_glyphs import _upright
 from app.pipeline.pdfium_text import Box, PdfiumText
 from app.services.coverage_geometry import figure_boxes_for_coverage
 
@@ -38,12 +39,25 @@ class UnspokenLine:
     # "page_number", "running" and "repeated_header" lines are expected;
     # "unexplained" ones are not.
     kind: str
+    # How many quarter turns counterclockwise it runs (as MeasuredGlyph.turn).
+    turn: int = 0
 
 
 def line_key(text: str) -> str:
     """The same line on another page, whatever number it carries there."""
     folded = unicodedata.normalize("NFKC", text).casefold().replace("\u00ad", "")
     return re.sub(r"\d+", "#", " ".join(folded.split()))
+
+
+def goes_on_from(line: UnspokenLine, before: UnspokenLine) -> bool:
+    """Whether a line is printed further along the same row as the one before
+    it, as the next cell of a table is."""
+    if (line.page, line.turn) != (before.page, before.turn):
+        return False
+    one, other = (_upright(each.bbox, each.turn) for each in (before, line))
+    height = min(one["t"] - one["b"], other["t"] - other["b"])
+    overlap = min(one["t"], other["t"]) - max(one["b"], other["b"])
+    return overlap > 0.5 * height and other["l"] >= (one["l"] + one["r"]) / 2
 
 
 def _same_line(previous: Box, box: Box) -> bool:
@@ -54,23 +68,33 @@ def _same_line(previous: Box, box: Box) -> bool:
     return overlap > 0.4 * height and -tallest <= gap <= 4 * tallest
 
 
-def _lines(words: list[tuple[str, Box]]) -> list[tuple[str, Box]]:
-    lines: list[tuple[list[str], Box]] = []
-    previous: Box | None = None
-    for text, box in words:
+def _running(box: Box, turn: int) -> Box:
+    """A word's box, turned so that it runs left to right."""
+    upright = _upright(dict(zip("lbrt", box, strict=True)), turn)
+    return upright["l"], upright["b"], upright["r"], upright["t"]
+
+
+def _lines(words: list[tuple[str, Box, int]]) -> list[tuple[str, Box, int]]:
+    lines: list[tuple[list[str], Box, int]] = []
+    previous: tuple[Box, int] | None = None
+    for text, box, turn in words:
         if not any(char.isalnum() for char in text):
             continue
-        if previous is not None and _same_line(previous, box):
-            parts, joined = lines[-1]
+        if (
+            previous is not None and previous[1] == turn
+            and _same_line(_running(*previous), _running(box, turn))
+        ):
+            parts, joined, _ = lines[-1]
             parts.append(text)
             lines[-1] = (
                 parts,
                 (min(joined[0], box[0]), min(joined[1], box[1]), max(joined[2], box[2]), max(joined[3], box[3])),
+                turn,
             )
         else:
-            lines.append(([text], box))
-        previous = box
-    return [(" ".join(parts), box) for parts, box in lines]
+            lines.append(([text], box, turn))
+        previous = box, turn
+    return [(" ".join(parts), box, turn) for parts, box, turn in lines]
 
 
 def words_by_page(pdf_path: Path) -> list[str]:
@@ -116,7 +140,7 @@ def unspoken_lines(
             off_page, in_pictures = raw.spatial_exclusions(number, figure_boxes[number])
             excluded |= off_page | in_pictures | in_figures[number] | marked[number]
             lines = []
-            for text, box in _lines(raw.words(number, excluded_indices=excluded)):
+            for text, box, turn in _lines(raw.turned_words(number, excluded_indices=excluded)):
                 middle = (box[1] + box[3]) / 2
                 margin = middle <= 0.12 * height or middle >= 0.88 * height
                 is_number = margin and _PAGE_NUMBER.fullmatch(text.strip()) is not None
@@ -126,6 +150,7 @@ def unspoken_lines(
                         text=text,
                         bbox={"l": box[0], "b": box[1], "r": box[2], "t": box[3]},
                         kind="page_number" if is_number else "unexplained",
+                        turn=turn,
                     )
                 )
             found.append(lines)

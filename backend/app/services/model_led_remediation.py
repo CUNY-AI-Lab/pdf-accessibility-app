@@ -49,9 +49,10 @@ from app.services.llm_client import (
     go_on_without_models,
     make_llm_client_with_overrides,
 )
-from app.services.model_led_plan import CHECKS, RemediationPlan, said_for
+from app.services.model_led_plan import RemediationPlan, said_for
 from app.services.model_led_review import (
     ACCESSIBILITY_RULES,
+    CHECKS,
     DOCUMENT_KINDS,
     DOCUMENT_REVIEW_PROMPT,
     PAGE_REVIEW_PROMPT,
@@ -203,6 +204,9 @@ every form field: F3 is form field 3), then the elements in the order they are r
 screen reader says for the page now, and any text it never says. Pages count from 1. Boxes are
 [left, top, right, bottom] from 0 to 1000. An element laid out in several places has
 `more_boxes`, with the same number.
+Text with no element of its own is listed by line: `3:4 Total` is line 3:4, and `3:4-3:9 Total | 5 |
+0 | 2 | 0 | 7` is lines 3:4 to 3:9, printed along one row. Give `line_ids` the same way: one line, or
+a run from the first line you mean to the last, over as many rows as you need ("3:4-3:52").
 `same_on_pages` lists the other pages with the same words, though not always the same numbers, or
 the same picture, in the same place.
 `line_drawn_between` lists table cells with an upright line, or the edge of a colored box, drawn
@@ -308,6 +312,18 @@ def _shorten(line: str) -> str:
 def _by_line(items: Iterable[Any]) -> str:
     """Each on a line of its own, so that a change to one changes one line."""
     return "\n".join(map(_json, items))
+
+
+def _lines(lines: dict[str, str]) -> str:
+    return "\n".join(f"{ids} {text}" for ids, text in lines.items())
+
+
+def _never_spoken(note: dict[str, Any]) -> str:
+    """Some of the lines of a page that are never spoken (see undecided_note)."""
+    holder = note["hidden_by_element"]
+    where = "In no element" if holder is None else f"In element {holder}, which is silent"
+    alone = ", and printed on no other page" if note["printed_on_no_other_page"] else ""
+    return f"{where}{alone}:\n{_lines(note['lines'])}"
 
 
 def _difference(name: str, was: str, now: str) -> str:
@@ -872,8 +888,12 @@ class Fixers:
 
     def _page_now(self, page: int, elements: list[dict[str, Any]]) -> str:
         plan = self.plan
+        # A page of numbers in a picture is long, and the same after any change to the picture.
+        inside = {item["id"]: item["text_inside"] for item in elements if "text_inside" in item}
+        elements = [{key: value for key, value in item.items() if key != "text_inside"} for item in elements]
         notes = [
             f"Page {page + 1}'s elements, in reading order:\n{_by_line(pages_from_one(elements))}",
+            *(f"`text_inside` of element {eid}:\n{_lines(lines)}" for eid, lines in inside.items()),
             *([f"How page {page} ends, as it is spoken, for what goes on from it:\n{before}"]
               if (before := plan.end_of_reading(page - 1)) else []),
             f"Spoken now on page {page + 1}:\n{plan.reading(page) or '(nothing)'}",
@@ -881,7 +901,7 @@ class Fixers:
               if (after := plan.start_of_reading(page + 1)) else []),
         ]
         if unspoken := plan.undecided_note(page):
-            notes.append(f"On page {page + 1} but never spoken:\n{_by_line(pages_from_one(unspoken))}")
+            notes.append(f"On page {page + 1} but never spoken:\n" + "\n".join(map(_never_spoken, unspoken)))
         if annotations := plan.annotation_note(page):
             notes.append(f"Links and form fields on page {page + 1}:\n{annotations}")
         return "\n\n".join([*notes, *self.reviewers.decided(page)])
@@ -1572,7 +1592,7 @@ def _audit(
             {"page": page + 1, "text": text, "reason": reason}
             for page, text, reason in sorted(
                 [
-                    *((page, text, reason) for (page, text), reason in plan.kept_silent.items()),
+                    *((page, text, reason) for (page, text, _), reason in plan.kept_silent.items()),
                     *(
                         (int(e.get("page", 0)), str(e.get("text") or ""), e["silent_because"])
                         for e in plan.elements
