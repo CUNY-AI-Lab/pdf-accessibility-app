@@ -709,10 +709,11 @@ def _held_by(elem: dict[str, Any]) -> str:
 
 
 UNHEARD = (
-    "everything drawn in its box belongs to other elements. If those say all that it shows, mark a "
-    "picture decorative, or make anything else an artifact. If a picture's description should be heard "
-    "in place of silent text there, set its text_in_description. If its box is wrong, make another one "
-    "with add_drawn_element."
+    "everything drawn in its box belongs to other elements, or is part of a larger see-through picture, "
+    "which is only heard whole. If those elements say all that it shows, mark a picture decorative, or "
+    "make anything else an artifact. If a larger picture holds it, say it in that picture's description. "
+    "If a picture's description should be heard in place of silent text there, set its "
+    "text_in_description. If its box is wrong, make another one with add_drawn_element."
 )
 
 

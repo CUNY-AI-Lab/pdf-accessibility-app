@@ -10,6 +10,8 @@ from tests.pdf_fixtures import helvetica, rendered
 
 POSTER = (40, 90, 320, 140)
 LOGO = {"l": 60, "b": 110, "r": 120, "t": 150}
+# What a soft mask lets through, and how that is to be read.
+MASKS = {"soft mask": (128, [0, 1]), "white mask": (255, [0, 1]), "black mask": (255, [1, 0])}
 CODE = {"l": 280, "b": 110, "r": 330, "t": 160}
 
 
@@ -31,11 +33,12 @@ def page_with_images(path, content, *, text="", image=None, state=None, form=Non
         return stream
 
     xobjects = pikepdf.Dictionary(Im0=grey(41), Im1=grey(17))
-    if image == "soft mask":
-        mask = pdf.make_stream(bytes([128]))
+    if image in MASKS:
+        shown, decode = MASKS[image]
+        mask = pdf.make_stream(bytes([shown]))
         mask.Type, mask.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
         mask.Width, mask.Height, mask.BitsPerComponent = 1, 1, 8
-        mask.ColorSpace = pikepdf.Name.DeviceGray
+        mask.ColorSpace, mask.Decode = pikepdf.Name.DeviceGray, decode
         xobjects.Im0.SMask = mask
     elif image == "stencil":
         stencil = pdf.make_stream(bytes([0b10101010, 0b01010101] * 4))
@@ -222,6 +225,7 @@ async def test_a_part_with_a_small_image_on_it_still_gets_its_part(tmp_path):
 
 @pytest.mark.parametrize("image,state", [
     ("soft mask", None),
+    ("black mask", None),
     ("stencil", None),
     (None, {"/ca": 0.5}),
     (None, {"/BM": pikepdf.Name.Multiply}),
@@ -234,6 +238,15 @@ async def test_a_see_through_image_is_not_painted_twice(tmp_path, image, state):
     )
     output = await tagged(source, figure(0, LOGO), alt_texts=[approved(0, "College logo")])
     assert images(output) == {"College logo": [("/Im0", None)]}
+
+
+async def test_an_image_whose_soft_mask_hides_nothing_is_tagged_in_part(tmp_path):
+    """A screenshot had a mask that is white all over. A line of it that text
+    recognition missed could then never be spoken."""
+    source = page_with_images(tmp_path / "poster.pdf", place("Im0", *POSTER), image="white mask")
+    output = await tagged(source, figure(0, LOGO), alt_texts=[approved(0, "College logo")])
+    assert images(output) == {"College logo": [("/Im0", part(LOGO))]}
+    assert rendered(output) == rendered(source)
 
 
 async def test_an_image_after_a_see_through_one_is_tagged_in_part(tmp_path):
