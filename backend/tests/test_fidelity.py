@@ -1,7 +1,10 @@
 import logging
+import shutil
+from collections import Counter
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from app.pipeline import fidelity
 from app.pipeline.fidelity import (
@@ -1709,6 +1712,105 @@ def test_artifact_body_is_advisory_unless_catastrophic(tmp_path, invisible, word
     coverage_task = next(task for task in tasks if task["metadata"].get("check") == "tagged_text_coverage")
     assert coverage_task["blocking"] is (status == "fail")
     assert coverage_task["metadata"]["pages_to_check"] == [1]
+
+
+PRINTED = (
+    "harbor lantern meadow copper violin window garden thunder pencil marble river candle basket "
+    "forest silver ladder button orange winter summer kitchen market letter bridge castle dragon "
+    "engine farmer guitar hammer island jacket kettle lemon mirror needle ocean pillow quarter "
+    "rabbit saddle table umbrella valley wagon yellow zipper anchor blanket carpet dinner elbow "
+    "feather glove helmet insect jungle kitten lizard monkey napkin oyster parrot quilt"
+).split()
+
+
+def _scan(path: Path, *, spoken: list[str], silent: list[str], turn: int = 0, visible: bool = False) -> Path:
+    """A picture of PRINTED with an OCR layer, part of it spoken and the rest an artifact."""
+    import pikepdf
+    from PIL import ImageDraw, ImageFont
+
+    from tests.pdf_fixtures import helvetica
+
+    picture = Image.new("L", (1224, 1584), 255)
+    draw = ImageDraw.Draw(picture)
+    for line in range(0, len(PRINTED), 5):
+        draw.text((120, 120 + 14 * line), " ".join(PRINTED[line:line + 5]), 0, ImageFont.load_default(34))
+    picture = picture.rotate(turn, expand=True)
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(picture.width / 2, picture.height / 2))
+        image = pdf.make_stream(picture.tobytes())
+        image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+        image.Width, image.Height = picture.size
+        image.ColorSpace, image.BitsPerComponent = pikepdf.Name.DeviceGray, 8
+        page.Resources = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=helvetica(pdf)), XObject=pikepdf.Dictionary(Im=image)
+        )
+
+        def text(mark: str, words: list[str], top: int) -> str:
+            lines = [" ".join(words[start:start + 10]) for start in range(0, len(words), 10)]
+            return (
+                f"{mark} BT /F1 6 Tf 7 TL {0 if visible else 3} Tr 80 {top} Td "
+                + " ".join(f"({line}) Tj T*" for line in lines) + " ET EMC"
+            )
+
+        page.Contents = pdf.make_stream("\n".join((
+            f"/Artifact BMC q {picture.width / 2} 0 0 {picture.height / 2} 0 0 cm /Im Do Q EMC",
+            text("/P <</MCID 0>> BDC", spoken, 500),
+            text("/Artifact BMC", silent, 400),
+        )).encode("ascii"))
+        paragraph = pikepdf.Dictionary(
+            Type=pikepdf.Name.StructElem, S=pikepdf.Name.P, Pg=page.obj, K=0
+        )
+        pdf.Root.StructTreeRoot = pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.StructTreeRoot, K=pikepdf.Array([pdf.make_indirect(paragraph)])
+        ))
+        pdf.save(path)
+    return path
+
+
+NOISE = [f"x{number}q" for number in range(200)]
+
+
+@pytest.mark.skipif(shutil.which("tesseract") is None, reason="needs Tesseract")
+@pytest.mark.parametrize("turn", [0, 90, 180, 270])
+def test_noise_in_a_scans_text_layer_is_not_lost_text(tmp_path, turn):
+    path = _scan(tmp_path / "noise.pdf", spoken=PRINTED, silent=NOISE, turn=turn)
+    report, tasks = _assess_real(path, path, "scanned")
+    check = _check(report, "tagged_text_coverage")
+    assert check["metrics"]["coverage"] < 0.75
+    assert check["metrics"]["scan_noise_pages"] == [1]
+    assert check["status"] == "warning"
+    task = next(task for task in tasks if task["metadata"].get("check") == "tagged_text_coverage")
+    assert task["blocking"] is False
+
+
+@pytest.mark.skipif(shutil.which("tesseract") is None, reason="needs Tesseract")
+@pytest.mark.parametrize("spoken", [PRINTED[:32], PRINTED[32:], []], ids=["first-half", "last-half", "none"])
+def test_a_scan_that_leaves_out_printed_words_is_still_held(tmp_path, spoken):
+    silent = [*(word for word in PRINTED if word not in spoken), *NOISE]
+    path = _scan(tmp_path / "loss.pdf", spoken=spoken, silent=silent)
+    report, _ = _assess_real(path, path, "scanned")
+    check = _check(report, "tagged_text_coverage")
+    assert check["status"] == "fail"
+    assert check["metrics"]["blocking_pages"] == [1]
+    assert check["metrics"]["scan_noise_pages"] == []
+
+
+def test_a_page_that_draws_its_text_is_not_read_again(tmp_path, monkeypatch):
+    def reread(*_args):
+        raise AssertionError("read again")
+
+    monkeypatch.setattr(fidelity, "sure_words", reread)
+    path = _scan(tmp_path / "drawn.pdf", spoken=PRINTED, silent=NOISE, visible=True)
+    report, _ = _assess_real(path, path)
+    assert _check(report, "tagged_text_coverage")["status"] == "fail"
+
+
+@pytest.mark.parametrize("sure", [PRINTED[:49], PRINTED[:55]], ids=["too-few", "few-beside-the-spoken"])
+def test_a_second_reading_of_too_little_settles_nothing(tmp_path, monkeypatch, sure):
+    monkeypatch.setattr(fidelity, "sure_words", lambda *_args: iter([Counter(sure)]))
+    path = _scan(tmp_path / "faint.pdf", spoken=PRINTED * 2, silent=NOISE * 3)
+    report, _ = _assess_real(path, path, "scanned")
+    assert _check(report, "tagged_text_coverage")["status"] == "fail"
 
 
 def test_repeated_running_head_and_page_numbers_are_allowed_artifacts(tmp_path):
