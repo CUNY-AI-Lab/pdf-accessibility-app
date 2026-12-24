@@ -65,6 +65,8 @@ class _Element:
     places: list[tuple[StreamAt, int]] = field(default_factory=list)
     # The elements inside it that have /ActualText too.
     holds: list[pikepdf.Dictionary] = field(default_factory=list)
+    # The paragraphs inside it, as in a table cell.
+    paragraphs: list[pikepdf.Dictionary] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -181,6 +183,8 @@ def _corrections(pdf: pikepdf.Pdf, pages_of: dict[int, set[int]] | None = None) 
             continue
         if inside is None and str(node.get("/S")).lstrip("/") in BLOCK_ROLES:
             block = number
+        if inside is not None and node.get("/S") == "/P":
+            inside.paragraphs.append(node)
         if "/ActualText" in node:
             if inside is not None:
                 inside.holds.append(node)
@@ -302,6 +306,11 @@ def _write_one(element: _Element, streams: dict[StreamAt, _Stream | None], lette
         return False
     for node in (element.node, *element.holds):
         del node["/ActualText"]
+    # The correction was read as one text, whatever paragraphs it stood for. The
+    # words need not be spread over them as before, and one left with none
+    # would be read as an empty paragraph.
+    for node in element.paragraphs:
+        node["/S"] = pikepdf.Name.Span
     return True
 
 
