@@ -312,6 +312,40 @@ async def test_a_page_of_numbers_never_spoken_is_shown_once_and_row_by_row(tmp_p
     assert len(problem.as_dict()["quote"]) < len(words)
 
 
+async def test_cells_a_file_draws_late_are_listed_where_they_are_printed(tmp_path: Path) -> None:
+    """A row of 17 numbers was listed as one of 15 and one of 2, and a fixer
+    wrote a number in the wrong column."""
+    late = {(3, 2), (3, 4), (5, 1)}
+    cells = {(row, col): str(100 * row + col) for row in range(1, 9) for col in range(6)}
+    order = [cell for cell in cells if cell not in late] + sorted(late)
+    drawn = "".join(
+        f"BT /F1 9 Tf {90 + 70 * col} {600 - 18 * row} Td ({cells[row, col]}) Tj ET\n" for row, col in order
+    )
+    path = _pdf(tmp_path / "late.pdf", [[(TITLE, 24, 700)]], shapes=drawn + "72 440 480 160 re S\n")
+    picture = {"type": "figure", "text": "", "page": 0, "figure_index": 0,
+               "bbox": {"l": 60.0, "b": 430.0, "r": 560.0, "t": 610.0}}
+    heading = _element("heading", TITLE, 700, size=24, level=1)
+    printed = [" | ".join(cells[row, col] for col in range(6)) for row in range(1, 9)]
+    plan = await _compiled(path, _structure([heading, picture]))
+    assert list(plan.serialize_page_elements(0)[1]["text_inside"].values()) == printed
+    silent = await _compiled(path, _structure([heading, picture | {"type": "artifact"}]))
+    [note] = silent.undecided_note(0)
+    assert list(note["lines"].values()) == printed
+
+
+async def test_columns_of_text_never_spoken_are_listed_one_after_the_other(tmp_path: Path) -> None:
+    left, right = ([f"{side} line {n} of a column" for n in range(5)] for side in ("Left", "Right"))
+    drawn = "".join(
+        f"BT /F1 9 Tf {x} {600 - 14 * n} Td ({text}) Tj ET\n"
+        for x, column in ((90, left), (320, right)) for n, text in enumerate(column)
+    )
+    path = _pdf(tmp_path / "columns.pdf", [[(TITLE, 24, 700)]], shapes=drawn)
+    both = {"type": "artifact", "text": "", "page": 0, "bbox": {"l": 60.0, "b": 510.0, "r": 560.0, "t": 625.0}}
+    plan = await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), both]))
+    [note] = plan.undecided_note(0)
+    assert list(note["lines"].values()) == left + right
+
+
 async def test_lines_can_be_named_as_a_run(tmp_path: Path) -> None:
     plan, rows = await _page_of_numbers(tmp_path)
     [note] = plan.undecided_note(0)

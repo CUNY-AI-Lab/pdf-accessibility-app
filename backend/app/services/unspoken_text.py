@@ -55,9 +55,36 @@ def goes_on_from(line: UnspokenLine, before: UnspokenLine) -> bool:
     if (line.page, line.turn) != (before.page, before.turn):
         return False
     one, other = (_upright(each.bbox, each.turn) for each in (before, line))
+    return _beside(one, other) and other["l"] >= (one["l"] + one["r"]) / 2
+
+
+def _beside(one: dict[str, float], other: dict[str, float]) -> bool:
+    """Whether two upright boxes are on the same printed row."""
     height = min(one["t"] - one["b"], other["t"] - other["b"])
-    overlap = min(one["t"], other["t"]) - max(one["b"], other["b"])
-    return overlap > 0.5 * height and other["l"] >= (one["l"] + one["r"]) / 2
+    return min(one["t"], other["t"]) - max(one["b"], other["b"]) > 0.5 * height
+
+
+def in_rows(lines: list[UnspokenLine]) -> list[UnspokenLine]:
+    """Lines in the order given, but with each that is printed between others of
+    a row in its place there. A file can draw a few cells of a table late, or a
+    little higher, and the row without them would read as if it had none."""
+    rows: list[list[tuple[dict[str, float], UnspokenLine]]] = []
+    for line in lines:
+        box = _upright(line.bbox, line.turn)
+        for row in reversed(rows):
+            (first, begins), (last, _) = row[0], row[-1]
+            if (begins.page, begins.turn) != (line.page, line.turn) or not first["r"] <= box["l"] <= box["r"] <= last["l"]:
+                continue
+            after = next(at for at, (other, _) in enumerate(row) if other["l"] >= box["r"])
+            if row[after - 1][0]["r"] <= box["l"] and _beside(row[after - 1][0], box) and _beside(box, row[after][0]):
+                row.insert(after, (box, line))
+                break
+        else:
+            if rows and goes_on_from(line, rows[-1][-1][1]):
+                rows[-1].append((box, line))
+            else:
+                rows.append([(box, line)])
+    return [line for row in rows for _, line in row]
 
 
 def _same_line(previous: Box, box: Box) -> bool:
@@ -124,7 +151,7 @@ def unspoken_lines(
     marked: list[set[int]],
     only_pages: Collection[int] | None = None,
 ) -> list[list[UnspokenLine]]:
-    """Each page's unspoken lines, in the order the page draws them, given the
+    """Each page's unspoken lines, in the order of ``in_rows``, given the
     characters screen_reader_page_markdown found in figures and in tags. Those
     that repeat are for ``with_running_lines`` to mark, once every page is read."""
     found: list[list[UnspokenLine]] = []
@@ -153,7 +180,7 @@ def unspoken_lines(
                         turn=turn,
                     )
                 )
-            found.append(lines)
+            found.append(in_rows(lines))
             # Do not keep every page's characters for a long document.
             raw.pages.pop(number, None)
     return found

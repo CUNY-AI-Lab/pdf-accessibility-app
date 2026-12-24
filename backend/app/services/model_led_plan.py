@@ -107,6 +107,7 @@ from app.services.thread_work import to_thread
 from app.services.unspoken_text import (
     UnspokenLine,
     goes_on_from,
+    in_rows,
     line_key,
     unspoken_lines,
     with_running_lines,
@@ -5205,11 +5206,11 @@ class RemediationPlan:
         pages = {eid: int(elem.get("page", 0)) for eid, elem in self._by_id().items()}
         with PdfiumText(self.input_pdf) as words:
             return {
-                eid: [
+                eid: in_rows([
                     UnspokenLine(pages[eid], text, box, "in_picture", words.turn_in(pages[eid], box))
                     for box in lines
                     if (text := words.in_boxes(pages[eid], [box]).strip())
-                ]
+                ])
                 for eid, lines in boxes.items()
                 if eid in pages
             }
