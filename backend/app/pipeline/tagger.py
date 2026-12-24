@@ -86,7 +86,7 @@ from app.pipeline.tagger_bookmarks import (
     _sort_heading_bookmark_entries as _sort_heading_bookmark_entries,
 )
 from app.pipeline.tagger_bookmarks import _toc_bookmark_entries as _toc_bookmark_entries
-from app.pipeline.tagger_bookmarks import replace_bookmarks
+from app.pipeline.tagger_bookmarks import follow_headings, replace_bookmarks
 from app.pipeline.tagger_content import _ARTIFACT_MARK as _ARTIFACT_MARK
 from app.pipeline.tagger_content import _PASSTHROUGH_MARK as _PASSTHROUGH_MARK
 from app.pipeline.tagger_content import PreparedContent as PreparedContent
@@ -1118,9 +1118,11 @@ async def tag_pdf(
                 if elem.get("page", 0) not in chosen and not elem.get("continuation")
             ))
 
+            planned_as: dict[tuple[int, int], str] = {}
             for elem in elements:
                 node = builder.source_element_struct(elem) if "plan_id" in elem else None
                 if node is not None:
+                    planned_as[node.objgen] = str(elem["plan_id"])
                     # A list item is its number or bullet as well as its words.
                     item = node["/P"] if node.get("/S") == "/LBody" else node
                     item[PLAN_ID] = int(elem["plan_id"])
@@ -1129,15 +1131,21 @@ async def tag_pdf(
                     for cell in elem.get("cells") or []:
                         node = tagged_cells.get((cell.get("row", 0), cell.get("col", 0)))
                         if node is not None:
-                            node[PLAN_CELL] = pikepdf.Array([
+                            where = [
                                 int(elem["plan_id"]), int(cell.get("_plan_row", cell.get("row", 0))), int(cell.get("col", 0)),
-                            ])
+                            ]
+                            node[PLAN_CELL] = pikepdf.Array(where)
+                            planned_as[node.objgen] = ":".join(map(str, where))
 
             # 6. Add bookmarks from headings
             if structure_json.get("plan_decided"):
+                planned_bookmarks = structure_json.get("bookmark_plan") or []
+                if planned_as:
+                    builder.name_headings(planned_as)
+                    planned_bookmarks = follow_headings(planned_bookmarks, _named(builder.headings))
                 bookmarks_added = replace_bookmarks(
                     pdf,
-                    _bookmark_plan_entries(structure_json.get("bookmark_plan"), len(pdf.pages))
+                    _bookmark_plan_entries(planned_bookmarks, len(pdf.pages))
                     or _named(builder.headings),
                 )
             else:

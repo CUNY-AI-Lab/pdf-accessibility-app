@@ -84,8 +84,13 @@ STUCK_ROUNDS = 3
 REPEATS = 3
 # Pictures in one conversation before it restarts from the current state.
 MAX_IMAGES = 16
+# What Workers AI charges for Inkling to read something for the first time, as a
+# multiple of what it charges to read it again ($0.30 and $0.10 a million tokens).
+FIRST_READING_COSTS = 3
 # The Gateway refuses a request over 16 MiB; this leaves room for the rest of one.
 PICTURE_BYTES = 12_000_000
+# Workers AI refuses a request to Inkling that has more pictures than this.
+PICTURES_IN_A_REQUEST = 32
 EMPTY_REPLIES = 3
 # A request that is wrong as it stands, or too large.
 REFUSED_AS_SENT = {400, 413}
@@ -110,7 +115,8 @@ COMPLETE_IN_ONE_TURN = {
 }
 
 SAME_BOOKMARKS = (
-    "One for every heading, in the same order, saying exactly the heading's words, at its level and going to its page."
+    "One for every heading, in the same order, saying exactly the heading's words, at its level and going to its page. "
+    "They change whenever the headings do."
 )
 
 HELD_LEVELS = (
@@ -122,6 +128,12 @@ HELD_LEVELS = (
 # How much of a line a fixer has seen before it is shown again, in characters.
 SEEN_BEFORE = 80
 NOTHING_READS_DIFFERENTLY = "After your changes, everything is read exactly as it was before them."
+
+NOTE_BEFORE_RESTART = (
+    "You are about to begin again from how things stand now, without this conversation. Write what you "
+    "will need from it: what you tried and what came of it, what you found out, and what is still wrong. "
+    "Reply with only that, and call no tool."
+)
 
 SPOKEN_AGAIN = "Printed in the same place on several pages, and spoken on some but silent on others:"
 
@@ -544,11 +556,14 @@ class Reviewers:
         return f"The document's {problem.kind} is now " + (f'"{now}".' if now else "not set.")
 
     async def page_parts(self) -> list[list[tuple[Sequence[int], str]]]:
-        """Every page, small, in as few parts as one request can carry."""
+        """Every page, small, in as few parts as one request can carry, with
+        room for the first page and for one a report is about."""
         parts: list[list[tuple[Sequence[int], str]]] = [[]]
         size = 0
         for pages, picture in await self.plan.pages_together(range(self.plan.page_count)):
-            if parts[-1] and size + len(picture) > PICTURE_BYTES:
+            if parts[-1] and (
+                size + len(picture) > PICTURE_BYTES or len(parts[-1]) == PICTURES_IN_A_REQUEST - 2
+            ):
                 parts.append([])
                 size = 0
             parts[-1].append((pages, picture))
@@ -891,6 +906,7 @@ class Fixers:
         attempts: Sequence[str],
         *,
         restarted: bool,
+        note: str = "",
     ) -> list[dict[str, Any]]:
         plan = self.plan
         pages = [p for p in places if p is not None]
@@ -923,6 +939,8 @@ class Fixers:
             intro += f"\n\nThe person who uploaded it asks: {self.instructions}"
         if restarted:
             intro += "\n\nYou have already been working on this. Below is how things stand now."
+            if note:
+                intro += f" Before that, what you wrote down about it so far:\n{note}"
         blocks = [_text(intro)]
         for page in pages:
             blocks += await self._page_brief(page)
@@ -975,14 +993,35 @@ class Fixers:
         ]
         offered = {tool["function"]["name"] for tool in tools}
 
-        async def opening(*, restarted: bool) -> list[dict[str, Any]]:
+        async def ask(messages: list[dict[str, Any]]) -> dict[str, Any]:
+            return await chat(
+                self.client,
+                messages,
+                effort=self.effort,
+                conversation=self.reviewers.conversation(run.places[0]),
+                tools=tools,
+                tool_choice="auto",
+            )
+
+        async def note_for_later(messages: list[dict[str, Any]]) -> str:
+            # Without its tools, a request begins otherwise, and all of it is
+            # charged as if it had never been read.
+            try:
+                answer = await ask([*messages, {"role": "user", "content": NOTE_BEFORE_RESTART}])
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in REFUSED_AS_SENT:
+                    raise
+                return ""
+            return str(answer["choices"][0]["message"].get("content") or "").strip()
+
+        async def opening(*, restarted: bool, note: str = "") -> list[dict[str, Any]]:
             run.shown = {place: self._now(place) for place in run.places}
             return [
                 {"role": "system", "content": FIXER_PROMPT},
                 {
                     "role": "user",
                     "content": await self._brief(
-                        run.places, problems, attempts, restarted=restarted
+                        run.places, problems, attempts, restarted=restarted, note=note
                     ),
                 },
             ]
@@ -992,18 +1031,20 @@ class Fixers:
         opened_with, opened_at = len(messages), self.plan.revision
         seen: Counter[tuple[str, str, str]] = Counter()
         empty = 0
+        note = ""
+        # How much the model read at the opening, and has to read next time, in tokens.
+        opening_size = size = 0
         while True:
-            if count_images(messages) >= opening_images + MAX_IMAGES:
-                messages, opened_at = await opening(restarted=True), self.plan.revision
+            # All that was said since the opening is paid for again at every turn.
+            # Once that costs more than to begin again, the model does.
+            to_reread = size - opening_size
+            if count_images(messages) >= opening_images + MAX_IMAGES or to_reread > opening_size * FIRST_READING_COSTS:
+                note = await note_for_later(messages) or note
+                logger.info("The conversation about %s begins again after %s turns", run.places, run.turns)
+                messages, opened_at = await opening(restarted=True, note=note), self.plan.revision
+                opening_size = size = 0
             try:
-                response = await chat(
-                    self.client,
-                    messages,
-                    effort=self.effort,
-                    conversation=self.reviewers.conversation(run.places[0]),
-                    tools=tools,
-                    tool_choice="auto",
-                )
+                response = await ask(messages)
             except httpx.HTTPStatusError as exc:
                 # It took the opening, so what has been added since is what it
                 # will not take, such as more than the model can hold.
@@ -1014,9 +1055,13 @@ class Fixers:
                 ):
                     raise
                 logger.warning("The conversation about %s was refused; starting again from how it is now", run.places)
-                messages, opened_at = await opening(restarted=True), self.plan.revision
+                messages, opened_at = await opening(restarted=True, note=note), self.plan.revision
+                opening_size = size = 0
                 continue
             run.turns += 1
+            usage = response.get("usage") or {}
+            opening_size = opening_size or int(usage.get("prompt_tokens") or 0)
+            size = int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
             message = response["choices"][0]["message"]
             calls = message.get("tool_calls") or []
             if not calls:

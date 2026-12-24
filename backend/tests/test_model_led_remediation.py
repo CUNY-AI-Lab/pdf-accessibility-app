@@ -32,6 +32,7 @@ from app.services.llm_client import ModelAccessRefused, make_llm_client_with_ove
 from app.services.model_led_plan import RemediationPlan
 from app.services.model_led_remediation import Fixers, Reviewers, remediate_with_harness
 from app.services.model_led_review import (
+    NO_MEANING,
     Problem,
     merge_problems,
     parse_problems,
@@ -2308,7 +2309,88 @@ async def test_a_bookmark_can_have_the_title_of_one_under_another(tmp_path: Path
     asked = [("Faculty", 1), ("Physics", 2), ("Physics", 2), ("Students", 1), ("Physics", 2)]
     plan.handle_set_bookmark_plan([{"title": title, "page": 0, "level": level} for title, level in asked])
     await plan.read_back()
-    assert [(b["title"], b["level"]) for b in plan.bookmarks] == [asked[i] for i in (0, 1, 3, 4)]
+    assert [(b["title"], b["level"]) for b in plan.bookmarks] == asked
+
+
+async def test_a_bookmark_that_names_a_heading_says_what_it_comes_to_say(tmp_path: Path) -> None:
+    rows = [("Harbor", 700), ("PLan", 660), ("Results", 620), ("Results", 580), ("Thanks", 540)]
+    path = _pdf(tmp_path / "poster.pdf", [[(text, 14, y) for text, y in rows]])
+    plan = await _compiled(
+        path, _structure([_element("heading", text, y, level=1 if y == 700 else 2) for text, y in rows])
+    )
+    harbor, plan_id, results, again, thanks = [eid for eid, _ in plan.page_elements(0)]
+
+    def listed() -> list[tuple[str, int]]:
+        return [(b["title"], b["level"]) for b in plan.bookmarks]
+
+    # The headings written out are no list of its own, so a later heading is among them.
+    plan.handle_set_bookmark_plan([{"title": t, "page": 0, "level": lv} for t, lv in listed()])
+    await plan.read_back()
+    plan.handle_update_elements([{"id": thanks, "type": "paragraph"}])
+    await plan.read_back()
+    plan.handle_update_elements([{"id": thanks, "type": "heading", "level": 2}])
+    await plan.read_back()
+    assert listed() == [(text, 1 if y == 700 else 2) for text, y in rows]
+
+    asked = [("Harbor", 1), ("Start here", 2), ("PLan", 2), ("Results", 2), ("Results", 2)]
+    plan.handle_set_bookmark_plan([{"title": t, "page": 0, "level": lv} for t, lv in asked])
+    await plan.read_back()
+    assert listed() == asked
+    plan.handle_update_elements([
+        {"id": plan_id, "actual_text": "Plan"}, {"id": results, "type": "paragraph"}, {"id": again, "level": 3},
+    ])
+    for read in (plan.read_back, plan.handle_compile_and_verify):
+        await read()
+        assert listed() == [("Harbor", 1), ("Start here", 2), ("Plan", 2), ("Results", 3)]
+
+    plan.handle_set_bookmark_plan([])
+    await plan.read_back()
+    assert plan.bookmarks_are_the_headings()
+
+
+async def test_the_bookmark_of_a_heading_in_a_table_keeps_to_it(tmp_path: Path) -> None:
+    beside = _beside(("Sample", 600), ("Come on time.", 580))
+    path = _pdf(tmp_path / "policies.pdf", [[(TITLE, 24, 700), ("Policies", 12, 600), ("Attendance", 12, 580)]], shapes=beside)
+    rows = [_element("paragraph", text, y) for text, y in (("Policies Sample", 600), ("Attendance Come on time.", 580))]
+    plan = await _compiled(path, _structure([_element("paragraph", TITLE, 700, size=24), *rows]))
+    title = plan.page_elements(0)[0][0]
+    html = "<table><tr><th>{}</th><th>Sample</th></tr><tr><td>{}</td><td>Come on time.</td></tr></table>"
+    table = (await plan.handle_write_table([1, 2], html.format("<h2>Policies</h2>", "<h2>Attendance</h2>")))["id"]
+    await plan.read_back()
+
+    # No heading comes before them, so the file has them at level 1, and it is said why.
+    def held() -> list[bool]:
+        return ["level_in_the_file" in h for h in plan.handle_get_document_map()["headings"]]
+
+    assert held() == [True, True] and "Policies" in plan.held_levels_note()
+    again = plan.handle_update_cells(table, [{"row": 0, "col": 0, "heading": 2}])
+    assert again["ok"] and len(again["level_in_the_file"]) == 1
+
+    plan.handle_set_bookmark_plan([{"title": t, "page": 0, "level": lv} for t, lv in ((TITLE, 1), ("Attendance", 2))])
+    await plan.read_back()
+    assert (await plan.handle_replace_words(table, "Attendance", "ATTENDANCE", 1, 0))["ok"]
+    plan.handle_update_elements([{"id": title, "type": "heading", "level": 1}])
+    await plan.read_back()
+    assert [(b["title"], b["level"]) for b in plan.bookmarks] == [(TITLE, 1), ("ATTENDANCE", 2)]
+    assert held() == [False, False, False] and not plan.held_levels_note()
+    assert "level_in_the_file" not in plan.handle_update_cells(table, [{"row": 0, "col": 0, "heading": 2}])
+
+
+async def test_empty_cells_and_rows_of_a_table_are_counted_not_listed(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "wide.pdf", [[("Name", 12, 600), ("Total", 12, 580)]])
+    wide, long = 40, 30
+    table = _element("table", "Name Total", 600) | {
+        "num_rows": long, "num_cols": wide,
+        "cells": [
+            {"row": row, "col": 0, "text": text, "bbox": _element("paragraph", text, y)["bbox"]}
+            for row, text, y in ((0, "Name", 600), (long - 1, "Total", 580))
+        ],
+    }
+    plan = await _compiled(path, _structure([table]))
+    said = plan.reading(0)
+    assert f"{wide - 2} more empty cells" in said and f"{long - 3} more empty rows" in said
+    assert said.count("<td></td>") < 5
+    assert " ".join(without_marks(said).split()) == "Name Total"
 
 
 async def test_entries_of_a_contents_list_that_share_a_page_are_each_a_link(tmp_path: Path) -> None:
@@ -2369,6 +2451,23 @@ async def test_a_link_that_speaks_the_pages_words_takes_no_label(tmp_path: Path)
     assert plan.handle_set_link_labels([{"page": 0, "index": 1, "label": "Map of the boats"}])["ok"]
     await plan.handle_compile_and_verify()
     assert "<link>Map of the boats</link>" in plan.reading(0)
+
+
+async def test_words_among_a_long_row_of_characters_with_no_meaning_are_found(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "leader.pdf", [[(f"Fees {'~' * 40} page nine", 12, 600)]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Resources.Font.F1.ToUnicode = pdf.make_stream(
+            b"begincmap 1 begincodespacerange <00> <FF> endcodespacerange "
+            b"2 beginbfrange <20> <7D> <0020> <7E> <7E> <E001> endbfrange endcmap end"
+        )
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", f"Fees {chr(0xE001) * 40} page nine", 600)]))
+    row = NO_MEANING * 20
+    # Nothing on the page has these words, which takes the longest to find out. The search used not to end.
+    assert not (await plan.handle_replace_words(0, f"{row} page ten", "page ten"))["ok"]
+    assert (await plan.handle_replace_words(0, f"{row} page nine", "page nine"))["ok"]
+    await plan.read_back()
+    assert plan.reading(0) == "Fees page nine"
 
 
 async def test_a_link_is_listed_by_the_words_it_speaks_and_a_replacement_cannot_take_them(
@@ -2806,12 +2905,13 @@ async def test_bookmarks_that_are_the_headings_are_not_listed_beside_them(tmp_pa
     assert not plan.bookmarks_are_the_headings()
 
 
+@pytest.mark.parametrize(("limit", "allowed"), [("PICTURE_BYTES", 1), ("PICTURES_IN_A_REQUEST", 3)])
 async def test_the_document_reviewer_sees_every_page_however_many_there_are(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str, allowed: int
 ) -> None:
-    """A request can carry only so much, so the pages are read in parts, and a
-    problem is judged with the part that has its page."""
-    monkeypatch.setattr(model_led_remediation, "PICTURE_BYTES", 1)
+    """A request can carry only so much, and so many pictures, so the pages are
+    read in parts, and a problem is judged with the part that has its page."""
+    monkeypatch.setattr(model_led_remediation, limit, allowed)
     names = [f"Section {n}" for n in range(1, 19)]
     path = _pdf(tmp_path / "long.pdf", [[(name, 20, 700), (BODY, 12, 600)] for name in names])
     structure = _structure(
@@ -4171,6 +4271,34 @@ async def test_a_conversation_the_model_will_not_take_starts_again(tmp_path: Pat
     assert plan.elements[1]["type"] == "note" and next(kinds, None) is None
     assert "You have already been working on this" in fixer.sent[2] and '"ok"' not in fixer.sent[2]
     assert run.ended == "failed"
+
+
+async def test_a_conversation_that_costs_more_to_reread_begins_again_with_its_own_note(tmp_path: Path) -> None:
+    """One going in circles on a page thinks more each time, and pays for all of
+    it again at every turn."""
+    path, structure = _report(tmp_path)
+    structure["elements"][2] = _element("paragraph", NOTICE, 400)
+    plan = await _compiled(path, structure)
+    kinds = iter(["heading", "note", "paragraph", "note"])
+    learned = "Element 1 has to be a note, and making it a heading did not help."
+
+    def fix(text: str) -> dict[str, Any]:
+        if "without this conversation" in text:
+            return _say(learned)
+        if learned in text:
+            return _call(("finish", {"summary": "It is a note."}))
+        edit = ("update_elements", {"edits": [{"id": 1, "type": next(kinds)}]})
+        # Each turn thinks as much as the opening has to read, and reads it at the next.
+        read = 1000 * (1 + text.count("After your changes"))
+        return _call(edit, ("read_page", {"page": 1})) | {"usage": {"prompt_tokens": read, "completion_tokens": 1000}}
+
+    fixer = Model("fixer", fix)
+    run = await Fixers(plan, fixer, Reviewers(plan, [], "low"), "", "low").fix((0,))  # type: ignore[arg-type]
+    assert (run.ended, run.summary, run.turns) == ("finished", "It is a note.", 5)
+    *_, asked, begun_again = fixer.sent
+    assert "without this conversation" in asked and asked.count("After your changes") == 4
+    # It sees the page as it is, and has what it learned but not all it said.
+    assert "After your changes" not in begun_again and '"type": "note"' in begun_again
 
 
 async def test_a_review_nobody_gave_holds_the_document(tmp_path: Path) -> None:

@@ -111,6 +111,12 @@ with a close-up and the file's own letters, because a model reads past an author
   the first, as a screen reader would announce it, and `<list continued>` where one goes on from an
   earlier page. Before that second mark, reviewers asked for a cue, and the only one a fixer could
   give was to make the item the rest of the one before.
+- **Headings and bookmarks.** The bookmarks are the headings unless a fixer lists others. In 59 lists
+  from trials, 610 of 660 entries only repeated a heading, and went out of date when the heading
+  changed. So an entry with a heading's words belongs to that heading and changes with it, and a list
+  that says what the headings say is not kept. The PDF/UA rules allow no heading before the first
+  level 1 and no skipped levels, so a heading can come out at another level than a fixer gave it. The
+  fixer is told that level and why, for a heading in a table cell too, and so is the reviewer.
 - **Over a page.** A table or text can be said to continue from the page before or on the next one,
   and is then one table or paragraph over both pages. A page break belongs to both of its pages, so
   the fixer of either can say so, or that it isn't so, and what is said last counts. The two
@@ -184,8 +190,21 @@ page, just as large. A conversation holds up to 17 or so, so the Worker relays r
 16 MiB, the Gateway's own limit. Above `LLM_MAX_REQUEST_BYTES` the client shrinks every picture in
 a request, which blurs them.
 
-A conversation with 16 more pictures than it began with, or one the model refuses, starts again from
-how things are now. Inkling 2 Small refuses one of more than about a million tokens.
+Everything said in a conversation, including all the model thought, is read and paid for again at every
+turn. So once reading again what has been added since the opening costs more than the opening did,
+the model writes a note on what it tried and learned, and starts again with that note and the page as
+it is now. In the 29 test files that happens to 17 of 2,693 conversations, in which 14% of what the
+fixers cost was spent (December 2026). One with 16 more pictures than it began with does the same, and
+so does one the model refuses, without a note. Inkling 2 Small refuses one of more than about a million
+tokens.
+
+A run of empty table cells or rows is shown once with a count of the others. One scanned program came
+from the layout step as a table of 176 rows and 154 columns with words in 496 of its cells, and took
+206,000 tokens to show in full.
+
+Showing fixers the id of the element that says each thing was tried and left out. On the two pages
+where fixers go round in circles most, ten runs with the ids and ten without took about as many turns
+and cost the same (December 2026).
 
 ## Where the code is
 
