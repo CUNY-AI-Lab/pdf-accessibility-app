@@ -101,7 +101,7 @@ runner; tasks claimed under the old token fail their next call and retry.
 
 ## Checks
 
-- `docker compose ps` shows the runner healthy after the runner has successfully contacted the Worker within the last three minutes. A runner that keeps restarting says why in its log: a refused `RUNNER_TOKEN`, or no answer from the Worker.
+- `docker compose ps` shows the runner healthy after the runner has successfully contacted the Worker within the last three minutes. A runner that keeps restarting says why in its log: a refused `RUNNER_TOKEN`, no answer from the Worker, or `Timeout` and where each thread was, when one call froze the whole process for ten minutes. A file that does this twice is stopped, and the person is told to upload it again.
 - A job uploaded at `/pdf-accessibility/` moves from queued to processing
   within a few seconds while the runner is up.
 - The runner's log names each task it takes; model calls appear as

@@ -185,8 +185,9 @@ class Settings(BaseSettings):
     runner_heartbeat_seconds: float = 30.0
     # Touched every 30 seconds while the runner is running, for its health check.
     runner_alive_file: str = ""
-    # No answer from the Worker for this long: exit with an error so Docker
-    # restarts the runner. Any task's lease (3 minutes) has lapsed by then.
+    # No answer from the Worker, or no Python code able to run, for this long:
+    # exit with an error so Docker restarts the runner. Any task's lease
+    # (3 minutes) has lapsed by then.
     runner_contact_timeout_seconds: float = 600.0
     # On SIGTERM, how long running tasks get to finish before they are handed
     # back to the queue. Keep it under the container's stop grace period.
