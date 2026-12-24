@@ -197,6 +197,32 @@ def test_words_inside_corrected_ones_are_not_said_again(tmp_path):
     assert _on_tags(path) == []
 
 
+def test_a_picture_keeps_what_it_is_said_to_show(tmp_path):
+    path = _tagged(
+        tmp_path / "figure.pdf",
+        f"/Figure <</MCID 0>> BDC BT {UNSEEN}/F1 12 Tf 72 700 Td (1O 2O) Tj ET EMC",
+        [("Figure", [0], "Growth by year")],
+    )
+    before = path.read_bytes()
+    assert put_corrected_words_in_text(path) == 0
+    assert path.read_bytes() == before
+
+
+def test_a_correction_that_would_read_differently_stays_on_its_tag(tmp_path, monkeypatch):
+    path = _tagged(
+        tmp_path / "two.pdf",
+        f"/P <</MCID 0>> BDC BT {UNSEEN}/F1 12 Tf 72 700 Td (0ne) Tj ET EMC "
+        f"/P <</MCID 1>> BDC BT {UNSEEN}/F1 12 Tf 72 600 Td (Tw0) Tj ET EMC",
+        [("P", [0], "One"), ("P", [1], "Two")],
+    )
+    coded = corrected_text._coded
+    # A string that loses a letter on the way.
+    monkeypatch.setattr(corrected_text, "_coded", lambda text, letters: coded(text.replace("One", "On"), letters))
+    assert put_corrected_words_in_text(path) == 1
+    assert _on_tags(path) == ["One"]
+    assert _text(path).split() == ["0ne", "Two"]
+
+
 def test_a_correction_that_would_be_heard_in_other_blocks_stays_on_its_tag(tmp_path):
     path = _tagged(
         tmp_path / "cell.pdf",
@@ -237,32 +263,6 @@ def test_a_correction_that_would_change_the_words_near_it_stays_on_its_tag(tmp_p
     before = path.read_bytes()
     assert put_corrected_words_in_text(path) == 0
     assert path.read_bytes() == before
-
-
-def test_a_picture_keeps_what_it_is_said_to_show(tmp_path):
-    path = _tagged(
-        tmp_path / "figure.pdf",
-        f"/Figure <</MCID 0>> BDC BT {UNSEEN}/F1 12 Tf 72 700 Td (1O 2O) Tj ET EMC",
-        [("Figure", [0], "Growth by year")],
-    )
-    before = path.read_bytes()
-    assert put_corrected_words_in_text(path) == 0
-    assert path.read_bytes() == before
-
-
-def test_a_correction_that_would_read_differently_stays_on_its_tag(tmp_path, monkeypatch):
-    path = _tagged(
-        tmp_path / "two.pdf",
-        f"/P <</MCID 0>> BDC BT {UNSEEN}/F1 12 Tf 72 700 Td (0ne) Tj ET EMC "
-        f"/P <</MCID 1>> BDC BT {UNSEEN}/F1 12 Tf 72 600 Td (Tw0) Tj ET EMC",
-        [("P", [0], "One"), ("P", [1], "Two")],
-    )
-    coded = corrected_text._coded
-    # A string that loses a letter on the way.
-    monkeypatch.setattr(corrected_text, "_coded", lambda text, letters: coded(text.replace("One", "On"), letters))
-    assert put_corrected_words_in_text(path) == 1
-    assert _on_tags(path) == ["One"]
-    assert _text(path).split() == ["0ne", "Two"]
 
 
 def test_only_files_made_from_a_plan_are_changed(tmp_path):
