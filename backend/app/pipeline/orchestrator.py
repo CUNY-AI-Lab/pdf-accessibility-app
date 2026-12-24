@@ -648,6 +648,7 @@ def _build_validation_payload(
             "unresolved": model_led_harness_audit.get("unresolved", []),
             "left_silent": model_led_harness_audit.get("left_silent", []),
             "total_edits": model_led_harness_audit.get("total_edits", 0),
+            "plain_pages": model_led_harness_audit.get("plain_pages"),
             "headings": sr.get("headings", [])[:30],
             "figures": sr.get("figures", [])[:20],
         }

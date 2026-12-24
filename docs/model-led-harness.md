@@ -162,6 +162,7 @@ with a close-up and the file's own letters, because a model reads past an author
 | `USE_MODEL_LED_HARNESS` | `false` | Turns this version on for every job |
 | `LLM_MODEL` | `inkling-2-small` | The fixer |
 | `LLM_HARNESS_REVIEW_MODELS` | `inkling-2-small,inkling-2-small` | Who reads each page, in turn. A model named twice reads twice |
+| `LLM_HARNESS_REREAD_PLAIN_PAGES` | `true` | Whether readers after the first also read plain pages: running text the file has as text, unchanged from the draft, that the first reader passed. The report's `plain_pages` lists them and what a later reader found there |
 | `LLM_HARNESS_JUDGE_MODEL` | empty | Who decides whether a reported problem is real. Empty: a reader that did not report it |
 | `LLM_HARNESS_FIXER_EFFORT`, `LLM_HARNESS_REVIEW_EFFORT` | `low` | How much each thinks first |
 | `LLM_HARNESS_WORKERS` | `24` | Requests each model may have open at once for one document |

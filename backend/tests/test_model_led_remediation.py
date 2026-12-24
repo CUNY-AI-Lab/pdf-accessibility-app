@@ -4055,6 +4055,62 @@ async def test_a_list_that_begins_a_page_is_still_parted_from_the_last_when_the_
     assert in_part == [plan.reading(0), plan.reading(1)]
 
 
+def _plain_and_table(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
+    """A page of running text, and one with a table on it."""
+    path = _pdf(tmp_path / "plain.pdf", [[(BODY, 12, 600)], [(BODY, 12, 600), (NOTICE, 12, 400)]])
+    table = _element(
+        "table", NOTICE, 400, page=1, num_rows=1, num_cols=1, cells=[{"row": 0, "col": 0, "text": NOTICE}]
+    )
+    return path, _structure([_element("paragraph", BODY, 600), _element("paragraph", BODY, 600, page=1), table], pages=2)
+
+
+@pytest.mark.parametrize("reread", [True, False])
+async def test_a_plain_page_can_be_left_to_the_first_reader(tmp_path: Path, reread: bool) -> None:
+    path, structure = _plain_and_table(tmp_path)
+    first, later = _happy("a"), _happy("b")
+    result = await _run(
+        path, structure, Model("fixer", _script()), [first, later], llm_harness_reread_plain_pages=reread
+    )
+
+    def read(model: Model) -> set[int]:
+        return {n for n in (1, 2) for text in model.sent if f"Page {n}, as a screen reader" in text}
+
+    assert read(first) == {1, 2}
+    assert read(later) == ({1, 2} if reread else {2})
+    assert result.audit["review"] == "passed"
+    assert result.audit["plain_pages"] == {"pages": [1], "read_again": reread, "found_by_later_readers": []}
+
+
+@pytest.mark.parametrize("real", [True, False])
+async def test_what_a_later_reader_finds_on_a_plain_page_is_counted_if_real(tmp_path: Path, real: bool) -> None:
+    path = _pdf(tmp_path / "one.pdf", [[(BODY, 12, 600)]])
+    problem = {"page": 1, "kind": "heading", "quote": BODY, "problem": "Not a heading"}
+
+    def answer(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            return _say(json.dumps({"real": real and f"# {BODY}" not in text, "why": "seen"}))
+        return _found()
+
+    def later(text: str) -> dict[str, Any]:
+        if _is_document_review(text) or _is_arbiter(text) or f"# {BODY}" in text:
+            return answer(text)
+        return _found(problem)
+
+    def fix(text: str) -> dict[str, Any]:
+        if "Not a heading" not in text:
+            return _say("Done.")
+        return _call(
+            ("update_elements", {"edits": [{"id": 0, "type": "heading", "level": 1}]}), ("finish", {"summary": "Made it one."})
+        )
+
+    result = await _run(
+        path, _structure([_element("paragraph", BODY, 600)]), Model("fixer", fix), [Model("a", answer), Model("b", later)]
+    )
+    assert result.audit["review"] == "passed"
+    found = [p["problem"] for p in result.audit["plain_pages"]["found_by_later_readers"]]
+    assert found == (["Not a heading"] if real else [])
+
+
 async def test_one_model_can_read_every_page_twice(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "one.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
     structure = _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 400)])

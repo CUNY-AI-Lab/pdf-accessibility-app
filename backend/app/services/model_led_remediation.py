@@ -351,9 +351,12 @@ class Reviewers:
         clients: list[LlmClient],
         effort: str,
         judge: LlmClient | None = None,
+        *,
+        reread_plain: bool = True,
     ):
         self.plan = plan
         self.clients = clients
+        self.reread_plain = reread_plain
         self.effort = effort
         # Decides whether reported problems are real, when set.
         self.judge = judge
@@ -370,6 +373,9 @@ class Reviewers:
         self.left: list[Left] = []
         # Every problem a fixer has been given.
         self.worked_on: list[Problem] = []
+        # Plain pages the first reader passed, and what a later one then found
+        # wrong with each, not counting what turned out to be a mistake.
+        self.plain: dict[int, list[Problem]] = {}
         # What has been decided, by page, so it is not reported again.
         self.decisions: list[tuple[Place, str]] = []
         self._session = uuid.uuid4().hex
@@ -450,10 +456,29 @@ class Reviewers:
                 *(
                     self._read(reader, place) if reader not in self.verdicts(place) else self._look_again(reader, place)
                     for place in places
+                    if not self._spared(reader, place)
                 )
             )
             if self.problems(places):
                 return
+            if reader == 0 and not first_only:
+                await self._note_plain(places)
+
+    async def _note_plain(self, places: Iterable[Place]) -> None:
+        """Note the pages with nothing on them that is easy to get wrong."""
+        for place in places:
+            if place is not None and place not in self.plain and await self.plan.is_plain(place):
+                self.plain[place] = []
+
+    def _spared(self, reader: int, place: Place) -> bool:
+        """Whether a later reader can leave a page to the first one. A page
+        that has been changed since is no longer plain."""
+        return (
+            reader > 0
+            and not self.reread_plain
+            and place in self.plain
+            and place not in self.plan.edited_pages
+        )
 
     def _surroundings(self, place: Place) -> str:
         """What a page's reader is shown of the rest of the document."""
@@ -480,7 +505,7 @@ class Reviewers:
             1
             for place in places
             for reader in range(len(self.clients))
-            if found.get(place) or reader not in self.verdicts(place)
+            if found.get(place) or (reader not in self.verdicts(place) and not self._spared(reader, place))
         )
         return to_pass, sum(map(len, found.values()))
 
@@ -676,6 +701,8 @@ class Reviewers:
             # four in five such reports were mistaken, and each would have cost
             # a round of fixing and reading.
             await self.confirm(found)
+            if place in self.plain and place not in self.plan.edited_pages:
+                self.plain[place] += [p for p in found if not self.closed(p)]
         if found is not None:
             self._verdicts[(place, digests[bool(found)], reader)] = found
             self._around[(place, digests[bool(found)], reader)] = around
@@ -1305,7 +1332,13 @@ async def remediate_with_harness(
     if judge is None and judge_model:
         same = [c for c in [fixer_client, *review_clients] if c.model == judge_model]
         judge = same[0] if same else connect(judge_model)
-    reviewers = Reviewers(plan, review_clients, settings.llm_harness_review_effort, judge)
+    reviewers = Reviewers(
+        plan,
+        review_clients,
+        settings.llm_harness_review_effort,
+        judge,
+        reread_plain=settings.llm_harness_reread_plain_pages,
+    )
     fixers = Fixers(
         plan,
         fixer_client,
@@ -1567,6 +1600,11 @@ def _audit(
         "read_by_one_reviewer": [
             p + 1 for p in range(plan.page_count) if 0 < len(reviewers.verdicts(p)) < len(reviewers.clients)
         ],
+        "plain_pages": {
+            "pages": [p + 1 for p in sorted(reviewers.plain)],
+            "read_again": reviewers.reread_plain and len(reviewers.clients) > 1,
+            "found_by_later_readers": [p.as_dict() for p in _listed(dict(reviewers.plain))],
+        },
         "settled": [p.as_dict() for p in reviewers.settled],
         "left_silent": [
             {"page": page + 1, "text": text, "reason": reason}

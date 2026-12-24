@@ -77,6 +77,10 @@ class Settings(BaseSettings):
     # Models that read every page in turn, separated by commas. One named twice
     # reads twice. Empty turns review off.
     llm_harness_review_models: str = "inkling-2-small,inkling-2-small"
+    # Whether the readers after the first also read plain pages: running text the
+    # file has as text, which nobody had to change and the first reader passed.
+    # The report counts what they find there, to show what turning it off loses.
+    llm_harness_reread_plain_pages: bool = True
     # Model that decides whether a reported problem is real. Empty: a reader
     # that did not report it.
     llm_harness_judge_model: str = ""

@@ -136,6 +136,8 @@ CELL_HEADERS = (
     "column_header", "row_header", "is_header", "header_given", "author_header", "author_scope",
 )
 
+# What a page of nothing but running text is made of.
+PLAIN_TYPES = frozenset({"heading", "paragraph", "list_item", "artifact"})
 VALID_TYPES = frozenset(
     {
         "heading",
@@ -1773,6 +1775,16 @@ class RemediationPlan:
             for eid, elem in found
             if elem.get("type") != "table" and not str(elem.get("actual_text") or "").strip()
         ], tables
+
+    async def is_plain(self, page: int) -> bool:
+        """Whether a page is only running text that the file has as text, with
+        no table, picture, formula, link or form field, as the draft had it."""
+        return (
+            page not in self.edited_pages
+            and all(elem.get("type") in PLAIN_TYPES for _, elem in self.page_elements(page))
+            and not self.annotation_note(page)
+            and not await self.has_recognized_words(page)
+        )
 
     async def has_recognized_words(self, page: int) -> bool:
         await to_thread(self._recognized_on, page)
