@@ -21,7 +21,7 @@ import tempfile
 import unicodedata
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from html import unescape
@@ -1320,6 +1320,40 @@ def _capitals(text: str) -> list[bool]:
     return [char.isupper() for char in unicodedata.normalize("NFKC", text) if char.isalpha()]
 
 
+def _spans(words: str, text: str) -> Iterator[tuple[int, int]]:
+    """Where these squeezed words stand in squeezed text, as re.finditer would give it. A hyphen
+    that ends a line may be left out of the words, and a row of marks stands for any number of
+    characters with no meaning. LINE_END_HYPHEN is a hyphen and has no meaning too, so a pattern
+    could divide a row of them in more ways than can be tried. This keeps every place the words so
+    far can end, and tries each once."""
+    words = re.sub(f"{NO_MEANING}+", NO_MEANING, words)
+    start = found = 0
+    while words and start < len(text):
+        # Words that begin with a mark, and are not found from the start of a row, are not found from inside it.
+        if words[0] == NO_MEANING and start > found and UNREADABLE_SYMBOL.match(text[start - 1]):
+            start += 1
+            continue
+        ends = {start}
+        for at, letter in enumerate(words):
+            if at:
+                ends |= {end + 1 for end in ends if text.startswith(LINE_END_HYPHEN, end)}
+            if letter == NO_MEANING:
+                rows: set[int] = set()
+                for end in sorted(ends):
+                    if end not in rows and (row := UNREADABLE_SYMBOL.match(text, end)):
+                        rows.update(range(end + 1, row.end() + 1))
+                ends = rows
+            else:
+                either = ("-", LINE_END_HYPHEN) if letter == "-" else letter
+                ends = {end + 1 for end in ends if text.startswith(either, end)}
+            if not ends:
+                start += 1
+                break
+        else:
+            yield start, max(ends)
+            start = found = max(ends)
+
+
 def _word_places_sync(
     input_pdf: Path, page_index: int, boxes: list[dict[str, float]], words: str
 ) -> list[WordPlace]:
@@ -1344,14 +1378,9 @@ def _word_places_sync(
         letters += [(letter, box, starts and at == 0, number) for at, letter in enumerate(squeezed)]
         previous = box
     text = "".join(LINE_END_HYPHEN if drawn[number][0] == LINE_END_HYPHEN else letter for letter, *_, number in letters)
-    marks = {"-": f"[-{LINE_END_HYPHEN}]", NO_MEANING: UNREADABLE_SYMBOL.pattern}
-    # A mark stands for any number of characters with no meaning, so a row of marks is one. Looked
-    # for one by one, they would be tried against such a run in every way it can be divided.
-    one_mark = re.sub(f"{NO_MEANING}+", NO_MEANING, _squeezed(words))
-    wanted = f"{LINE_END_HYPHEN}?".join(marks.get(letter) or re.escape(letter) for letter in one_mark)
     places = []
-    for match in re.finditer(wanted, text) if wanted else ():
-        start, end = match.start(), match.end()
+    for begin, stop in _spans(_squeezed(words), text):
+        start, end = begin, stop
         while start and not letters[start][2]:
             start -= 1
         while end < len(letters) and not letters[end][2]:
@@ -1359,7 +1388,7 @@ def _word_places_sync(
         held = letters[start:end]
         first, last = held[0][3], held[-1][3]
         around = _shown("".join(char for char, *_ in drawn[max(first - 30, 0) : last + 30]))
-        begins, ends = letters[match.start()][3], letters[match.end() - 1][3] + 1
+        begins, ends = letters[begin][3], letters[stop - 1][3] + 1
         places.append(
             WordPlace(
                 chars=list(dict.fromkeys(box for _, box, _, _ in held)),
