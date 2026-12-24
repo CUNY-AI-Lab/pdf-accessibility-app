@@ -3216,6 +3216,11 @@ def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) 
                 if unreviewed
                 else "Every page was reviewed. The last check, of the title, language, headings and "
                 "bookmarks together, got no answer. Check those by hand; the pages need no second review."
+            )
+            + (
+                " The document's title, language, headings and bookmarks still need checking too."
+                if unreviewed and audit.get("whole_unreviewed")
+                else ""
             ),
             severity="high",
             metadata={"check": "independent_review", "pages_to_check": unreviewed},
