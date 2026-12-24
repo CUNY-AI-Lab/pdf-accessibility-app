@@ -89,6 +89,8 @@ MAX_IMAGES = 16
 FIRST_READING_COSTS = 3
 # The Gateway refuses a request over 16 MiB; this leaves room for the rest of one.
 PICTURE_BYTES = 12_000_000
+# Workers AI refuses a request to Inkling that has more pictures than this.
+PICTURES_IN_A_REQUEST = 32
 EMPTY_REPLIES = 3
 # A request that is wrong as it stands, or too large.
 REFUSED_AS_SENT = {400, 413}
@@ -554,11 +556,14 @@ class Reviewers:
         return f"The document's {problem.kind} is now " + (f'"{now}".' if now else "not set.")
 
     async def page_parts(self) -> list[list[tuple[Sequence[int], str]]]:
-        """Every page, small, in as few parts as one request can carry."""
+        """Every page, small, in as few parts as one request can carry, with
+        room for the first page and for one a report is about."""
         parts: list[list[tuple[Sequence[int], str]]] = [[]]
         size = 0
         for pages, picture in await self.plan.pages_together(range(self.plan.page_count)):
-            if parts[-1] and size + len(picture) > PICTURE_BYTES:
+            if parts[-1] and (
+                size + len(picture) > PICTURE_BYTES or len(parts[-1]) == PICTURES_IN_A_REQUEST - 2
+            ):
                 parts.append([])
                 size = 0
             parts[-1].append((pages, picture))

@@ -2905,12 +2905,13 @@ async def test_bookmarks_that_are_the_headings_are_not_listed_beside_them(tmp_pa
     assert not plan.bookmarks_are_the_headings()
 
 
+@pytest.mark.parametrize(("limit", "allowed"), [("PICTURE_BYTES", 1), ("PICTURES_IN_A_REQUEST", 3)])
 async def test_the_document_reviewer_sees_every_page_however_many_there_are(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str, allowed: int
 ) -> None:
-    """A request can carry only so much, so the pages are read in parts, and a
-    problem is judged with the part that has its page."""
-    monkeypatch.setattr(model_led_remediation, "PICTURE_BYTES", 1)
+    """A request can carry only so much, and so many pictures, so the pages are
+    read in parts, and a problem is judged with the part that has its page."""
+    monkeypatch.setattr(model_led_remediation, limit, allowed)
     names = [f"Section {n}" for n in range(1, 19)]
     path = _pdf(tmp_path / "long.pdf", [[(name, 20, 700), (BODY, 12, 600)] for name in names])
     structure = _structure(
