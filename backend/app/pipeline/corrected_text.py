@@ -30,6 +30,7 @@ from rapidfuzz.distance import Levenshtein
 
 from app.pipeline.fidelity import _pdf_text_sample
 from app.pipeline.fonts.invisible import INVISIBLE, TEXT_SHOWING, blank_font, blank_width
+from app.pipeline.ocr import REREAD_PAGES_KEY
 from app.pipeline.page_glyphs import (
     MeasuredGlyph,
     MeasuredTextOp,
@@ -604,7 +605,8 @@ async def finish_corrections(tagging: TaggingResult, structure_json: dict) -> No
     if not structure_json.get("plan_decided"):
         return
     path = Path(tagging.output_path)
-    tagging.text_as_tagged = (await to_thread(_pdf_text_sample, path))[0]
+    reread = structure_json.get(REREAD_PAGES_KEY) or []
+    tagging.text_as_tagged = (await to_thread(_pdf_text_sample, path, *reread))[0]
     try:
         written = await to_thread(put_corrected_words_in_text, path)
         logger.info("Wrote %s corrections into the text of %s", written, path.name)

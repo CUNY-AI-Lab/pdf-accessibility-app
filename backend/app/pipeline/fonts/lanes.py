@@ -378,10 +378,11 @@ async def _attempt_font_lane(
                         preprocess_details["refreshed_figures"] = refreshed_figures
                     else:
                         # A rebuilt structure does not know which pages the
-                        # OCR step forced; keep their review advisory.
-                        forced_key = ocr.FORCED_OCR_PAGES_KEY
-                        if isinstance(structure_json, dict) and forced_key in structure_json:
-                            candidate_structure_json[forced_key] = structure_json[forced_key]
+                        # OCR step forced or read again; keep them for the
+                        # fidelity checks.
+                        for key in (ocr.FORCED_OCR_PAGES_KEY, ocr.REREAD_PAGES_KEY):
+                            if isinstance(structure_json, dict) and key in structure_json:
+                                candidate_structure_json[key] = structure_json[key]
                         effective_structure_json = candidate_structure_json
                         preprocess_details["structure_refreshed"] = True
                         preprocess_details["structure_elements"] = len(

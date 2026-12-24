@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pikepdf
 import pytest
 
-from app.pipeline import classify
+from app.pipeline import classify, page_orientation
 
 
 def _write_blank_pdf(path: Path) -> None:
@@ -245,3 +245,108 @@ async def test_classify_pdf_continues_without_language_after_probe_ocr_timeout(
     assert result.type == "scanned"
     assert result.pages_with_text == 0
     assert result.detected_language is None
+
+
+def _write_sideways_layer_pdf(path: Path, *, turn: int, rotate: int = 0, visible: str = "", **kw) -> None:
+    """A page image under an invisible text layer running ``turn`` quarter turns."""
+    _write_text_image_pdf(path, **kw)
+    a, b, c, d = [(1, 0, 0, 1), (0, 1, -1, 0), (-1, 0, 0, -1), (0, -1, 1, 0)][turn]
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[-1]
+        page.obj["/Contents"] = pdf.make_stream(
+            b"q 612 0 0 792 0 0 cm /Im0 Do Q\n"
+            + f"BT /F1 12 Tf 3 Tr {a} {b} {c} {d} 300 400 Tm (Recognized text) Tj ET\n".encode()
+            + f"BT /F1 12 Tf 0 Tr 72 40 Td ({visible}) Tj ET\n".encode()
+        )
+        page.obj["/Rotate"] = rotate
+        pdf.save(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "turn,rotate,visible,printed,expected",
+    [
+        (3, 0, "", 0, {0: 0}),  # the layer runs down a page printed as shown
+        (1, 0, "", 0, {0: 0}),
+        (0, 90, "", 90, {0: 90}),
+        (1, 0, "", 270, {0: 270}),  # upside down on a page printed sideways
+        (3, 0, "", 270, {}),  # the layer runs as the page is printed
+        (3, 0, "", None, {}),  # nothing says which way the page is printed
+        (0, 0, "", 90, {}),  # the layer runs as the page is shown
+        (1, 90, "", 0, {}),
+        (3, 0, "Page 3 of 12", 0, {}),  # visible text is not an OCR layer's to replace
+    ],
+)
+async def test_classify_pdf_reads_again_a_scan_whose_ocr_layer_was_read_sideways(
+    monkeypatch, tmp_path, turn, rotate, visible, printed, expected
+):
+    pdf_path = tmp_path / "scan.pdf"
+    _write_sideways_layer_pdf(
+        pdf_path, turn=turn, rotate=rotate, visible=visible, producer="Report generator"
+    )
+    monkeypatch.setattr(page_orientation, "_printed_rotation", lambda page: printed)
+    monkeypatch.setattr(classify, "_sample_pdf_language", AsyncMock(return_value=None))
+    monkeypatch.setattr(classify, "_probe_ocr_detect", AsyncMock(return_value=None))
+
+    result = await classify.classify_pdf(pdf_path)
+
+    assert result.misread_pages == expected
+    assert result.ocr_pages == result.force_ocr_pages == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scanned", [True, False])
+async def test_a_misread_page_does_not_change_how_the_others_are_read(monkeypatch, tmp_path, scanned):
+    """Pages without text still get the pass that straightens them, and pages
+    with a good layer still get none."""
+    pdf_path = tmp_path / "scan.pdf"
+    _write_sideways_layer_pdf(
+        pdf_path,
+        turn=3,
+        pages=12,
+        creator="ocrmypdf 14.4.0 / Tesseract OCR-PDF",
+        producer="Adobe Acrobat Paper Capture Plug-in",
+        render_mode=3,
+    )
+    if scanned:
+        with pikepdf.open(pdf_path, allow_overwriting_input=True) as pdf:
+            for page in list(pdf.pages)[:-1]:
+                page.Contents = pdf.make_stream(b"q 612 0 0 792 0 0 cm /Im0 Do Q")
+            pdf.save(pdf_path)
+    monkeypatch.setattr(page_orientation, "_printed_rotation", lambda page: 0)
+    monkeypatch.setattr(classify, "_sample_pdf_language", AsyncMock(return_value=None))
+    monkeypatch.setattr(classify, "_probe_ocr_detect", AsyncMock(return_value=None))
+
+    result = await classify.classify_pdf(pdf_path)
+
+    assert result.type == ("scanned" if scanned else "ocr_scan")
+    assert result.ocr_pages == []
+    assert result.misread_pages == {11: 0}
+
+
+@pytest.mark.asyncio
+async def test_a_misread_layer_is_no_evidence_of_the_language(monkeypatch, tmp_path):
+    pdf_path = tmp_path / "scan.pdf"
+    _write_sideways_layer_pdf(pdf_path, turn=3, producer="Report generator")
+    monkeypatch.setattr(page_orientation, "_printed_rotation", lambda page: 90)
+    probe = AsyncMock(return_value="es")
+    monkeypatch.setattr(classify, "_probe_ocr_detect", probe)
+
+    result = await classify.classify_pdf(pdf_path)
+
+    assert result.detected_language == "es"
+    probe.assert_awaited_once_with(pdf_path, 0, 90)
+
+
+def test_the_language_sample_reads_on_past_misread_pages(monkeypatch, tmp_path):
+    sampled = []
+
+    def fake_extract_text(_path, *, page_numbers, maxpages):
+        sampled.append((page_numbers, maxpages))
+        return "Bonjour"
+
+    monkeypatch.setattr("pdfminer.high_level.extract_text", fake_extract_text)
+    monkeypatch.setattr(classify, "detect_language", lambda text: "fr")
+
+    assert classify._detect_language_from_text(tmp_path / "scan.pdf", 0, 2) == "fr"
+    assert sampled == [([1, 3, 4], 5)]

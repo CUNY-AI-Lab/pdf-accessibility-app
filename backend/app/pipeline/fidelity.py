@@ -10,7 +10,6 @@ from collections import Counter
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from difflib import SequenceMatcher
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -18,11 +17,11 @@ from typing import Any
 import pikepdf
 from pdfminer.high_level import extract_text
 from PIL import Image
-from rapidfuzz.distance import Levenshtein
+from rapidfuzz.distance import Indel, Levenshtein
 from rapidfuzz.fuzz import partial_ratio
 
 from app.pipeline.fonts.unembedded import describe_unembedded_font
-from app.pipeline.ocr import FORCED_OCR_PAGES_KEY
+from app.pipeline.ocr import FORCED_OCR_PAGES_KEY, REREAD_PAGES_KEY
 from app.pipeline.pdf_repair import pdfminer_readable
 from app.pipeline.pdfium_text import PdfiumText, pagination_artifact_indices
 from app.pipeline.tagger import is_placeholder_alt_text
@@ -111,12 +110,11 @@ class FidelityThresholds:
 
     # --- Text sampling ----------------------------------------------------
     # 10 pages is the sweet spot: enough signal to catch OCR drift on any
-    # document region, few enough that SequenceMatcher stays cheap.
+    # document region, few enough that comparing them stays cheap.
     text_sample_max_pages: int = 10
-    # 20k chars caps SequenceMatcher at O(n²) ≈ 4×10⁸ ops worst-case — still
-    # sub-second. Larger samples add noise without improving drift signal.
+    # Larger samples add noise without improving drift signal.
     text_sample_max_chars: int = 20_000
-    # Below 300 chars, SequenceMatcher ratios are dominated by variance; we
+    # Below 300 chars, similarity ratios are dominated by variance; we
     # skip the drift check rather than report false signals.
     text_sample_min_chars: int = 300
     # Per-page minimum to count a page as "has a text layer" in scanned mode.
@@ -452,23 +450,28 @@ def _compute_preservation(source: str, output: str) -> float:
     return 1.0 - (damaged_chars / len(source))
 
 
-def _extract_pdf_text_sample(path: Path) -> str:
-    """Return the normalized text of a PDF's first pages; raises if it cannot be read."""
+def _extract_pdf_text_sample(path: Path, *left_out: int) -> str:
+    """Return the normalized text of a PDF's first pages but those ``left_out``
+    (1-based); raises if it cannot be read."""
     with _suppress_pdfminer_fontbbox_warning(), pdfminer_readable(path) as readable:
         text = extract_text(
             str(readable),
-            page_numbers=list(range(TEXT_SAMPLE_MAX_PAGES)),
+            page_numbers=[
+                index
+                for index in range(TEXT_SAMPLE_MAX_PAGES + len(left_out))
+                if index + 1 not in left_out
+            ][:TEXT_SAMPLE_MAX_PAGES],
         )
     return _normalize_text(text)[:TEXT_SAMPLE_MAX_CHARS]
 
 
-def _pdf_text_sample(path: Path) -> tuple[str, str | None]:
+def _pdf_text_sample(path: Path, *left_out: int) -> tuple[str, str | None]:
     """Return a PDF's text sample and, when it could not be read, the error.
 
     An unreadable PDF is reported as an error, never as a PDF with no text.
     """
     try:
-        return _extract_pdf_text_sample(path), None
+        return _extract_pdf_text_sample(path, *left_out), None
     except Exception as exc:
         logger.warning("Could not extract text from %s", Path(path).name, exc_info=True)
         return "", _check_error_text(exc)
@@ -1423,9 +1426,15 @@ def _build_fidelity_inputs(
 
     comparison_pdf = comparison_source_pdf or input_pdf
     using_alternate_source = comparison_pdf != input_pdf
-    source_text, source_text_error = _pdf_text_sample(comparison_pdf)
+    # Pages with their misread OCR text replaced have none to compare.
+    reread = structure_json.get(REREAD_PAGES_KEY) or []
+    source_text, source_text_error = _pdf_text_sample(comparison_pdf, *reread)
     output_text, output_text_error = _pdf_text_sample(output_pdf)
-    original_source_text = _pdf_text_sample(input_pdf)[0] if using_alternate_source else source_text
+    if text_as_tagged is None:
+        text_as_tagged = _pdf_text_sample(output_pdf, *reread)[0] if reread else output_text
+    original_source_text = (
+        _pdf_text_sample(input_pdf, *reread)[0] if using_alternate_source else source_text
+    )
     # Every class but a scan without a text layer keeps its source text.
     has_text_layer = classification != "scanned"
     meaningful_structure_elements = _meaningful_structure_element_count(structure_json)
@@ -1505,7 +1514,7 @@ def _build_fidelity_inputs(
         source_text_error=source_text_error,
         output_text=output_text,
         output_text_error=output_text_error,
-        kept_text=output_text if text_as_tagged is None else text_as_tagged,
+        kept_text=text_as_tagged,
         original_source_text=original_source_text,
         has_text_layer=has_text_layer,
         meaningful_structure_elements=meaningful_structure_elements,
@@ -1696,7 +1705,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
         len(inputs.source_text) >= TEXT_SAMPLE_MIN_CHARS
         and len(inputs.kept_text) >= TEXT_SAMPLE_MIN_CHARS
     ):
-        similarity = SequenceMatcher(None, inputs.source_text, inputs.kept_text).ratio()
+        similarity = Indel.normalized_similarity(inputs.source_text, inputs.kept_text)
         length_ratio = len(inputs.kept_text) / max(len(inputs.source_text), 1)
         status = "pass"
         original_similarity = None
@@ -1705,9 +1714,9 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             inputs.using_alternate_source
             and len(inputs.original_source_text) >= TEXT_SAMPLE_MIN_CHARS
         ):
-            original_similarity = SequenceMatcher(
-                None, inputs.original_source_text, inputs.kept_text
-            ).ratio()
+            original_similarity = Indel.normalized_similarity(
+                inputs.original_source_text, inputs.kept_text
+            )
             original_length_ratio = len(inputs.kept_text) / max(
                 len(inputs.original_source_text), 1
             )

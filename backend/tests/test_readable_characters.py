@@ -176,3 +176,22 @@ async def test_replacing_a_word_of_its_own_says_which_longer_words_it_left(tmp_p
     plan = await _compiled(path, _structure([_element("paragraph", text, 600)]))
     answer = await plan.handle_replace_words(0, "o", "")
     assert answer["ok"] and "3 longer words" in answer["left"]
+
+
+async def test_a_drawn_glyph_nothing_explains_is_seen_to_need_words(tmp_path: Path) -> None:
+    """Not read as the letter "A" because its code is 65."""
+    glyph = b"600 0 0 0 600 700 d1 0 0 400 650 re f"
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(612, 792))
+    page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type3, FontBBox=[0, 0, 600, 700],
+        FontMatrix=[0.001, 0, 0, 0.001, 0, 0], FirstChar=65, LastChar=66, Widths=[600, 600],
+        CharProcs=pikepdf.Dictionary({"/0": pdf.make_stream(glyph), "/b": pdf.make_stream(glyph)}),
+        Encoding=pikepdf.Dictionary(Differences=[65, pikepdf.Name("/0"), pikepdf.Name("/b")]),
+    ))))
+    page.Contents = pdf.make_stream(b"BT /F1 12 Tf 72 720 Td (AB) Tj ET")
+    pdf.save(tmp_path / "in.pdf")
+
+    readable = await with_readable_characters(tmp_path / "in.pdf", tmp_path / "out.pdf")
+
+    assert _told(readable) == {65: "\ufffd", 66: "b"}
