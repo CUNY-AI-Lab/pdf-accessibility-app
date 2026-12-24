@@ -77,7 +77,8 @@ with a close-up and the file's own letters, because a model reads past an author
 - **Hide text behind a picture unseen.** The layout step can take a poster, or a page of tables,
   for one picture. The fixer is shown the text the file has inside it from the start. When a
   description is heard in place of that text, the fixer and the reviewers are told which of the
-  picture's words are not in it.
+  picture's words are not in it. Reviewers are also told that the file has those words, so they
+  can ask for text or a table where a description isn't enough.
 - **Approve by failing to answer.** A review that can't be read is asked for again and never
   counts as a pass.
 

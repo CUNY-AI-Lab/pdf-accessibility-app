@@ -551,6 +551,11 @@ class Reviewers:
                 f"Pictures on page {page + 1} that hold no text in the file, so any words in them "
                 f"can only be spoken as a description:\n{pictures}"
             )
+        if described := plan.described_note(page):
+            notes.append(
+                f"Pictures on page {page + 1} whose words the file has as text, though what is heard is "
+                f"this description in their place:\n{described}"
+            )
         notes += self.decided(page)
         return [
             _text(f"Page {page + 1} of {plan.page_count}, as it looks:"),

@@ -2199,6 +2199,18 @@ class RemediationPlan:
             if eid in self.wordless and elem.get("type") == "figure" and not self._is_hidden(elem)
         )
 
+    def described_note(self, page: int) -> str:
+        """The pictures whose words the file has, where a description is heard
+        in place of them."""
+        return "\n".join(
+            f'- "{str(self.figure_overrides.get(eid, {}).get("text") or "")[:80]}"'
+            for eid, elem in self.page_elements(page)
+            if elem.get("type") == "figure"
+            and elem.get("text_in_description")
+            and not self._is_hidden(elem)
+            and self._lines_inside(eid)
+        )
+
     def replaced_note(self, page: int) -> str:
         """Where something other than the file's own text is spoken."""
         owners = [

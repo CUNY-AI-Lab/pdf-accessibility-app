@@ -415,6 +415,30 @@ async def test_a_reviewer_sees_the_whole_row_a_description_leaves_a_number_out_o
     assert "leaves out" not in plan.silent_note(0)
 
 
+async def test_a_reviewer_is_told_that_the_file_has_the_words_a_description_stands_for(tmp_path: Path) -> None:
+    """A table in a screenshot was heard as one long description. That left no
+    word out, so nothing told the reviewers that the file had the words of its
+    cells, and they passed it."""
+    plan, rows = await _page_of_numbers(tmp_path)
+    said = f"A table of numbers. {' '.join(word for row in rows for word in row)}"
+    described = {"id": 1, "type": "figure", "alt_text": said}
+
+    async def times_shown() -> int:
+        await plan.read_back()
+        content = await Reviewers(plan, [], "low").page_content(0)
+        return " ".join(str(part.get("text")) for part in content).count(said[:80])
+
+    assert plan.handle_update_elements([described])["ok"]
+    assert await times_shown() == 0
+    assert plan.handle_update_elements([{"id": 1, "text_in_description": True}])["ok"]
+    # Once where it is spoken, and once beside the words it stands for.
+    assert await times_shown() == 2
+
+    cells = "".join(f"<tr>{''.join(f'<td>{word}</td>' for word in row)}</tr>" for row in rows)
+    assert (await run_tool(plan, "write_table", {"ids": [1], "html": f"<table>{cells}</table>"}))[0]["ok"]
+    assert await times_shown() == 0
+
+
 async def test_text_kept_silent_needs_a_reason_that_reviewers_see(tmp_path: Path) -> None:
     plan = await _compiled(*_report(tmp_path))
     [line] = plan.undecided_lines()
