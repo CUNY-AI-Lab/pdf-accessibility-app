@@ -53,6 +53,23 @@ jobs:
         run: |
           $pdfs = Get-ChildItem ../actualtext/*.tagged.pdf | ForEach-Object { $_.FullName }
           node read_pdfs.mjs --viewer firefox --out ../out/nvda/firefox @pdfs
+      - name: Read with NVDA in Chrome without the experimental feature
+        if: always()
+        run: |
+          $pdfs = Get-ChildItem ../actualtext/*.tagged.pdf | ForEach-Object { $_.FullName }
+          node read_pdfs.mjs --viewer chrome-default --out ../out/nvda/chrome-default @pdfs
+      - name: Install Firefox Nightly
+        if: always()
+        run: |
+          Invoke-WebRequest "https://download.mozilla.org/?product=firefox-nightly-latest-ssl&os=win64&lang=en-US" -OutFile nightly.exe
+          if ((Get-AuthenticodeSignature nightly.exe).SignerCertificate.Subject -notmatch "Mozilla Corporation") { throw "not signed by Mozilla" }
+          Start-Process ./nightly.exe -ArgumentList "/S" -Wait
+          Get-Item "C:\Program Files\Firefox Nightly\firefox.exe" | ForEach-Object { $_.VersionInfo.ProductVersion }
+      - name: Read with NVDA in Firefox Nightly
+        if: always()
+        run: |
+          $pdfs = Get-ChildItem ../actualtext/*.tagged.pdf | ForEach-Object { $_.FullName }
+          node read_pdfs.mjs --viewer firefox-nightly --out ../out/nvda/firefox-nightly @pdfs
       # The package's silent install accepts Adobe's license agreement
       # (EULA_ACCEPT=YES), which the Lab approved for this test machine.
       - name: Install Adobe Acrobat Reader

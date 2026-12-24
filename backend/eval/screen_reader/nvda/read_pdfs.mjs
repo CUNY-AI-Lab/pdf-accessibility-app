@@ -78,6 +78,17 @@ const VIEWERS = {
   },
 };
 
+// Chrome as people have it, without the experimental feature.
+VIEWERS["chrome-default"] = {
+  ...VIEWERS.chrome,
+  args: (opened) => VIEWERS.chrome.args(opened).filter((arg) => arg !== "--enable-features=PdfTags"),
+};
+VIEWERS["firefox-nightly"] = {
+  ...VIEWERS.firefox,
+  exes: ["C:\\Program Files\\Firefox Nightly\\firefox.exe"],
+  loaded: /. [—-] .*Nightly$/,
+};
+
 function parseArgs(argv) {
   const options = { viewer: "chrome", out: "transcripts", pdfs: [] };
   for (let index = 0; index < argv.length; index++) {
