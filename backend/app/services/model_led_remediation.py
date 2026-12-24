@@ -44,7 +44,7 @@ from app.services.llm_client import (
     ModelAccessRefused,
     make_llm_client_with_overrides,
 )
-from app.services.model_led_plan import CHECKS, RemediationPlan
+from app.services.model_led_plan import CHECKS, RemediationPlan, said_for
 from app.services.model_led_review import (
     ACCESSIBILITY_RULES,
     DOCUMENT_KINDS,
@@ -125,8 +125,15 @@ HELD_LEVELS = (
     "it, the order is what is wrong:"
 )
 
+OTHER_LANGUAGES = "Marked as being in another language than the document's, so read in that language's voice:"
+
 # How much of a line a fixer has seen before it is shown again, in characters.
 SEEN_BEFORE = 80
+IN_ANOTHER_ORDER = (
+    "The file has the words of these cells in another order than you wrote them, and they are read as the file has "
+    "them. Where that would confuse a listener, give the cell the words in the right order as `actual_text`:"
+)
+
 NOTHING_READS_DIFFERENTLY = "After your changes, everything is read exactly as it was before them."
 
 NOTE_BEFORE_RESTART = (
@@ -186,10 +193,11 @@ You make PDFs read well in a screen reader. You change how a page is tagged, nev
 
 {ACCESSIBILITY_RULES}
 
-You get two pictures of each page, as it looks and with every element boxed and numbered, then
-the elements in the order they are read, what a screen reader says for the page now, and any
-text it never says. Pages count from 1. Boxes are [left, top, right, bottom] from 0
-to 1000. An element laid out in several places has `more_boxes`, with the same number.
+You get two pictures of each page, as it looks and with every element boxed and numbered (and
+every form field: F3 is form field 3), then the elements in the order they are read, what a
+screen reader says for the page now, and any text it never says. Pages count from 1. Boxes are
+[left, top, right, bottom] from 0 to 1000. An element laid out in several places has
+`more_boxes`, with the same number.
 `same_on_pages` lists the other pages with the same words, though not always the same numbers, or
 the same picture, in the same place.
 `line_drawn_between` lists table cells with an upright line, or the edge of a colored box, drawn
@@ -393,7 +401,7 @@ class Reviewers:
         structure = self.plan.structure
         return page_digest(
             structure.get("title"), structure.get("language"), self.plan.outline(), self.plan.bookmarks,
-            self.plan.spoken_again(),
+            self.plan.spoken_again(), self.plan.other_languages_note(),
         )
 
     def places(self) -> list[Place]:
@@ -510,6 +518,8 @@ class Reviewers:
         return [
             _text(f"Page {page + 1} of {plan.page_count}, as it looks:"),
             _image(await plan.clean_image(page)),
+            *([_text("The same page, with its form fields numbered. F3 is form field 3:"), _image(fields)]
+              if (fields := await plan.fields_image(page)) else []),
             _text("\n\n".join(notes)),
         ]
 
@@ -597,6 +607,7 @@ class Reviewers:
             ),
             *([_text(f"{HELD_LEVELS}\n{held}")] if (held := plan.held_levels_note()) else []),
             *([_text(f"{SPOKEN_AGAIN}\n{again}")] if (again := _spoken_again(plan)) else []),
+            _text(f"{OTHER_LANGUAGES}\n{plan.other_languages_note() or '(none)'}"),
             *map(_text, self.decided(None)),
         ]
 
@@ -865,6 +876,7 @@ class Fixers:
                 "Bookmarks:\n"
                 + (SAME_BOOKMARKS if self.plan.bookmarks_are_the_headings() else _by_line(pages_from_one(self.plan.bookmarks))),
                 *([f"{SPOKEN_AGAIN}\n{again}"] if (again := _spoken_again(self.plan)) else []),
+                f"{OTHER_LANGUAGES}\n{self.plan.other_languages_note() or '(none)'}",
                 *self.reviewers.decided(None),
             ]
         )
@@ -886,6 +898,8 @@ class Fixers:
         for page in changed:
             if page not in run.places and (different := plan.what_changed(page, *before[page])):
                 notes.append(f"What is different on page {page + 1}:\n{_json(pages_from_one(different))}")
+            if cells := plan.out_of_order(page, before[page][0]):
+                notes.append(f"On page {page + 1}: {IN_ANOTHER_ORDER}\n{_json(cells)}")
         for place in run.places:
             if (now := self._now(place)) != run.shown[place]:
                 name = "the document" if place is None else f"what you were shown of page {place + 1}"
@@ -927,7 +941,7 @@ class Fixers:
         )
         if pages and not whole:
             outline = [
-                f"{'#' * int(e.get('level') or 1)} {str(e.get('text') or '')[:100]} (page {int(e.get('page') or 0) + 1})"
+                f"{'#' * int(e.get('level') or 1)} {said_for(e)[:100]} (page {int(e.get('page') or 0) + 1})"
                 for e in plan.elements
                 if e.get("type") == "heading"
             ]

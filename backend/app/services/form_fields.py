@@ -133,6 +133,23 @@ def spoken_field(annotation: Any) -> tuple[str, str] | None:
     return name, _SPOKEN_TYPES.get(kind, kind.replace("_", " "))
 
 
+def field_value(annotation: pikepdf.Dictionary) -> str:
+    """What is typed or chosen in a form field, as a PDF reader shows it and a
+    screen reader says it after the field's name and kind."""
+    lineage = _iter_field_lineage(annotation)
+    if str(_lineage_attr(lineage, "/FT")) not in {"/Tx", "/Ch"}:
+        return ""
+    value, options = _lineage_attr(lineage, "/V"), _lineage_attr(lineage, "/Opt")
+    # An option can be kept under another name than the one shown for it.
+    shown = {
+        pdf_text(option[0]): pdf_text(option[1])
+        for option in (options if isinstance(options, pikepdf.Array) else [])
+        if isinstance(option, pikepdf.Array) and len(option) == 2
+    }
+    given = map(pdf_text, value if isinstance(value, pikepdf.Array) else [value])
+    return _normalize_text(", ".join(shown.get(one, one) for one in given))
+
+
 def is_technical_field_name(value: str) -> bool:
     text = _normalize_text(value)
     if not text:

@@ -4,7 +4,7 @@ import dataclasses
 import math
 import re
 import unicodedata
-from collections import Counter
+from collections import Counter, defaultdict
 from itertools import accumulate, pairwise
 from typing import Any
 
@@ -136,7 +136,8 @@ def _owner_of(
 ) -> ContentTarget | None:
     """The target content belongs to: one whose box holds the middle of the
     content's height and at least half of its width, as element text takes
-    the words its boxes hold at least half of (see pdfium_text). Glyph boxes
+    the words its boxes hold at least half of (see pdfium_text). A passage has
+    a box for each size its letters are drawn in, which hold them together. Glyph boxes
     run from the font's descent to its ascent, taller than the ink Docling
     draws its boxes around, so height is judged by the middle. Of several
     (nested boxes, such as line numbers inside a paragraph's box), the
@@ -147,7 +148,8 @@ def _owner_of(
     width = box["r"] - box["l"]
     best: ContentTarget | None = None
     best_area = math.inf
-    inside: list[tuple[float, ContentTarget]] = []
+    inside: list[tuple[float, float, ContentTarget]] = []
+    in_passage: dict[ContentTarget, float] = defaultdict(float)
     for target in targets:
         target_box = _upright(target.box, turn)
         if not target_box["b"] <= middle <= target_box["t"]:
@@ -158,37 +160,41 @@ def _owner_of(
         else:
             share = 1.0 if target_box["l"] <= box["l"] <= target_box["r"] else 0.0
         area = _bbox_area(target_box)
+        if target.passage is not None:
+            # A passage's box is drawn around its own words, line by line. A large
+            # first letter's hangs over the line below, whose words are not its.
+            if not (
+                box["b"] <= (target_box["b"] + target_box["t"]) / 2 <= box["t"]
+                and is_in_passage(target.passage_drawn, at)
+            ):
+                continue
+            in_passage[target] += share
+            share = in_passage[target]
         if share < 0.5:
             continue
-        # A passage's box is drawn around its own words, line by line. A large
-        # first letter's hangs over the line below, whose words are not its.
-        if target.passage is not None and not (
-            box["b"] <= (target_box["b"] + target_box["t"]) / 2 <= box["t"]
-            and is_in_passage(target.passage_drawn, at)
-        ):
-            continue
+        away = abs((target_box["b"] + target_box["t"]) / 2 - middle)
         if target.passage is not None or target.item is not None:
-            inside.append((area, target))
+            inside.append((away if target.item is not None else 0.0, area, target))
             continue
         if (
             best is not None and target.cell is not None and best.cell is not None
             and target.elem_idx == best.elem_idx
         ):
-            # Cell boxes fitted to adjacent lines can overlap. The smaller
-            # box may be the next row's short number; choose the line whose
-            # middle is closest before using area to break a tie.
+            # Cell boxes fitted to adjacent lines can overlap, as can those of
+            # the pieces in a cell. The smaller box may be the next row's short
+            # number; choose the line whose middle is closest before using area
+            # to break a tie.
             best_box = _upright(best.box, turn)
-            distance = abs((target_box["b"] + target_box["t"]) / 2 - middle)
-            best_distance = abs((best_box["b"] + best_box["t"]) / 2 - middle)
-            better = (distance, area) < (best_distance, best_area)
+            best_away = abs((best_box["b"] + best_box["t"]) / 2 - middle)
+            better = (away, area) < (best_away, best_area)
         else:
             better = area < best_area
         if better:
             best, best_area = target, area
     if best is not None:
         # The smallest, but words spoken as others are one piece, whatever is in it.
-        for _, target in sorted(
-            inside, key=lambda held: (bool(held[1].passage and held[1].passage[2] != ""), -held[0])
+        for *_, target in sorted(
+            inside, key=lambda held: (bool(held[2].passage and held[2].passage[2] != ""), -held[0], -held[1])
         ):
             if (target.elem_idx, target.cell_key) == (best.elem_idx, best.cell_key):
                 best = dataclasses.replace(best, item=target.item or best.item)
@@ -236,6 +242,40 @@ def _measured_words(
     return words, spaces
 
 
+def _parted_by_passages(
+    word: list[MeasuredGlyph], targets: list[ContentTarget], replaced: list[ContentTarget]
+) -> list[list[MeasuredGlyph]]:
+    """A word apart from the letters at its ends that are outside the passage
+    it is in, where that is spoken as other words. PDF readers can end a word
+    where there is hardly a gap, as between a subscript and a full stop, and
+    what they have as another word is not replaced."""
+    turn = word[0].turn
+    box = _upright(union_bbox(glyph.bbox for glyph in word), turn)
+    owner = _owner_of(union_bbox(glyph.bbox for glyph in word), targets, turn, word[0].at)
+    if owner is None or owner.passage is None or owner.passage[2] == "":
+        return [word]
+    around = [
+        held
+        for target in replaced
+        if (target.elem_idx, target.cell_key, target.passage) == (owner.elem_idx, owner.cell_key, owner.passage)
+        and (held := _upright(target.box, turn))["b"] <= (box["b"] + box["t"]) / 2 <= held["t"]
+    ]
+    first, last = min(held["l"] for held in around), max(held["r"] for held in around)
+    letters = [_upright(glyph.bbox, turn) for glyph in word]
+    inside = [at for at, own in enumerate(letters) if first <= (own["l"] + own["r"]) / 2 <= last]
+    if not inside:
+        return [word]
+    start, end = inside[0], inside[-1] + 1
+    no_room = [math.isclose(own["l"], own["r"]) for own in letters]
+    # What takes no room of its own, as the slash of a "not equal" sign, is
+    # drawn over the letter beside it and goes with that.
+    while start and no_room[start - 1]:
+        start -= 1
+    while end < len(word) and no_room[end]:
+        end += 1
+    return [part for part in (word[:start], word[start:end], word[end:]) if part]
+
+
 def _word_owners(
     measured: dict[int, MeasuredTextOp],
     targets: list[ContentTarget],
@@ -263,8 +303,17 @@ def _word_owners(
         and elements is not None and elements[target.elem_idx].get("cells_written")
     ]
     words, spaces = _measured_words(measured, stream_starts, written)
-    if cells := [t for t in targets if t.cell is not None and t.passage is None and t.item is None]:
-        parted = [_parted_by_cells(word, cells) for word in words]
+    cells = [t for t in targets if t.cell is not None and t.passage is None and t.item is None]
+    replaced = [t for t in targets if t.passage is not None and t.passage[2] != ""]
+    if cells or replaced:
+        parted = [
+            [
+                part
+                for in_cell in (_parted_by_cells(word, cells) if cells else [word])
+                for part in (_parted_by_passages(in_cell, targets, replaced) if replaced else [in_cell])
+            ]
+            for word in words
+        ]
         ends = list(accumulate(map(len, parted)))
         words = [part for parts in parted for part in parts]
         spaces = [(glyph, ends[at] - 1 if at >= 0 else at) for glyph, at in spaces]
