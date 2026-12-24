@@ -247,8 +247,9 @@ def _shows_notdef(font, codes) -> bool:
     return missing is not None and any(missing(code) for code in codes if code)
 
 
-def _glyphless_program(advance: int) -> bytes:
-    """Glyph 0 .notdef and glyph 1, both empty, with one advance.
+def _glyphless_program(advance: int, height: int = 0) -> bytes:
+    """Glyph 0 .notdef and glyph 1, both empty, with one advance. With a
+    ``height``, glyph 1 is a line that high, without any width.
 
     veraPDF's 7.21.5 width check exempts rendering mode 3, so one advance
     serves every CID; it is the descendant's /DW.
@@ -261,7 +262,12 @@ def _glyphless_program(advance: int) -> bytes:
     builder.updateHead(created=_EPOCH_2000, modified=_EPOCH_2000)
     builder.setupGlyphOrder(order)
     builder.setupCharacterMap({})
-    builder.setupGlyf({name: TTGlyphPen(None).glyph() for name in order})
+    blank = TTGlyphPen(None)
+    if height:
+        blank.moveTo((0, 0))
+        blank.lineTo((0, height))
+        blank.closePath()
+    builder.setupGlyf({".notdef": TTGlyphPen(None).glyph(), "blank": blank.glyph()})
     builder.setupHorizontalMetrics({name: (advance, 0) for name in order})
     builder.setupHorizontalHeader(ascent=1000, descent=-250)
     builder.setupNameTable({"familyName": "GlyphLessFont", "styleName": "Regular"})
@@ -319,8 +325,11 @@ def repair_invisible_fonts(pdf) -> dict[str, int]:
     return {"invisible_fonts_replaced": replaced}
 
 
-# How wide each letter of blank_font is, in thousandths of the type size.
+# How wide each letter of blank_font is, and how high, in thousandths of the
+# type size. PDFium passes over text without a height when it decides if a page
+# is written across or down, and could go by a few other words on it.
 BLANK_ADVANCE = 500
+BLANK_HEIGHT = 700
 
 
 def blank_width(text: str) -> float:
@@ -331,14 +340,14 @@ def blank_width(text: str) -> float:
 
 
 def blank_font(pdf, characters: str) -> pikepdf.Dictionary:
-    """A font that draws nothing for each of ``characters``, which readers get
-    by its ToUnicode map. Their codes are two bytes, from 1, in that order."""
+    """A font for unseen text (rendering mode 3) in ``characters``, which readers
+    get by its ToUnicode map. Their codes are two bytes, from 1, in that order."""
     descriptor = pikepdf.Dictionary(
         Type=pikepdf.Name.FontDescriptor, FontName=pikepdf.Name.GlyphLessFont, Flags=5,
         FontBBox=[0, -250, BLANK_ADVANCE, 1000], ItalicAngle=0, Ascent=1000, Descent=-250,
         CapHeight=1000, StemV=80,
     )
-    program = _glyphless_program(BLANK_ADVANCE)
+    program = _glyphless_program(BLANK_ADVANCE, BLANK_HEIGHT)
     descriptor.FontFile2 = pdf.make_stream(program, Length1=len(program))
     descendant = pikepdf.Dictionary(
         Type=pikepdf.Name.Font, Subtype=pikepdf.Name.CIDFontType2, BaseFont=pikepdf.Name.GlyphLessFont,
