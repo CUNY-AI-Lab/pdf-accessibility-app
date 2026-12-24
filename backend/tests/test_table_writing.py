@@ -498,6 +498,22 @@ def test_an_ordered_list_stands_for_the_numbers_printed_before_its_items() -> No
         assert sum(len(line) for line in table.cells[0].lines) == len(glyphs)
 
 
+async def test_a_cell_the_file_reads_in_another_order_than_written_is_reported(tmp_path: Path) -> None:
+    """Such as in a scan whose words were recognized out of order."""
+    grid = [["Kind", "Effects"], ["Loss", "rhythms Circadian"]]
+    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", grid), _structure([_grid(grid)]))
+    reported = []
+    for effects in ("Circadian rhythms", "rhythms Circadian"):
+        before = plan.page_snapshot(0)
+        written = f"<tr><td>Loss</td><td>{effects}</td></tr>"
+        result = await plan.handle_write_table([0], f"<table><tr><th>Kind</th><th>Effects</th></tr>{written}</table>")
+        assert result["ok"], result
+        await plan.read_back()
+        reported.append([(cell["row"], cell["col"], cell["is_read_as"]) for cell in plan.out_of_order(0, before)])
+        assert not plan.out_of_order(0, plan.page_snapshot(0))
+    assert reported == [[(1, 1, "rhythms Circadian")], []]
+
+
 @pytest.mark.parametrize("way", ["across", "up", "down", "leftward"])
 def test_words_that_repeat_are_told_apart_by_where_they_are(way: str) -> None:
     grid = [["Item", "Pass", "Note"], ["One", "yes", "no"], ["Two", "no", "yes"], ["Three", "yes", "yes"]]
@@ -595,6 +611,28 @@ async def test_a_list_inside_a_cell_is_spoken_as_a_list(tmp_path: Path) -> None:
         walk(pdf.Root.StructTreeRoot.K, "")
     assert kinds.count(("/TD", "/L")) == 1 and kinds.count(("/L", "/LI")) == 2
     assert kinds.count(("/LI", "/LBody")) == 2
+
+
+async def test_a_word_in_a_cell_goes_with_the_nearest_line_of_its_list(tmp_path: Path) -> None:
+    """The letters of the last line are tall enough to reach over the one above."""
+    import pikepdf
+
+    path = _draw(tmp_path / "t.pdf", [[("Kind", 72), ("Effects", 172)]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].contents_add(
+            b"BT /F1 12 Tf 72 680 Td (Loss) Tj ET BT /F1 12 Tf 172 680 Td (Circadian rhythms) Tj ET "
+            b"BT /F1 20 Tf 172 667 Td (Eggs) Tj ET"
+        )
+        pdf.save(path)
+    table = _grid([["Kind", "Effects"], ["Loss", "Circadian rhythms Eggs"]])
+    for box in (table["bbox"], *(cell["bbox"] for cell in table["cells"][2:])):
+        box |= {"b": 660.0, "r": 280.0 if box["l"] > 100 or box is table["bbox"] else 165.0}
+    plan = await _compiled(path, _structure([table]))
+    written = "<tr><td>Loss</td><td><ul><li>Circadian rhythms</li><li>Eggs</li></ul></td></tr>"
+    result = await plan.handle_write_table([0], f"<table><tr><th>Kind</th><th>Effects</th></tr>{written}</table>")
+    assert result["ok"], result
+    await plan.read_back()
+    assert re.findall(r"<li>(.*?)</li>", plan.reading(0)) == ["Circadian rhythms", "Eggs"]
 
 
 async def test_markup_in_a_cells_replacement_is_read_out_as_characters(tmp_path: Path) -> None:

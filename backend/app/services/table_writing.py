@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
@@ -713,6 +713,14 @@ def place_words(table: Table, drawn: list[Glyph], *, all_its_own: bool = False) 
         if _bare(word) not in _bare(cell.spoken):
             found.missing.append(word)
     return found
+
+
+def in_another_order(written: str, heard: str) -> bool:
+    """Whether the words of a cell that are both written and heard are heard in
+    another order than they were written in."""
+    wanted, had = (list(filter(None, map(squeezed, text.split()))) for text in (written, heard))
+    times, now = Counter(wanted), Counter(had)
+    return [word for word in wanted if times[word] == now[word]] != [word for word in had if times[word] == now[word]]
 
 
 def _bare(text: str) -> str:

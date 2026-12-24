@@ -23,13 +23,15 @@ import pytest
 from PIL import Image
 
 from app.config import Settings
-from app.pipeline.page_glyphs import PdfGlyphReader
+from app.pipeline.page_glyphs import MeasuredGlyph, PdfGlyphReader
 from app.pipeline.tagger import tag_pdf
+from app.pipeline.tagger_geometry import ContentTarget
+from app.pipeline.tagger_ownership import _parted_by_passages
 from app.pipeline.validator import ValidationResult
 from app.services import llm_client, model_led_plan, model_led_remediation
 from app.services.figure_state import FigureStatus
 from app.services.llm_client import ModelAccessRefused, make_llm_client_with_overrides
-from app.services.model_led_plan import RemediationPlan
+from app.services.model_led_plan import RemediationPlan, words_by_language
 from app.services.model_led_remediation import Fixers, Reviewers, remediate_with_harness
 from app.services.model_led_review import (
     NO_MEANING,
@@ -3070,6 +3072,126 @@ async def test_labels_reach_the_link_and_field_they_were_written_for(tmp_path: P
     assert plan.annotations[0]["fields"][0]["label"] != "Boat name"
 
 
+def _widget(name: str, rect: list[float], **more: Any) -> pikepdf.Dictionary:
+    keys = {"FT": pikepdf.Name.Tx, "T": pikepdf.String(name), "Rect": rect, "F": 4} | more
+    return pikepdf.Dictionary(Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Widget, **keys)
+
+
+def _pixels(picture: str) -> Image.Image:
+    return Image.open(io.BytesIO(base64.b64decode(picture.split(",", 1)[1]))).convert("RGB")
+
+
+@pytest.mark.parametrize("rotate", [0, 90, 180, 270])
+async def test_a_page_is_shown_with_its_form_fields(tmp_path: Path, rotate: int) -> None:
+    """What they show themselves, as in a PDF reader, and where each one is."""
+    path = _pdf(tmp_path / "form.pdf", [[(BODY, 12, 600)], [(NOTICE, 12, 600)]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        chosen = pdf.make_stream(b"1 0 0 rg 0 0 100 50 re f", Type=pikepdf.Name.XObject,
+                                 Subtype=pikepdf.Name.Form, BBox=[0, 0, 100, 50])
+        fields = pikepdf.Array(
+            [
+                pdf.make_indirect(_widget("chosen", [100, 400, 200, 450], AP=pikepdf.Dictionary(N=chosen))),
+                pdf.make_indirect(_widget("blank", [300, 200, 500, 260])),
+            ]
+        )
+        pdf.pages[0].Annots, pdf.pages[0].Rotate = fields, rotate
+        pdf.Root.AcroForm = pdf.make_indirect(pikepdf.Dictionary(Fields=fields))
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600), _element("paragraph", NOTICE, 600, page=1)], 2))
+
+    def at(picture: Image.Image, x: float, y: float) -> tuple[int, ...]:
+        """The color at a point of the page as it is written."""
+        x, y = {0: (x, 792 - y), 90: (y, x), 180: (612 - x, y), 270: (792 - y, 612 - x)}[rotate]
+        across, down = (612, 792) if rotate % 180 == 0 else (792, 612)
+        return picture.getpixel((int(x * picture.width / across), int(y * picture.height / down)))
+
+    plain = _pixels(await plan.clean_image(0))
+    red, green, _ = at(plain, 150, 425)
+    assert red > 200 and green < 60
+    assert min(at(plain, 400, 230)) > 240 and min(at(plain, 400, 200)) > 240
+
+    for picture in (await plan.fields_image(0), (await plan.page_view(0))[1]["image_url"]["url"]):
+        numbered = _pixels(str(picture))
+        assert min(at(numbered, 400, 230)) > 240
+        # The line around the blank one, on each of its sides.
+        for x, y in ((400, 200.5), (400, 259.5), (300.5, 230), (499.5, 230)):
+            assert min(at(numbered, x, y)) < 160
+    assert await plan.fields_image(1) is None
+
+    reviewers = Reviewers(plan, [], "low")
+    pictures = [
+        sum(block["type"] == "image_url" for block in await reviewers.page_content(page)) for page in (0, 1)
+    ]
+    assert pictures == [2, 1]
+
+
+async def test_what_a_form_field_holds_is_told_apart_from_its_name(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "form.pdf", [[(BODY, 12, 600)]])
+    options = pikepdf.Array([pikepdf.Array([pikepdf.String("1"), pikepdf.String("Pick a term")]), pikepdf.String("Fall")])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        fields = pikepdf.Array(
+            pdf.make_indirect(_widget(name, [72, y, 200, y + 16], TU=pikepdf.String(name), **more))
+            for name, y, more in (
+                ("Term", 500, {"FT": pikepdf.Name.Ch, "Opt": options, "V": pikepdf.String("1")}),
+                ("Year", 450, {"V": pikepdf.String("2024")}),
+                ("Agreed", 400, {"FT": pikepdf.Name.Btn, "V": pikepdf.Name.Off}),
+            )
+        )
+        pdf.pages[0].Annots = fields
+        pdf.Root.AcroForm = pdf.make_indirect(pikepdf.Dictionary(Fields=fields))
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    assert [field["value"] for field in plan.annotations[0]["fields"]] == ["Pick a term", "2024", ""]
+    term, year, agreed = plan.annotation_note(0).splitlines()
+    assert "Pick a term" in term and "2024" in year and "Off" not in agreed
+
+
+async def test_a_heading_is_listed_as_it_is_spoken(tmp_path: Path) -> None:
+    """Not in the garbled characters the file has for it."""
+    path = _pdf(tmp_path / "t.pdf", [[("Lecture14:Limits", 24, 700), (BODY, 12, 600)]])
+    plan = await _compiled(
+        path,
+        _structure([_element("heading", "Lecture14:Limits", 700, size=24, level=2), _element("paragraph", BODY, 600)]),
+    )
+    assert plan.handle_update_elements([{"id": 0, "actual_text": "Lecture 14: Limits"}])["ok"]
+    await plan.read_back()
+    assert [heading["text"] for heading in plan.handle_get_document_map()["headings"]] == ["Lecture 14: Limits"]
+    assert "Lecture 14: Limits" in plan.held_levels_note()
+
+
+async def test_who_judges_a_document_sees_what_is_marked_as_another_language(tmp_path: Path) -> None:
+    pages = [[(BODY, 12, 600)], [("Hola a todos", 12, 600)], [(BODY, 12, 600), ("Hola a todos", 12, 500)]]
+    path = _pdf(tmp_path / "t.pdf", pages)
+    plan = await _compiled(
+        path,
+        _structure([_element("paragraph", text, y, page=n) for n, page in enumerate(pages) for text, _, y in page], 3),
+    )
+    reviewers = Reviewers(plan, [], "low")
+    fixers = Fixers(plan, cast(Any, _happy("f")), reviewers, "", "low")
+    before = reviewers._digest(None, found=False)
+    assert not plan.other_languages_note()
+
+    assert plan.handle_update_elements([{"id": eid, "lang": "es"} for eid in (1, 3)])["ok"]
+    await plan.read_back()
+    words = len(BODY.split())
+    note = f"- es: page 2 (all of its 3 words), page 3 (3 of its {words + 3} words)"
+    assert plan.other_languages_note() == note
+    [part] = await reviewers.page_parts()
+    assert note in _shown([{"content": await reviewers.document_content(part)}])
+    assert note in fixers._document_now()
+    # A language put right is looked at again.
+    assert reviewers._digest(None, found=False) != before
+
+
+def test_words_are_counted_in_the_language_they_are_marked_in() -> None:
+    reading = (
+        "# One <lang fr>deux trois</lang> four\n\n"
+        '<table lang="es"><tr><td>cinco</td><td lang="fr">six - <lang en>seven</lang> sept</td></tr></table>\n\n'
+        "- eight [Field 0: a text field, Name]"
+    )
+    assert words_by_language(reading) == {"": 3, "fr": 4, "es": 1, "en": 1}
+
+
 # What reviewers say
 
 
@@ -4490,6 +4612,49 @@ async def test_an_accent_drawn_apart_is_heard_on_its_letter_and_nothing_else_cha
 
     await _replace(plan, 0, "band", "strip")
     assert plan.reading(0).strip() == "The Möbius strip. Don´t cut it."
+
+
+async def test_a_word_drawn_in_several_sizes_is_replaced_whole(tmp_path: Path) -> None:
+    """No one of its letters' boxes holds half of it."""
+    path = tmp_path / "t.pdf"
+    _pdf(path, [[]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Contents = pdf.make_stream(
+            b"BT /F1 12 Tf 72 700 Td (It is true that lim) Tj /F1 8 Tf -1 Ts (x) Tj /F1 6 Tf 0 Ts (to) Tj "
+            b"/F1 9 Tf -1 Ts (p) Tj /F1 7 Tf 0 Ts (+) Tj /F1 12 Tf ( f exists.) Tj ET"
+        )
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", "It is true that limxtop+ f exists.", 700)]))
+    [word] = [word for word in plan.reading(0).split() if word.startswith("lim")]
+    await _replace(plan, 0, f"{word} f", "the limit of f")
+    assert plan.reading(0).strip() == "It is true that the limit of f exists."
+
+
+async def test_what_the_file_has_as_another_word_is_kept_when_words_are_replaced(tmp_path: Path) -> None:
+    """The text of the page breaks between a subscript and the full stop after
+    it, though they are drawn with no gap."""
+    path = tmp_path / "t.pdf"
+    _pdf(path, [[]])
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Contents = pdf.make_stream(
+            b"BT /F1 12 Tf 72 700 Td (Use the nominal rate) Tj ET BT /F1 12 Tf 200 700 Td (r) Tj ET "
+            b"BT /F1 8 Tf 204 697 Td (p) Tj ET BT /F1 12 Tf 208.5 700 Td (.) Tj ET"
+        )
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", "Use the nominal rate rp.", 700)]))
+    await _replace(plan, 0, "rp", "r sub p")
+    assert plan.reading(0).split() == ["Use", "the", "nominal", "rate", "r", "sub", "p", "."]
+
+
+def test_a_mark_with_no_width_goes_with_the_letter_it_is_drawn_over() -> None:
+    """TeX draws a "not equal" sign as a slash with no width and then "="."""
+    def at(text: str, left: float, right: float) -> MeasuredGlyph:
+        return MeasuredGlyph(text, {"l": left, "b": 700.0, "r": right, "t": 710.0})
+
+    sign = ContentTarget(0, box={"l": 100.6, "b": 701.0, "r": 107.0, "t": 709.0}, passage=(0, "", "\u2260"))
+    word = [at("\u0338", 100.0, 100.0), at("=", 100.0, 107.8), at(".", 107.8, 110.0)]
+    parts = _parted_by_passages(word, [ContentTarget(0, box={"l": 72.0, "b": 698.0, "r": 200.0, "t": 712.0}), sign], [sign])
+    assert ["".join(glyph.text for glyph in part) for part in parts] == ["\u0338=", "."]
 
 
 async def test_words_in_text_that_runs_up_the_page_can_be_replaced(tmp_path: Path) -> None:
