@@ -3207,6 +3207,10 @@ def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) 
             task_type="content_fidelity",
             title="Some pages were not reviewed" if unreviewed else "The document as a whole was not reviewed",
             detail=(
+                f"{audit['stopped']} The other pages were finished and checked, and are kept in this file. "
+                "You can also check these pages by hand."
+                if unreviewed and audit.get("stopped")
+                else
                 "The models that check each page did not give an answer for all of it. Uploading "
                 "the PDF again should finish the review, or check these pages by hand."
                 if unreviewed

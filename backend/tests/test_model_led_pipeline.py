@@ -16,6 +16,7 @@ from app.pipeline.structure import StructureResult
 from app.pipeline.validator import ValidationResult
 from app.services.applied_changes import list_figure_changes
 from app.services.job_state import clear_terminal_artifacts, reset_rerun_steps
+from app.services.llm_client import ModelAccessRefused, go_on_without_models, refuse_model_access
 from app.services.model_led_remediation import HarnessRemediationResult
 from app.services.review_actions import apply_review_action
 from app.services.review_revisions import prepare_review, start_review
@@ -46,8 +47,9 @@ def _descriptions(path: Path) -> list[str]:
         ]
 
 
+@pytest.mark.parametrize("budget_ran_out", [False, True])
 async def test_a_person_can_rewrite_a_description_the_models_settled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget_ran_out: bool
 ) -> None:
     source = tmp_path / "source.pdf"
     boxes = _page_with_two_squares(source)
@@ -72,6 +74,9 @@ async def test_a_person_can_rewrite_a_description_the_models_settled(
                                tables_count=0, figures_count=2, figures=[])
 
     async def remediate(**kwargs: object) -> HarnessRemediationResult:
+        if budget_ran_out:  # after some pages had passed
+            refuse_model_access(ModelAccessRefused(429, "quota_exceeded", "budget"))
+            go_on_without_models()
         return HarnessRemediationResult(
             structure_json=structure,
             alt_texts=[
@@ -106,6 +111,7 @@ async def test_a_person_can_rewrite_a_description_the_models_settled(
     async with maker() as db:
         job = await db.get(Job, "job")
         assert job and job.output_path, job and job.error
+        assert job.status != "failed"
         assert "A red square" in _descriptions(Path(job.output_path))
         by_figure = {
             json.loads(change.metadata_json)["figure_index"]: change

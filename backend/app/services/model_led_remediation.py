@@ -11,6 +11,9 @@
    outline. What it finds is checked by the first model and then fixed. The
    first model reads the result, and says whether each problem is gone.
 
+If the person's model budget runs out, the pages that have passed are kept, and
+the others go to a person as they are. A document with none that passed fails.
+
 There is no limit on turns or rounds. Work stops only when it stops helping: a
 fixer that keeps repeating the same call from the same state is ended, and a
 page that keeps a problem through three rounds without improving goes to a person
@@ -28,7 +31,7 @@ import json
 import logging
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from difflib import unified_diff
 from pathlib import Path
@@ -42,6 +45,7 @@ from app.services.llm_client import (
     BUSY_RETRIES,
     LlmClient,
     ModelAccessRefused,
+    go_on_without_models,
     make_llm_client_with_overrides,
 )
 from app.services.model_led_plan import CHECKS, RemediationPlan, said_for
@@ -262,6 +266,18 @@ class Best:
     rounds_since: int = 0
 
 
+async def at_once[T](*work: Awaitable[T]) -> list[T]:
+    """Do these at the same time. If one fails, the rest have ended before the
+    failure is passed on, so nothing goes on changing the plan."""
+    tasks = [asyncio.ensure_future(each) for each in work]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 def count_images(messages: list[dict[str, Any]]) -> int:
     return sum(
         block.get("type") == "image_url"
@@ -420,12 +436,16 @@ class Reviewers:
         """Places no model has given a readable answer about."""
         return [p for p in self.places() if not self.verdicts(p)] if self.clients else []
 
+    def not_passed(self) -> list[Place]:
+        """Places that some reader has not passed, or that still have a problem."""
+        return [p for p in self.places() if not self.clients or self.score((p,)) != (0, 0)]
+
     async def review(self, places: Iterable[Place], *, first_only: bool = False) -> None:
         """Have these places read, each reader starting once nothing the ones
         before it found is left."""
         places = list(places)
         for reader in range(min(1, len(self.clients)) if first_only else len(self.clients)):
-            await asyncio.gather(
+            await at_once(
                 *(
                     self._read(reader, place) if reader not in self.verdicts(place) else self._look_again(reader, place)
                     for place in places
@@ -623,7 +643,7 @@ class Reviewers:
             contents = [
                 [*await self.document_content(part), *changed] for part in await self.page_parts()
             ]
-            readings = await asyncio.gather(
+            readings = await at_once(
                 *(
                     review_with(
                         client,
@@ -663,7 +683,7 @@ class Reviewers:
     async def still_wrong(self, before: list[Problem]) -> list[Problem]:
         """Which of these problems are left now that the file has changed."""
         left = [p for p in before if not self.closed(p)]
-        opinions = await asyncio.gather(
+        opinions = await at_once(
             *(
                 self._judge(
                     self.judge or self.clients[0],
@@ -796,7 +816,7 @@ class Reviewers:
         """Get a second opinion on problems only one model has vouched for, and
         on any that a fix for something else may have made. One is no longer
         vouched for once its place has changed: that may have put it right."""
-        await asyncio.gather(
+        await at_once(
             *(
                 self.second_opinion(p)
                 for p in problems
@@ -1295,6 +1315,7 @@ async def remediate_with_harness(
     sections = _sections(plan.page_count)
     whole: Section = (None,) if sections else (0, None)
     work = _Work(plan, reviewers, fixers, [*sections, whole])
+    used_up: ModelAccessRefused | None = None
     try:
         tell("draft", "Making a first draft")
         words = asyncio.create_task(_whole_words(input_pdf, fixer_client, settings.llm_harness_review_effort))
@@ -1316,14 +1337,14 @@ async def remediate_with_harness(
             # By then most pages have the headings they will keep. A page that
             # takes longer need not hold up the rest. Later readers look only
             # once, so they wait for the headings every page ends up with.
-            await asyncio.gather(*(event.wait() for event in read_once.values()))
+            await at_once(*(event.wait() for event in read_once.values()))
             await work.settle(whole, fix_first=True, first_reader_only=bool(sections))
 
         count = plan.page_count
         tell("fixing", f"Fixing and checking {count} {'page' if count == 1 else 'pages'}")
         working += [asyncio.create_task(work_through(section)) for section in sections]
         working.append(asyncio.create_task(work_through_headings()))
-        await asyncio.gather(*working)
+        await at_once(*working)
         # What suits the outline can be wrong on a page, and the other way
         # round. If they still disagree after this, a person decides.
         for _ in range(STUCK_ROUNDS):
@@ -1331,15 +1352,19 @@ async def remediate_with_harness(
             changed = [s for s in sections if reviewers.score(s) != (0, 0) and s not in work.stuck]
             if changed:
                 tell("reviewing", "Checking the pages that changed")
-                await asyncio.gather(*(work.settle(section) for section in changed))
+                await at_once(*(work.settle(section) for section in changed))
             if whole in work.stuck or (not plan.unchecked and reviewers.score(whole) == (0, 0)):
                 break
             await work.settle(whole)
         if plan.unchecked:
             await plan.handle_compile_and_verify()
         # Ask again about any page the service was too busy for.
-        await asyncio.gather(*(reviewers.review(section) for section in [*sections, whole]))
+        await at_once(*(reviewers.review(section) for section in [*sections, whole]))
         tell("complete", "Every page has been checked")
+    except ModelAccessRefused as refusal:
+        if not refusal.used_up:
+            raise
+        used_up = refusal
     finally:
         for task in working:
             task.cancel()
@@ -1347,8 +1372,16 @@ async def remediate_with_harness(
         for client in opened:
             await client.close()
 
+    if used_up is not None:
+        if plan.last_verify is None or all(page in reviewers.not_passed() for page in range(plan.page_count)):
+            raise used_up
+        # What was changed last has not been read back.
+        await plan.handle_compile_and_verify()
+        go_on_without_models()
+        tell("complete", "The model budget is used up. Keeping the pages that are finished")
+
     structure, _, alt_results = plan.export_clean_plan()
-    audit = _audit(plan, reviewers, fixers, work.rounds)
+    audit = _audit(plan, reviewers, fixers, work.rounds, used_up)
     structure["model_led_harness_audit"] = audit
     return HarnessRemediationResult(structure_json=structure, alt_texts=alt_results, audit=audit)
 
@@ -1463,7 +1496,7 @@ class _Work:
                 if not together or page - together[-1] > 2:
                     together.append(page)
             waiting = [page for page in waiting if page not in together]
-            await asyncio.gather(*(self._finish_around(page) for page in together))
+            await at_once(*(self._finish_around(page) for page in together))
 
     def _unsolved(self, page: Place = None) -> list[Problem]:
         """What is still wrong on pages that stopped improving, or on this one."""
@@ -1503,6 +1536,7 @@ def _audit(
     reviewers: Reviewers,
     fixers: Fixers,
     rounds: int,
+    used_up: ModelAccessRefused | None = None,
 ) -> dict[str, Any]:
     """What happened, for the report and for the checks that can hold a document."""
     # The finished file gets its own PDF/UA and description checks later.
@@ -1511,16 +1545,18 @@ def _audit(
         for p in _listed(reviewers.problems(reviewers.places()))
         if not (CHECKS in p.models and p.kind in {"standard", "picture"})
     ] + [left.problem.as_dict() | {"cannot_fix": left.reason} for left in reviewers.left]
-    unreviewed = reviewers.unreviewed()
+    unreviewed = reviewers.not_passed() if used_up else reviewers.unreviewed()
     if not reviewers.clients:
         status = "off"
-    elif unreviewed:
+    elif unreviewed or used_up:
         status = "incomplete"
     else:
         status = "unresolved" if unresolved else "passed"
     verify = plan.last_verify or {}
     return {
         "review": status,
+        # Why models stopped before the review was done, if they did.
+        **({"stopped": used_up.user_message} if used_up else {}),
         "reviewers": [client.model for client in reviewers.clients],
         "unresolved": unresolved,
         "unreviewed_pages": [p + 1 for p in unreviewed if p is not None],

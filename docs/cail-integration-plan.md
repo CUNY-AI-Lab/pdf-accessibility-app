@@ -94,7 +94,8 @@ long-running consumer needs only the Gateway, which re-checks every call.
    the AI steps' fallbacks: the Gateway's 401 `invalid_credential`, 403
    `insufficient_scope` (membership ended), and 429 `quota_exceeded` (the
    person's budget or the Lab's ceiling; `x-should-retry: false`, so not
-   retried).
+   retried). A 429 in the model-led version keeps the pages that have
+   passed, if any, and holds the job for the rest.
 4. **Bake-off.** Done 2026-09-24; results in [evaluation.md](evaluation.md).
    `inkling-2-small` has been the default since a second bake-off on
    2026-12-17. In September `qwen3-vl-235b-a22b-instruct` won: its titles

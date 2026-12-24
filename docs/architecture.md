@@ -98,7 +98,9 @@ flowchart LR
   that task; the task's lease is its credential. The Worker forwards each
   call to the Gateway with the person's own leg, so spend lands on the
   person's budget and the Gateway rechecks membership and quota on every
-  call. A refused credential fails the job instead of being papered over.
+  call. A refused credential fails the job instead of being papered over,
+  but for a budget that runs out in the model-led version after some pages
+  have passed: those are kept, and the job is held with the others named.
   A request may name its conversation in `x-pdf-conversation`, which the
   Worker passes on as the Gateway's `X-CAIL-Session-Id`. The runner cannot
   send that one itself: Doorway strips every `x-cail-` header.
