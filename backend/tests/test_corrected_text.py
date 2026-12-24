@@ -10,6 +10,7 @@ import pytest
 from app.pipeline import corrected_text
 from app.pipeline.corrected_text import finish_corrections, put_corrected_words_in_text
 from app.pipeline.tagger import TaggingResult
+from app.services.structure_text import screen_reader_page_markdown
 from tests.pdf_fixtures import helvetica, rendered
 
 UNSEEN = "3 Tr "
@@ -194,6 +195,20 @@ def test_words_inside_corrected_ones_are_not_said_again(tmp_path):
     assert put_corrected_words_in_text(path) == 1
     assert _text(path).split() == ["The", "fox"]
     assert _on_tags(path) == []
+
+
+def test_a_corrected_cell_is_not_left_with_an_empty_paragraph(tmp_path):
+    path = _tagged(
+        tmp_path / "cell.pdf",
+        f"BT {UNSEEN}/F1 12 Tf 72 700 Td /P <</MCID 0>> BDC (.) Tj EMC "
+        "0 -40 Td /P <</MCID 1>> BDC (l1) Tj EMC 0 -40 Td /P <</MCID 2>> BDC (Next) Tj EMC ET",
+        [("Table", [("TR", [("TD", [("P", [0]), ("P", [1])], "11"), ("TD", [("P", [2])])])])],
+    )
+    before = screen_reader_page_markdown(path)[0]
+    assert put_corrected_words_in_text(path) == 1
+    assert _text(path).split() == ["11", "Next"]
+    assert _on_tags(path) == []
+    assert screen_reader_page_markdown(path)[0] == before
 
 
 def test_a_picture_keeps_what_it_is_said_to_show(tmp_path):
