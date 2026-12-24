@@ -73,6 +73,7 @@ export default function DashboardPage() {
           {waiting > 0 && (
             <p className="text-sm text-ink-muted mt-1">
               {working} being worked on, {waiting} waiting. You can close this page and come back; files keep their place.
+              If one is still waiting a day from now, open this page again to keep it in line.
             </p>
           )}
           {data && data.jobs.length > 0 && (

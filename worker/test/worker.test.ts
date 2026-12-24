@@ -423,15 +423,19 @@ describe("the runner", () => {
     expect(response.status).toBe(411);
   });
 
-  it("fails a job whose Gateway leg would expire before the work could start", async () => {
-    const id = await createdJobId(await upload());
+  it("passes over a PDF whose owner's sign-in ran out, and gives it its place back when they return", async () => {
+    const first = await createdJobId(await upload());
+    const second = await createdJobId(await upload(await signedIn(bob)));
+    const third = await createdJobId(await upload(await signedIn(bob)));
     await runInDurableObject(jobBoard(env), (_board, state) => {
-      state.storage.sql.exec("UPDATE jobs SET gateway_exp = ? WHERE id = ?", Date.now() + 5 * 60_000, id);
+      state.storage.sql.exec("UPDATE jobs SET gateway_exp = ? WHERE id = ?", Date.now() + 5 * 60_000, first);
     });
-    expect(await claim()).toBeNull();
-    const failed = await job(id);
-    expect(failed.status).toBe("failed");
-    expect(failed.error).toBe(MESSAGES.signInEnding);
+    expect((await job(second, await signedIn(bob))).ahead).toBe(0);
+    expect((await claim())?.job_id).toBe(second);
+    // Half an hour is too little to replace a sign-in that still works, but this one does not.
+    expect(await job(first, await signedIn(alice, 30 * 60))).toMatchObject({ status: "queued", ahead: 0 });
+    expect((await claim())?.job_id).toBe(first);
+    expect((await claim())?.job_id).toBe(third);
   });
 });
 
@@ -540,18 +544,36 @@ describe("leases and retention", () => {
     expect((await env.FILES.list({ prefix: `jobs/${id}/` })).objects).toHaveLength(0);
   });
 
-  it("keeps a waiting PDF until its sign-in ends, and a visit renews the sign-in", async () => {
+  it("keeps a waiting PDF past the end of its sign-in, until its file would be deleted", async () => {
+    const uploaded = Date.now();
     const shortly = await signedIn(alice, 2 * 3600);
     const id = await createdJobId(await upload(shortly));
-    const left = await createdJobId(await upload(await signedIn(bob, 2 * 3600)));
     await job(id, await signedIn(alice, 24 * 3600));
     // An older sign-in does not take the newer one's place.
     await job(id, shortly);
-    await jobBoard(env).sweep(Date.now() + LIMITS.retentionMs + 1000);
-    expect((await job(id, shortly)).status).toBe("queued");
-    expect(await job(left, await signedIn(bob))).toMatchObject({ status: "failed", error: MESSAGES.signInEnding });
-    await jobBoard(env).sweep(Date.now() + 24 * 3600_000);
-    expect(await job(id)).toMatchObject({ status: "failed", error: MESSAGES.signInEnding });
+    const board = jobBoard(env);
+    expect(await runInDurableObject(board, (_board, state) =>
+      state.storage.sql.exec<{ gateway_exp: number }>("SELECT gateway_exp FROM jobs WHERE id = ?", id).one().gateway_exp,
+    )).toBeGreaterThan(uploaded + 23 * 3600_000);
+    await board.sweep(uploaded + LIMITS.waitMaxMs - 60_000);
+    expect(await job(id, shortly)).toMatchObject({ status: "queued", error: null });
+    expect((await env.FILES.list({ prefix: `jobs/${id}/` })).objects).toHaveLength(1);
+    await board.sweep(Date.now() + LIMITS.waitMaxMs);
+    expect(await job(id)).toMatchObject({ status: "failed", error: MESSAGES.waitedTooLong });
+  });
+
+  it("does not count PDFs out of the line against everyone else's room", async () => {
+    const id = await createdJobId(await upload());
+    await runInDurableObject(jobBoard(env), (board, state) => {
+      const row = state.storage.sql.exec("SELECT * FROM jobs WHERE id = ?", id).one();
+      const names = Object.keys(row);
+      const copy = `INSERT INTO jobs (${names.join(", ")}) SELECT ${names.map((name) => (name === "id" ? "?" : name === "owner" ? "?" : name)).join(", ")} FROM jobs WHERE id = ?`;
+      for (let n = 1; n < LIMITS.activeGlobal; n += 1) state.storage.sql.exec(copy, `copy-${n}`, `owner-${n}`, id);
+      const later = Date.now() + 24 * 3600_000;
+      expect(board.admit(bob, later, Date.now())).toEqual({ ok: false, reason: "global" });
+      state.storage.sql.exec("UPDATE jobs SET gateway_exp = ? WHERE id = 'copy-1'", Date.now());
+      expect(board.admit(bob, later, Date.now())).toEqual({ ok: true });
+    });
   });
 });
 
