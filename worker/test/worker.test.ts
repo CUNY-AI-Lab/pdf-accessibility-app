@@ -171,6 +171,26 @@ describe("uploads", () => {
   });
 });
 
+describe("the budget", () => {
+  const read = async (as?: Headers) => (await api("/budget", as === undefined ? {} : { as })).json();
+
+  it("shows what is left, and the pages still to be spent on", async () => {
+    await createdJobId(await upload(undefined, "a.pdf", PDF, "&pipeline=model_led&pages=12"));
+    await createdJobId(await upload(undefined, "b.pdf", PDF, "&pipeline=model_led&pages=30"));
+    await createdJobId(await upload(undefined, "standard.pdf", PDF, "&pages=500"));
+    await createdJobId(await upload(undefined, "uncounted.pdf", PDF, "&pipeline=model_led&pages=lots"));
+    await createdJobId(await upload(await signedIn(bob), "c.pdf", PDF, "&pipeline=model_led&pages=7"));
+    expect(await read()).toEqual({ limit_usd: 5, remaining_usd: 3.75, pages_under_way: 42 });
+    const task = await claim();
+    await runner(`/tasks/${task?.job_id}/fail`, { method: "POST", lease: task?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
+    expect(await read()).toMatchObject({ pages_under_way: 30 });
+  });
+
+  it("answers without a figure when the Gateway has none", async () => {
+    expect(await read(await signedIn(bob))).toEqual({ limit_usd: null, remaining_usd: null, pages_under_way: 0 });
+  });
+});
+
 describe("the job list", () => {
   it("lists a day of jobs whose step results together pass the RPC limit", async () => {
     const id = await createdJobId(await upload());

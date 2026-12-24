@@ -1,12 +1,14 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useMachine } from "../hooks/useMachine";
 import { newVersionOffered } from "../state/newVersion";
-import { emptyUpload, retryableUploads, runUploadBatch, uploadTransition } from "../state/upload";
+import { emptyUpload, MAX_UPLOAD_BYTES, retryableUploads, runUploadBatch, uploadKey, uploadTransition } from "../state/upload";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { useCreateJobs } from "../api/jobs";
+import { useBudget, useCreateJobs } from "../api/jobs";
 import { announce } from "../state/announcer";
+import { budgetNotice } from "../state/budget";
 import { formatBytes, pluralize } from "../utils/format";
+import { countPages } from "../utils/pdfPages";
 import FileDropzone, { type FileDropzoneHandle } from "../components/FileDropzone";
 import { ArrowRightIcon, XIcon } from "../components/Icons";
 
@@ -31,6 +33,14 @@ export default function UploadPage() {
   const [offered] = useState(() => newVersionOffered(params));
   const [newVersion, setNewVersion] = useState(offered);
   const pipeline = offered && newVersion ? "model_led" : "standard";
+  // Pages in each chosen file, once counted; null when a file can't be counted.
+  const [pageCounts, setPageCounts] = useState<ReadonlyMap<string, number | null>>(new Map());
+  const budget = useBudget(state.items.length > 0);
+  const unsent = retryableUploads(state);
+  const counted = unsent.every(({ id }) => pageCounts.has(id));
+  const notice = busy || !counted ? null : budgetNotice(budget, unsent.map(({ id }) => pageCounts.get(id) ?? null), pipeline === "model_led");
+  const warning = notice?.level === "warning" ? notice.text : null;
+  useEffect(() => { if (warning) announce(warning); }, [warning]);
   const dropzone = useRef<FileDropzoneHandle>(null);
   const removeButtons = useRef(new Map<string, HTMLButtonElement>());
   const handleFiles = (files: File[]) => {
@@ -38,12 +48,20 @@ export default function UploadPage() {
     send({ type: "add", files });
     const { length } = read().items;
     announce(`${length} ${pluralize(length, "file")} selected.`);
+    void countAll(files);
+  };
+  // One at a time: each file is read whole.
+  const countAll = async (files: File[]) => {
+    for (const file of files) {
+      const pages = file.size > MAX_UPLOAD_BYTES ? null : await countPages(file);
+      setPageCounts((counts) => new Map(counts).set(uploadKey(file), pages));
+    }
   };
   const handleUpload = async () => {
     if (read().requestId !== null || retryableUploads(read()).length === 0) return;
     const { length } = retryableUploads(read());
     announce(`Uploading ${length} ${pluralize(length, "file")}.`);
-    const result = await runUploadBatch(read, send, (file) => createJobs.mutateAsync({ file, pipeline }), crypto.randomUUID());
+    const result = await runUploadBatch(read, send, (file) => createJobs.mutateAsync({ file, pipeline, pages: pageCounts.get(uploadKey(file)) }), crypto.randomUUID());
     // A refused file was never sent; it does not hold the user on this page.
     if (result.items.every((item) => item.outcome.status === "accepted" || item.outcome.status === "refused")) {
       const jobs = result.items.flatMap((item) => item.outcome.status === "accepted" ? item.outcome.jobs : []);
@@ -152,6 +170,13 @@ export default function UploadPage() {
                 </button>
               </div>
             ))}
+
+            {notice && (
+              <p className={`mt-4 px-4 py-3 rounded-xl text-sm ${notice.level === "warning" ? "bg-warning-light text-ink border border-warning/40" : "text-ink-muted"}`}>
+                {notice.level === "warning" && <strong>Check your budget. </strong>}
+                {notice.text}
+              </p>
+            )}
 
             {/* Upload button */}
             <div className="pt-4">

@@ -3,6 +3,7 @@
  * error details. Uploads stream to R2 one file per request.
  */
 import { makeZip } from "client-zip";
+import { z } from "zod";
 import { type JobRecord, LIMITS, type SignIn } from "./board";
 import { batchReport } from "./batch-report";
 import {
@@ -26,6 +27,14 @@ import { appliedChanges, figureChanges, fileKey, jobResponse, readView, reviewTa
 export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 /** How often an upload in progress renews its reservation; well inside the reservation period. */
 const UPLOAD_RENEW_MS = 30_000;
+
+const QUOTA_READ_MS = 5_000;
+/** What this app uses of the Gateway's GET /v1/quota, in millionths of a dollar. */
+const quotaSchema = z.object({
+  unit: z.literal("microdollar"),
+  limit: z.number().nonnegative(),
+  estimated_remaining: z.number().nonnegative(),
+});
 
 const DETAILS = {
   notFound: "Job not found",
@@ -54,6 +63,7 @@ function outputReady(job: JobRecord): boolean {
 export async function handleApi(request: Request, env: Env, path: string, person: Person): Promise<Response> {
   const parts = path.split("/").filter((part) => part !== "");
   const method = request.method;
+  if (path === "/budget" && method === "GET") return budget(env, person);
   if (parts[0] !== "jobs") return detail(404, "Not Found");
   const now = Date.now();
 
@@ -224,6 +234,29 @@ async function listJobs(request: Request, env: Env, person: Person): Promise<Res
   return json({ jobs: jobs.map((job) => jobResponse(job, false)), total: jobs.length });
 }
 
+/**
+ * What is left of the person's model budget, and the pages their PDFs still
+ * have to spend it on. For showing only: the Gateway decides what may run. Its
+ * figure can lag, and when there is none the page says nothing about money.
+ */
+async function budget(env: Env, person: Person): Promise<Response> {
+  const read = async () => {
+    const response = await env.GATEWAY.fetch(
+      new Request(`${env.CAIL_API_BASE}/v1/quota`, {
+        headers: { "x-cail-identity-jwt": person.gatewayJwt },
+        signal: AbortSignal.timeout(QUOTA_READ_MS),
+      }),
+    );
+    return response.ok ? quotaSchema.parse(await response.json()) : null;
+  };
+  const [quota, pages] = await Promise.all([read().catch(() => null), jobBoard(env).pagesUnderWay(person.subject)]);
+  return json({
+    limit_usd: quota === null ? null : quota.limit / 1e6,
+    remaining_usd: quota === null ? null : quota.estimated_remaining / 1e6,
+    pages_under_way: pages,
+  });
+}
+
 async function downloadBatchReport(env: Env, person: Person, now: number): Promise<Response> {
   const jobs = (await jobBoard(env).listJobs(person.subject)).filter(outputReady);
   const parts: BatchParts[] = [];
@@ -272,6 +305,9 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
   const pipeline = pipelineSchema.safeParse(new URL(request.url).searchParams.get("pipeline") ?? "standard");
   if (!pipeline.success) return detail(422, "Unknown pipeline");
   if (pipeline.data === "model_led" && env.MODEL_LED_JOBS !== "on") return detail(409, DETAILS.newVersionOff);
+
+  // A wrong or missing count only makes the budget warning less exact.
+  const pages = z.coerce.number().int().min(1).max(100_000).safeParse(new URL(request.url).searchParams.get("pages"));
 
   const board = jobBoard(env);
   const admitted = await board.admit(person.subject, person.gatewayExpiresAt, now);
@@ -341,6 +377,7 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
       originalFilename: filename,
       fileSizeBytes: length,
       pipeline: pipeline.data,
+      pages: pages.success ? pages.data : null,
       gatewayJwt: person.gatewayJwt,
       gatewayExpiresAt: person.gatewayExpiresAt,
       now: Date.now(),
