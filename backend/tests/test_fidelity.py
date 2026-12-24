@@ -2216,3 +2216,15 @@ def test_artifact_figure_exemption_requires_sixty_percent_word_overlap(tmp_path,
     check = _check(report, "tagged_text_coverage")
     assert check["status"] == status
     assert check["metrics"]["eligible_words"] == (50 if share >= .6 else 150)
+
+
+def test_words_corrected_in_the_text_are_not_taken_for_lost_ones(tmp_path):
+    source = _text_pdf(tmp_path / "in.pdf")
+    output = _blank_output_pdf(tmp_path)
+    report, _ = assess_fidelity(
+        input_pdf=source, output_pdf=output, text_as_tagged=fidelity._pdf_text_sample(source)[0],
+        structure_json={"elements": []}, alt_entries=[],
+        validation_report=_validation_report(compliant=True, violations=[]),
+        tagging_metrics={"tables_tagged": 0}, classification="ocr_scan",
+    )
+    assert _check(report, "text_drift")["status"] == "pass"

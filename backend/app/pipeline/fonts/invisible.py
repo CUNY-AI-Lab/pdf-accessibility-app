@@ -317,3 +317,41 @@ def repair_invisible_fonts(pdf) -> dict[str, int]:
         font.DescendantFonts = pikepdf.Array([pdf.make_indirect(descendant)])
         replaced += 1
     return {"invisible_fonts_replaced": replaced}
+
+
+# How wide each letter of blank_font is, in thousandths of the type size.
+BLANK_ADVANCE = 500
+
+
+def blank_font(pdf, characters: str) -> pikepdf.Dictionary:
+    """A font that draws nothing for each of ``characters``, which readers get
+    by its ToUnicode map. Their codes are two bytes, from 1, in that order."""
+    descriptor = pikepdf.Dictionary(
+        Type=pikepdf.Name.FontDescriptor, FontName=pikepdf.Name.GlyphLessFont, Flags=5,
+        FontBBox=[0, -250, BLANK_ADVANCE, 1000], ItalicAngle=0, Ascent=1000, Descent=-250,
+        CapHeight=1000, StemV=80,
+    )
+    program = _glyphless_program(BLANK_ADVANCE)
+    descriptor.FontFile2 = pdf.make_stream(program, Length1=len(program))
+    descendant = pikepdf.Dictionary(
+        Type=pikepdf.Name.Font, Subtype=pikepdf.Name.CIDFontType2, BaseFont=pikepdf.Name.GlyphLessFont,
+        CIDSystemInfo=pikepdf.Dictionary(Registry=pikepdf.String("Adobe"), Ordering=pikepdf.String("Identity"), Supplement=0),
+        FontDescriptor=pdf.make_indirect(descriptor), DW=BLANK_ADVANCE,
+        CIDToGIDMap=pdf.make_stream(b"\0\0" + b"\0\1" * len(characters)),
+    )
+    codes = [f"<{code:04X}> <{letter.encode('utf-16-be').hex().upper()}>" for code, letter in enumerate(characters, 1)]
+    # One block holds at most 100 codes (Adobe Technical Note #5014).
+    blocks = [codes[at : at + 100] for at in range(0, len(codes), 100)]
+    to_unicode = "\n".join([
+        "/CIDInit /ProcSet findresource begin", "12 dict begin", "begincmap",
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def",
+        "/CMapName /Adobe-Identity-UCS def", "/CMapType 2 def",
+        "1 begincodespacerange", "<0000> <FFFF>", "endcodespacerange",
+        *(line for block in blocks for line in (f"{len(block)} beginbfchar", *block, "endbfchar")),
+        "endcmap", "CMapName currentdict /CMap defineresource pop", "end", "end",
+    ])
+    return pikepdf.Dictionary(
+        Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type0, BaseFont=pikepdf.Name.GlyphLessFont,
+        Encoding=pikepdf.Name("/Identity-H"), DescendantFonts=[pdf.make_indirect(descendant)],
+        ToUnicode=pdf.make_stream(to_unicode.encode("ascii")),
+    )

@@ -1278,6 +1278,9 @@ class _FidelityInputs:
     source_text_error: str | None
     output_text: str
     output_text_error: str | None
+    # Its text before any corrected words took the place of others in it, to
+    # tell what tagging kept of the source's.
+    kept_text: str
     original_source_text: str
     has_text_layer: bool
     meaningful_structure_elements: int
@@ -1394,6 +1397,7 @@ def _build_fidelity_inputs(
     input_pdf: Path,
     output_pdf: Path,
     comparison_source_pdf: Path | None = None,
+    text_as_tagged: str | None = None,
     structure_json: dict[str, Any],
     alt_entries: list[dict[str, Any]],
     validation_report: dict[str, Any],
@@ -1501,6 +1505,7 @@ def _build_fidelity_inputs(
         source_text_error=source_text_error,
         output_text=output_text,
         output_text_error=output_text_error,
+        kept_text=output_text if text_as_tagged is None else text_as_tagged,
         original_source_text=original_source_text,
         has_text_layer=has_text_layer,
         meaningful_structure_elements=meaningful_structure_elements,
@@ -1689,10 +1694,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
         )
     elif (
         len(inputs.source_text) >= TEXT_SAMPLE_MIN_CHARS
-        and len(inputs.output_text) >= TEXT_SAMPLE_MIN_CHARS
+        and len(inputs.kept_text) >= TEXT_SAMPLE_MIN_CHARS
     ):
-        similarity = SequenceMatcher(None, inputs.source_text, inputs.output_text).ratio()
-        length_ratio = len(inputs.output_text) / max(len(inputs.source_text), 1)
+        similarity = SequenceMatcher(None, inputs.source_text, inputs.kept_text).ratio()
+        length_ratio = len(inputs.kept_text) / max(len(inputs.source_text), 1)
         status = "pass"
         original_similarity = None
         original_length_ratio = None
@@ -1701,9 +1706,9 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             and len(inputs.original_source_text) >= TEXT_SAMPLE_MIN_CHARS
         ):
             original_similarity = SequenceMatcher(
-                None, inputs.original_source_text, inputs.output_text
+                None, inputs.original_source_text, inputs.kept_text
             ).ratio()
-            original_length_ratio = len(inputs.output_text) / max(
+            original_length_ratio = len(inputs.kept_text) / max(
                 len(inputs.original_source_text), 1
             )
             if (
@@ -1735,8 +1740,8 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             # adds text from images, so we measure whether the *original* text
             # is preserved (containment + preservation) rather than whether the
             # texts match symmetrically.
-            containment = partial_ratio(inputs.source_text, inputs.output_text)
-            preservation = _compute_preservation(inputs.source_text, inputs.output_text)
+            containment = partial_ratio(inputs.source_text, inputs.kept_text)
+            preservation = _compute_preservation(inputs.source_text, inputs.kept_text)
 
             if (
                 containment < FIDELITY_THRESHOLDS.ocr_containment_fail
@@ -1798,7 +1803,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                         "containment": round(containment, 1),
                         "preservation": round(preservation, 4),
                         "source_chars": len(inputs.source_text),
-                        "output_chars": len(inputs.output_text),
+                        "output_chars": len(inputs.kept_text),
                         "comparison_source": "retag_input"
                         if inputs.using_alternate_source
                         else "original_input",
@@ -1874,7 +1879,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                         "similarity": round(similarity, 4),
                         "length_ratio": round(length_ratio, 4),
                         "source_chars": len(inputs.source_text),
-                        "output_chars": len(inputs.output_text),
+                        "output_chars": len(inputs.kept_text),
                         "comparison_source": "retag_input"
                         if inputs.using_alternate_source
                         else "original_input",
@@ -1905,7 +1910,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             blocking=False,
             metadata={
                 "source_chars": len(inputs.source_text),
-                "output_chars": len(inputs.output_text),
+                "output_chars": len(inputs.kept_text),
             },
         )
         out.checks.append(
@@ -1915,7 +1920,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 "message": "The remediated PDF has little or no extractable text.",
                 "metrics": {
                     "source_chars": len(inputs.source_text),
-                    "output_chars": len(inputs.output_text),
+                    "output_chars": len(inputs.kept_text),
                     "classification": inputs.classification or "unknown",
                 },
             }
@@ -1928,7 +1933,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 "message": "Skipped text-drift comparison due to limited extractable text.",
                 "metrics": {
                     "source_chars": len(inputs.source_text),
-                    "output_chars": len(inputs.output_text),
+                    "output_chars": len(inputs.kept_text),
                     "classification": inputs.classification or "unknown",
                     **(
                         {"source_error": inputs.source_text_error}
@@ -3233,6 +3238,7 @@ def assess_fidelity(
     input_pdf: Path,
     output_pdf: Path,
     comparison_source_pdf: Path | None = None,
+    text_as_tagged: str | None = None,
     structure_json: dict[str, Any],
     alt_entries: list[dict[str, Any]],
     validation_report: dict[str, Any],
@@ -3245,6 +3251,7 @@ def assess_fidelity(
         input_pdf=input_pdf,
         output_pdf=output_pdf,
         comparison_source_pdf=comparison_source_pdf,
+        text_as_tagged=text_as_tagged,
         structure_json=structure_json,
         alt_entries=alt_entries,
         validation_report=validation_report,

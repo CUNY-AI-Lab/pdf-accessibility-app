@@ -138,6 +138,7 @@ async def _run_release(
             decorative_figures_artifacted=0,
             tables_tagged=0,
             lists_tagged=0,
+            text_as_tagged=None,
             links_tagged=0,
             bookmarks_added=0,
             title_set=True,
