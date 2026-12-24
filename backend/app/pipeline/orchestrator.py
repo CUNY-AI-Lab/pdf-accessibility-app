@@ -28,6 +28,7 @@ from app.pipeline.alt_text import (
 from app.pipeline.author_repairs import author_table_readability, repair_author_pdf
 from app.pipeline.author_structure import apply_author_structure, read_author_structure
 from app.pipeline.classify import OCR_TEXT_CLASSIFICATIONS, classify_pdf
+from app.pipeline.corrected_text import finish_corrections
 from app.pipeline.fidelity import _table_semantics_risk, assess_fidelity
 
 # Keep the former font entry points importable; dependency patches belong in fonts.*.
@@ -2849,6 +2850,7 @@ async def _assess_candidate_fidelity(
         input_pdf=Path(job.input_path),
         output_pdf=candidate.output_path,
         comparison_source_pdf=candidate.fidelity_source_pdf,
+        text_as_tagged=candidate.tagging_result.text_as_tagged,
         structure_json=candidate.structure_json,
         alt_entries=candidate.alt_entries,
         validation_report=candidate.validation_report,
@@ -2913,6 +2915,7 @@ async def evaluate_candidate(
             alt_texts=reviewed_alts,
             original_filename=job.original_filename or "",
         )
+        await finish_corrections(tagging_result, structure_json)
         output_path = Path(tagging_result.output_path)
     phase = candidate_phase(CandidatePhase.INPUTS, CandidatePhase.TAGGED)
     if on_tagged is not None:

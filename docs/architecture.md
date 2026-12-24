@@ -165,6 +165,7 @@ Main implementation files:
 
 - [backend/app/pipeline/orchestrator.py](../backend/app/pipeline/orchestrator.py)
 - [backend/app/pipeline/tagger.py](../backend/app/pipeline/tagger.py)
+- [backend/app/pipeline/corrected_text.py](../backend/app/pipeline/corrected_text.py), which writes corrected words where Chrome and Apple's readers find them too
 - [backend/app/pipeline/validator.py](../backend/app/pipeline/validator.py)
 - [backend/app/pipeline/fidelity.py](../backend/app/pipeline/fidelity.py)
 

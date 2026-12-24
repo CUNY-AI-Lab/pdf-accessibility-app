@@ -220,6 +220,8 @@ class MarkedContentReader:
             item for item in self.marked[page].get((path, mcid), []) if isinstance(item, str)
         ]
         parts.append(page_text.text(indices, actual_texts))
+        if actual_texts and page_text.actual[indices[-1]] is not None and actual_texts[-1][-1:].isspace():
+            parts.append(" ")
         self.last_read = (page, indices[-1], letters[-1] if letters else None)
 
         return "".join(parts)

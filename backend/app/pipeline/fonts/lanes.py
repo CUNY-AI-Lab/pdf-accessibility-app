@@ -5,6 +5,7 @@ from pathlib import Path
 from app.config import Settings
 from app.models import Job
 from app.pipeline import ocr
+from app.pipeline.corrected_text import finish_corrections
 from app.pipeline.fonts.diagnostics import _inspect_font_diagnostics
 from app.pipeline.fonts.embedding import _embed_system_fonts, _rewrite_pdf_with_ghostscript_embed
 from app.pipeline.fonts.ocr_unicode import _recover_tounicode_by_ocr
@@ -408,6 +409,7 @@ async def _attempt_font_lane(
             alt_texts=reviewed_alts,
             original_filename=job.original_filename or "",
         )
+        await finish_corrections(tagging_result, effective_structure_json)
         validation_target = tagging_result.output_path
     else:
         remediation_output = remediation_input

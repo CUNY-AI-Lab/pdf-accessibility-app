@@ -51,7 +51,7 @@ from pdfminer.pdftypes import (
     stream_value,
 )
 from pdfminer.psparser import literal_name
-from pdfminer.utils import apply_matrix_pt, decode_text
+from pdfminer.utils import Matrix, apply_matrix_pt, decode_text, mult_matrix
 
 from app.pipeline.pdf_repair import pdfminer_readable
 
@@ -223,6 +223,12 @@ def join_glyphs(items: Iterable[MeasuredGlyph | str]) -> str:
 @dataclass
 class MeasuredTextOp:
     glyphs: list[MeasuredGlyph] = field(default_factory=list)
+    # Its text matrix, on the page, how far along it the string begins and how
+    # far the string moves what is drawn after it; None for one written
+    # downwards.
+    matrix: Matrix | None = None
+    start: float = 0.0
+    advance: float = 0.0
 
     @property
     def text(self) -> str:
@@ -251,6 +257,20 @@ class _MarkedContent:
     replaced: bool
     # Glyphs are kept only on a stream's first drawing.
     recording: bool
+
+
+def _advance(textstate, seq) -> float:
+    """How far a string moves what is drawn after it (ISO 32000-1, 9.4.4)."""
+    font, across = textstate.font, 0.0
+    for part in seq:
+        if isinstance(part, (int, float)):
+            across -= part / 1000 * textstate.fontsize
+        elif isinstance(part, bytes):
+            for cid in font.decode(part):
+                across += font.char_width(cid) * textstate.fontsize + textstate.charspace
+                if cid == 32 and not font.is_multibyte():
+                    across += textstate.wordspace
+    return across * textstate.scaling * 0.01
 
 
 class _Recorder(PDFLayoutAnalyzer):
@@ -318,6 +338,14 @@ class _Recorder(PDFLayoutAnalyzer):
             if isinstance(element, bytes) and font is not None
             for span in code_spans(font, element)
         ]
+
+    def render_string(self, textstate, seq, ncs, graphicstate) -> None:
+        font = textstate.font
+        if self.op is not None and not font.is_vertical():
+            self.op.matrix = mult_matrix(textstate.matrix, self.ctm)
+            self.op.start = textstate.linematrix[0]
+            self.op.advance = _advance(textstate, seq)
+        super().render_string(textstate, seq, ncs, graphicstate)
 
     def render_char(self, matrix, font, fontsize, scaling, rise, cid, ncs, graphicstate):
         advance = super().render_char(matrix, font, fontsize, scaling, rise, cid, ncs, graphicstate)

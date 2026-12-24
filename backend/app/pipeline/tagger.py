@@ -379,6 +379,9 @@ class TaggingResult:
     headings: list[dict[str, Any]] = field(default_factory=list)
     # The pages that were tagged, zero-based.
     pages_tagged: set[int] = field(default_factory=set)
+    # A sample of its text, if corrected words took the place of others in it
+    # later (see corrected_text).
+    text_as_tagged: str | None = None
 
 
 def _render_page_ink_ratio(pdf_path: Path, page_number: int) -> float | None:
