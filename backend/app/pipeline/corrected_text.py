@@ -56,16 +56,15 @@ StreamAt = tuple[int, StreamKey]
 @dataclass
 class _Element:
     """A structure element, by its number in the tree's order, and the block
-    of text it is in, or itself. Those inside one with /ActualText are not
-    counted: it stands for all of them."""
+    of text it is in, or itself."""
 
     number: int
     node: pikepdf.Dictionary
     block: int
     # Its marked content and that of all inside it, in reading order.
     places: list[tuple[StreamAt, int]] = field(default_factory=list)
-    # The elements inside it.
-    inside: list[pikepdf.Dictionary] = field(default_factory=list)
+    # The elements inside it that have /ActualText too.
+    holds: list[pikepdf.Dictionary] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -151,16 +150,11 @@ def _kids(node: pikepdf.Object) -> list:
     return list(kids) if isinstance(kids, pikepdf.Array) else [] if kids is None else [kids]
 
 
-def _is_corrected(node: pikepdf.Dictionary) -> bool:
-    """Whether an element has words that correct its text. A picture's say what
-    it shows, not what is written in it."""
-    return "/ActualText" in node and node.get("/S") != "/Figure"
-
-
 def _corrections(pdf: pikepdf.Pdf, pages_of: dict[int, set[int]] | None = None) -> list[_Element]:
-    """The elements whose words are corrected, but for one inside another: the
-    outer one's words stand for both. ``pages_of`` is given the pages each block
-    of text is on, corrected or not."""
+    """The elements with /ActualText, but for one inside another: the outer
+    one's words stand for both. A picture's says what it shows, not what is
+    written in it. ``pages_of`` is given the pages each block of text is on,
+    corrected or not."""
     page_index = {page.obj.objgen: index for index, page in enumerate(pdf.pages)}
     paths: dict[int, dict[tuple[int, int], StreamKey]] = {}
     found: list[_Element] = []
@@ -185,16 +179,16 @@ def _corrections(pdf: pikepdf.Pdf, pages_of: dict[int, set[int]] | None = None) 
             continue
         if not isinstance(node, pikepdf.Dictionary) or node.get("/Type") == "/OBJR":
             continue
-        if inside is not None:
-            inside.inside.append(node)
-        else:
-            corrected = _is_corrected(node)
-            if str(node.get("/S")).lstrip("/") in BLOCK_ROLES or (corrected and block is None):
-                block = number
-            if corrected:
+        if inside is None and str(node.get("/S")).lstrip("/") in BLOCK_ROLES:
+            block = number
+        if "/ActualText" in node:
+            if inside is not None:
+                inside.holds.append(node)
+            elif node.get("/S") != "/Figure":
+                block = number if block is None else block
                 inside = _Element(number, node, block)
                 found.append(inside)
-            number += 1
+        number += 1
         stack.extend((kid, page, block, inside) for kid in reversed(_kids(node)))
     return [element for element in found if element.places and _words(element.node)]
 
@@ -279,8 +273,6 @@ def _write(source: Path, target: Path, wanted: set[int]) -> set[int]:
                 streams[at] = _read_stream(owner, at, glyphs.page(at[0]).ops.get(at[1], []))
             if _write_one(element, streams, letters):
                 written.add(element.number)
-                if element.inside and "/ActualText" not in element.node:
-                    _take_in(pdf, element.node)
             # Pages can be many, and what is read of each is large.
             for at in [at for at in streams if last[at] == element.number]:
                 if (stream := streams.pop(at)) is not None and stream.instead:
@@ -303,40 +295,14 @@ def _write_one(element: _Element, streams: dict[StreamAt, _Stream | None], lette
     pieces = [(stream, mcid, stream.shown[mcid]) for stream, mcid in places if stream.shown.get(mcid)]
     shown = [(stream, each) for stream, _, strings in pieces for each in strings]
     if not all(_can_be_replaced(stream, each) for stream, each in shown):
-        return not any("/ActualText" in node for node in element.inside) and _mark_text(words, pieces)
-    # A link or a form field has to stay in the element made for it.
-    if any(isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") == "/OBJR"
-           for node in element.inside for kid in _kids(node)):
-        return False
+        return not element.holds and _mark_text(words, pieces)
     if shown:
         _replace_text(words, shown, letters)
     elif not any(_write_over(words, stream, mcid, letters) for stream, mcid in places):
         return False
-    del element.node["/ActualText"]
+    for node in (element.node, *element.holds):
+        del node["/ActualText"]
     return True
-
-
-def _take_in(pdf: pikepdf.Pdf, node: pikepdf.Dictionary) -> None:
-    """Put the marked content of the elements inside one directly in it, without
-    them. Its /ActualText stood for them all, so none of them was heard, and
-    with the words moved some would be heard as empty."""
-    parents = pikepdf.NumberTree(pdf.Root.StructTreeRoot.ParentTree)
-    kids: list = []
-    stack = [(kid, node.get("/Pg"), False) for kid in reversed(_kids(node))]
-    while stack:
-        kid, page, inside = stack.pop()
-        if isinstance(kid, pikepdf.Dictionary) and kid.get("/Type") not in {"/MCR", "/OBJR"}:
-            page = kid.get("/Pg", page)
-            stack.extend((each, page, True) for each in reversed(_kids(kid)))
-            continue
-        if inside:
-            if isinstance(kid, int):
-                kid = pikepdf.Dictionary(Type=pikepdf.Name.MCR, MCID=kid)
-            if "/Pg" not in kid:
-                kid.Pg = page
-            parents[int(kid.get("/Stm", kid.Pg).StructParents)][int(kid.MCID)] = node
-        kids.append(kid)
-    node.K = pikepdf.Array(kids)
 
 
 def _rewrite(pdf: pikepdf.Pdf, stream: _Stream, font: pikepdf.Object) -> None:
@@ -559,8 +525,8 @@ def _changed(before: Path, after: Path, written: set[int]) -> set[int]:
 
 
 def _readings(path: Path, blocks: set[int], corrected: set[int]) -> dict[int, tuple[list[str], list[str]]]:
-    """The words of each of the ``blocks``, and the types of the elements in it
-    that are heard. The text of the ``corrected`` elements is read, not the
+    """The words of each of the ``blocks``, and the types of the blocks heard
+    inside it. The text of the ``corrected`` elements is read, not the
     /ActualText on their tags."""
     with PdfGlyphReader(path) as glyphs, inspection_pdf(path) as pdf:
         page_index = {page.obj.objgen: index for index, page in enumerate(pdf.pages)}
@@ -577,8 +543,7 @@ def _readings(path: Path, blocks: set[int], corrected: set[int]) -> dict[int, tu
                 found[count] = (node, page)
             numbers[node.objgen] = count
             count += 1
-            if not _is_corrected(node):
-                stack.extend((kid, page) for kid in reversed(_kids(node)))
+            stack.extend((kid, page) for kid in reversed(_kids(node)))
 
         def content(node, page) -> list[tuple[int | None, pikepdf.Object | None, int]]:
             if isinstance(node, int):
@@ -603,10 +568,11 @@ def _readings(path: Path, blocks: set[int], corrected: set[int]) -> dict[int, tu
                     parts.append((reader.read(at, stream, mcid) if at is not None else None) or "")
                 elif kid.get("/Type") != "/OBJR":
                     at = page_index.get(kid.Pg.objgen) if "/Pg" in kid else page
-                    types.append(str(kid.get("/S")))
+                    if is_block := (kind := str(kid.get("/S")).lstrip("/")) in BLOCK_ROLES:
+                        types.append(kind)
                     if "/ActualText" in kid and numbers[kid.objgen] not in corrected:
                         parts.append(reader.replaced(content(kid, at), " ".join(_words(kid))))
-                    elif str(kid.get("/S")).lstrip("/") in BLOCK_ROLES:
+                    elif is_block:
                         reader.last_read = None
                         parts.append(f"\n{said(kid, at, types)}\n")
                         reader.last_read = None

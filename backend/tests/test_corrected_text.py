@@ -11,7 +11,6 @@ from app.pipeline import corrected_text
 from app.pipeline.corrected_text import finish_corrections, put_corrected_words_in_text
 from app.pipeline.fonts import invisible
 from app.pipeline.tagger import TaggingResult
-from app.services.structure_text import screen_reader_page_markdown
 from tests.pdf_fixtures import helvetica, rendered
 
 UNSEEN = "3 Tr "
@@ -33,10 +32,7 @@ def _tagged(path: Path, content: str, elements: list, form: str | None = None) -
             form.encode("cp1252"), Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form,
             BBox=[0, 0, 612, 792], Resources=pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=helvetica(pdf))),
         )
-        page.Resources.XObject.Fx.StructParents = 1
     page.Contents = pdf.make_stream(content.encode("cp1252"))
-    page.obj.StructParents = 0
-    parents = [pdf.make_indirect(pikepdf.Array([None] * 9)) for _ in range(2)]
 
     def element(role, kids, words=None):
         node = pdf.make_indirect(pikepdf.Dictionary(
@@ -47,18 +43,12 @@ def _tagged(path: Path, content: str, elements: list, form: str | None = None) -
                 ) for kid in kids
             ]),
         ))
-        for kid in kids:
-            if isinstance(kid, int):
-                parents[0][kid] = node
-            elif kid[0] == "form":
-                parents[1][kid[1]] = node
         if words is not None:
             node.ActualText = pikepdf.String(words)
         return node
 
     pdf.Root.StructTreeRoot = pdf.make_indirect(pikepdf.Dictionary(
         Type=pikepdf.Name.StructTreeRoot, K=pikepdf.Array([element(*each) for each in elements]),
-        ParentTree=pdf.make_indirect(pikepdf.Dictionary(Nums=pikepdf.Array([0, parents[0], 1, parents[1]]))),
     ))
     pdf.save(path)
     return path
@@ -207,34 +197,12 @@ def test_words_inside_corrected_ones_are_not_said_again(tmp_path):
     assert _on_tags(path) == []
 
 
-def _cell(path: Path) -> Path:
-    """A table cell whose correction also stands for a paragraph in it, drawn
-    in a form, that is left without words."""
-    return _tagged(
-        path,
-        f"/Fx Do /TD <</MCID 0>> BDC BT {UNSEEN}/F1 12 Tf 72 700 Td (9-1O) Tj ET EMC",
-        [("Table", [("TR", [("TD", [("P", [("form", 0)], "9-10"), 0], "9-10"), ("TD", [1])])])],
-        form="/P <</MCID 0>> BDC 0 0 m EMC",
+def test_a_correction_that_would_be_heard_in_other_blocks_stays_on_its_tag(tmp_path):
+    path = _tagged(
+        tmp_path / "cell.pdf",
+        f"BT {UNSEEN}/F1 12 Tf 72 700 Td /H2 <</MCID 0>> BDC (Bo0ks) Tj EMC 0 -20 Td /P <</MCID 1>> BDC (l1) Tj EMC ET",
+        [("Table", [("TR", [("TD", [("H2", [0]), 1], "Books 11")])])],
     )
-
-
-def test_a_corrected_cell_is_heard_as_before(tmp_path):
-    path = _cell(tmp_path / "cell.pdf")
-    heard = screen_reader_page_markdown(path)[0]
-    assert put_corrected_words_in_text(path) == 1
-    assert _on_tags(path) == []
-    assert screen_reader_page_markdown(path)[0] == heard
-    with pikepdf.open(path) as pdf:
-        tree = pdf.Root.StructTreeRoot
-        cell = tree.K[0].K[0].K[0]
-        parents = pikepdf.NumberTree(tree.ParentTree)
-        assert [int(kid if isinstance(kid, int) else kid.MCID) for kid in cell.K] == [0, 0]
-        assert parents[0][0].objgen == parents[1][0].objgen == cell.objgen
-
-
-def test_a_correction_that_would_be_heard_in_other_elements_stays_on_its_tag(tmp_path, monkeypatch):
-    path = _cell(tmp_path / "cell.pdf")
-    monkeypatch.setattr(corrected_text, "_take_in", lambda pdf, node: None)
     before = path.read_bytes()
     assert put_corrected_words_in_text(path) == 0
     assert path.read_bytes() == before
