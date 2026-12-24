@@ -71,6 +71,11 @@ flowchart LR
     R --> DS["docling-serve\n(GPU, same host)"]
 ```
 
+- **The budget.** Once files are chosen, the upload page asks the Worker's
+  `GET /api/budget` for the Gateway's estimate of what the person has left, and
+  counts the files' pages in the browser. It warns when the files, with the
+  person's unfinished ones, would probably cost more (`frontend/src/state/budget.ts`).
+  It never stops an upload; the Gateway decides what may run.
 - **Sign-in and ownership.** Doorway signs people in, checks Admission
   membership, and forwards two signed legs: the app's (audience
   `cail:pdf-accessibility`) and the Gateway's. The Worker verifies both;
@@ -86,11 +91,6 @@ flowchart LR
   hold up someone with one file. An interrupted file gets its place back. A
   waiting file runs on its owner's Gateway leg, which lasts a day at most;
   each visit renews it for all their waiting files.
-- **The budget.** Once files are chosen, the upload page asks the Worker's
-  `GET /api/budget` for the Gateway's estimate of what the person has left, and
-  counts the files' pages in the browser. It warns when the files, with the
-  person's unfinished ones, would probably cost more (`frontend/src/state/budget.ts`).
-  It never stops an upload; the Gateway decides what may run.
 - **Work.** Three copies of the runner work on two files each. A runner claims
   the first task in the line that it can take, downloads the input or the
   job's saved state, runs v1's pipeline against a per-job SQLite file, reports
