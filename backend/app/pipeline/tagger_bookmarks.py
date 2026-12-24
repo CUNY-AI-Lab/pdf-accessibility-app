@@ -14,6 +14,7 @@ from app.pipeline.tagger_geometry import (
     _normalize_title_like_text,
     _obj_key,
 )
+from app.pipeline.tagger_normalization import headings_in
 
 logger = logging.getLogger(__name__)
 TOC_TRAILING_PAGE_RE = re.compile(
@@ -79,9 +80,7 @@ def _docling_heading_bookmark_entries(
         return []
 
     entries: list[dict[str, Any]] = []
-    for order_index, element in enumerate(elements):
-        if not isinstance(element, dict) or element.get("type") != "heading":
-            continue
+    for order_index, element in enumerate(headings_in(elements)):
         if selected_only and not bool(element.get("bookmark_include")):
             continue
         text = _clean_bookmark_label(
@@ -355,7 +354,6 @@ def _bookmark_plan_entries(
         return []
 
     entries: list[dict[str, Any]] = []
-    seen: set[tuple[str, int]] = set()
     for order_index, plan_entry in enumerate(bookmark_plan):
         if not isinstance(plan_entry, dict):
             continue
@@ -366,10 +364,6 @@ def _bookmark_plan_entries(
         if not 0 <= page_index < page_count:
             continue
         level = max(1, min(6, _as_positive_int(plan_entry.get("level", 1), default=1)))
-        key = (_normalize_text(text), page_index)
-        if key in seen:
-            continue
-        seen.add(key)
         entries.append({
             "text": text,
             "page_index": page_index,
@@ -378,6 +372,54 @@ def _bookmark_plan_entries(
             "order_index": order_index,
         })
     return entries
+
+
+def follow_headings(plan: list[dict[str, Any]], headings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The planned bookmarks as the file's ``headings`` now have them.
+
+    A bookmark with a heading's words is that heading's, and from then on says
+    what the heading says, at its level if it was at its level, and goes when
+    it is no longer a heading. Any other stays as it was planned. Each heading
+    has its ``heading`` key, which it keeps when its words change.
+    """
+    left = dict(enumerate(h for h in headings if "heading" in h))
+    of: dict[int, dict[str, Any]] = {}
+
+    def words(entry: dict[str, Any]) -> tuple[str, int]:
+        return " ".join(str(entry.get("text") or "").split()), entry["page_index"]
+
+    # A heading's own words count for more than its key: a table written again
+    # can have another heading where one was.
+    for same in (
+        lambda entry, heading: entry.get("heading") == heading["heading"] and words(entry) == words(heading),
+        lambda entry, heading: words(entry) == words(heading),
+        lambda entry, heading: entry.get("heading") == heading["heading"],
+    ):
+        for place, entry in enumerate(plan):
+            if place not in of and (found := next((n for n, h in left.items() if same(entry, h)), None)) is not None:
+                of[place] = left.pop(found)
+
+    followed = []
+    for place, entry in enumerate(plan):
+        if (heading := of.get(place)) is not None:
+            at_its_level = entry["level"] == entry.get("heading_level", heading["level"])
+            followed.append({
+                "text": heading["text"],
+                "page_index": heading["page_index"],
+                "level": heading["level"] if at_its_level else entry["level"],
+                "heading": heading["heading"],
+                "heading_level": heading["level"],
+            })
+        elif "heading" not in entry:
+            followed.append(entry)
+    return followed
+
+
+def replace_bookmarks(pdf: pikepdf.Pdf, entries: list[dict[str, Any]]) -> int:
+    """Make these entries the document's bookmarks, in place of any it came with."""
+    if "/Outlines" in pdf.Root:
+        del pdf.Root.Outlines
+    return _write_bookmarks(pdf, entries)
 
 
 def _add_bookmarks(
@@ -411,9 +453,10 @@ def _add_bookmarks(
         bookmark_entries = _sort_heading_bookmark_entries(
             _maybe_synthesize_title_bookmark(heading_entries, document_title, [])
         )
-    if not bookmark_entries:
-        return 0
+    return _write_bookmarks(pdf, bookmark_entries)
 
+
+def _write_bookmarks(pdf: pikepdf.Pdf, bookmark_entries: list[dict[str, Any]]) -> int:
     items = [pikepdf.OutlineItem(entry["text"], entry["page_index"]) for entry in bookmark_entries]
     if not items:
         return 0

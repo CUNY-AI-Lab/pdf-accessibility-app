@@ -1520,6 +1520,7 @@ dependencies = [
     { name = "pypdfium2" },
     { name = "rapidfuzz" },
     { name = "regex" },
+    { name = "scipy" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "zxing-cpp" },
 ]
@@ -1564,6 +1565,7 @@ requires-dist = [
     { name = "rapidfuzz", specifier = ">=3.14.0" },
     { name = "regex", specifier = ">=2025.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8.0" },
+    { name = "scipy", specifier = ">=1.17.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.36" },
     { name = "zxing-cpp", specifier = ">=3.2.0" },
 ]

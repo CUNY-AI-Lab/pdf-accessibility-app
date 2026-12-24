@@ -6,6 +6,7 @@ import { z } from "zod";
 import { JobBoard, LIMITS, MESSAGES } from "../src/board";
 import { jobBoard } from "../src/env";
 import { authenticate } from "../src/identity";
+import { handleApi } from "../src/user-api";
 import {
   alice,
   api,
@@ -28,7 +29,12 @@ import {
 } from "./helpers";
 
 const relayedSchema = z.object({
-  seen: z.object({ url: z.string(), credential: z.string(), authorization: z.string().nullable() }),
+  seen: z.object({
+    url: z.string(),
+    credential: z.string(),
+    authorization: z.string().nullable(),
+    conversation: z.string().nullable(),
+  }),
 });
 
 beforeEach(async () => {
@@ -143,9 +149,10 @@ describe("uploads", () => {
     expect((await env.FILES.list({ prefix: "jobs/" })).objects).toHaveLength(0);
   });
 
-  it("refuses a fourth active job for one person but not for another", async () => {
-    for (let i = 0; i < LIMITS.activePerPerson; i += 1) expect((await upload()).status).toBe(201);
-    expect((await upload()).status).toBe(429);
+  it("takes a whole batch from one person, up to a limit that is theirs alone", async () => {
+    const person = await signedIn();
+    for (let i = 0; i < LIMITS.activePerPerson; i += 1) expect((await upload(person)).status).toBe(201);
+    expect((await upload(person)).status).toBe(429);
     expect((await upload(await signedIn(bob))).status).toBe(201);
   });
 
@@ -194,7 +201,7 @@ describe("the job list", () => {
 });
 
 describe("the runner", () => {
-  it("gives the next free slot to the person with fewer tasks running", async () => {
+  it("takes turns between people, in the order of the places it shows them", async () => {
     const alice1 = await createdJobId(await upload());
     const alice2 = await createdJobId(await upload());
     const alice3 = await createdJobId(await upload());
@@ -204,11 +211,71 @@ describe("the runner", () => {
         state.storage.sql.exec("UPDATE jobs SET task_queued_at = ? WHERE id = ?", 1_000 + order, id);
       }
     });
+    const asBob = await signedIn(bob);
+    const places = async () => [(await job(alice1)).ahead, (await job(bob1, asBob)).ahead, (await job(alice2)).ahead, (await job(alice3)).ahead];
+    // Bob asked last, but his first file goes before Alice's second.
+    expect(await places()).toEqual([0, 1, 2, 3]);
     expect((await claim())?.job_id).toBe(alice1);
-    // Alice has one running, Bob none: Bob's later upload goes before Alice's queue.
+    expect(await places()).toEqual([null, 0, 1, 2]);
     expect((await claim())?.job_id).toBe(bob1);
     expect((await claim())?.job_id).toBe(alice2);
     expect((await claim())?.job_id).toBe(alice3);
+    expect(await places()).toEqual([null, null, null, null]);
+    const listed = z.object({ jobs: z.array(jobSchema) }).parse(await (await api("/jobs")).json());
+    expect(listed.jobs.map(({ ahead }) => ahead)).toEqual([null, null, null]);
+  });
+
+  it("gives an interrupted job its place back", async () => {
+    const first = await createdJobId(await upload());
+    const second = await createdJobId(await upload());
+    await runInDurableObject(jobBoard(env), (_board, state) => {
+      for (const [order, id] of [first, second].entries()) state.storage.sql.exec("UPDATE jobs SET task_queued_at = ? WHERE id = ?", 1_000 + order, id);
+    });
+    const task = await claim();
+    expect(task?.job_id).toBe(first);
+    expect((await runner(`/tasks/${first}/release`, { method: "POST", lease: task?.lease ?? "" })).status).toBe(204);
+    expect([(await job(first)).ahead, (await job(second)).ahead]).toEqual([0, 1]);
+    expect((await claim())?.job_id).toBe(first);
+  });
+
+  it("gives the runner the way of working an upload asked for, and keeps it", async () => {
+    const plain = await createdJobId(await upload());
+    const asked = await createdJobId(await upload(undefined, "new.pdf", PDF, "&pipeline=model_led"));
+    expect((await claim())?.pipeline).toBe("standard");
+    const task = await claim();
+    expect([task?.job_id, task?.pipeline]).toEqual([asked, "model_led"]);
+    expect([(await job(plain)).pipeline, (await job(asked)).pipeline]).toEqual(["standard", "model_led"]);
+    if (task === null) return;
+    // An interrupted job is tried again the same way.
+    expect((await runner(`/tasks/${asked}/release`, { method: "POST", lease: task.lease })).status).toBe(204);
+    expect((await claim())?.pipeline).toBe("model_led");
+    expect((await upload(undefined, "x.pdf", PDF, "&pipeline=other")).status).toBe(422);
+  });
+
+  it("runs a few model-led jobs at a time, and lets other jobs by", async () => {
+    const led: string[] = [];
+    for (let i = 0; i <= LIMITS.modelLedAtOnce; i += 1) led.push(await createdJobId(await upload(undefined, `${i}.pdf`, PDF, "&pipeline=model_led")));
+    const plain = await createdJobId(await upload(undefined, "plain.pdf"));
+    await runInDurableObject(jobBoard(env), (_board, state) => {
+      for (const [order, id] of [...led, plain].entries()) {
+        state.storage.sql.exec("UPDATE jobs SET task_queued_at = ? WHERE id = ?", 1_000 + order, id);
+      }
+    });
+    const running = [];
+    for (let i = 0; i < LIMITS.modelLedAtOnce; i += 1) running.push(await claim());
+    expect(running.map((task) => task?.job_id)).toEqual(led.slice(0, -1));
+    expect((await claim())?.job_id).toBe(plain);
+    expect(await claim()).toBeNull();
+    await runner(`/tasks/${led[0]}/fail`, { method: "POST", lease: running[0]?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
+    expect((await claim())?.job_id).toBe(led.at(-1));
+  });
+
+  it("refuses the model-led way of working while it is off", async () => {
+    const response = await handleApi(
+      new Request(`${ORIGIN}/jobs?filename=a.pdf&pipeline=model_led`, { method: "POST", headers: { "content-length": "5" }, body: "%PDF-" }),
+      { ...env, MODEL_LED_JOBS: "off" }, "/jobs", { subject: alice, gatewayJwt: "token", gatewayExpiresAt: Date.now() + 24 * 3600_000 },
+    );
+    expect(response.status).toBe(409);
   });
 
   it("takes a job, relays its model calls as the person, and returns the result", async () => {
@@ -242,6 +309,15 @@ describe("the runner", () => {
     expect(seen.url).toBe(`${ORIGIN}/v1/chat/completions`);
     expect(seen.authorization).toBeNull();
     expect(seen.credential).toBe(person.get("x-cail-gateway-identity-jwt"));
+    expect(seen.conversation).toBeNull();
+
+    const inConversation = await runner(`/tasks/${id}/v1/chat/completions`, {
+      method: "POST",
+      lease: task.lease,
+      headers: { "x-pdf-conversation": "page-3" },
+      body: JSON.stringify({ model: "qwen3-vl", messages: [] }),
+    });
+    expect(relayedSchema.parse(await inConversation.json()).seen.conversation).toBe("page-3");
 
     expect((await finishProcess(task)).status).toBe(204);
     const finished = await job(id);
@@ -270,6 +346,33 @@ describe("the runner", () => {
     });
     expect(refused.status).toBe(429);
     expect(refused.headers.get("x-should-retry")).toBe("false");
+  });
+
+  it("stops model calls when their time is over, and still takes the finished file", async () => {
+    const id = await createdJobId(await upload());
+    const task = await claim();
+    if (task === null) throw new Error("no task");
+    const modelsEnd = (ms: number) => runInDurableObject(jobBoard(env), (_board, state) => {
+      state.storage.sql.exec("UPDATE jobs SET deadline = ? WHERE id = ?", Date.now() + ms + LIMITS.finishMaxMs, id);
+    });
+    const ask = () => runner(`/tasks/${id}/v1/chat/completions`, {
+      method: "POST",
+      lease: task.lease,
+      body: JSON.stringify({ model: "qwen3-vl", messages: [] }),
+    });
+    await modelsEnd(60_000);
+    expect((await ask()).status).toBe(200);
+
+    await modelsEnd(0);
+    const refused = await ask();
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("x-should-retry")).toBe("false");
+    expect(await refused.json()).toMatchObject({ error: { code: "job_time_limit" } });
+
+    await jobBoard(env).sweep(Date.now());
+    expect((await finishProcess(task)).status).toBe(204);
+    expect((await job(id)).status).toBe("manual_remediation");
+    expect((await api(`/jobs/${id}/download`)).status).toBe(200);
   });
 
   it("refuses a wrong lease, and refuses everything once the job is deleted", async () => {
@@ -430,9 +533,25 @@ describe("leases and retention", () => {
 
   it("deletes a job and its files after the retention period", async () => {
     const id = await createdJobId(await upload());
+    const task = await claim();
+    await runner(`/tasks/${id}/fail`, { method: "POST", lease: task?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
     await jobBoard(env).sweep(Date.now() + LIMITS.retentionMs + 1000);
     expect((await api(`/jobs/${id}`)).status).toBe(404);
     expect((await env.FILES.list({ prefix: `jobs/${id}/` })).objects).toHaveLength(0);
+  });
+
+  it("keeps a waiting PDF until its sign-in ends, and a visit renews the sign-in", async () => {
+    const shortly = await signedIn(alice, 2 * 3600);
+    const id = await createdJobId(await upload(shortly));
+    const left = await createdJobId(await upload(await signedIn(bob, 2 * 3600)));
+    await job(id, await signedIn(alice, 24 * 3600));
+    // An older sign-in does not take the newer one's place.
+    await job(id, shortly);
+    await jobBoard(env).sweep(Date.now() + LIMITS.retentionMs + 1000);
+    expect((await job(id, shortly)).status).toBe("queued");
+    expect(await job(left, await signedIn(bob))).toMatchObject({ status: "failed", error: MESSAGES.signInEnding });
+    await jobBoard(env).sweep(Date.now() + 24 * 3600_000);
+    expect(await job(id)).toMatchObject({ status: "failed", error: MESSAGES.signInEnding });
   });
 });
 
@@ -908,7 +1027,7 @@ describe("attempt artifacts and durable deletion", () => {
     const board = jobBoard(env);
     expect(await board.beginArtifactUpload(id, task.lease, Date.now())).toBeTruthy();
     await board.deleteJob(alice, id);
-    await board.sweep(Date.now() + LIMITS.jobMaxMs + 1);
+    await board.sweep(Date.now() + LIMITS.modelsMaxMs + LIMITS.finishMaxMs + 1);
     await runInDurableObject(board, (_board, state) => {
       expect(state.storage.sql.exec("SELECT id FROM upload_writes").toArray()).toHaveLength(0);
       expect(state.storage.sql.exec("SELECT prefix FROM cleanup").toArray()).toHaveLength(0);

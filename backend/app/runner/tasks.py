@@ -26,7 +26,7 @@ from app.models import AppliedChange, Job, JobStep, ReviewTask
 from app.pipeline.orchestrator import run_pipeline, run_tagging_and_validation
 from app.pipeline.steps import PIPELINE_STEPS
 from app.pipeline.validator import validate_pdf
-from app.runner.client import LeaseLost, Task, WorkerClient
+from app.runner.client import MODEL_LED, LeaseLost, Task, WorkerClient
 from app.runner.state import (
     attempt_workspace,
     data_root,
@@ -190,6 +190,8 @@ class ClaimedTaskExecution:
 
 
 async def run_task(client: WorkerClient, task: Task, settings: Settings) -> None:
+    if task.pipeline == MODEL_LED:
+        settings = settings.model_copy(update={"use_model_led_harness": True})
     # The OS lock lets startup distinguish crashed attempts from another live
     # runner using the same volume. Hold it until all owned work has joined.
     with attempt_workspace(settings, task.lease) as isolated, task_settings(isolated), cached_page_previews():

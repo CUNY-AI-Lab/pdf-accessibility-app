@@ -206,7 +206,7 @@ async def test_description_cache_matches_the_resized_wire_input(
     )
     requests = []
 
-    async def post(url, *, json):
+    async def post(url, *, json, headers):
         requests.append(json)
         return httpx.Response(
             200,
@@ -248,7 +248,7 @@ async def test_a_cached_figure_request_keeps_the_clients_format_settings(
     )
     formats = []
 
-    async def post(url, *, json):
+    async def post(url, *, json, headers):
         formats.append(json["response_format"]["type"])
         return httpx.Response(
             200,
@@ -273,7 +273,7 @@ async def test_a_cached_figure_request_keeps_the_clients_format_settings(
 
 def test_request_limit_setting_defaults_and_validation():
     settings = Settings(_env_file=None, llm_api_key="check-only")
-    assert settings.llm_max_request_bytes == DEFAULT_LLM_MAX_REQUEST_BYTES == 2 * 1024 * 1024
+    assert settings.llm_max_request_bytes == DEFAULT_LLM_MAX_REQUEST_BYTES
     with pytest.raises(ValueError):
         Settings(_env_file=None, llm_api_key="check-only", llm_max_request_bytes=1024)
 

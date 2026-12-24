@@ -8,15 +8,21 @@ Transitions::
     access: available -> refused; refused -> refused (retain first reason)
 
 Each request has at most max_retries + 1 attempts and capped backoff. Connection
-failures and selected HTTP statuses retry; uncertain read timeouts do not.
+failures and selected HTTP statuses retry; uncertain read timeouts do not, nor
+do streamed answers that break off. A model too busy to take a request has not
+failed it: that is waited out, up to BUSY_RETRIES times, on top of the attempts.
 Access is checked before dispatch, after semaphore acquisition and on response.
 A new job scope owns a new access latch; nested scopes share the outer latch.
 """
 
 import asyncio
+import json
 import logging
 import random
-from contextlib import contextmanager
+import time
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -34,6 +40,131 @@ logger = logging.getLogger(__name__)
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 DEFAULT_MAX_BACKOFF_SECONDS = 60.0
+# Tries after a model says it is too busy. Requests wait their turn at a pace it
+# accepts, so being refused this often means the service is down.
+BUSY_RETRIES = 10
+_RPM_WINDOW_SECONDS = 60.0
+
+
+# How far apart requests to a model go after it first refuses one, and how long
+# until that distance has halved again.
+_FIRST_GAP_SECONDS = 0.5
+_GAP_HALVES_SECONDS = 10.0
+
+
+class _Turns:
+    """A lock that jobs take in turn, each in the order of its own requests.
+
+    A job can have dozens of requests waiting. First come, first served would
+    put another job's single request behind all of them.
+    """
+
+    def __init__(self) -> None:
+        self._taken = False
+        self._waiting: dict[int, deque[asyncio.Future[None]]] = {}
+
+    @asynccontextmanager
+    async def turn(self, job: int) -> AsyncIterator[None]:
+        if self._taken:
+            mine: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._waiting.setdefault(job, deque()).append(mine)
+            try:
+                await mine
+            except asyncio.CancelledError:
+                if not mine.cancelled():  # cancelled just as its turn came
+                    self._pass_on()
+                raise
+        self._taken = True
+        try:
+            yield
+        finally:
+            self._pass_on()
+
+    def _pass_on(self) -> None:
+        while self._waiting:
+            job = next(iter(self._waiting))
+            line = self._waiting.pop(job)
+            mine = line.popleft()
+            if line:
+                self._waiting[job] = line  # behind the other jobs
+            if not mine.done():
+                mine.set_result(None)
+                return
+        self._taken = False
+
+
+class _ModelRatePacer:
+    """Gives each request to one model its turn, over every job in the process.
+
+    Jobs take turns. When the model refuses a request, nothing goes out for as
+    long as it asked, and after that requests go out one at a time, twice as far
+    apart as before. The distance shrinks with time, so the pace settles near
+    what the model accepts without anyone having to know its limit.
+    ``rpm_limit`` sets a pace from the start.
+    """
+
+    def __init__(self) -> None:
+        self._turns = _Turns()
+        self._dispatches: deque[float] = deque()
+        self._blocked_until: float = 0.0
+        self._next_turn: float = 0.0
+        self._gap: float = 0.0
+        self._slowed_at: float = float("-inf")
+
+    def _gap_at(self, now: float) -> float:
+        if not self._gap:
+            return 0.0
+        return self._gap * 0.5 ** ((now - self._slowed_at) / _GAP_HALVES_SECONDS)
+
+    async def acquire(self, rpm_limit: int, job: int = 0) -> float:
+        """Wait for this job's turn, and say when it came."""
+        async with self._turns.turn(job):
+            while True:
+                now = time.monotonic()
+                ready = max(self._blocked_until, self._next_turn)
+                if rpm_limit > 0:
+                    while self._dispatches and self._dispatches[0] <= now - _RPM_WINDOW_SECONDS:
+                        self._dispatches.popleft()
+                    if len(self._dispatches) >= rpm_limit:
+                        ready = max(ready, self._dispatches[0] + _RPM_WINDOW_SECONDS)
+                if ready <= now:
+                    break
+                await asyncio.sleep(ready - now)
+                _raise_if_refused()
+            if rpm_limit > 0:
+                self._dispatches.append(now)
+            self._next_turn = now + self._gap_at(now)
+            return now
+
+    def pause(self, delay_seconds: float) -> None:
+        self._blocked_until = max(self._blocked_until, time.monotonic() + delay_seconds)
+
+    def slow_down(self, sent_at: float) -> None:
+        """A request sent at this time was refused for coming too soon. Several
+        sent before the pace last changed say nothing about the new one."""
+        if sent_at < self._slowed_at:
+            return
+        now = time.monotonic()
+        self._gap = max(_FIRST_GAP_SECONDS, 2 * self._gap_at(now))
+        self._slowed_at = now
+
+
+_MODEL_PACERS: dict[tuple[int, str, str], _ModelRatePacer] = {}
+
+
+def _pacer_for(capability_scope: str, model: str) -> _ModelRatePacer:
+    loop_id = id(asyncio.get_running_loop())
+    key = (loop_id, capability_scope, model)
+    pacer = _MODEL_PACERS.get(key)
+    if pacer is None:
+        pacer = _ModelRatePacer()
+        _MODEL_PACERS[key] = pacer
+    return pacer
+
+
+def reset_model_pacers() -> None:
+    """Clear process-wide model rate pacers (for tests)."""
+    _MODEL_PACERS.clear()
 _ACTIVE_USAGE_RECORDER: ContextVar["LlmUsageRecorder | None"] = ContextVar(
     "active_llm_usage_recorder",
     default=None,
@@ -82,6 +213,8 @@ class ModelEndpoint:
     # Calls with the same scope reach the same Gateway, so a model's format
     # capabilities learned in one job hold for the next. Empty means base_url.
     capability_scope: str = ""
+    # What carries a conversation's name there. This is the Gateway's own header.
+    conversation_header: str = "x-cail-session-id"
 
 
 def settings_model_endpoint(settings: Any) -> ModelEndpoint:
@@ -97,7 +230,8 @@ class ModelAccessRefused(Exception):
 
     401 means the credential was not accepted, 403 that the person's access no
     longer covers model use, and a 429 marked ``x-should-retry: false`` that the
-    person's budget or the Lab's ceiling is used up.
+    person's budget or the Lab's ceiling is used up, or, from the Worker, that
+    the time for models to work on this PDF is over.
     """
 
     def __init__(self, status_code: int, code: str, provider_message: str):
@@ -107,13 +241,25 @@ class ModelAccessRefused(Exception):
         super().__init__(self.user_message)
 
     @property
+    def used_up(self) -> bool:
+        """Whether models were available until a limit was reached."""
+        return self.status_code == 429
+
+    @property
+    def out_of_time(self) -> bool:
+        return self.code == "job_time_limit"
+
+    @property
     def user_message(self) -> str:
         if self.code == "lease_lost":
             return "The runner no longer holds this PDF processing task."
         if self.code == "runner_auth":
             return "The processing service could not authenticate its runner."
-        if self.code == "job_request_limit":
-            return "This PDF reached its model request limit."
+        if self.out_of_time:
+            return (
+                "This PDF reached the time limit, so it could not be finished. "
+                "Splitting it into shorter PDFs may help."
+            )
         if self.status_code == 401:
             return (
                 "The CAIL Gateway did not accept this job's sign-in. "
@@ -141,6 +287,9 @@ class ModelAccess:
     def __init__(self, endpoint: ModelEndpoint | None = None):
         self.endpoint = endpoint
         self._refusal: ModelAccessRefused | None = None
+        # Set once what the models did is worth finishing without them. Their
+        # calls are still refused, but the job is not stopped for it.
+        self.goes_on_without = False
 
     @property
     def state(self) -> ModelAccessState:
@@ -189,6 +338,8 @@ class RequestAttempt:
     max_attempts: int
     state: RequestState = RequestState.WAITING
     attempts: int = 0
+    # Times the model was too busy to take it. Those don't count as attempts.
+    turned_away: int = 0
 
     def transition(self, state: RequestState) -> None:
         if state not in _REQUEST_TRANSITIONS[self.state]:
@@ -198,6 +349,16 @@ class RequestAttempt:
                 raise ValueError("LLM request attempt limit reached")
             self.attempts += 1
         self.state = state
+
+    def was_turned_away(self) -> None:
+        self.attempts -= 1
+        self.turned_away += 1
+
+
+def go_on_without_models() -> None:
+    access = _MODEL_ACCESS.get()
+    if access is not None:
+        access.goes_on_without = True
 
 
 def refuse_model_access(reason: ModelAccessRefused) -> ModelAccessRefused:
@@ -235,6 +396,13 @@ def current_model_endpoint(settings: Any) -> ModelEndpoint:
 
 
 def raise_if_model_access_refused() -> None:
+    """Stop the job if its model access is gone, unless it goes on without."""
+    access = _MODEL_ACCESS.get()
+    if access is None or not access.goes_on_without:
+        _raise_if_refused()
+
+
+def _raise_if_refused() -> None:
     access = _MODEL_ACCESS.get()
     if access is not None and access.refusal is not None:
         raise access.refusal
@@ -376,6 +544,50 @@ def _record_response_usage(response_json: dict) -> None:
     )
 
 
+class StillThinking(Exception):
+    """A model used up its time to think with nothing of its answer begun."""
+
+
+async def _read_stream(response: httpx.Response, thinking_seconds: float) -> dict[str, Any]:
+    """An answer read as it is written, as the API gives it when it isn't
+    streamed. Only the thinking before it has a time limit."""
+    answer: dict[str, Any] = {"role": "assistant", "content": ""}
+    calls: dict[int, dict[str, Any]] = {}
+    ended, usage = None, None
+    until = time.monotonic() + thinking_seconds
+    async for line in response.aiter_lines():
+        if not line.startswith("data:"):
+            continue
+        if (data := line.removeprefix("data:").strip()) == "[DONE]":
+            break
+        event = json.loads(data)
+        if error := event.get("error"):
+            told = error.get("message") if isinstance(error, dict) else error
+            raise httpx.RemoteProtocolError(str(told)[:300], request=response.request)
+        usage = event.get("usage") or usage
+        for choice in event.get("choices") or []:
+            ended = choice.get("finish_reason") or ended
+            for key, value in (choice.get("delta") or {}).items():
+                if key == "tool_calls":
+                    for part in value or []:
+                        call = calls.setdefault(
+                            part.get("index", 0),
+                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        call["id"] = part.get("id") or call["id"]
+                        for name, text in (part.get("function") or {}).items():
+                            call["function"][name] = call["function"].get(name, "") + (text or "")
+                elif key != "role" and isinstance(value, str):
+                    answer[key] = answer.get(key, "") + value
+        if not calls and not answer["content"].strip() and time.monotonic() > until:
+            raise StillThinking
+    if ended is None:
+        raise httpx.RemoteProtocolError("The answer broke off", request=response.request)
+    if calls:
+        answer["tool_calls"] = [calls[index] for index in sorted(calls)]
+    return {"choices": [{"index": 0, "message": answer, "finish_reason": ended}], "usage": usage}
+
+
 class LlmClient:
     """Thin wrapper around a chat-completions API."""
 
@@ -394,6 +606,9 @@ class LlmClient:
         capability_scope: str = "",
         json_schema: bool = True,
         cache_breakpoints: bool = False,
+        rpm_limit: int = 0,
+        thinking_seconds: float | None = None,
+        conversation_header: str = ModelEndpoint.conversation_header,
     ):
         if headers is None:
             token = api_key.strip()
@@ -418,8 +633,13 @@ class LlmClient:
         # Whether structured requests start with response_format json_schema.
         self.json_schema = json_schema
         self.cache_breakpoints = cache_breakpoints
+        self.conversation_header = conversation_header
         self.model = model
         self.max_request_bytes = max_request_bytes
+        self.rpm_limit = max(0, int(rpm_limit))
+        # With this, answers are streamed, and one that is still being thought
+        # about after so long is given up with StillThinking.
+        self.thinking_seconds = thinking_seconds
 
     async def prepare_request(self, messages: list[dict], **kwargs) -> dict:
         return await to_thread(
@@ -428,30 +648,45 @@ class LlmClient:
             self.max_request_bytes,
         )
 
-    async def chat_completion(self, messages: list[dict], **kwargs) -> dict:
+    async def chat_completion(
+        self, messages: list[dict], *, conversation: str | None = None, **kwargs
+    ) -> dict:
+        """One answer. Requests that name the same ``conversation`` are sent to the
+        same copy of the model where they can be, which has already read what they
+        begin with and charges less to read it again."""
         attempt = RequestAttempt(self.max_retries + 1)
         try:
-            raise_if_model_access_refused()
+            _raise_if_refused()
             prepared = await self.prepare_request(messages, **kwargs)
             messages = prepared.pop("messages")
             prepared.pop("model")
             while True:
-                raise_if_model_access_refused()
+                _raise_if_refused()
                 attempt.transition(RequestState.REQUESTING)
                 try:
-                    response = await self._do_chat_completion(messages, **prepared)
+                    response = await self._do_chat_completion(
+                        messages, conversation=conversation, **prepared
+                    )
                 except Exception as exc:
-                    if not _is_retryable(exc) or attempt.attempts >= attempt.max_attempts:
+                    busy = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429
+                    if busy:
+                        if attempt.turned_away >= BUSY_RETRIES:
+                            raise
+                        attempt.was_turned_away()
+                    elif not _is_retryable(exc) or attempt.attempts >= attempt.max_attempts:
                         raise
                     attempt.transition(RequestState.BACKOFF)
                     delay = _retry_delay_seconds(
                         exc,
-                        attempt_number=attempt.attempts,
+                        attempt_number=attempt.attempts + attempt.turned_away,
                         retry_backoff_base=self.retry_backoff_base,
                         max_backoff_seconds=self.max_backoff_seconds,
                     )
-                    logger.warning("LLM request failed (%s), retrying in %.1fs [%s/%s]",
-                                   type(exc).__name__, delay, attempt.attempts, attempt.max_attempts)
+                    if busy:
+                        _pacer_for(self.capability_scope, self.model).pause(delay)
+                    logger.warning("LLM request failed (%s), retrying in %.1fs [%s/%s, turned away %s]",
+                                   type(exc).__name__, delay, attempt.attempts, attempt.max_attempts,
+                                   attempt.turned_away)
                     await asyncio.sleep(delay)
                     continue
                 attempt.transition(RequestState.SUCCEEDED)
@@ -463,29 +698,50 @@ class LlmClient:
             attempt.transition(RequestState.FAILED)
             raise
 
-    async def _do_chat_completion(self, messages: list[dict], **kwargs) -> dict:
-        raise_if_model_access_refused()
+    async def _do_chat_completion(
+        self, messages: list[dict], *, conversation: str | None = None, **kwargs
+    ) -> dict:
+        _raise_if_refused()
         async with self._semaphore:
-            raise_if_model_access_refused()
-            response = await self.client.post(
-                "/chat/completions",
-                json={"model": self.model, "messages": messages, **kwargs},
+            _raise_if_refused()
+            pacer = _pacer_for(self.capability_scope, self.model)
+            # Everything a job asks shares its access; without one, a client is a job.
+            sent_at = await pacer.acquire(self.rpm_limit, id(_MODEL_ACCESS.get() or self))
+            body = {"model": self.model, "messages": messages, **kwargs}
+            headers = {} if conversation is None else {self.conversation_header: conversation}
+            if self.thinking_seconds is None:
+                response = await self.client.post("/chat/completions", json=body, headers=headers)
+                return self._taken(response, pacer, sent_at)
+            body |= {"stream": True, "stream_options": {"include_usage": True}}
+            async with self.client.stream("POST", "/chat/completions", json=body, headers=headers) as response:
+                streamed = response.headers.get("content-type", "").startswith("text/event-stream")
+                if response.is_error or not streamed:
+                    await response.aread()
+                    return self._taken(response, pacer, sent_at)
+                payload = await _read_stream(response, self.thinking_seconds)
+                _record_response_usage(payload)
+                return payload
+
+    def _taken(self, response: httpx.Response, pacer: _ModelRatePacer, sent_at: float) -> dict:
+        """The answer in a response that came whole."""
+        if response.is_error:
+            logger.warning(
+                "LLM request to %s refused (%s): %s",
+                self.model,
+                response.status_code,
+                _error_message(response),
             )
-            if response.is_error:
-                logger.warning(
-                    "LLM request to %s refused (%s): %s",
-                    self.model,
-                    response.status_code,
-                    _error_message(response),
-                )
-            refusal = _refusal_from(response)
-            if refusal is not None:
-                raise refuse_model_access(refusal)
-            raise_if_model_access_refused()
-            response.raise_for_status()
-            payload = response.json()
-            _record_response_usage(payload)
-            return payload
+        refusal = _refusal_from(response)
+        if refusal is not None:
+            # One person's budget says nothing about how busy the model is.
+            raise refuse_model_access(refusal)
+        if response.status_code == 429:
+            pacer.slow_down(sent_at)
+        _raise_if_refused()
+        response.raise_for_status()
+        payload = response.json()
+        _record_response_usage(payload)
+        return payload
 
     async def close(self):
         await self.client.aclose()
@@ -510,21 +766,25 @@ def make_llm_client(settings: Any) -> LlmClient:
 def make_llm_client_with_overrides(
     settings: Any,
     *,
+    model: str | None = None,
     timeout: int | None = None,
     max_retries: int | None = None,
     retry_backoff_base: float | None = None,
     max_backoff_seconds: float | None = None,
     max_concurrency: int | None = None,
+    thinking_seconds: float | None = None,
 ) -> LlmClient:
     endpoint = current_model_endpoint(settings)
+    resolved_model = settings.llm_model if model is None else model
     return LlmClient(
         base_url=endpoint.base_url,
         api_key="",
         headers=endpoint.headers,
         capability_scope=endpoint.capability_scope,
+        conversation_header=endpoint.conversation_header,
         json_schema=bool(getattr(settings, "llm_json_schema", False)),
         cache_breakpoints=bool(getattr(settings, "llm_cache_breakpoints", False)),
-        model=settings.llm_model,
+        model=resolved_model,
         max_request_bytes=getattr(settings, "llm_max_request_bytes", DEFAULT_LLM_MAX_REQUEST_BYTES),
         timeout=settings.llm_timeout if timeout is None else timeout,
         max_retries=settings.llm_max_retries if max_retries is None else max_retries,
@@ -537,4 +797,6 @@ def make_llm_client_with_overrides(
             else max_backoff_seconds
         ),
         max_concurrency=settings.llm_max_concurrency if max_concurrency is None else max_concurrency,
+        rpm_limit=int(getattr(settings, "llm_model_rpm_limit", 0) or 0),
+        thinking_seconds=thinking_seconds,
     )

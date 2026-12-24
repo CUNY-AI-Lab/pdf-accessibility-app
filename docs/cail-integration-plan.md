@@ -94,7 +94,8 @@ long-running consumer needs only the Gateway, which re-checks every call.
    the AI steps' fallbacks: the Gateway's 401 `invalid_credential`, 403
    `insufficient_scope` (membership ended), and 429 `quota_exceeded` (the
    person's budget or the Lab's ceiling; `x-should-retry: false`, so not
-   retried).
+   retried). A 429 in the model-led version keeps the pages that have
+   passed, if any, and holds the job for the rest.
 4. **Bake-off.** Done 2026-09-24; results in [evaluation.md](evaluation.md).
    `inkling-2-small` has been the default since a second bake-off on
    2026-12-17. In September `qwen3-vl-235b-a22b-instruct` won: its titles
@@ -172,12 +173,14 @@ Design (2026-10-27), in [architecture.md](architecture.md#version-2):
   report with the new statuses.
 - **Limits and deadlines:** uploads stream to R2 one file per request (100
   MB); the page and image preflight runs on the runner before any work. A
-  job's deadline is the earlier of three hours after claim and its Gateway
-  leg's expiry less ten minutes; the Worker refuses to queue work when the
+  job's models may work until the earlier of three hours after claim and its
+  Gateway leg's expiry less ten minutes, and its deadline is an hour after
+  that, to finish the file; the Worker refuses to queue work when the
   leg has under an hour left. Leases last three minutes and are renewed by
-  progress; a job whose host disappears is retried once, then failed. Jobs
-  and files are deleted 12 hours after the last change, with an R2 lifecycle
-  rule as a backstop.
+  progress; a job whose host disappears is retried once, then failed. Up to 50
+  files a person wait in one line and take turns with other people's (see
+  "The line" in `architecture.md`). Finished jobs and files are deleted 12
+  hours after the last change, with an R2 lifecycle rule as a backstop.
 - **Callers and receivers, in deployment order:** (1) Worker
   `cail-pdf-accessibility` with its R2 bucket, Durable Object, `GATEWAY`
   binding, identity JWKS, and runner token; (2) the runner and docling-serve

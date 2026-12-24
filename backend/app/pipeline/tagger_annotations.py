@@ -1,32 +1,38 @@
 """Prepare and tag page links, widgets and other annotations."""
 
 import math
+from collections import Counter
 from typing import Any
 
 import pikepdf
 from docling_core.types.doc.page import TextCellUnit
 from docling_parse.pdf_parsers import DecodePageConfig
 
+from app.pipeline.tagger_fields import FieldPlace, field_box, field_key
 from app.pipeline.tagger_geometry import (
     LINK_TEXT_ELEMENT_TYPES,
+    ContentTarget,
     _as_positive_int,
     _bbox_area,
+    _containment_ratio,
     _element_boxes,
     _normalize_annotation_rect,
     _normalize_text,
     _rect_array_to_bbox,
     _rect_to_bbox,
     _table_cell_bbox,
+    place_by_position,
 )
 from app.pipeline.tagger_link_labels import (
     _best_annotation_source_element,
     _infer_link_contents,
     _infer_widget_accessible_name,
+    _is_generated_label,
 )
 from app.pipeline.tagger_ownership import _best_bbox_match
 from app.pipeline.tagger_semantics import _element_accessible_text
 from app.pipeline.tagger_structure import StructTreeBuilder
-from app.services.form_fields import button_option_name, name_widget_field
+from app.services.form_fields import button_option_name, name_widget_field, spoken_field
 from app.services.pdf_objects import pdf_text
 
 
@@ -170,6 +176,61 @@ def _build_docling_parse_page_widgets(
     return widgets
 
 
+# The share of an element a link covers when the element is the link.
+WHOLE_LINK_SHARE = 0.6
+
+
+def _hide_if_unseen(annotation: pikepdf.Object, has_words: bool) -> bool:
+    """Hide a link that is nothing to anyone, so that nobody hears it. Some
+    software writes one with no size for the second line of a wrapped address,
+    or one on the space before a link. The first can't be seen or clicked, and
+    the second does nothing when it has no destination either."""
+    rect = annotation.get("/Rect")
+    sizeless = isinstance(rect, pikepdf.Array) and len(rect) >= 4 and not _rect_array_to_bbox(rect)
+    empty = not (has_words or any(key in annotation for key in ("/A", "/Dest", "/AA"))) and _is_generated_label(
+        pdf_text(annotation.get("/Contents")).strip(), "", False
+    )
+    if not (sizeless or empty):
+        return False
+    annotation["/F"] = int(annotation.get("/F", 0)) | 2
+    return True
+
+
+def _wordless_under(annotation: pikepdf.Object, elements: list[dict]) -> dict | None:
+    """The picture, or the silent text such as a page's footer, that a link is
+    on: most of the link is in it, and not in any text that is spoken."""
+    rect = _rect_array_to_bbox(annotation.get("/Rect"))
+    if rect is None:
+        return None
+    under = []
+    for element in elements:
+        share = max((_containment_ratio(rect, box) for box in _element_boxes(element)), default=0.0)
+        if share <= 0.5:
+            continue
+        if element.get("type") in LINK_TEXT_ELEMENT_TYPES | {"table"}:
+            return None
+        if element.get("type") in {"figure", "artifact"} and element.get("reading_order") is not None:
+            under.append((share, element))
+    return max(under, key=lambda found: found[0])[1] if under else None
+
+
+def _link_order(annotation: pikepdf.Object, elements: list[dict]) -> float:
+    """Where a link with no text of its own is read on the page."""
+    if under := _wordless_under(annotation, elements):
+        return under["reading_order"] + 0.5
+    rect = _rect_array_to_bbox(annotation.get("/Rect"))
+    order = rect and place_by_position(
+        rect,
+        (
+            (element["reading_order"], box)
+            for element in elements
+            if element.get("reading_order") is not None and element.get("type") != "artifact"
+            for box in _element_boxes(element)
+        ),
+    )
+    return math.inf if order is None else order
+
+
 def _tag_link_annotations(
     page: pikepdf.Page,
     page_ref: pikepdf.Object,
@@ -177,6 +238,7 @@ def _tag_link_annotations(
     page_elements: list[dict[str, Any]] | None = None,
     docling_page_words: list[dict[str, Any]] | None = None,
     docling_page_hyperlinks: list[dict[str, Any]] | None = None,
+    link_words: dict[tuple[int, int], str] | None = None,
 ) -> int:
     """Tag link annotations as /Link struct elements using OBJR."""
     annots = page.get("/Annots")
@@ -185,13 +247,18 @@ def _tag_link_annotations(
 
     has_link_annotation = False
     tagged = 0
-    for idx, annotation in enumerate(annots):
+    # The rest of a link comes after the link itself.
+    for idx, annotation in sorted(
+        enumerate(annots), key=lambda numbered: numbered[1].objgen in builder.rest_of_link
+    ):
         try:
             if annotation.get("/Subtype") != pikepdf.Name("/Link"):
                 continue
         except Exception:
             continue
         has_link_annotation = True
+        if _hide_if_unseen(annotation, annotation.objgen in (link_words or {})):
+            continue
         _normalize_annotation_rect(annotation)
         current_contents = pdf_text(annotation.get("/Contents")).strip()
         inferred_contents = _infer_link_contents(
@@ -199,6 +266,7 @@ def _tag_link_annotations(
             page_elements,
             page_words=docling_page_words,
             page_hyperlinks=docling_page_hyperlinks,
+            own_words=(link_words or {}).get(annotation.objgen, ""),
         )
         if inferred_contents and inferred_contents != current_contents:
             annotation["/Contents"] = pikepdf.String(inferred_contents)
@@ -211,8 +279,18 @@ def _tag_link_annotations(
                 continue
 
         parent_struct = _annotation_parent(annotation, page_elements, builder)
-        if builder.add_link_annotation(page_ref, annotation, parent=parent_struct):
-            tagged += 1
+        # A second link to the same place with no words of its own, such as one
+        # left on the space after the first, is the rest of that one.
+        if annotation.objgen not in (link_words or {}):
+            beside = parent_struct or _annotation_parent(
+                annotation, page_elements, builder, margin=6.0
+            )
+            twin = builder.speaking_link_like(annotation, beside)
+            if twin is not None:
+                builder.rest_of_link[annotation.objgen] = twin
+        with builder.at_reading_order(_link_order(annotation, page_elements or [])):
+            if builder.add_link_annotation(page_ref, annotation, parent=parent_struct):
+                tagged += 1
 
     if has_link_annotation:
         page["/Tabs"] = pikepdf.Name("/S")
@@ -220,62 +298,67 @@ def _tag_link_annotations(
     return tagged
 
 
-def _prepare_link_targets(page: pikepdf.Page, builder: StructTreeBuilder, elements: list[dict]) -> None:
-    """Make link text a nested ownership target before splitting text runs.
-    QuadPoints describe each line of a wrapped link; its Rect alone would
-    also capture unrelated words between those lines."""
+def _link_boxes(annotation: pikepdf.Object) -> list[dict[str, float]]:
+    """Where a link is on the page. QuadPoints describe each line of a wrapped
+    link; its Rect alone would also capture unrelated words between them."""
+    boxes = []
+    quads = annotation.get("/QuadPoints")
+    if isinstance(quads, pikepdf.Array) and len(quads) % 8 == 0:
+        try:
+            for offset in range(0, len(quads), 8):
+                points = [float(quads[offset + i]) for i in range(8)]
+                box = {"l": min(points[::2]), "r": max(points[::2]),
+                       "b": min(points[1::2]), "t": max(points[1::2])}
+                if all(math.isfinite(value) for value in points) and _bbox_area(box) > 0:
+                    boxes.append(box)
+        except (TypeError, ValueError):
+            boxes = []
+    if not boxes and (box := _rect_array_to_bbox(annotation.get("/Rect"))):
+        boxes.append(box)
+    return boxes
+
+
+def _page_link_targets(page: pikepdf.Page, builder: StructTreeBuilder) -> list[ContentTarget]:
+    """Each box of a page's links, for text to belong to."""
     annots = page.get("/Annots")
     if not isinstance(annots, pikepdf.Array):
-        return
+        return []
+    targets = []
     for index, annotation in enumerate(annots):
-        try:
-            if annotation.get("/Subtype") != pikepdf.Name("/Link"):
-                continue
-        except Exception:
+        if not isinstance(annotation, pikepdf.Dictionary) or annotation.get("/Subtype") != "/Link":
             continue
         _normalize_annotation_rect(annotation)
         if not annotation.is_indirect:
-            try:
-                annotation = builder.pdf.make_indirect(pikepdf.Dictionary(annotation))
-                annots[index] = annotation
-            except Exception:
-                continue
-        parent = _best_annotation_source_element(
-            annotation, elements, allowed_types=LINK_TEXT_ELEMENT_TYPES | {"table"},
-        )
-        if parent is None:
-            continue
-        if parent.get("type") == "table" and parent.get("cells"):
-            parent = _best_bbox_match(
-                _rect_array_to_bbox(annotation.get("/Rect")),
-                [dict(cell, bbox=_table_cell_bbox(parent, cell), source=cell)
-                 for cell in parent["cells"] if isinstance(cell, dict)],
-            )
-            if parent is None:
-                continue
-            parent = parent["source"]
-        boxes = []
-        quads = annotation.get("/QuadPoints")
-        if isinstance(quads, pikepdf.Array) and len(quads) % 8 == 0:
-            try:
-                for offset in range(0, len(quads), 8):
-                    points = [float(quads[offset + i]) for i in range(8)]
-                    box = {"l": min(points[::2]), "r": max(points[::2]),
-                           "b": min(points[1::2]), "t": max(points[1::2])}
-                    if all(math.isfinite(value) for value in points) and _bbox_area(box) > 0:
-                        boxes.append(box)
-            except (TypeError, ValueError):
-                boxes = []
-        if not boxes:
-            box = _rect_array_to_bbox(annotation.get("/Rect"))
-            if box:
-                boxes.append(box)
-        parent.setdefault("_link_targets", []).extend((annotation, box) for box in boxes)
+            annotation = builder.pdf.make_indirect(pikepdf.Dictionary(annotation))
+            annots[index] = annotation
+        targets += [
+            ContentTarget(-1, box=box, link_key=annotation.objgen, annotation=annotation)
+            for box in _link_boxes(annotation)
+        ]
+    return targets
 
 
-def _annotation_parent(annotation, elements, builder):
+def _note_whole_links(
+    owners: dict[tuple, ContentTarget | None], builder: StructTreeBuilder
+) -> None:
+    """Note the links that are the element or cell they are in, by how much of
+    its text they hold."""
+    letters: dict[tuple, Counter] = {}
+    for key, owner in owners.items():
+        if owner is not None and key[0].strip():
+            letters.setdefault((owner.elem_idx, owner.cell_key), Counter())[owner.link_key] += 1
+    for held in letters.values():
+        links = [link for link in held if link is not None]
+        if len(links) == 1 and held[links[0]] >= WHOLE_LINK_SHARE * held.total():
+            builder.whole_links.add(links[0])
+
+
+def _annotation_parent(annotation, elements, builder, margin: float = 0.0):
+    # A link on a picture is read after it, not in text that its edge touches.
+    if _wordless_under(annotation, elements or []) and not margin:
+        return None
     source = _best_annotation_source_element(
-        annotation, elements, allowed_types=LINK_TEXT_ELEMENT_TYPES | {"table"},
+        annotation, elements, allowed_types=LINK_TEXT_ELEMENT_TYPES | {"table"}, margin=margin,
     )
     if source is None or source.get("type") != "table":
         return builder.source_element_struct(source)
@@ -287,10 +370,13 @@ def _annotation_parent(annotation, elements, builder):
 
 def _widget_label_order(annotation: pikepdf.Object, elements: list[dict]) -> float | None:
     """Place a field just after the closest label to its left on the same
-    line, or, failing that, the closest text above it."""
+    line, or, failing that, the closest text above it. The label of a checkbox
+    or radio button is the text that follows it (WCAG technique G162)."""
     rect = _rect_array_to_bbox(annotation.get("/Rect"))
     if rect is None:
         return None
+    _, kind = spoken_field(annotation) or ("", "")
+    follows = []
     same_line = []
     above = []
     for element in elements:
@@ -303,9 +389,13 @@ def _widget_label_order(annotation: pikepdf.Object, elements: list[dict]) -> flo
             middle = (box["b"] + box["t"]) / 2
             if rect["b"] <= middle <= rect["t"] and box["l"] < rect["l"]:
                 same_line.append((max(0, rect["l"] - box["r"]), -order, order))
+            elif rect["b"] <= middle <= rect["t"] and kind in {"checkbox", "radio button"}:
+                follows.append((box["l"] - rect["r"], order))
             elif box["b"] >= rect["t"]:
                 horizontal_gap = max(box["l"] - rect["r"], rect["l"] - box["r"], 0)
                 above.append((box["b"] - rect["t"], horizontal_gap, -order, order))
+    if follows:
+        return min(follows)[-1] - 0.5
     if same_line:
         return min(same_line)[-1] + 0.5
     if above:
@@ -319,8 +409,10 @@ def _tag_widget_annotations(
     builder: StructTreeBuilder,
     docling_page_widgets: list[dict[str, Any]] | None = None,
     page_elements: list[dict[str, Any]] | None = None,
+    places: dict[tuple[float, ...], FieldPlace] | None = None,
 ) -> int:
-    """Tag widget annotations as /Form struct elements using OBJR."""
+    """Tag widget annotations as /Form struct elements using OBJR, each where
+    ``places`` has it or else after its label."""
     annots = page.get("/Annots")
     if not isinstance(annots, pikepdf.Array):
         return 0
@@ -353,11 +445,29 @@ def _tag_widget_annotations(
             except Exception:
                 continue
 
-        with builder.at_reading_order(_widget_label_order(annotation, page_elements or [])):
-            if builder.add_widget_annotation(page_ref, annotation, parent=_annotation_parent(annotation, page_elements, builder)):
+        box = field_box(annotation)
+        place = (places or {}).get(field_key(box)) if box is not None else None
+        parent = _struct_of(place, builder) if place is not None else None
+        order = _widget_label_order(annotation, page_elements or [])
+        if place is not None and parent is None and (place.after or place.element.get("type") == "table"):
+            # In a row the table has no words in, so not one of its cells.
+            order = place.element.get("reading_order", 0) + 1 - 0.5 / (1 + place.turn)
+        with builder.at_reading_order(order):
+            if builder.add_widget_annotation(
+                page_ref, annotation, parent=parent, part=place.part if place is not None and parent is not None else None
+            ):
                 tagged += 1
 
     return tagged
+
+
+def _struct_of(place: FieldPlace, builder: StructTreeBuilder) -> pikepdf.Object | None:
+    """The tag of the element or cell a field is in, if it is in one."""
+    if place.after:
+        return None
+    if place.element.get("type") != "table":
+        return builder.source_element_struct(place.element)
+    return builder._fragmented_table_cache.get(id(place.element), {}).get(place.cell) if place.cell else None
 
 
 def _tag_generic_annotations(

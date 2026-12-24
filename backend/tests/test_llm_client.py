@@ -1,13 +1,16 @@
 import asyncio
+import json
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from app.services import llm_client
 from app.services.llm_client import (
     LlmClient,
     ModelAccessRefused,
     ModelEndpoint,
+    StillThinking,
     job_model_access,
     make_llm_client,
     model_service_failure,
@@ -30,7 +33,7 @@ def test_llm_client_honors_retry_after_header(monkeypatch):
     attempts = {"count": 0}
     sleeps: list[float] = []
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         attempts["count"] += 1
         request = client.client.build_request("POST", path, json=json)
         if attempts["count"] == 1:
@@ -65,7 +68,7 @@ def test_a_model_missing_from_the_catalog_is_asked_again(monkeypatch, code, answ
     )
     remaining = list(answers)
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         request = client.client.build_request("POST", path, json=json)
         if (status := remaining.pop(0)) == 200:
             return _ok_response(request)
@@ -105,7 +108,7 @@ def test_llm_client_retries_transport_error_then_succeeds(monkeypatch):
     attempts = {"count": 0}
     sleeps: list[float] = []
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         attempts["count"] += 1
         request = client.client.build_request("POST", path, json=json)
         if attempts["count"] < 3:
@@ -137,7 +140,7 @@ def test_llm_client_limits_concurrency(monkeypatch):
     )
     state = {"active": 0, "max_seen": 0}
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         state["active"] += 1
         state["max_seen"] = max(state["max_seen"], state["active"])
         try:
@@ -172,7 +175,7 @@ def test_llm_client_tracks_usage_cost(monkeypatch):
         max_concurrency=1,
     )
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         request = client.client.build_request("POST", path, json=json)
         return _ok_response(
             request,
@@ -215,7 +218,7 @@ def test_a_read_timeout_is_not_repeated(monkeypatch):
     )
     attempts = {"count": 0}
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         attempts["count"] += 1
         request = client.client.build_request("POST", path, json=json)
         raise httpx.ReadTimeout("no answer in time", request=request)
@@ -240,7 +243,7 @@ def _refusing_client(monkeypatch, response: httpx.Response, *, max_retries: int 
     )
     posts: list[str] = []
 
-    async def fake_post(path, json):
+    async def fake_post(path, json, headers):
         posts.append(path)
         response.request = client.client.build_request("POST", path, json=json)
         return response
@@ -259,6 +262,7 @@ def _refusing_client(monkeypatch, response: httpx.Response, *, max_retries: int 
         (401, {}, "invalid_credential"),
         (403, {}, "insufficient_scope"),
         (429, {"x-should-retry": "false"}, "quota_exceeded"),
+        (429, {"x-should-retry": "false"}, "job_time_limit"),
     ],
 )
 def test_refused_credential_ends_the_jobs_model_calls(monkeypatch, status, headers, code):
@@ -287,13 +291,14 @@ def test_refused_credential_ends_the_jobs_model_calls(monkeypatch, status, heade
     assert "refused" not in str(refusal)
 
 
-def test_retryable_rate_limit_is_not_a_refusal(monkeypatch):
+def test_a_busy_model_is_waited_out_and_is_not_a_refusal(monkeypatch):
     response = httpx.Response(
         429,
-        headers={"x-should-retry": "true"},
+        headers={"x-should-retry": "true", "retry-after": "0"},
         json={"error": {"code": "upstream_rate_limited", "message": "busy"}},
     )
-    client, posts = _refusing_client(monkeypatch, response, max_retries=1)
+    monkeypatch.setattr(llm_client, "_FIRST_GAP_SECONDS", 0.0)
+    client, posts = _refusing_client(monkeypatch, response, max_retries=0)
 
     async def run():
         with job_model_access() as access:
@@ -303,7 +308,58 @@ def test_retryable_rate_limit_is_not_a_refusal(monkeypatch):
 
     assert asyncio.run(run()) is None
     asyncio.run(client.close())
-    assert len(posts) == 2
+    assert len(posts) == 1 + llm_client.BUSY_RETRIES
+
+
+def test_one_person_out_of_budget_does_not_slow_the_others():
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.headers["authorization"] == "Bearer spent":
+            return httpx.Response(
+                429, headers={"x-should-retry": "false"}, json={"error": {"code": "quota_exceeded"}}, request=request
+            )
+        return _ok_response(request)
+
+    async def run() -> float:
+        spent, good = (LlmClient("https://gateway.test/v1", "", "shared") for _ in range(2))
+        for client, key in ((spent, "spent"), (good, "good")):
+            await client.client.aclose()
+            client.client = httpx.AsyncClient(
+                transport=httpx.MockTransport(answer), base_url=client.base_url,
+                headers={"authorization": f"Bearer {key}"},
+            )
+        for _ in range(3):
+            with job_model_access(), pytest.raises(ModelAccessRefused):
+                await spent.chat_completion([])
+        started = asyncio.get_running_loop().time()
+        for _ in range(3):
+            await good.chat_completion([])
+        return asyncio.get_running_loop().time() - started
+
+    assert asyncio.run(run()) < llm_client._FIRST_GAP_SECONDS
+
+
+def test_jobs_take_turns_however_many_requests_each_has():
+    async def run() -> list[str]:
+        turns, went = llm_client._Turns(), []
+
+        async def request(job: int, name: str) -> None:
+            async with turns.turn(job):
+                went.append(name)
+                await asyncio.sleep(0)
+
+        async with turns.turn(1):
+            waiting = [asyncio.create_task(request(1, f"big {n}")) for n in range(4)]
+            waiting += [asyncio.create_task(request(2, f"small {n}")) for n in range(2)]
+            await asyncio.sleep(0)
+            waiting[1].cancel()
+        # Cancelled as its turn comes: the turn goes on to the next.
+        waiting[0].cancel()
+        await asyncio.gather(*waiting, return_exceptions=True)
+        async with turns.turn(3):
+            went.append("later")
+        return went
+
+    assert asyncio.run(run()) == ["small 0", "small 1", "big 2", "big 3", "later"]
 
 
 def test_job_endpoint_replaces_the_settings_key():
@@ -333,3 +389,96 @@ def test_job_endpoint_replaces_the_settings_key():
     assert job_client.client.headers["x-pdf-job-token"] == "lease"
     asyncio.run(app_client.close())
     asyncio.run(job_client.close())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thinking_seconds", [None, 5])
+async def test_a_conversation_is_named_to_the_gateway_and_not_to_the_model(thinking_seconds):
+    sent = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append((request.headers.get("x-cail-session-id"), json.loads(request.content)))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    client = LlmClient("https://gw.example/v1", "", "writer", thinking_seconds=thinking_seconds)
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="https://gw.example/v1")
+    await client.chat_completion([], conversation="page 3", temperature=1)
+    await client.chat_completion([], temperature=1)
+    await client.close()
+
+    assert [name for name, _ in sent] == ["page 3", None]
+    assert sent[0][1] == sent[1][1] and "conversation" not in sent[0][1]
+
+
+def _streaming_client(events: list[tuple[float, dict | str]], thinking_seconds: float) -> LlmClient:
+    """A client whose model sends each event after a wait."""
+
+    class Written(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for wait, event in events:
+                await asyncio.sleep(wait)
+                yield f"data: {event if isinstance(event, str) else json.dumps(event)}\n\n".encode()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)
+        assert sent["stream"] and sent["stream_options"] == {"include_usage": True}
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Written(), request=request)
+
+    client = LlmClient("https://gw.example/v1", "", "writer", max_retries=0, thinking_seconds=thinking_seconds)
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="https://gw.example/v1")
+    return client
+
+
+def _delta(ended: str | None = None, **delta: object) -> dict:
+    return {"choices": [{"index": 0, "delta": delta, "finish_reason": ended}]}
+
+
+def _call_part(index: int, arguments: str, name: str = "") -> dict:
+    begun = {"id": f"call-{index}", "type": "function"} if name else {}
+    function = {"arguments": arguments} | ({"name": name} if name else {})
+    return _delta(tool_calls=[begun | {"index": index, "function": function}])
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_has_begun_may_take_longer_than_the_time_to_think():
+    client = _streaming_client(
+        [
+            (0, _delta(role="assistant", content="")),
+            (0, _delta(reasoning="Two ")),
+            (0, _delta(reasoning="tables.")),
+            (0, _call_part(0, '{"html": ', "write_table")),
+            (0.1, _call_part(0, '"<table>"}')),
+            (0.1, _call_part(1, "{}", "finish")),
+            (0, _delta(ended="tool_calls")),
+            (0, {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 9}}),
+            (0, "[DONE]"),
+        ],
+        thinking_seconds=0.05,
+    )
+    with track_llm_usage() as usage:
+        answer = await client.chat_completion([{"role": "user", "content": "Write them"}])
+    await client.close()
+
+    [choice] = answer["choices"]
+    assert choice["finish_reason"] == "tool_calls" and choice["message"]["reasoning"] == "Two tables."
+    assert [(c["id"], c["function"]["name"], json.loads(c["function"]["arguments"])) for c in choice["message"]["tool_calls"]] == [
+        ("call-0", "write_table", {"html": "<table>"}), ("call-1", "finish", {}),
+    ]
+    assert answer["usage"]["completion_tokens"] == 9 and usage.completion_tokens == 9
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_only_thinks_is_given_up():
+    client = _streaming_client([(0.03, _delta(reasoning="Wait. ")) for _ in range(20)], thinking_seconds=0.05)
+    with pytest.raises(StillThinking):
+        await client.chat_completion([{"role": "user", "content": "Write them"}])
+    await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", [_delta(content="and"), {"error": {"message": "The model stopped"}}])
+async def test_an_answer_that_breaks_off_is_not_taken_for_a_whole_one(last):
+    client = _streaming_client([(0, _delta(content="Boats ")), (0, last)], thinking_seconds=5)
+    with pytest.raises(httpx.RemoteProtocolError):
+        await client.chat_completion([{"role": "user", "content": "Write them"}])
+    await client.close()

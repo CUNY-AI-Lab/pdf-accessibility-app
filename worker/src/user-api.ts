@@ -3,7 +3,7 @@
  * error details. Uploads stream to R2 one file per request.
  */
 import { makeZip } from "client-zip";
-import type { JobRecord } from "./board";
+import { type JobRecord, LIMITS, type SignIn } from "./board";
 import { batchReport } from "./batch-report";
 import {
   type AppliedChange,
@@ -14,6 +14,7 @@ import {
   editRequestSchema,
   jsonValue,
   OUTPUT_READY_STATUSES,
+  pipelineSchema,
   type ReviewAction,
   reviseRequestSchema,
 } from "./contract";
@@ -33,10 +34,11 @@ const DETAILS = {
     "In-app review is only available after the app reaches a complete or manual-remediation output.",
   stale: "This figure decision is no longer pending review. Refresh to see the latest job state.",
   perPerson:
-    "You already have too many queued or processing jobs. Wait for current jobs to finish before uploading more PDFs.",
-  global: "The server is already processing the maximum number of PDFs. Try again after current jobs finish.",
+    `You already have ${LIMITS.activePerPerson} PDFs waiting or being worked on. Upload more as those finish.`,
+  global: "The line is full right now. Try again after some PDFs finish.",
   signInEnding: "Your sign-in ends soon. Sign in again, then upload the PDF.",
   uploadExpired: "The upload did not finish in time. Try again.",
+  newVersionOff: "The new version is turned off right now. Upload the PDF without it.",
 };
 
 const ACTION_REPLIES = {
@@ -86,7 +88,7 @@ export async function handleApi(request: Request, env: Env, path: string, person
 
   const jobId = parts[1] ?? "";
   const board = jobBoard(env);
-  const job = await board.getJob(person.subject, jobId);
+  const job = await board.getJob(person.subject, jobId, signIn(person));
   if (job === null) return detail(404, DETAILS.notFound);
   const rest = parts.slice(2);
 
@@ -211,9 +213,14 @@ async function file(env: Env, job: JobRecord, name: string, disposition: string 
   return new Response(object.body, { headers });
 }
 
+/** What a visit brings for the person's waiting PDFs. */
+function signIn({ gatewayJwt, gatewayExpiresAt }: Person): SignIn {
+  return { gatewayJwt, gatewayExpiresAt };
+}
+
 async function listJobs(request: Request, env: Env, person: Person): Promise<Response> {
   const status = new URL(request.url).searchParams.get("status");
-  const jobs = (await jobBoard(env).listJobs(person.subject)).filter((job) => status === null || job.status === status);
+  const jobs = (await jobBoard(env).listJobs(person.subject, signIn(person))).filter((job) => status === null || job.status === status);
   return json({ jobs: jobs.map((job) => jobResponse(job, false)), total: jobs.length });
 }
 
@@ -262,6 +269,9 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
   const length = Number(declared);
   if (!Number.isInteger(length) || length <= 0 || request.body === null) return detail(400, "File is empty");
   if (length > MAX_UPLOAD_BYTES) return detail(413, "File too large");
+  const pipeline = pipelineSchema.safeParse(new URL(request.url).searchParams.get("pipeline") ?? "standard");
+  if (!pipeline.success) return detail(422, "Unknown pipeline");
+  if (pipeline.data === "model_led" && env.MODEL_LED_JOBS !== "on") return detail(409, DETAILS.newVersionOff);
 
   const board = jobBoard(env);
   const admitted = await board.admit(person.subject, person.gatewayExpiresAt, now);
@@ -330,6 +340,7 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
       owner: person.subject,
       originalFilename: filename,
       fileSizeBytes: length,
+      pipeline: pipeline.data,
       gatewayJwt: person.gatewayJwt,
       gatewayExpiresAt: person.gatewayExpiresAt,
       now: Date.now(),

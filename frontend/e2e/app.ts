@@ -54,7 +54,7 @@ export class App {
     job("held", "manual_remediation", { validation_compliant: false, has_html: true, classification: "scanned" }),
     job("running", "processing", { steps: steps(3) }),
     job("failed", "failed", { error: "The document could not be read.", steps: [...steps(2).slice(0, 2), { step_name: "structure", status: "failed", error: "The document could not be read." }] }),
-    job("queued", "queued", { steps: [] }),
+    job("queued", "queued", { steps: [], ahead: 11 }),
   ].map((item) => [item.id, item]));
   figures = [figure(1, "pending_review"), figure(2, "pending_review"), figure(3, "kept")];
   /** Answers every write with this error while set. */

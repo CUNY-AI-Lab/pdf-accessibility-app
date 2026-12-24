@@ -1,6 +1,7 @@
 """Structure-only recovery keeps visible text and marked-content owners."""
 
 import copy
+import re
 import textwrap
 
 import pikepdf
@@ -12,7 +13,7 @@ from app.pipeline.page_glyphs import PdfGlyphReader, union_bbox
 from app.pipeline.tagger_table_intelligence import _model_table_layout
 from app.pipeline.tagger_table_structure import _continued_table, _mark_table_continuation
 from app.pipeline.tagger_tables import _infer_table_headers
-from app.services.structure_text import screen_reader_text
+from app.services.structure_text import CONTINUES, screen_reader_page_markdown, screen_reader_text
 from app.services.table_decisions import queue_table_decisions
 from tests.pdf_fixtures import rendered
 from tests.test_tagger_tables import _assert_table, _fixture, _tables, _tag
@@ -629,6 +630,31 @@ async def test_continued_rows_join_the_table_and_take_its_model_headers(tmp_path
 LAYOUT = dict(suggested_action="reclassify_region", resolved_kind="text_block", confidence="low")
 
 
+@pytest.mark.parametrize("page", [0, 1])
+async def test_both_pages_of_a_table_are_made_to_read_either(tmp_path, page):
+    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
+    source, structure = await two_pages(tmp_path, STEPS, MORE, decisions)
+    whole, part = tmp_path / "whole.pdf", tmp_path / "part.pdf"
+    await tagger.tag_pdf(source, whole, structure, [], language="en")
+    result = await tagger.tag_pdf(source, part, structure, [], language="en", only_pages={page})
+    assert result.pages_tagged == {0, 1}
+    assert screen_reader_page_markdown(part) == screen_reader_page_markdown(whole)
+
+
+async def test_a_continued_part_keeps_its_own_language(tmp_path):
+    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
+    source, structure = await two_pages(tmp_path, STEPS, MORE, decisions)
+    structure["elements"][1]["lang"] = "es"
+    output = tmp_path / "output.pdf"
+    await tagger.tag_pdf(source, output, structure, [], language="en")
+    first, second = screen_reader_page_markdown(output)[0]
+    assert 'lang="es"' not in first
+    # Whoever reads the first page alone is told that the table goes on.
+    assert first.endswith(f"{CONTINUES}</table>")
+    assert second.startswith("<table continued>")
+    assert second.count('<tr lang="es">') == len(MORE)
+
+
 @pytest.mark.parametrize("change", ["layout", "headers", "lower", "shift", "own_layout"])
 def test_continuation_follows_the_layout_the_model_made_of_the_table(change):
     """The model made the table on page one a text block. The table that
@@ -806,3 +832,85 @@ async def test_name_code_legend_keeps_its_row_headers_against_a_weak_reclassific
         return
     _assert_table(output, rows, {(r, c): "Row" for r in range(3) for c in (0, 2)})
     assert statuses == (["kept_table"] if decision else [])
+
+
+async def test_a_header_row_printed_again_where_a_table_goes_on_is_not_missing(tmp_path):
+    """The next page repeats the table's header row, which is left silent as
+    a repeat: the check that finds words never spoken says why, not that they
+    are missing."""
+    from app.config import get_settings
+    from app.services.model_led_plan import RemediationPlan
+
+    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
+    source, structure = await two_pages(tmp_path, STEPS, [STEPS[0], *MORE], decisions)
+    plan = RemediationPlan(source, structure, source.name, get_settings())
+    await plan.handle_compile_and_verify(adopt=True)
+    assert plan.reading(1).startswith("<table continued>")
+    assert not plan.undecided_lines(1)
+    assert "No." in plan.silent_note(1) and "header row" in plan.silent_note(1)
+    # Nor are words given to its cells, though those of the row below are heard.
+    [table] = [eid for eid, elem in plan.page_elements(1) if elem["type"] == "table"]
+    named = [{"row": row, "col": 0, "actual_text": words} for row, words in ((0, "Number"), (1, "Third"))]
+    assert plan.handle_update_cells(table, named)["ok"]
+    await plan.read_back()
+    assert "Third" in plan.reading(1) and "Number" not in plan.reading(1)
+    assert not plan.unfinished([1])
+
+
+@pytest.mark.parametrize("decided", [(0,), (0, 1)])
+async def test_a_header_with_a_blank_cell_printed_again_is_still_a_repeat(tmp_path, decided):
+    from app.config import get_settings
+    from app.services.model_led_plan import RemediationPlan
+
+    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
+    top = [*STEPS[0][:-1], ""]
+    source, structure = await two_pages(tmp_path, [top, *STEPS[1:]], [top, *MORE], decisions)
+    for elem in structure["elements"]:
+        # The layout step leaves a blank cell out. A fixer's table has it.
+        elem["cells"] = [cell for cell in elem.get("cells", []) if cell["text"]]
+    plan = RemediationPlan(source, structure, source.name, get_settings())
+    await plan.handle_compile_and_verify(adopt=True)
+    for page in decided:
+        [table] = [eid for eid, e in plan.page_elements(page) if e["type"] == "table"]
+        assert plan.handle_update_table(table, header_rows=1)["ok"]
+    await plan.read_back()
+    assert plan.reading(1).startswith("<table continued>") and top[0] not in plan.reading(1)
+    # The steps' numbers are the headers of their rows on both pages.
+    assert f"<th>{STEPS[1][0]}</th>" in plan.reading(0) and f"<th>{MORE[0][0]}</th>" in plan.reading(1)
+    assert "header row" in plan.silent_note(1)
+
+
+async def test_a_fixer_says_whether_a_table_goes_on_from_the_page_before(tmp_path):
+    from app.config import get_settings
+    from app.services.model_led_plan import RemediationPlan
+
+    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
+    source, structure = await two_pages(tmp_path, STEPS, MORE, decisions)
+    plan = RemediationPlan(source, structure, source.name, get_settings())
+    await plan.handle_compile_and_verify(adopt=True)
+    assert plan.reading(1).startswith("<table continued>")
+    [first], [second] = (
+        [eid for eid, e in plan.page_elements(page) if e["type"] == "table"] for page in (0, 1)
+    )
+
+    # Nobody has said that it goes on, and it still has one header column.
+    for page, headers in ((first, 1), (second, 0), (first, 1)):
+        assert plan.handle_update_table(page, header_cols=headers)["ok"]
+        await plan.read_back()
+        for reading in map(plan.reading, (0, 1)):
+            body = [row for row in re.findall("<tr>.*</tr>", reading) if "<td>" in row]
+            assert body and all(row.startswith("<tr><th>") == bool(headers) for row in body)
+
+    assert plan.handle_update_table(second, continued_from_page_before=False)["ok"]
+    await plan.read_back()
+    assert plan.reading(1).startswith("<table>")
+
+    # Said to go on, it does, wherever the page has it.
+    table = plan._by_id()[second]
+    assert plan.handle_update_table(second, continued_from_page_before=True)["ok"]
+    await plan.read_back()
+    assert plan.reading(1).startswith("<table continued>")
+
+    assert "no table" in plan.handle_update_table(first, continued_from_page_before=True)["error"]
+    table["num_cols"] += 1
+    assert "columns" in plan.handle_update_table(second, continued_from_page_before=True)["error"]

@@ -1278,6 +1278,9 @@ class _FidelityInputs:
     source_text_error: str | None
     output_text: str
     output_text_error: str | None
+    # Its text before any corrected words took the place of others in it, to
+    # tell what tagging kept of the source's.
+    kept_text: str
     original_source_text: str
     has_text_layer: bool
     meaningful_structure_elements: int
@@ -1394,6 +1397,7 @@ def _build_fidelity_inputs(
     input_pdf: Path,
     output_pdf: Path,
     comparison_source_pdf: Path | None = None,
+    text_as_tagged: str | None = None,
     structure_json: dict[str, Any],
     alt_entries: list[dict[str, Any]],
     validation_report: dict[str, Any],
@@ -1501,6 +1505,7 @@ def _build_fidelity_inputs(
         source_text_error=source_text_error,
         output_text=output_text,
         output_text_error=output_text_error,
+        kept_text=output_text if text_as_tagged is None else text_as_tagged,
         original_source_text=original_source_text,
         has_text_layer=has_text_layer,
         meaningful_structure_elements=meaningful_structure_elements,
@@ -1689,10 +1694,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
         )
     elif (
         len(inputs.source_text) >= TEXT_SAMPLE_MIN_CHARS
-        and len(inputs.output_text) >= TEXT_SAMPLE_MIN_CHARS
+        and len(inputs.kept_text) >= TEXT_SAMPLE_MIN_CHARS
     ):
-        similarity = SequenceMatcher(None, inputs.source_text, inputs.output_text).ratio()
-        length_ratio = len(inputs.output_text) / max(len(inputs.source_text), 1)
+        similarity = SequenceMatcher(None, inputs.source_text, inputs.kept_text).ratio()
+        length_ratio = len(inputs.kept_text) / max(len(inputs.source_text), 1)
         status = "pass"
         original_similarity = None
         original_length_ratio = None
@@ -1701,9 +1706,9 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             and len(inputs.original_source_text) >= TEXT_SAMPLE_MIN_CHARS
         ):
             original_similarity = SequenceMatcher(
-                None, inputs.original_source_text, inputs.output_text
+                None, inputs.original_source_text, inputs.kept_text
             ).ratio()
-            original_length_ratio = len(inputs.output_text) / max(
+            original_length_ratio = len(inputs.kept_text) / max(
                 len(inputs.original_source_text), 1
             )
             if (
@@ -1735,8 +1740,8 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             # adds text from images, so we measure whether the *original* text
             # is preserved (containment + preservation) rather than whether the
             # texts match symmetrically.
-            containment = partial_ratio(inputs.source_text, inputs.output_text)
-            preservation = _compute_preservation(inputs.source_text, inputs.output_text)
+            containment = partial_ratio(inputs.source_text, inputs.kept_text)
+            preservation = _compute_preservation(inputs.source_text, inputs.kept_text)
 
             if (
                 containment < FIDELITY_THRESHOLDS.ocr_containment_fail
@@ -1798,7 +1803,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                         "containment": round(containment, 1),
                         "preservation": round(preservation, 4),
                         "source_chars": len(inputs.source_text),
-                        "output_chars": len(inputs.output_text),
+                        "output_chars": len(inputs.kept_text),
                         "comparison_source": "retag_input"
                         if inputs.using_alternate_source
                         else "original_input",
@@ -1874,7 +1879,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                         "similarity": round(similarity, 4),
                         "length_ratio": round(length_ratio, 4),
                         "source_chars": len(inputs.source_text),
-                        "output_chars": len(inputs.output_text),
+                        "output_chars": len(inputs.kept_text),
                         "comparison_source": "retag_input"
                         if inputs.using_alternate_source
                         else "original_input",
@@ -1905,7 +1910,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             blocking=False,
             metadata={
                 "source_chars": len(inputs.source_text),
-                "output_chars": len(inputs.output_text),
+                "output_chars": len(inputs.kept_text),
             },
         )
         out.checks.append(
@@ -1915,7 +1920,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 "message": "The remediated PDF has little or no extractable text.",
                 "metrics": {
                     "source_chars": len(inputs.source_text),
-                    "output_chars": len(inputs.output_text),
+                    "output_chars": len(inputs.kept_text),
                     "classification": inputs.classification or "unknown",
                 },
             }
@@ -1928,7 +1933,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 "message": "Skipped text-drift comparison due to limited extractable text.",
                 "metrics": {
                     "source_chars": len(inputs.source_text),
-                    "output_chars": len(inputs.output_text),
+                    "output_chars": len(inputs.kept_text),
                     "classification": inputs.classification or "unknown",
                     **(
                         {"source_error": inputs.source_text_error}
@@ -1951,6 +1956,17 @@ def _coverage_margin_position(word: str, box, width: float, height: float):
     if y <= 0.10 or y >= 0.90 or x <= 0.10 or x >= 0.90:
         return re.sub(r"\d+", "#", word), round(x, 2), round(y, 2)
     return None
+
+
+def _passed_review(inputs: _FidelityInputs, page: int) -> bool:
+    """Whether the models that compared this page (1-based) with its picture,
+    and saw which of its lines are not spoken, left nothing wrong on it."""
+    if not _reviewed(inputs):
+        return False
+    audit = inputs.structure_json["model_led_harness_audit"]
+    return page not in (audit.get("unreviewed_pages") or []) and not any(
+        problem.get("page") == page for problem in audit.get("unresolved") or []
+    )
 
 
 def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
@@ -2021,6 +2037,8 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
 
         pages = []
         overall_raw: Counter = Counter()
+        # Words of pages no reviewer has passed. Only these can hold the file.
+        unpassed_raw: Counter = Counter()
         overall_heard = Counter(_coverage_words(heard_text))
         for number, (words, heard) in enumerate(zip(raw_pages, heard_pages, strict=True), start=1):
             eligible = Counter(word for word, pos in words if pos is None or repeated[pos] < 3)
@@ -2047,6 +2065,8 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
                 }
             )
             overall_raw.update(eligible)
+            if not _passed_review(inputs, number):
+                unpassed_raw.update(eligible)
         total = overall_raw.total()
         matched = (overall_raw & overall_heard).total()
         coverage = matched / total if total else 1.0
@@ -2058,9 +2078,17 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
             page for page in pages
             if page["eligible_words"] >= min_page and page["missing_words"] >= min_missing
         ]
-        failing_pages = [page["page"] for page in substantial_pages if page["coverage"] < fail]
+        low_pages = [page["page"] for page in substantial_pages if page["coverage"] < fail]
+        # A scan's text layer can be mostly noise. Whoever saw the picture knows
+        # better than a count of its words whether something is missing.
+        reviewed_pages = [page for page in low_pages if _passed_review(inputs, page)]
+        failing_pages = [page for page in low_pages if page not in reviewed_pages]
         warning_pages = [page["page"] for page in pages if page["coverage"] < warn]
-        blocking = (coverage < fail and total - matched >= min_missing) or bool(failing_pages)
+        unpassed_total = unpassed_raw.total()
+        unpassed_matched = (unpassed_raw & overall_heard).total()
+        blocking = (
+            unpassed_total - unpassed_matched >= min_missing and unpassed_matched < fail * unpassed_total
+        ) or bool(failing_pages)
         advisory = coverage < warn or bool(warning_pages)
         metrics = {
             "coverage": coverage,
@@ -2082,6 +2110,7 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
             "min_missing_words": min_missing,
             "blocking_pages": failing_pages,
             "advisory_pages": warning_pages,
+            "low_pages_passed_in_review": reviewed_pages,
             "pages": pages,
         }
     except Exception as exc:
@@ -2418,7 +2447,16 @@ def _check_table_readability(tagging_metrics: dict[str, Any], out: _FidelityColl
     )
 
 
+def _reviewed(inputs: _FidelityInputs) -> bool:
+    """Whether models compared every page with what is spoken for it."""
+    audit = inputs.structure_json.get("model_led_harness_audit")
+    return isinstance(audit, dict) and audit.get("review") not in {None, "off"}
+
+
 def _check_table_headers(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
+    if _reviewed(inputs):
+        # Whether a table is printed with headers was judged from its picture.
+        return
     try:
         missing = _output_tables_without_headers(inputs.output_pdf)
     except Exception as exc:
@@ -3132,12 +3170,84 @@ def _check_font_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollector) 
         )
 
 
+def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
+    """Hold a document whose model-led review (model_led_remediation) did not
+    end with every page passing."""
+    if not _reviewed(inputs):
+        return
+    audit = inputs.structure_json["model_led_harness_audit"]
+    unresolved = audit.get("unresolved") or []
+    unreviewed = audit.get("unreviewed_pages") or []
+    for number, problem in enumerate(unresolved):
+        page = problem.get("page")
+        out.add_task(
+            f"review:independent_review:{number}",
+            task_type="content_fidelity",
+            title=f"Check page {page}" if page else "Check the document's title and headings",
+            detail=" ".join(
+                part
+                for part in (
+                    problem.get("problem"),
+                    f"The words: \u201c{problem['quote']}\u201d." if problem.get("quote") else "",
+                    problem.get("fix"),
+                    f"Not fixed automatically: {problem['cannot_fix']}" if problem.get("cannot_fix") else "",
+                )
+                if part
+            ),
+            severity="high",
+            metadata={
+                "check": "independent_review",
+                "kind": problem.get("kind"),
+                "pages_to_check": [page] if page else [],
+            },
+        )
+    if audit["review"] == "incomplete":
+        out.add_task(
+            "review:independent_review:incomplete",
+            task_type="content_fidelity",
+            title="Some pages were not reviewed" if unreviewed else "The document as a whole was not reviewed",
+            detail=(
+                f"{audit['stopped']} The other pages were finished and checked, and are kept in this file. "
+                "You can also check these pages by hand."
+                if unreviewed and audit.get("stopped")
+                else
+                "The models that check each page did not give an answer for all of it. Uploading "
+                "the PDF again should finish the review, or check these pages by hand."
+                if unreviewed
+                else "Every page was reviewed. The last check, of the title, language, headings and "
+                "bookmarks together, got no answer. Check those by hand; the pages need no second review."
+            )
+            + (
+                " The document's title, language, headings and bookmarks still need checking too."
+                if unreviewed and audit.get("whole_unreviewed")
+                else ""
+            ),
+            severity="high",
+            metadata={"check": "independent_review", "pages_to_check": unreviewed},
+        )
+    passed = audit["review"] == "passed"
+    out.checks.append(
+        {
+            "check": "independent_review",
+            "status": "pass" if passed else "fail",
+            "message": "Models that had not worked on the document compared every page with what a "
+            "screen reader says for it.",
+            "metrics": {
+                "unresolved_problems": len(unresolved),
+                "unreviewed_pages": len(unreviewed),
+                "rounds": audit.get("rounds", 0),
+            },
+        }
+    )
+
+
 @inspection_scope()
 def assess_fidelity(
     *,
     input_pdf: Path,
     output_pdf: Path,
     comparison_source_pdf: Path | None = None,
+    text_as_tagged: str | None = None,
     structure_json: dict[str, Any],
     alt_entries: list[dict[str, Any]],
     validation_report: dict[str, Any],
@@ -3150,6 +3260,7 @@ def assess_fidelity(
         input_pdf=input_pdf,
         output_pdf=output_pdf,
         comparison_source_pdf=comparison_source_pdf,
+        text_as_tagged=text_as_tagged,
         structure_json=structure_json,
         alt_entries=alt_entries,
         validation_report=validation_report,
@@ -3179,6 +3290,7 @@ def assess_fidelity(
     _check_link_text(inputs, out)
     _check_internal_links(inputs, out)
     _check_font_text_fidelity(inputs, out)
+    _check_independent_review(inputs, out)
     report, tasks = out.result()
     apply_release_policy(report, tasks, compliant=bool(validation_report.get("compliant")))
     return report, tasks

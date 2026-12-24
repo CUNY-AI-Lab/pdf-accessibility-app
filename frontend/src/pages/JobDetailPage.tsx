@@ -5,7 +5,7 @@ import { disclosureTransition, type DisclosureState } from "../state/modes";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useJob, useReviewContext } from "../api/jobs";
 import { useDeleteConfirmation } from "../hooks/useDeleteConfirmation";
-import { complianceOutcome, downloadCapabilities, OUTCOME_TITLES, projectJobView } from "../state/jobView";
+import { complianceOutcome, downloadCapabilities, OUTCOME_TITLES, placeInLine, projectJobView } from "../state/jobView";
 import ConfirmDialog from "../components/ConfirmDialog";
 import { ChevronLeftIcon, ChevronRightIcon } from "../components/Icons";
 import OutcomeHero from "../components/OutcomeHero";
@@ -29,6 +29,7 @@ function JobDetail({ id }: { id: string }) {
     navigate("/dashboard");
   });
   const view = projectJobView(job, isLoading, error);
+  const place = job ? placeInLine(job) : null;
   const capabilities = downloadCapabilities(job);
   const hasFinalOutput = capabilities.pdf;
   const context = useReviewContext(job);
@@ -135,6 +136,12 @@ function JobDetail({ id }: { id: string }) {
               <span>{formatClassification(job.classification)}</span>
             </>
           )}
+          {job.pipeline === "model_led" && (
+            <>
+              <span className="opacity-30">&middot;</span>
+              <span>New version</span>
+            </>
+          )}
           {job.page_count && (
             <>
               <span className="opacity-30">&middot;</span>
@@ -158,6 +165,11 @@ function JobDetail({ id }: { id: string }) {
         <h2 className="text-lg font-display text-ink mb-5">
           Pipeline Progress
         </h2>
+        {place && (
+          <p className="text-sm text-ink-muted mb-5">
+            {place}. You can close this page and come back; the file keeps its place.
+          </p>
+        )}
         <PipelineProgress steps={displaySteps} />
       </div>
 

@@ -1544,11 +1544,11 @@ def _text_pdf(path: Path, lines: list[str] = _BODY_LINES) -> Path:
     return path
 
 
-def _assess_real(input_pdf: Path, output_pdf: Path, classification: str = "digital"):
+def _assess_real(input_pdf: Path, output_pdf: Path, classification: str = "digital", **structure):
     return assess_fidelity(
         input_pdf=input_pdf,
         output_pdf=output_pdf,
-        structure_json={"elements": []},
+        structure_json={"elements": [], **structure},
         alt_entries=[],
         validation_report=_validation_report(compliant=True, violations=[]),
         tagging_metrics={"tables_tagged": 0},
@@ -1711,6 +1711,33 @@ def test_artifact_body_is_advisory_unless_catastrophic(tmp_path, invisible, word
     assert coverage_task["metadata"]["pages_to_check"] == [1]
 
 
+@pytest.mark.parametrize(
+    ("audit", "held"),
+    [
+        ({"review": "passed"}, []),
+        ({"review": "unresolved", "unresolved": [{"page": None}]}, []),
+        ({"review": "unresolved", "unresolved": [{"page": 1}]}, [1]),
+        ({"review": "incomplete", "unreviewed_pages": [2]}, [2]),
+        ({"review": "off"}, [1, 2]),
+        (None, [1, 2]),
+    ],
+    ids=["passed", "document-problem", "page-problem", "page-unreviewed", "off", "not-model-led"],
+)
+def test_missing_words_hold_only_pages_the_reviewers_did_not_pass(tmp_path, audit, held):
+    path = tagged_text_pages(
+        tmp_path / "scan.pdf", pages=2, tagged_words=20, hidden_words=100, invisible=True
+    )
+    report, tasks = _assess_real(path, path, "scanned", model_led_harness_audit=audit)
+    check = _check(report, "tagged_text_coverage")
+    assert check["metrics"]["blocking_pages"] == held
+    assert check["metrics"]["low_pages_passed_in_review"] == [page for page in (1, 2) if page not in held]
+    assert check["status"] == ("fail" if held else "warning")
+    task = next(task for task in tasks if task["metadata"].get("check") == "tagged_text_coverage")
+    assert task["blocking"] is bool(held)
+    # The person is still told of every page where words seem to be missing.
+    assert task["metadata"]["pages_to_check"] == [1, 2]
+
+
 def test_repeated_running_head_and_page_numbers_are_allowed_artifacts(tmp_path):
     path = tagged_text_pages(tmp_path / "heads.pdf", pages=4, running_head=True, tagged_words=3)
     report, tasks = _assess_real(path, path)
@@ -1783,6 +1810,48 @@ def test_three_by_three_table_requires_header_cells(tmp_path, headers):
         assert check["metrics"]["tables_without_headers"] == [
             {"page": 1, "table_index": 1, "rows": 3, "columns": 3},
         ]
+
+
+@pytest.mark.parametrize("review", ["passed", "off"])
+def test_a_table_reviewed_by_models_needs_no_header_it_is_not_printed_with(tmp_path, review):
+    path = tagged_table(tmp_path / "table.pdf", headers=False, summary=True)
+    report, tasks = _assess_real(path, path, model_led_harness_audit={"review": review})
+    assert report["passed"] is (review == "passed")
+    assert any(task["task_type"] == "table_semantics" for task in tasks) is (review == "off")
+
+
+@pytest.mark.parametrize(
+    ("unreviewed", "title"),
+    [([3], "Some pages were not reviewed"), ([], "The document as a whole was not reviewed")],
+)
+def test_an_unfinished_review_says_what_was_not_reviewed(tmp_path, unreviewed, title):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    audit = {"review": "incomplete", "unreviewed_pages": unreviewed}
+    report, tasks = _assess_real(path, path, model_led_harness_audit=audit)
+    assert report["passed"] is False
+    assert _check(report, "independent_review")["status"] == "fail"
+    task = next(task for task in tasks if task["metadata"].get("check") == "independent_review")
+    assert task["title"] == title
+    assert ("Uploading the PDF again" in task["detail"]) is bool(unreviewed)
+
+
+def test_a_review_the_budget_stopped_says_which_pages_are_not_finished(tmp_path):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    audit = {"review": "incomplete", "unreviewed_pages": [3], "stopped": "Your budget is used up."}
+    report, tasks = _assess_real(path, path, model_led_harness_audit=audit)
+    assert report["passed"] is False
+    task = next(task for task in tasks if task["metadata"].get("check") == "independent_review")
+    assert task["detail"].startswith("Your budget is used up. The other pages were finished")
+    assert task["metadata"]["pages_to_check"] == [3]
+
+
+@pytest.mark.parametrize("whole_unreviewed", [True, False])
+def test_pages_left_over_do_not_hide_that_the_headings_were_not_reviewed(tmp_path, whole_unreviewed):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    audit = {"review": "incomplete", "unreviewed_pages": [3], "whole_unreviewed": whole_unreviewed}
+    _, tasks = _assess_real(path, path, model_led_harness_audit=audit)
+    task = next(task for task in tasks if task["metadata"].get("check") == "independent_review")
+    assert ("headings" in task["detail"]) is whole_unreviewed
 
 
 def test_visual_gap_on_unreadable_pdf_records_error_and_holds_document(tmp_path):
@@ -2166,3 +2235,15 @@ def test_artifact_figure_exemption_requires_sixty_percent_word_overlap(tmp_path,
     check = _check(report, "tagged_text_coverage")
     assert check["status"] == status
     assert check["metrics"]["eligible_words"] == (50 if share >= .6 else 150)
+
+
+def test_words_corrected_in_the_text_are_not_taken_for_lost_ones(tmp_path):
+    source = _text_pdf(tmp_path / "in.pdf")
+    output = _blank_output_pdf(tmp_path)
+    report, _ = assess_fidelity(
+        input_pdf=source, output_pdf=output, text_as_tagged=fidelity._pdf_text_sample(source)[0],
+        structure_json={"elements": []}, alt_entries=[],
+        validation_report=_validation_report(compliant=True, violations=[]),
+        tagging_metrics={"tables_tagged": 0}, classification="ocr_scan",
+    )
+    assert _check(report, "text_drift")["status"] == "pass"

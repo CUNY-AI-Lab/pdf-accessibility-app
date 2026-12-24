@@ -4,7 +4,7 @@ from collections import defaultdict
 
 import pikepdf
 
-from app.pipeline.tagger_table_structure import _associate_columns, _table_has_headers
+from app.pipeline.tagger_table_structure import _table_has_headers, associate_columns
 from app.pipeline.tagger_tables import _key_value_table, _name_code_pairs
 from app.services.table_decisions import (
     LAYOUT_KINDS,
@@ -133,7 +133,7 @@ def _apply_model_table_headers(builder, pages: dict[int, list[dict]]) -> list[di
                                         cell.ID = pikepdf.String(
                                             f"t{node.objgen[0]}-model-r{offset + row}-c{col}"
                                         )
-                            _associate_columns(node)
+                            associate_columns(node)
                             for row in node.K:
                                 row_ids = [
                                     c.ID for c in row.K if c.S == "/TH" and c.A.Scope == "/Row"

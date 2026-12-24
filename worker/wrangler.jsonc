@@ -37,6 +37,10 @@
     // The runner's model (backend LLM_MODEL). Qwen3-VL stays until a runner
     // that asks for Inkling has been verified on actual-dell, and for rollback.
     "PDF_RELAY_MODELS": "inkling-2-small,qwen3-vl-235b-a22b-instruct",
+    // "on" lets an upload ask for the model-led pipeline, with
+    // ?pipeline=model_led. The upload page offers it at ?version=new. Turn it
+    // off before rolling the runner back past e4541cb, which can't do it.
+    "MODEL_LED_JOBS": "on",
     "CAIL_API_BASE": "https://tools.ailab.gc.cuny.edu",
     "CAIL_IDENTITY_ISSUER": "https://tools.ailab.gc.cuny.edu/cail-sso",
     "CAIL_CANONICAL_ORIGIN": "https://tools.ailab.gc.cuny.edu",

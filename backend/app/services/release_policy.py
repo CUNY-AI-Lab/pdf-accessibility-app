@@ -31,6 +31,11 @@ FIDELITY_HOLD_CHECKS = {
         "Data tables have no headers",
         "A data table has no TH header cells to identify its rows or columns.",
     ),
+    "independent_review": (
+        "content_fidelity",
+        "Review found problems that could not be fixed",
+        "The models that check each page still see something a listener would get wrong.",
+    ),
 }
 
 

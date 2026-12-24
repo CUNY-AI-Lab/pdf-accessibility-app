@@ -12,7 +12,7 @@ from app.pipeline.tagger_geometry import (
     _bbox_area,
     _bbox_intersection_box,
 )
-from app.pipeline.tagger_ownership import _owner_of
+from app.pipeline.tagger_ownership import _line_boxes, _owner_of, _word_owners
 
 logger = logging.getLogger(__name__)
 
@@ -61,13 +61,16 @@ def _figure_text_elements(
     Sparse labels remain readable alongside the figure's description,
     including text in OCR Form XObjects.
     The proxies are appended after ownership/order planning so existing
-    elements and their MCIDs retain their identity.
+    elements and their MCIDs retain their identity. Text a description
+    already covers stays in its figure (see _covered_text_targets).
     """
     recovered = []
     glyphs = [g for op in measured.values() for g in op.glyphs if g.text]
     with_text: list[tuple[dict, dict, bool]] = []
     for elem in elements:
         if elem.get("type") != "figure" or not isinstance(box := elem.get("bbox"), dict):
+            continue
+        if _text_in_description(elem, described or set(), decorative):
             continue
         area = _bbox_area(box)
         if area <= 0:
@@ -104,6 +107,7 @@ def _figure_text_elements(
             "bbox": dict(box),
             "reading_order": elem.get("reading_order"),
             "_figure_text": True,
+            "_inside": elem.get("plan_id"),
         }
         recovered.append(paragraph)
         if text_box:
@@ -111,6 +115,59 @@ def _figure_text_elements(
             # any existing image MCID attached to this paragraph instead.
             elem["_figure_text_box"] = paragraph
     return recovered
+
+
+def _text_in_description(elem: dict, described: set[int], decorative: set[int]) -> bool:
+    index = elem.get("figure_index")
+    return bool(elem.get("text_in_description")) and index in described and index not in decorative
+
+
+def _covered_text_targets(
+    elements: list[dict], described: set[int], decorative: set[int]
+) -> list[ContentTarget]:
+    """The figures whose description was decided to cover the text in them, as
+    owners of it. Inside the figure, its /Alt is read in place of that text."""
+    return [
+        ContentTarget(index, box=elem["bbox"])
+        for index, elem in enumerate(elements)
+        if elem.get("type") == "figure"
+        and isinstance(elem.get("bbox"), dict)
+        and _text_in_description(elem, described, decorative)
+    ]
+
+
+def _text_behind_figures(
+    measured: dict[int, MeasuredTextOp],
+    owners: dict[tuple, ContentTarget | None],
+    elements: list[dict],
+    decorative: set[int],
+    stream_starts: set[int],
+) -> dict[int, list[dict[str, float]]]:
+    """The box of each line of text in a figure that is not spoken with it:
+    its description is heard instead, or it has none yet. By ``plan_id``."""
+    spoken = {elem["_inside"] for elem in elements if elem.get("_figure_text")}
+    figures = [
+        ContentTarget(index, box=elem["bbox"])
+        for index, elem in enumerate(elements)
+        if elem.get("type") == "figure"
+        and isinstance(elem.get("bbox"), dict)
+        and elem.get("plan_id") is not None
+        and elem["plan_id"] not in spoken
+        and elem.get("figure_index") not in decorative
+    ]
+    if not figures:
+        return {}
+    behind = {
+        key: target
+        for key, target in _word_owners(measured, figures, stream_starts=stream_starts).items()
+        if target is not None
+        and ((owner := owners.get(key)) is None or owner.elem_idx == target.elem_idx)
+    }
+    return {
+        elements[figure.elem_idx]["plan_id"]: lines
+        for figure in figures
+        if (lines := _line_boxes(measured, behind, figure.elem_idx, stream_starts))
+    }
 
 
 def _ink(image, background: tuple[int, int, int]) -> int:
@@ -230,9 +287,24 @@ def _figures_on_plain_ground(
 def _recover_figure_text_owners(
     owners: dict[tuple, ContentTarget | None],
     recovered: dict[tuple, ContentTarget | None],
+    elements: list[dict],
 ) -> None:
     # Preserve paragraphs, tables, links, and explicit furniture ownership.
     # A decorative decision cannot claim their glyphs, even when boxes overlap.
+    # Silent text in a picture whose description covers its text is part of the
+    # picture: that adds nothing to what is spoken but the description, which
+    # needs something of the picture's to belong to.
     for key, target in recovered.items():
-        if target is not None and owners.get(key) is None:
+        if target is None:
+            continue
+        owner = owners.get(key)
+        if owner is None or (
+            elements[target.elem_idx].get("type") == "figure"
+            and elements[owner.elem_idx].get("type") == "artifact"
+        ):
             owners[key] = target
+    # A picture is not its text when none of that text is spoken.
+    spoken = {id(elements[owner.elem_idx]) for owner in owners.values() if owner is not None}
+    for elem in elements:
+        if (paragraph := elem.get("_figure_text_box")) and id(paragraph) not in spoken:
+            del elem["_figure_text_box"]

@@ -2,7 +2,8 @@
 
 Every request carries the host credential in ``x-pdf-runner-token``; calls
 about one task also carry that task's lease in ``x-pdf-job-token``. Doorway
-strips ``Authorization`` on the way in, so neither travels there.
+strips ``Authorization`` and every ``x-cail-`` header on the way in, so nothing
+travels there.
 """
 
 import asyncio
@@ -27,7 +28,11 @@ logger = logging.getLogger(__name__)
 
 RUNNER_TOKEN_HEADER = "x-pdf-runner-token"
 JOB_TOKEN_HEADER = "x-pdf-job-token"
+CONVERSATION_HEADER = "x-pdf-conversation"
 TASK_KINDS = frozenset({"process", "review", "sync"})
+# Counterpart: worker/src/contract.ts.
+MODEL_LED = "model_led"
+PIPELINES = frozenset({"standard", MODEL_LED})
 # R2 errors and dropped connections can last 15 s (issue #90). Five tries,
 # 2, 4, 8 and 16 s apart, ride out half a minute; the task deadline still wins.
 TRANSFER_ATTEMPTS = 5
@@ -89,6 +94,7 @@ class Task:
     overrides: dict[str, dict[str, str]] = field(default_factory=dict)
     overrides_version: int = 0
     attempt_id: str | None = None
+    pipeline: str = "standard"
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "Task":
@@ -101,6 +107,9 @@ class Task:
         kind = str(data["kind"])
         if kind not in TASK_KINDS:
             raise ValueError(f"unknown task kind {kind!r}")
+        pipeline = str(data.get("pipeline") or "standard")
+        if pipeline not in PIPELINES:
+            raise ValueError(f"unknown pipeline {pipeline!r}")
         action = data.get("action")
         if kind == "review" and not isinstance(action, dict):
             raise ValueError("a review task needs an action")
@@ -122,6 +131,7 @@ class Task:
             },
             overrides_version=int(data.get("overrides_version") or 0),
             attempt_id=data.get("attempt_id"),
+            pipeline=pipeline,
         )
 
 
@@ -158,6 +168,7 @@ class WorkerClient:
             headers={RUNNER_TOKEN_HEADER: self._token, JOB_TOKEN_HEADER: task.lease},
             # Every task's relay reaches the same Gateway.
             capability_scope=f"{self.base_url}/v1",
+            conversation_header=CONVERSATION_HEADER,
         )
 
     async def claim(self, runner_id: str) -> Task | None:

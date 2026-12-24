@@ -6,6 +6,7 @@ OCR, and validation use the shared pipeline settings.
 """
 
 import asyncio
+import faulthandler
 import logging
 import os
 import signal
@@ -129,6 +130,7 @@ async def main() -> None:
         client, started=time.monotonic(), give_up_after=settings.runner_contact_timeout_seconds
     )
     watchdog = asyncio.create_task(_watch_contact(control, health))
+    awake = asyncio.create_task(_end_if_frozen(health.give_up_after))
     refusals = 0
     try:
         while not stopping.is_set():
@@ -178,6 +180,8 @@ async def main() -> None:
         await asyncio.gather(watchdog, return_exceptions=True)
         await _drain(client, running, settings.runner_drain_seconds)
         await client.close()
+        awake.cancel()
+        await asyncio.gather(awake, return_exceptions=True)
         control.transition(RunnerMode.STOPPED)
     if health.failure is not None:
         logger.error("Runner stopping: %s", health.failure)
@@ -206,6 +210,23 @@ async def _watch_contact(control: RunnerControl, health: RunnerHealth) -> None:
             control.stop()
             return
         await _watch_pause(control.stopping)
+
+
+async def _end_if_frozen(seconds: float) -> None:
+    """End the process if none of its Python code runs for this long.
+
+    One call that never returns, such as a regular expression that backtracks
+    without end, can hold Python's global lock. Then no other Python code runs,
+    ``_watch_contact`` and signal handlers included. faulthandler's timer runs
+    outside Python: unless it is set again in time, it prints where every thread
+    was and exits with an error, and Docker restarts the runner.
+    """
+    try:
+        while True:
+            faulthandler.dump_traceback_later(seconds, exit=True)
+            await asyncio.sleep(min(WATCH_SECONDS, seconds / 2))
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 async def _watch_pause(stopping: asyncio.Event) -> None:

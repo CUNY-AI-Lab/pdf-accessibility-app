@@ -155,6 +155,14 @@ def _allocate_fragment_mcid(
     if tag is None:
         return None
 
+    elem_type = elem.get("type", "")
+    # Text continued on a later page is one element in parts: replacement
+    # text given to one part speaks for that part alone.
+    part_text = (
+        _element_actual_text(elem)
+        if elem.get("continued_ref") and elem_type != "formula"
+        else None
+    )
     existing_elem = builder.source_element_struct(elem)
     if existing_elem is not None:
         mcid = builder.add_mcr_to_struct_elem(
@@ -163,9 +171,37 @@ def _allocate_fragment_mcid(
             page_ref,
             stream_owner=stream_owner,
         )
+        if part_text:
+            builder.put_mcid_in_replaced_part(stream_owner or page_ref, mcid, elem, part_text)
+            return "Span", mcid, None
         return tag, mcid, None
 
-    elem_type = elem.get("type", "")
+    builder.within = (
+        builder.table_cell(*elem["in_cell"])
+        if elem.get("in_cell")
+        else builder.body_of_last_item(elem.get("in_list_item_of"))
+    )
+    try:
+        return _allocate_new_mcid(builder, elem, tag, elem_type, page_index, page_ref, alt_lookup,
+                                  decorative_figures, part_text, stream_owner=stream_owner)
+    finally:
+        builder.within = None
+
+
+def _allocate_new_mcid(
+    builder: StructTreeBuilder,
+    elem: dict,
+    tag: str,
+    elem_type: str,
+    page_index: int,
+    page_ref: pikepdf.Object,
+    alt_lookup: dict[int, str],
+    decorative_figures: set[int],
+    part_text: str | None,
+    *,
+    stream_owner: pikepdf.Object | None,
+) -> tuple[str, int, str | None] | None:
+    """The tag and MCID of the first content run of an element not yet tagged."""
     elem_lang = elem.get("lang")
     # A formula's glyphs are often a math font's, which a screen reader
     # cannot read, so its text is always its /ActualText.
@@ -262,6 +298,7 @@ def _allocate_fragment_mcid(
             page_index,
             page_ref,
             elem.get("toc_group_ref"),
+            inside=elem.get("toc_inside") or (),
             stream_owner=stream_owner,
         )
     else:
@@ -275,7 +312,10 @@ def _allocate_fragment_mcid(
     builder.remember_source_element(elem, stream_owner or page_ref, mcid)
     if elem_lang and (element := builder.source_element_struct(elem)) is not None:
         element["/Lang"] = pikepdf.String(elem_lang)
-    if actual_text and elem_type != "formula":
+    if part_text:
+        builder.put_mcid_in_replaced_part(stream_owner or page_ref, mcid, elem, part_text)
+        return "Span", mcid, None
+    if actual_text:
         # An element's text covers all of its fragments. On the first
         # fragment's marked content it would be read, and then the later
         # fragments' own glyphs would be read again.
@@ -329,7 +369,8 @@ def _image_region_targets(
     decorative_figures: set[int],
     pictures: "FigurePictures",
 ) -> tuple[list[tuple[ContentRegion, int]], set[int]]:
-    """Figures that are part of a larger image, each with the image it is in.
+    """Figures, and words the file has no text for, that are part of a larger
+    image, each with the image it is in.
 
     An image belongs to at most one figure (see _figure_of) and a scan behind
     the page's text to none, so a described region of one may have no content
@@ -349,7 +390,8 @@ def _image_region_targets(
     ]
     for elem_idx, elem in enumerate(elements):
         box = elem.get("bbox")
-        if elem.get("type") != "figure" or not isinstance(box, dict):
+        words = _drawn_words(elem)
+        if (elem.get("type") != "figure" and not words) or not isinstance(box, dict):
             continue
         larger = [
             region for region in images
@@ -370,7 +412,9 @@ def _image_region_targets(
                 if marks.get(image.start_idx) == _ARTIFACT_MARK:
                     decorative_covered.add(elem_idx)
                 continue
-            if elem.get("_figure_text_box") or not _resolved_figure_alt_for_tagging(elem, alt_lookup):
+            if not words and (
+                elem.get("_figure_text_box") or not _resolved_figure_alt_for_tagging(elem, alt_lookup)
+            ):
                 continue
             overlay_targets.append((image, elem_idx))
         for region in larger:
@@ -407,10 +451,11 @@ def _make_clipped_image_figure_instructions(
     *,
     stream_owner: pikepdf.Object | None = None,
 ) -> list[pikepdf.ContentStreamInstruction]:
-    """Paint one figure's part of an image again, as that figure's content.
+    """Paint one figure's part of an image, as that figure's content.
 
-    For use right after the image's own Do: its graphics state and clip still
-    apply, and whatever the page paints later stays on top."""
+    For use right before the image's own Do, whose graphics state and clip
+    already apply. The whole image then covers it, so the page looks as it
+    did: a renderer blends the edge of a part a little differently."""
     clip_bbox = _bbox_intersection_box(elem.get("bbox"), region.bbox)
     if not clip_bbox:
         return []
@@ -481,7 +526,8 @@ def _figure_of(
     content_owner,
     page,
 ) -> int | None:
-    """The figure an image belongs to: the one whose box and the image's
+    """The figure an image belongs to, or the words it shows (see
+    _drawn_words): the one whose box and the image's
     overlap by at least half of the smaller of the two (an image cropped to
     the figure, or a figure made of several images). A full-page scan
     behind a page's text belongs to none, and an image that fills its form
@@ -494,9 +540,11 @@ def _figure_of(
     best_share = 0.5
     for idx, elem in sorted(enumerate(elements), key=lambda pair: pair[1].get("_docling_order", pair[0])):
         figure_box = elem.get("bbox")
-        if elem.get("type") != "figure" or not isinstance(figure_box, dict):
+        words = _drawn_words(elem)
+        if (elem.get("type") != "figure" and not words) or not isinstance(figure_box, dict):
             continue
-        if fills_form and _is_much_larger(box, figure_box):
+        # Words in a larger picture are a part of it, and not what it shows.
+        if (fills_form or words) and _is_much_larger(box, figure_box):
             continue
         smaller = min(_bbox_area(box), _bbox_area(figure_box))
         share = _bbox_intersection(box, figure_box) / smaller if smaller > 0 else 0.0
@@ -514,15 +562,39 @@ def _is_much_larger(image: dict[str, float] | None, figure: dict[str, float]) ->
 def _figure_of_drawing(region: ContentRegion, elements: list[dict]) -> int | None:
     """The figure a drawn shape is part of: the smallest whose box holds at
     least 90% of what shows of it. A rule or border that reaches out of the
-    figure is the page's, and one in a table is the table's."""
+    figure is the page's, and one in a table is the table's. Words drawn as
+    shapes hold them the same way (see _drawn_words)."""
     holders = [
         (_bbox_area(elem["bbox"]), idx)
         for idx, elem in enumerate(elements)
-        if elem.get("type") in {"figure", "table"}
+        if (elem.get("type") in {"figure", "table"} or _drawn_words(elem))
         and _containment_ratio(region.bbox, elem.get("bbox")) >= 0.9
     ]
     idx = min(holders)[1] if holders else None
-    return idx if idx is not None and elements[idx]["type"] == "figure" else None
+    if idx is None or (elements[idx]["type"] != "figure" and not _drawn_words(elements[idx])):
+        return None
+    return idx
+
+
+def drawn_in_cells(table: dict) -> list[dict]:
+    """An element for each stretch of a table's words that the file holds no
+    text for (see _drawn_words), tagged in the cell that says them."""
+    return [
+        {
+            "type": "paragraph", "drawn_words": True, "in_cell": (table, cell),
+            "text": piece["text"], "actual_text": piece["text"], "bbox": piece["bbox"],
+            **{key: table[key] for key in ("page", "reading_order", "_docling_order") if key in table},
+        }
+        for cell in table.get("cells") or []
+        for piece in cell.get("drawn") or []
+    ]
+
+
+def _drawn_words(elem: dict) -> bool:
+    """Whether a text element's words are shapes on the page, or part of an
+    image, which the file holds no text for: those are its content, and its
+    /ActualText is what they say."""
+    return bool(elem.get("drawn_words")) and elem.get("type") not in {"figure", "table", "artifact"}
 
 
 @dataclass
@@ -546,8 +618,11 @@ def _figure_pictures(page, elements: list[dict], described: set[int]) -> FigureP
     least half of the figure."""
     figures = {
         idx for idx, elem in enumerate(elements)
-        if elem.get("type") == "figure" and isinstance(elem.get("bbox"), dict)
-        and elem.get("figure_index") in described
+        if isinstance(elem.get("bbox"), dict)
+        and (
+            (elem.get("type") == "figure" and elem.get("figure_index") in described)
+            or _drawn_words(elem)
+        )
     }
     spans: dict[int, dict[str, float]] = {}
     over_image: set[int] = set()
@@ -633,6 +708,8 @@ def _mark_drawings(
 
 _ARTIFACT_MARK: Literal["artifact"] = "artifact"
 _PASSTHROUGH_MARK: Literal["passthrough"] = "passthrough"
+# A string drawn again over itself, which stands for no text of its own.
+_AGAIN_MARK: Literal["again"] = "again"
 
 
 @dataclass
@@ -640,7 +717,7 @@ class PreparedContent:
     instructions: list
     regions: list[ContentRegion]
     text_runs: list[TextShowRun]
-    marks: dict[int, ContentTarget | int | Literal["artifact", "passthrough"]]
+    marks: dict[int, ContentTarget | int | Literal["artifact", "again", "passthrough"]]
     passthrough: list[ContentRegion]
 
 
@@ -696,7 +773,7 @@ def _prepare_content_stream(
     if measured is not None:
         _apply_measured_geometry(regions, text_runs, measured)
 
-    mark_by_idx: dict[int, ContentTarget | int | Literal["artifact", "passthrough"]] = {}
+    mark_by_idx: dict[int, ContentTarget | int | Literal["artifact", "again", "passthrough"]] = {}
     for run in text_runs:
         op = measured.get(run.instruction_idx) if measured is not None else None
         owner = (
@@ -706,6 +783,8 @@ def _prepare_content_stream(
         )
         for idx in range(run.segment_start_idx, run.segment_end_idx):
             mark_by_idx[idx] = owner if owner is not None else _ARTIFACT_MARK
+        if op is not None and op.glyphs and op.glyphs[0].again:
+            mark_by_idx |= dict.fromkeys(range(run.segment_start_idx, run.segment_end_idx), _AGAIN_MARK)
     for region in regions:
         if region.kind == "image":
             figure = _figure_of(region, elements, content_owner, page)
@@ -750,8 +829,12 @@ def _page_reading_order(
     page_ops: dict[tuple[str, ...], list[MeasuredTextOp]], frame: PageFrame,
     decorative_figures: set[int],
     *, word_owners: dict[tuple, ContentTarget | None] | None = None,
+    decided: bool = False,
 ) -> dict:
     """Vote before building any structure or normalizing heading levels.
+
+    ``decided`` keeps the order given: a model that saw the page already
+    settled it (see model_led_remediation), starting from this vote.
 
     Forms are placed at their page invocation, not after page content. The
     preparation pass is discarded per page to bound memory; the rewrite
@@ -801,6 +884,11 @@ def _page_reading_order(
                 (*prefix, region.start_idx), _mat_multiply(call.initial_ctm, initial_ctm),
                 ancestors | {call.stream.objgen},
             )
+
+    if decided:
+        for order, elem in enumerate(elements):
+            elem["reading_order"] = order
+        return {"page": page_index, "order_used": "decided", "element_count": len(elements)}
 
     visit(page)
 
@@ -934,7 +1022,7 @@ def _rewrite_content_stream(
         _mark_drawings(prepared, elements, content_owner, pictures.drawn, initial_ctm)
 
     new_instructions: list = []
-    active: ContentTarget | int | Literal["artifact"] | None = None
+    active: ContentTarget | int | Literal["artifact", "again"] | None = None
     pending_path: list = []
     has_deferred = False
 
@@ -944,12 +1032,16 @@ def _rewrite_content_stream(
             new_instructions.append(_make_emc())
             active = None
 
-    def open_mark(mark: ContentTarget | int | Literal["artifact"]) -> None:
+    def open_mark(mark: ContentTarget | int | Literal["artifact", "again"]) -> None:
         """Open the marked content for a mark, or an artifact if no
         structure element can hold it."""
         nonlocal active, has_deferred
         if mark == _ARTIFACT_MARK:
             new_instructions.append(_make_bmc_artifact())
+            active = mark
+            return
+        if mark == _AGAIN_MARK:
+            new_instructions.append(_make_bdc_again())
             active = mark
             return
         elem_idx = mark if isinstance(mark, int) else mark.elem_idx
@@ -965,12 +1057,23 @@ def _rewrite_content_stream(
                 new_instructions.append(_make_bmc_artifact(elem))
                 active = mark
                 return
+            if isinstance(mark, ContentTarget) and mark.passage is not None and mark.passage[2] is None:
+                new_instructions.append(_make_bmc_artifact())
+                active = mark
+                return
             allocated: tuple[str, int, str | None] | None = None
             if isinstance(mark, ContentTarget) and mark.cell is not None:
                 cell = builder.add_table_cell_fragment(
                     page_index, page_ref, elem, mark.cell, stream_owner=stream_owner
                 )
                 allocated = (*cell, None) if cell is not None else None
+                if cell is not None and mark.part is not None:
+                    builder.note_part(stream_owner or page_ref, cell[1], mark.part)
+                if cell is not None and mark.item is not None:
+                    number, path = mark.item
+                    builder.put_mcid_in_cell_item(
+                        stream_owner or page_ref, cell[1], path, mark.cell["items"][number], mark.cell.get("tables") or []
+                    )
             else:
                 allocated = _allocate_fragment_mcid(
                     builder,
@@ -986,6 +1089,8 @@ def _rewrite_content_stream(
                 active = _ARTIFACT_MARK
                 return
             tag, mcid, actual_text = allocated
+            if isinstance(mark, ContentTarget) and mark.cell is None and mark.part is not None:
+                builder.note_part(stream_owner or page_ref, mcid, mark.part, builder.source_element_struct(elem))
             if isinstance(mark, ContentTarget) and mark.list_label:
                 body = builder.source_element_struct(elem)
                 if body is not None:
@@ -994,6 +1099,11 @@ def _rewrite_content_stream(
             if isinstance(mark, ContentTarget) and mark.annotation is not None:
                 builder.put_mcid_in_link(stream_owner or page_ref, mcid, page_ref, mark.annotation)
                 tag, actual_text = "Link", None
+                if mark.passage is not None:
+                    builder.put_link_mcid_in_passage(stream_owner or page_ref, mcid, mark.passage)
+            elif isinstance(mark, ContentTarget) and mark.passage is not None:
+                builder.put_mcid_in_passage(stream_owner or page_ref, mcid, mark.passage)
+                tag, actual_text = "Span", None
             new_instructions.append(_make_bdc(tag, mcid, actual_text=actual_text))
             tagged.add(elem_idx)
             active = mark
@@ -1009,16 +1119,11 @@ def _rewrite_content_stream(
 
     for idx, instr in enumerate(instructions):
         mark = mark_by_idx.get(idx)
-        if mark != active:
-            close_active()
-            if mark is not None and mark != _PASSTHROUGH_MARK:
-                open_mark(mark)
         if mark is not None:
-            new_instructions.append(instr)
             for image, elem_idx in overlays.get(idx, ()):
                 close_active()
                 with builder.at_reading_order(elements[elem_idx].get("reading_order")):
-                    overlay = _make_clipped_image_figure_instructions(
+                    part = _make_clipped_image_figure_instructions(
                         image,
                         elements[elem_idx],
                         builder,
@@ -1028,9 +1133,15 @@ def _rewrite_content_stream(
                         decorative_figures,
                         stream_owner=stream_owner,
                     )
-                if overlay:
-                    new_instructions.extend(overlay)
+                if part:
+                    new_instructions.extend(part)
                     tagged.add(elem_idx)
+        if mark != active:
+            close_active()
+            if mark is not None and mark != _PASSTHROUGH_MARK:
+                open_mark(mark)
+        if mark is not None:
+            new_instructions.append(instr)
             continue
         op = str(instr.operator)
         if op in PATH_CONSTRUCTION_OPERATORS or (pending_path and op in PATH_PAINTING_OPERATORS):
@@ -1064,6 +1175,17 @@ def _rewrite_content_stream(
         return set()
 
     return tagged
+
+
+def _make_bdc_again() -> pikepdf.ContentStreamInstruction:
+    """Begins a string drawn again over itself. An artifact's letters are still
+    text to PDFium, which Chrome reads with: it matches the two strings, and
+    where the first is cut for its tags it can keep letters of the second in
+    their place. Text replaced by a line break alone it leaves out."""
+    return pikepdf.ContentStreamInstruction(
+        [pikepdf.Name("/Artifact"), pikepdf.Dictionary(ActualText=pikepdf.String("\n"))],
+        pikepdf.Operator("BDC"),
+    )
 
 
 def _make_bmc_artifact(

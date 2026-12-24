@@ -236,6 +236,11 @@ async def _revise_figure(tmp_path, monkeypatch, handler):
 async def test_revise_says_the_model_service_was_unavailable(tmp_path, monkeypatch, status, expected):
     import httpx
 
+    from app.services import llm_client
+
+    # What a person hears once the waiting is over, not the waiting.
+    monkeypatch.setattr(llm_client, "BUSY_RETRIES", 0)
+
     def outage(request):
         if status is None:
             raise httpx.ConnectError("refused", request=request)

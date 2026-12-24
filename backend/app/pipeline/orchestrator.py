@@ -28,6 +28,7 @@ from app.pipeline.alt_text import (
 from app.pipeline.author_repairs import author_table_readability, repair_author_pdf
 from app.pipeline.author_structure import apply_author_structure, read_author_structure
 from app.pipeline.classify import OCR_TEXT_CLASSIFICATIONS, classify_pdf
+from app.pipeline.corrected_text import finish_corrections
 from app.pipeline.fidelity import _table_semantics_risk, assess_fidelity
 
 # Keep the former font entry points importable; dependency patches belong in fonts.*.
@@ -137,6 +138,7 @@ from app.pipeline.fonts.rules import FONT_RULE_FRAGMENT as FONT_RULE_FRAGMENT
 from app.pipeline.fonts.rules import FONT_UNICODE_RULE_MARKERS as FONT_UNICODE_RULE_MARKERS
 from app.pipeline.fonts.tounicode import _repair_pdf_tounicode as _repair_pdf_tounicode
 from app.pipeline.fonts.tounicode import _repair_pdf_tounicode_sync as _repair_pdf_tounicode_sync
+from app.pipeline.fonts.tounicode import with_readable_characters
 from app.pipeline.fonts.unembedded import unembedded_fonts
 from app.pipeline.language import bcp47_to_tesseract, tesseract_languages_to_bcp47
 from app.pipeline.llm_operations import (
@@ -238,6 +240,7 @@ from app.services.llm_client import (
     raise_if_model_access_refused,
     track_llm_usage,
 )
+from app.services.model_led_remediation import remediate_with_harness
 from app.services.page_intelligence import collect_grounded_text_candidates
 from app.services.pipeline_progress import ProgressReporter
 from app.services.release_policy import apply_release_policy
@@ -581,6 +584,7 @@ def _build_validation_payload(
     tagging_result,
     llm_font_map_auto: dict[str, object] | None = None,
     unembedded_fonts: list[dict[str, object]] | None = None,
+    model_led_harness_audit: dict[str, object] | None = None,
 ) -> dict[str, object]:
     baseline_has_verapdf_report = bool(baseline_validation.raw_report.get("report"))
     baseline_validator_name = (
@@ -632,6 +636,21 @@ def _build_validation_payload(
     }
     if isinstance(llm_font_map_auto, dict):
         remediation_payload["llm_font_map_auto"] = llm_font_map_auto
+    if isinstance(model_led_harness_audit, dict):
+        last_verify = model_led_harness_audit.get("last_verify")
+        sr = (
+            last_verify.get("screen_reader")
+            if isinstance(last_verify, dict) and isinstance(last_verify.get("screen_reader"), dict)
+            else {}
+        )
+        remediation_payload["model_led_harness"] = {
+            "review": model_led_harness_audit.get("review"),
+            "unresolved": model_led_harness_audit.get("unresolved", []),
+            "left_silent": model_led_harness_audit.get("left_silent", []),
+            "total_edits": model_led_harness_audit.get("total_edits", 0),
+            "headings": sr.get("headings", [])[:30],
+            "figures": sr.get("figures", [])[:20],
+        }
 
     claims_payload: dict[str, object] = {
         "automated_validation_only": True,
@@ -817,6 +836,11 @@ def _alt_text_entry_state(
     if auto_approve:
         return "approved", generated_text
     return status, generated_text
+
+
+def _model_led(settings: Settings) -> bool:
+    """Whether models fix and review the whole document (model_led_remediation)."""
+    return settings.use_model_led_harness and not settings.skip_alt_text_generation
 
 
 class _FigureOutcomes(TypedDict):
@@ -2226,6 +2250,9 @@ async def _run_pipeline(
                 job_manager.emit_progress(job_id, step="ocr", status="skipped")
 
             raise_if_model_access_refused()
+            if _model_led(settings):
+                # Models can only judge and mend the words they are shown.
+                working_pdf = await with_readable_characters(working_pdf, job_dir / "readable.pdf")
 
             # ── Step 3: Structure Extraction ──
             current_step = "structure"
@@ -2309,10 +2336,11 @@ async def _run_pipeline(
                                 structure_intelligence_llm_usage,
                                 toc_intelligence_assist.get("llm_usage"),
                             )
-                    title_needs_llm = (
+                    # The model-led loop sets the title and the outline itself.
+                    title_needs_llm = not _model_led(settings) and (
                         docling_escalation_plan.get("title", {}).get("decision") != "docling"
                     )
-                    bookmarks_need_llm = (
+                    bookmarks_need_llm = not _model_led(settings) and (
                         docling_escalation_plan.get("bookmarks", {}).get("decision") != "docling"
                     )
                     if settings.assist_title_with_llm and not title_needs_llm:
@@ -2522,8 +2550,76 @@ async def _run_pipeline(
 
             raise_if_model_access_refused()
 
-            # ── Step 4: Alt Text Generation ──
+            # ── Step 4: Model-Led Remediation Harness (feature-flagged) or Alt Text ──
             current_step = "alt_text"
+            if _model_led(settings):
+                await _update_step(db, job_id, "alt_text", "running")
+                job_manager.emit_progress(job_id, step="alt_text", status="running")
+                def _emit_harness_progress(payload: dict[str, Any]) -> None:
+                    job_manager.emit_progress(
+                        job_id,
+                        step="alt_text",
+                        status="running",
+                        result={"phase": payload.get("phase"), "phase_message": payload.get("message")},
+                    )
+
+                with track_llm_usage() as usage:
+                    harness_result = await remediate_with_harness(
+                        input_pdf=working_pdf,
+                        structure_json=structure.document_json,
+                        original_filename=job.original_filename or "",
+                        settings=settings,
+                        on_progress=_emit_harness_progress,
+                    )
+                alt_text_llm_usage = _llm_usage_snapshot(usage)
+                structure.document_json = harness_result.structure_json
+                job.structure_json = json.dumps(structure.document_json)
+                # A picture the loop found gets an image, so a person can
+                # check its description like any other.
+                structure.figures = await to_thread(
+                    ensure_figure_images, working_pdf, structure.document_json,
+                    structure.figures, job_dir / "figures",
+                )
+                figure_outcomes = _record_figure_decisions(
+                    db,
+                    job_id,
+                    harness_result.alt_texts,
+                    structure.figures,
+                    removed_indexes=[],
+                    auto_approve=settings.auto_approve_generated_alt_text,
+                )
+                await db.commit()
+                figure_change_specs = figure_applied_change_specs(
+                    figures=structure.figures, alt_texts=harness_result.alt_texts,
+                )
+                harness_step_result = _alt_text_step_result(
+                    count=len(harness_result.alt_texts),
+                    approved=figure_outcomes["approved"],
+                    rejected=figure_outcomes["rejected"],
+                    reviewable_changes=len(figure_change_specs),
+                    reclassified=figure_outcomes["reclassified"],
+                    auto_approve_enabled=settings.auto_approve_generated_alt_text,
+                    llm_usage=alt_text_llm_usage,
+                )
+                await _update_step(
+                    db,
+                    job_id,
+                    "alt_text",
+                    "complete",
+                    result=harness_step_result,
+                )
+                job_manager.emit_progress(
+                    job_id,
+                    step="alt_text",
+                    status="complete",
+                    result=harness_step_result,
+                )
+                await run_tagging_and_validation(
+                    job_id, db, settings, job_manager, working_pdf, structure.document_json,
+                    pre_applied_change_specs=figure_change_specs,
+                )
+                return
+
             if structure.figures:
                 if settings.skip_alt_text_generation:
                     skip_result = _alt_text_step_result(
@@ -2754,6 +2850,7 @@ async def _assess_candidate_fidelity(
         input_pdf=Path(job.input_path),
         output_pdf=candidate.output_path,
         comparison_source_pdf=candidate.fidelity_source_pdf,
+        text_as_tagged=candidate.tagging_result.text_as_tagged,
         structure_json=candidate.structure_json,
         alt_entries=candidate.alt_entries,
         validation_report=candidate.validation_report,
@@ -2818,6 +2915,7 @@ async def evaluate_candidate(
             alt_texts=reviewed_alts,
             original_filename=job.original_filename or "",
         )
+        await finish_corrections(tagging_result, structure_json)
         output_path = Path(tagging_result.output_path)
     phase = candidate_phase(CandidatePhase.INPUTS, CandidatePhase.TAGGED)
     if on_tagged is not None:
@@ -2864,6 +2962,11 @@ async def evaluate_candidate(
             tagging_result=tagging_result,
             llm_font_map_auto=llm_font_map_auto,
             unembedded_fonts=await _named_unembedded_fonts(validation, Path(output_path)),
+            model_led_harness_audit=(
+                structure_json.get("model_led_harness_audit")
+                if isinstance(structure_json, dict)
+                else None
+            ),
         ),
         fidelity_report={},
         tagging_result=tagging_result,
@@ -3150,6 +3253,11 @@ async def _retry_font_map_candidate(
         tagging_result=candidate.tagging_result,
         llm_font_map_auto=llm_font_map_auto,
         unembedded_fonts=await _named_unembedded_fonts(candidate.validation, candidate.output_path),
+        model_led_harness_audit=(
+            candidate.structure_json.get("model_led_harness_audit")
+            if isinstance(candidate.structure_json, dict)
+            else None
+        ),
     )
     return candidate, metadata_overrides
 
@@ -3163,11 +3271,23 @@ async def _prepare_tagging_inputs(
 ):
     """Apply the existing pretag policies and collect figure decisions once."""
     evidence = {}
-    try:
-        evidence = await to_thread(read_author_structure, Path(job.input_path))
-        structure_json = apply_author_structure(structure_json, evidence)
-    except Exception:
-        logger.warning("Could not recover author evidence for re-tagging", exc_info=True)
+    # A decided plan has been reviewed as it stands. The steps below would
+    # change its tables, words and labels after the fact.
+    decided = bool(structure_json.get("plan_decided"))
+    if decided:
+        settings = settings.model_copy(
+            update={
+                "auto_apply_grounded_text": False,
+                "auto_apply_table_intelligence": False,
+                "auto_apply_form_intelligence": False,
+            }
+        )
+    else:
+        try:
+            evidence = await to_thread(read_author_structure, Path(job.input_path))
+            structure_json = apply_author_structure(structure_json, evidence)
+        except Exception:
+            logger.warning("Could not recover author evidence for re-tagging", exc_info=True)
     # Approved and rejected figure decisions go to the tagger; fidelity also
     # sees the figures still waiting for a description.
     result = await db.execute(select(AltTextEntry).where(AltTextEntry.job_id == job.id))

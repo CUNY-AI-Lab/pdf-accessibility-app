@@ -9,7 +9,7 @@ import pikepdf
 
 from app.pipeline.element_text import accounts_for, readable
 from app.pipeline.page_frame import PageFrame
-from app.pipeline.pdfium_text import PdfiumText
+from app.pipeline.pdfium_text import Box, PdfiumText
 from app.pipeline.tagger_geometry import (
     LINK_TEXT_ELEMENT_TYPES,
     WEAK_FIGURE_ALT_RE,
@@ -48,10 +48,16 @@ def _elements_in_user_space(elements: list[dict], frames: list[PageFrame]) -> li
             for owner in [element, *(element.get("cells") or [])]:
                 if isinstance(owner.get("bbox"), dict):
                     owner["bbox"] = frame.to_user_space(owner["bbox"])
-            if element.get("extra_bboxes"):
-                element["extra_bboxes"] = [
-                    frame.to_user_space(box) for box in element["extra_bboxes"]
-                ]
+                for part in (*(owner.get("passages") or []), *(owner.get("items") or [])):
+                    for kind in ("boxes", "letters", "other_letters"):
+                        if kind in part:
+                            part[kind] = [frame.to_user_space(box) for box in part[kind]]
+                for piece in owner.get("drawn") or []:
+                    piece["bbox"] = frame.to_user_space(piece["bbox"])
+                if owner.get("extra_bboxes"):
+                    owner["extra_bboxes"] = [
+                        frame.to_user_space(box) for box in owner["extra_bboxes"]
+                    ]
         converted.append(element)
     return converted
 
@@ -67,26 +73,29 @@ def _items_in_user_space(items: list[dict], frame: PageFrame) -> list[dict]:
     ]
 
 
-def _attach_glyph_text(pages_elements: dict[int, list[dict]], pdfium_text: PdfiumText) -> None:
+def _attach_glyph_text(
+    pages_elements: dict[int, list[dict]], pdfium_text: PdfiumText, *, as_spoken: bool = False
+) -> None:
     """Give each text element, and each table cell, a ``glyph_text`` when the
     text pdfium extracts inside its boxes accounts for the structure step's
     text: the PDF's own characters and word breaks, which
     _element_accessible_text (and a table cell's /ActualText) prefer to
-    Docling's text (see element_text). A formula keeps Docling's text; one
-    left without any gets its glyphs' text."""
+    Docling's text (see element_text). Words spoken in place of some of them
+    are in it, as in a heading's bookmark. ``as_spoken`` takes the PDF's
+    characters whatever the structure step read: they are what is heard. A
+    formula keeps Docling's text; one left without any gets its glyphs' text."""
     for page_index, elements in pages_elements.items():
         for elem in elements:
             boxes = [elem.get("bbox"), *elem.get("extra_bboxes", [])]
             if elem.get("type") in GLYPH_TEXT_ELEMENT_TYPES and isinstance(boxes[0], dict):
-                raw = pdfium_text.in_boxes(page_index, boxes)
-                text = readable(raw)
-                if accounts_for(text, str(elem.get("text") or "")):
+                text = readable(pdfium_text.in_boxes(page_index, boxes))
+                if (text and as_spoken) or accounts_for(text, str(elem.get("text") or "")):
                     elem["glyph_text"] = text
-                    if text != unicodedata.normalize("NFC", raw):
-                        # The glyphs read differently (an accent drawn as its
-                        # own glyph after the letter): the readable text is
-                        # a correction.
-                        elem["resolved_text"] = elem.get("resolved_text") or text
+                _speak_as_read(elem, pdfium_text.respelled_words(page_index, boxes))
+                if elem.get("passages"):
+                    elem["glyph_text"] = readable(
+                        pdfium_text.in_boxes(page_index, boxes, elem["passages"])
+                    )
             elif (
                 elem.get("type") == "formula"
                 and isinstance(boxes[0], dict)
@@ -103,6 +112,33 @@ def _attach_glyph_text(pages_elements: dict[int, list[dict]], pdfium_text: Pdfiu
                         text = readable(pdfium_text.in_boxes(page_index, [box]))
                         if accounts_for(text, str(cell.get("text") or "")):
                             cell["glyph_text"] = text
+                        _speak_as_read(
+                            cell, pdfium_text.respelled_words(page_index, [box, *(cell.get("extra_bboxes") or [])])
+                        )
+                        for piece in cell.get("items") or []:
+                            if cell.get("passages") and piece.get("type") == "heading":
+                                piece["text"] = readable(
+                                    pdfium_text.in_boxes(page_index, piece["boxes"], cell["passages"])
+                                )
+
+
+def _speak_as_read(owner: dict, words: list[tuple[str, list[Box]]]) -> None:
+    """Have an element, or a table cell, speak each of these words as it reads
+    (see PdfiumText.respelled_words), where it has not been given words of its
+    own."""
+    given = list(owner.get("passages") or [])
+    for spoken, lines in words:
+        middles = [((box[0] + box[2]) / 2, (box[1] + box[3]) / 2) for box in lines]
+        if any(
+            b["l"] <= x <= b["r"] and b["b"] <= y <= b["t"]
+            for passage in given
+            if passage.get("spoken") or passage.get("silent")
+            for b in passage["boxes"]
+            for x, y in middles
+        ):
+            continue
+        boxes = [dict(zip("lbrt", box, strict=True)) for box in lines]
+        owner.setdefault("passages", []).append({"spoken": spoken, "boxes": boxes})
 
 
 def _element_actual_text(elem: dict) -> str | None:

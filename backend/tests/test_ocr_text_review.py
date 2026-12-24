@@ -139,6 +139,7 @@ async def test_candidate_fidelity_passes_the_jobs_language(monkeypatch, tmp_path
         alt_entries=[],
         validation_report={"tagging": {}},
         validation=SimpleNamespace(compliant=True, raw_report={}),
+        tagging_result=SimpleNamespace(text_as_tagged=None),
     )
 
     await orchestrator._assess_candidate_fidelity(

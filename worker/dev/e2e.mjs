@@ -4,6 +4,8 @@
 //
 //   DEV_GATEWAY_KEY=sk-cail-... DOCLING_SERVE_URL=... node dev/e2e.mjs some.pdf
 //
+// E2E_PIPELINE=model_led asks for the model-led version, as a trial upload does.
+//
 // It uploads the PDF, waits for the runner to finish it, reads every view,
 // keeps one figure decision, edits one, and checks each result.
 import { execFile, spawn } from "node:child_process";
@@ -24,6 +26,7 @@ const workerDir = resolve(import.meta.dirname, "..");
 const backendDir = resolve(workerDir, "../backend");
 const pdfPath = resolve(process.argv[2] ?? "");
 const gatewayKey = process.env.DEV_GATEWAY_KEY ?? "";
+const pipeline = process.env.E2E_PIPELINE ?? "standard";
 if (!process.argv[2] || !gatewayKey) {
   console.error("usage: DEV_GATEWAY_KEY=... node dev/e2e.mjs file.pdf");
   process.exit(2);
@@ -114,7 +117,8 @@ async function finished(id, notStatus = null) {
       }
       return null;
     },
-    20 * 60_000,
+    // The model-led version may take as long as the app lets a job run.
+    (pipeline === "standard" ? 20 : 180) * 60_000,
     3000,
   );
 }
@@ -137,6 +141,8 @@ try {
       // Writes are accepted only from the canonical origin; here that is the dev server.
       "--var",
       `CAIL_CANONICAL_ORIGIN:${ORIGIN}`,
+      "--var",
+      "MODEL_LED_JOBS:on",
       ...(process.env.LLM_MODEL ? ["--var", `PDF_RELAY_MODELS:${process.env.LLM_MODEL}`] : []),
     ],
     { cwd: workerDir, env: { ...process.env, WRANGLER_SEND_METRICS: "false" } },
@@ -183,13 +189,14 @@ try {
     id = stdout.trim().split("\n").pop();
     check(true, `uploaded ${basename(pdfPath)} in the browser and downloaded its result (job ${id})`);
   } else {
-    const created = await apiJson(`/jobs?filename=${encodeURIComponent(basename(pdfPath))}`, {
+    const created = await apiJson(`/jobs?filename=${encodeURIComponent(basename(pdfPath))}&pipeline=${pipeline}`, {
       method: "POST",
       headers: { "content-type": "application/pdf" },
       body: readFileSync(pdfPath),
     });
     id = created.jobs[0].id;
     check(created.jobs[0].status === "queued", `uploaded ${basename(pdfPath)} as job ${id}`);
+    check(created.jobs[0].pipeline === pipeline, `the job is for the ${pipeline} pipeline`);
   }
 
   const job = await finished(id);
@@ -207,8 +214,10 @@ try {
   const pending = await apiJson(`/jobs/${id}/applied-changes`);
   const figures = await apiJson(`/jobs/${id}/figure-changes`);
   console.log(`  ${tasks.length} review tasks, ${pending.length} changes to review, ${figures.length} figure decisions`);
+  for (const task of tasks) console.log(`    ${task.blocking ? "blocking" : "to check"}: ${task.title}. ${task.detail}`);
   for (const task of tasks) {
-    for (const page of task.metadata?.pages_to_check ?? []) {
+    // The review page shows the first three pages of a task.
+    for (const page of [...(task.metadata?.pages_to_check ?? [])].sort((a, b) => a - b).slice(0, 3)) {
       check((await api(`/jobs/${id}/pages/${page}/preview`)).ok, `preview of page ${page} for "${task.title}"`);
     }
   }
@@ -235,13 +244,13 @@ try {
     check(edit.job_status === "processing", "edit re-runs tagging");
     const rerun = await finished(id);
     check(rerun.status !== "failed", `re-run finished as ${rerun.status}${rerun.notice ? ` (notice: ${rerun.notice})` : ""}`);
-    // The edit reaches the figure's alt text, which the report lists. The
-    // re-run drops pending change records (v1 behavior), so the figure's
-    // latest recorded decision is the original one, marked undone.
+    // The edit reaches the figure's alt text, which the report lists, and
+    // takes the place of the decision it changed.
     const reportHtml = await (await api(`/jobs/${id}/download/report.html`)).text();
     check(reportHtml.includes(text), "the report lists the edited description");
     const edited = await apiJson(`/jobs/${id}/figure-changes`);
-    check(edited.find((item) => item.id === figure.id)?.review_status === "undone", "the edited decision shows as undone");
+    const now = edited.filter((item) => item.metadata.figure_index === figure.metadata.figure_index);
+    check(now.length === 1 && now[0].after.edited_text === text, "the figure's decision is the edited one");
   }
 
   await apiJson(`/jobs/${id}`, { method: "DELETE" }).catch(() => null);

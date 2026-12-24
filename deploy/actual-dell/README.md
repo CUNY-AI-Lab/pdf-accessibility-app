@@ -61,6 +61,14 @@ RUNNER_IMAGE_TAG=<published commit SHA> docker compose up -d
 docker compose logs -f runner      # "Runner actual-dell taking work from ..."
 ```
 
+Compose starts three copies of the runner, each working on two files. They
+share the data volume; every attempt has its own locked folder in it. To work
+on more or fewer files at once, change `replicas` in `compose.yml`. The host
+has 24 processors and 125 GB of memory, and each copy may use 8 GB. The
+Worker lets three model-led files run at once (`modelLedAtOnce` in
+`worker/src/board.ts`); keep `replicas` × 2 above that so other uploads
+always have room.
+
 The image is the app's GHCR image (`Publish container` workflow), published
 for a commit on main. To update, run the same `up -d` with the new tag; a
 runner shutting down gives running tasks 40 seconds (`RUNNER_DRAIN_SECONDS`)
@@ -93,7 +101,7 @@ runner; tasks claimed under the old token fail their next call and retry.
 
 ## Checks
 
-- `docker compose ps` shows the runner healthy after the runner has successfully contacted the Worker within the last three minutes. A runner that keeps restarting says why in its log: a refused `RUNNER_TOKEN`, or no answer from the Worker.
+- `docker compose ps` shows the runner healthy after the runner has successfully contacted the Worker within the last three minutes. A runner that keeps restarting says why in its log: a refused `RUNNER_TOKEN`, no answer from the Worker, or `Timeout` and where each thread was, when one call froze the whole process for ten minutes. A file that does this twice is stopped, and the person is told to upload it again.
 - A job uploaded at `/pdf-accessibility/` moves from queued to processing
   within a few seconds while the runner is up.
 - The runner's log names each task it takes; model calls appear as

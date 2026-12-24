@@ -18,6 +18,7 @@ import { detail, json, noContent, sameSecret } from "./http";
 
 export const RUNNER_TOKEN_HEADER = "x-pdf-runner-token";
 export const JOB_TOKEN_HEADER = "x-pdf-job-token";
+export const CONVERSATION_HEADER = "x-pdf-conversation";
 const MAX_RUNNER_FILE_BYTES = 500 * 1024 * 1024;
 const RELAYED_HEADERS = ["content-type", "retry-after", "x-should-retry"];
 
@@ -25,6 +26,14 @@ function leaseLost(): Response {
   const response = detail(409, "This task is no longer held by the runner");
   response.headers.set("x-pdf-runner-error", "lease_lost");
   return response;
+}
+
+/** No more model calls for this PDF. The task is still the runner's, to finish with what it has. */
+function outOfTime(): Response {
+  return Response.json(
+    { error: { code: "job_time_limit", message: "The time for model calls about this PDF is over." } },
+    { status: 429, headers: { "x-should-retry": "false" } },
+  );
 }
 
 export async function handleRunner(request: Request, env: Env, path: string): Promise<Response> {
@@ -55,8 +64,10 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
   const action = parts.slice(2).join("/");
 
   if (action === "v1/chat/completions" && request.method === "POST") {
-    if (!(await board.canRelay(jobId, lease, now))) return leaseLost();
-    const limit = 4 * 1024 * 1024;
+    const allowed = await board.authorizeRelay(jobId, lease, now);
+    if ("refused" in allowed) return allowed.refused === "lease_lost" ? leaseLost() : outOfTime();
+    // The Gateway's own limit. A conversation about a page holds many pictures of it.
+    const limit = 16 * 1024 * 1024;
     const reader = request.body?.getReader();
     if (!reader) return detail(400, "Missing model request");
     const decoder = new TextDecoder();
@@ -77,15 +88,15 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
     try { parsed = JSON.parse(body); } catch { return detail(400, "Invalid model request"); }
     const payload = z.object({ model: z.string() }).safeParse(parsed);
     if (!payload.success || !(env.PDF_RELAY_MODELS ?? "inkling-2-small").split(",").includes(payload.data.model)) return detail(403, "Model unavailable for PDF processing");
-    const allowed = await board.authorizeRelay(jobId, lease, Date.now());
-    if ("status" in allowed) {
-      if (allowed.status === 409) return leaseLost();
-      return Response.json({ error: { code: "job_request_limit", message: "This PDF reached its model request limit." } }, { status: 429, headers: { "x-should-retry": "false" } });
-    }
+    const asked = new Headers({ "content-type": "application/json", "x-cail-identity-jwt": allowed.jwt });
+    // Requests that name the same conversation reach the same copy of the model,
+    // which charges less for what it has already read.
+    const conversation = request.headers.get(CONVERSATION_HEADER);
+    if (conversation !== null) asked.set("x-cail-session-id", conversation);
     const upstream = await env.GATEWAY.fetch(
       new Request(`${env.CAIL_API_BASE}/v1/chat/completions`, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-cail-identity-jwt": allowed.jwt },
+        headers: asked,
         body,
       }),
     );
