@@ -9,6 +9,7 @@ import pytest
 
 from app.pipeline import corrected_text
 from app.pipeline.corrected_text import finish_corrections, put_corrected_words_in_text
+from app.pipeline.fonts import invisible
 from app.pipeline.tagger import TaggingResult
 from app.services.structure_text import screen_reader_page_markdown
 from tests.pdf_fixtures import helvetica, rendered
@@ -235,6 +236,48 @@ def test_a_correction_that_would_read_differently_stays_on_its_tag(tmp_path, mon
     assert put_corrected_words_in_text(path) == 1
     assert _on_tags(path) == ["One"]
     assert _text(path).split() == ["0ne", "Two"]
+
+
+def test_a_correction_that_would_be_heard_in_other_blocks_stays_on_its_tag(tmp_path):
+    path = _tagged(
+        tmp_path / "cell.pdf",
+        f"BT {UNSEEN}/F1 12 Tf 72 700 Td /H2 <</MCID 0>> BDC (Bo0ks) Tj EMC 0 -20 Td /P <</MCID 1>> BDC (l1) Tj EMC ET",
+        [("Table", [("TR", [("TD", [("H2", [0]), 1], "Books 11")])])],
+    )
+    before = path.read_bytes()
+    assert put_corrected_words_in_text(path) == 0
+    assert path.read_bytes() == before
+
+
+def _columns(path: Path) -> Path:
+    """A corrected line over two narrow columns, which has them read across.
+    In the columns, one string is a letter of a word."""
+    rows = " ".join(
+        f"1 0 0 1 {x} {690 - 11 * row} Tm (Miln) Tj 21 0 Td (e) Tj" for x in (72, 500) for row in range(40)
+    )
+    return _tagged(
+        path,
+        f"BT {UNSEEN}/F1 12 Tf /H1 <</MCID 0>> BDC 1 0 0 1 72 710 Tm "
+        f"(Tbe names of everyone who has g1ven to the library this year and in the years before) Tj EMC "
+        f"/P <</MCID 1>> BDC {rows} EMC ET",
+        [("H1", [0], "The names of everyone who has given to the library this year and in the years before"), ("P", [1])],
+    )
+
+
+def test_a_correction_leaves_the_words_near_it_whole(tmp_path):
+    path = _columns(tmp_path / "columns.pdf")
+    assert _text(path).count("Milne") == 80
+    assert put_corrected_words_in_text(path) == 1
+    assert _text(path).count("Milne") == 80
+
+
+def test_a_correction_that_would_change_the_words_near_it_stays_on_its_tag(tmp_path, monkeypatch):
+    path = _columns(tmp_path / "columns.pdf")
+    # PDFium leaves text without a height out when it decides how a page is read.
+    monkeypatch.setattr(invisible, "BLANK_HEIGHT", 0)
+    before = path.read_bytes()
+    assert put_corrected_words_in_text(path) == 0
+    assert path.read_bytes() == before
 
 
 def test_only_files_made_from_a_plan_are_changed(tmp_path):
