@@ -32,7 +32,12 @@ from app.services import llm_client, model_led_plan, model_led_remediation
 from app.services.figure_state import FigureStatus
 from app.services.llm_client import ModelAccessRefused, make_llm_client_with_overrides
 from app.services.model_led_plan import RemediationPlan, words_by_language
-from app.services.model_led_remediation import Fixers, Reviewers, remediate_with_harness
+from app.services.model_led_remediation import (
+    ROUNDS_NO_BETTER,
+    Fixers,
+    Reviewers,
+    remediate_with_harness,
+)
 from app.services.model_led_review import (
     NO_MEANING,
     Problem,
@@ -3536,6 +3541,38 @@ async def test_fixing_one_problem_and_finding_another_is_progress(tmp_path: Path
 
     assert result.audit["review"] == "passed"
     assert result.structure_json["elements"][0]["actual_text"].endswith(wanted[-1])
+
+
+async def test_a_page_that_always_has_a_new_problem_goes_to_a_person(tmp_path: Path) -> None:
+    """Each fix is followed by a problem nobody has reported, without end."""
+    path = _pdf(tmp_path / "body.pdf", [[(BODY, 12, 600)]])
+    said = 0
+
+    def word(number: int) -> str:
+        return f"Z{chr(97 + number // 26)}{chr(97 + number % 26)}z"
+
+    def review(text: str) -> dict[str, Any]:
+        if _is_document_review(text):
+            return _found()
+        if _is_arbiter(text):
+            return _say('{"real": true, "why": "a listener would miss it"}')
+        return _found({"page": 1, "kind": "wrong_words", "quote": word(said), "problem": f"{word(said)} is misread"})
+
+    def fix(text: str) -> dict[str, Any]:
+        nonlocal said
+        said += 1
+        assert said < 200, "the page is never given up"
+        return _call(
+            ("update_elements", {"edits": [{"id": 0, "actual_text": f"{BODY} {word(said)}"}]}),
+            ("finish", {"summary": "Said it."}),
+        )
+
+    result = await _run(
+        path, _structure([_element("paragraph", BODY, 600)]), Model("fixer", fix), [Model("a", review)]
+    )
+    assert result.audit["review"] == "unresolved"
+    assert [p["page"] for p in result.audit["unresolved"]] == [1]
+    assert result.audit["rounds"] == ROUNDS_NO_BETTER
 
 
 async def test_a_fixer_with_two_problems_is_asked_about_both(tmp_path: Path) -> None:

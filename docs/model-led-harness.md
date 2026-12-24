@@ -46,11 +46,14 @@ as they are.
 
 ## When it stops
 
-There is no limit on turns or rounds. Work ends only when it has stopped helping:
+There is no limit on a fixer's turns. Work ends when it has stopped helping:
 
 - A fixer that keeps making the same call from the same state is ended.
 - A page with a problem that has had three rounds without getting better is put back to its best
   version.
+- So is a page that has had ten rounds in a row without getting better, even if each found a
+  problem it had not had before. Fixing one problem and finding another is progress, but a reader
+  that finds something new every time would otherwise keep the page going until the job's time is up.
 - A fixer that says a problem is real but beyond its tools or its page is done with it.
 
 Once every page is finished, what is left on a page in either of those ways goes to a fixer who can

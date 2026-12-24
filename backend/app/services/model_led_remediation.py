@@ -85,6 +85,10 @@ logger = logging.getLogger(__name__)
 # Rounds that leave a page no better, with a problem it has had before, until it
 # goes to a person.
 STUCK_ROUNDS = 3
+# Rounds in a row that leave a page no better, even if each finds a problem it
+# has not had before. Without this, a page on which a reader always finds
+# something new would go on until the job's time is up.
+ROUNDS_NO_BETTER = 10
 # The same call from the same state: told at the second, refused at the third.
 REPEATS = 3
 # Pictures in one conversation before it restarts from the current state.
@@ -265,6 +269,8 @@ class Best:
     score: tuple[int, int]
     pages: dict[int, dict[str, Any]]
     rounds_since: int = 0
+    # Rounds since the score last got better, whatever problems they found.
+    no_better: int = 0
 
 
 async def at_once[T](*work: Awaitable[T]) -> list[T]:
@@ -1457,7 +1463,10 @@ class _Work:
                     score,
                     {p: plan.page_snapshot(p) for p in section if p is not None},
                     0 if best is None else best.rounds_since,
+                    0 if best is None or improved else best.no_better,
                 )
+            if not improved:
+                best.no_better += 1
             if improved or not back:
                 best.rounds_since = 0 if improved else best.rounds_since
                 attempts = []
@@ -1466,7 +1475,7 @@ class _Work:
                 wrong = "; ".join(p.problem for p in problems)
                 made = run.summary if run and run.summary else "No change was made."
                 attempts.append(f"{made} Still wrong afterwards: {wrong}"[:900])
-            if best.rounds_since >= STUCK_ROUNDS:
+            if best.rounds_since >= STUCK_ROUNDS or best.no_better >= ROUNDS_NO_BETTER:
                 for page, snapshot in best.pages.items():
                     plan.restore_page(page, snapshot)
                 await self._read(section, first_reader_only)
