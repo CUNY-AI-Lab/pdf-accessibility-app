@@ -1560,6 +1560,8 @@ def _audit(
         "reviewers": [client.model for client in reviewers.clients],
         "unresolved": unresolved,
         "unreviewed_pages": [p + 1 for p in unreviewed if p is not None],
+        # The title, language, headings and bookmarks, read together.
+        "whole_unreviewed": None in unreviewed,
         "read_by_one_reviewer": [
             p + 1 for p in range(plan.page_count) if 0 < len(reviewers.verdicts(p)) < len(reviewers.clients)
         ],

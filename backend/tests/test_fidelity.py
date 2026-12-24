@@ -1845,6 +1845,15 @@ def test_a_review_the_budget_stopped_says_which_pages_are_not_finished(tmp_path)
     assert task["metadata"]["pages_to_check"] == [3]
 
 
+@pytest.mark.parametrize("whole_unreviewed", [True, False])
+def test_pages_left_over_do_not_hide_that_the_headings_were_not_reviewed(tmp_path, whole_unreviewed):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    audit = {"review": "incomplete", "unreviewed_pages": [3], "whole_unreviewed": whole_unreviewed}
+    _, tasks = _assess_real(path, path, model_led_harness_audit=audit)
+    task = next(task for task in tasks if task["metadata"].get("check") == "independent_review")
+    assert ("headings" in task["detail"]) is whole_unreviewed
+
+
 def test_visual_gap_on_unreadable_pdf_records_error_and_holds_document(tmp_path):
     path = tmp_path / "truncated.pdf"
     path.write_bytes(b"%PDF-1.7\ntruncated")

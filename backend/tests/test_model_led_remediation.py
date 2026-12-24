@@ -4552,6 +4552,7 @@ async def test_pages_that_passed_are_kept_when_the_budget_runs_out(tmp_path: Pat
         llm_client.raise_if_model_access_refused()
 
     assert (result.audit["review"], result.audit["unreviewed_pages"]) == ("incomplete", [2])
+    assert result.audit["whole_unreviewed"]
     assert result.audit["stopped"] == BUDGET_USED_UP.user_message
     assert not result.audit["unresolved"]
     assert any(e["type"] == "paragraph" and NOTICE in e["text"] for e in result.structure_json["elements"])
