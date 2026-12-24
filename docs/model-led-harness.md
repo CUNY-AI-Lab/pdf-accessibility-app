@@ -19,8 +19,10 @@ as they are.
 1. **Draft.** The tagger makes a file from the layout step's structure. The file is read back,
    so everything after this works from what a screen reader would speak and not from the plan.
 2. **Pages.** Each page goes at its own pace, all at the same time. A fixer gets the page's
-   picture, the same picture with every element numbered, the spoken text, and any text that is
-   never spoken.
+   picture, the same picture with every element and form field numbered, the spoken text, and any
+   text that is never spoken. Pictures show form fields as a PDF reader does, with their boxes and
+   what is already in them. A reviewer gets the fields numbered in a second picture, to see whether
+   each name belongs to the field it is on.
 3. **Check.** The changed pages are made again and read back. The file's own checks run, and a
    reviewer compares the page's picture with its spoken text, without being told how the page
    was made. When it finds nothing, the page is read a second time. Anything only the second
@@ -91,6 +93,8 @@ with a close-up and the file's own letters, because a model reads past an author
   as does a list inside its items. A heading in a cell is written with `<h1>` to `<h6>`,
   separate paragraphs with `<p>`, and a table printed inside the cell with a `<table>` of its
   own. A list or table in a cell that a page break cuts is one list or table in the file.
+  Once the file is made, the fixer is told of any cell whose words it has in another order than
+  they were written in.
   `update_cells` takes one cell, or several, written the same way. Cells written in one call share
   their words, so a word in the wrong cell moves when both are written. Words
   of the old table that the new one doesn't have become elements of their own. Words the file has no text for, such as a check mark

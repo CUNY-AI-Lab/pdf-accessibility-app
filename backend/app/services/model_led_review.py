@@ -52,8 +52,9 @@ Rules for what a screen reader should speak:
 - Every visible section heading is a heading, and nothing else is. The document's title is
   level 1 and its sections start at level 2. If the title is printed again after a cover page,
   it is a level 1 heading there too. An organization's name on a cover is not a heading. Headings that look alike and do the same job get
-  the same level. Levels never skip on the way down, so a section whose parent heading isn't in the
-  file is a level higher than others like it. A bold line on its own that names what
+  the same level. The first heading in a file is always level 1, and levels never skip on the way
+  down, so where the title is not one of the file's headings, or a section's parent heading isn't,
+  the sections under it are a level higher, and that is right. A bold line on its own that names what
   follows is a heading. A heading's words are also its bookmark, so a word in it that is broken
   over two lines is spoken whole, with a hyphen only if it has one of its own. A bold label that runs into its own sentence ("Note:", "Proof.",
   "Example 3.") is not, and neither are authors, dates, subtitles, pull quotes and captions.
@@ -76,9 +77,10 @@ Rules for what a screen reader should speak:
   language, which is the voice that reads it. Words quoted from the page stay as they are.
 - Real text in a box, a sample or a sidebar is spoken as text, and needs no picture description
   as well.
-- A link says where it goes and includes its visible words. A form field's name is its visible
-  label, plus any format or "required"; a checkbox or radio button names the question and the
-  option.
+- A link says where it goes and includes its visible words. A form field's name is the label
+  printed on the page beside it, plus any format or "required"; a checkbox or radio button names
+  the question and the option. Words that are already in a field, such as "Choose one", are its
+  value. A listener hears them after the name, so leave them out of it.
 - Footnotes and endnotes are notes. A note's mark stays with the words it is printed beside,
   in a heading too. Displayed equations are formulas, read as a person would say them.
 - A passage in another language is marked with that language. Names, and words borrowed into a
@@ -186,7 +188,8 @@ An empty list means every page passes."""
 DOCUMENT_REVIEW_PROMPT = f"""\
 You check the document-wide parts of a PDF for a blind reader: its title, its language, its
 heading outline and its bookmarks. You get the first page's picture, the pages small and
-numbered, the whole outline, and the bookmarks. The bookmarks follow the headings unless someone
+numbered, the whole outline, the bookmarks, and how much of each page is marked as being in
+another language than the document's. The bookmarks follow the headings unless someone
 decided otherwise.
 
 Use the small pages to see what each heading in the outline is where it is printed: which ones

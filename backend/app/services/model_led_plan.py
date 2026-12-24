@@ -73,7 +73,7 @@ from app.pipeline.tagger_table_structure import (
 )
 from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
-from app.services.form_fields import spoken_field
+from app.services.form_fields import field_value, spoken_field
 from app.services.model_led_review import (
     NO_MEANING,
     UNREADABLE_SYMBOL,
@@ -94,6 +94,7 @@ from app.services.table_writing import (
     Table,
     cell_boxes,
     divided_by_lines,
+    in_another_order,
     letters_of,
     parse_table,
     pieces_of,
@@ -167,6 +168,7 @@ ROLE_COLORS: dict[str, tuple[int, int, int]] = {
     "formula": (180, 30, 120),
     "note": (120, 90, 40),
 }
+FIELD_COLOR = (0, 110, 120)
 
 
 def _boxes_of(elem: dict[str, Any]) -> list[dict[str, float]]:
@@ -198,13 +200,23 @@ def _picture_url(img: Image.Image) -> str:
     return f"data:image/webp;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
 
 
+def _open_to_show(pdf_path: Path) -> pdfium.PdfDocument:
+    """The file, opened to draw its pages as a PDF reader shows them, with the
+    boxes of its form fields and what is filled in or chosen in them."""
+    doc = pdfium.PdfDocument(str(pdf_path))
+    doc.init_forms()
+    return doc
+
+
 def _render_page_image_sync(
     pdf_path: Path,
     page_index: int,
-    page_elements: list[tuple[int, dict[str, Any]]] | None = None,
+    page_elements: Iterable[tuple[int, dict[str, Any]]] = (),
+    fields: Iterable[tuple[int, dict[str, float]]] = (),
 ) -> str:
+    """A page, with a numbered box around each of these elements and form fields."""
     with PDFIUM_LOCK:
-        doc = pdfium.PdfDocument(str(pdf_path))
+        doc = _open_to_show(pdf_path)
         try:
             page = doc[page_index]
             pw, ph = page.get_size()
@@ -212,28 +224,36 @@ def _render_page_image_sync(
         finally:
             doc.close()
 
-    if page_elements is not None:
-        draw = ImageDraw.Draw(img)
-        iw, ih = img.size
-        sx = iw / pw if pw else 1.0
-        sy = ih / ph if ph else 1.0
-        size = max(10, round(max(iw, ih) / 100))
-        font = ImageFont.load_default(size=size)
-        for elem_id, elem in page_elements:
-            color = ROLE_COLORS.get(str(elem.get("type", "paragraph")), (60, 60, 60))
-            for bbox in _boxes_of(elem):
-                x0 = max(0, min(iw - 1, int(float(bbox["l"]) * sx)))
-                x1 = max(0, min(iw - 1, int(float(bbox["r"]) * sx)))
-                y0 = max(0, min(ih - 1, int((ph - float(bbox["t"])) * sy)))
-                y1 = max(0, min(ih - 1, int((ph - float(bbox["b"])) * sy)))
-                x1, y1 = max(x1, min(iw - 1, x0 + 2)), max(y1, min(ih - 1, y0 + 2))
-                draw.rectangle([x0, y0, x1, y1], outline=color, width=max(2, size // 6))
-                # Beside the box: a label above it would cover the line above.
-                label = str(elem_id)
-                tw, th = math.ceil(font.getlength(label)) + 4, round(size * 1.2)
-                lx = x0 - tw if x0 >= tw else min(iw - tw, x1 + 1)
-                draw.rectangle([lx, y0, lx + tw, y0 + th], fill=color)
-                draw.text((lx + 2, y0), label, fill=(255, 255, 255), font=font)
+    draw = ImageDraw.Draw(img)
+    iw, ih = img.size
+    sx = iw / pw if pw else 1.0
+    sy = ih / ph if ph else 1.0
+    size = max(10, round(max(iw, ih) / 100))
+    font = ImageFont.load_default(size=size)
+
+    def number(bbox: dict[str, Any], label: str, color: tuple[int, int, int], *, inside: bool = False) -> None:
+        x0 = max(0, min(iw - 1, int(float(bbox["l"]) * sx)))
+        x1 = max(0, min(iw - 1, int(float(bbox["r"]) * sx)))
+        y0 = max(0, min(ih - 1, int((ph - float(bbox["t"])) * sy)))
+        y1 = max(0, min(ih - 1, int((ph - float(bbox["b"])) * sy)))
+        x1, y1 = max(x1, min(iw - 1, x0 + 2)), max(y1, min(ih - 1, y0 + 2))
+        draw.rectangle([x0, y0, x1, y1], outline=color, width=max(2, size // 6))
+        # Beside the box: a label above it would cover the line above.
+        tw, th = math.ceil(font.getlength(label)) + 4, round(size * 1.2)
+        if inside and x1 - x0 >= tw:
+            lx = x0
+        else:
+            lx = x0 - tw if x0 >= tw else min(iw - tw, x1 + 1)
+        draw.rectangle([lx, y0, lx + tw, y0 + th], fill=color)
+        draw.text((lx + 2, y0), label, fill=(255, 255, 255), font=font)
+
+    for elem_id, elem in page_elements:
+        color = ROLE_COLORS.get(str(elem.get("type", "paragraph")), (60, 60, 60))
+        for bbox in _boxes_of(elem):
+            number(bbox, str(elem_id), color)
+    # A field is a blank to fill in, so its label is in it where there is room.
+    for index, bbox in fields:
+        number(bbox, f"F{index}", FIELD_COLOR, inside=True)
 
     return _picture_url(img)
 
@@ -281,7 +301,7 @@ def _render_pages_together_sync(pdf_path: Path, pages: Sequence[int]) -> str:
     looks alike from page to page."""
     small = []
     with PDFIUM_LOCK:
-        doc = pdfium.PdfDocument(str(pdf_path))
+        doc = _open_to_show(pdf_path)
         try:
             for number in pages:
                 page = doc[number]
@@ -331,7 +351,7 @@ def _decode_figure_qr_urls_sync(pdf_path: Path, page_index: int, bbox: dict[str,
 def _render_part_sync(pdf_path: Path, page_index: int, box: dict[str, Any], padding: float = 24) -> str:
     """Part of a page, with some of what is around it, drawn as large as a page is."""
     with PDFIUM_LOCK:
-        doc = pdfium.PdfDocument(str(pdf_path))
+        doc = _open_to_show(pdf_path)
         try:
             page = doc[page_index]
             width, height = page.get_size()
@@ -554,6 +574,7 @@ def _read_annotations_sync(
                             "hidden": spoken is None,
                             "field_name": str(inherited(annot, "/T") or ""),
                             "label": str(inherited(annot, "/TU") or "").strip(),
+                            "value": field_value(annot),
                             "rect": box,
                         }
                     )
@@ -792,6 +813,37 @@ def _fill_grid(table: dict[str, Any]) -> None:
 
 def _words_of(elem: dict[str, Any] | None) -> str:
     return str((elem or {}).get("text") or "")
+
+
+def said_for(elem: dict[str, Any]) -> str:
+    """What is spoken for an element, or for a heading in a cell: the words it
+    was given, or else its own."""
+    return " ".join((str(elem.get("actual_text") or "").strip() or _words_of(elem)).split())
+
+
+# The marks in what is spoken that say which language the words in them are in.
+_LANGUAGE_MARK = re.compile(r'<(/?)(lang|table|tr|td|th)\b([^>]*)>')
+
+
+def words_by_language(reading: str) -> Counter[str]:
+    """How many of a page's spoken words are marked as being in each language,
+    and, under "", in none."""
+    counted: Counter[str] = Counter()
+    inside = [""]
+    at = 0
+    for mark in [*_LANGUAGE_MARK.finditer(reading), None]:
+        words = without_marks(reading[at : mark.start() if mark else None]).split()
+        counted[inside[-1]] += sum(any(map(str.isalnum, word)) for word in words)
+        if mark is None:
+            break
+        at = mark.end()
+        closes, tag, rest = mark.groups()
+        if closes:
+            del inside[max(1, len(inside) - 1) :]
+        else:
+            named = rest.split()[:1] if tag == "lang" else re.findall(r'\blang="([^"]*)"', rest)
+            inside.append(named[0] if named else inside[-1])
+    return +counted
 
 
 def _begins_with_a_mark(words: str) -> bool:
@@ -1631,6 +1683,9 @@ class RemediationPlan:
         self._untagged: set[int] = set()
         # The replaced words of each element that the last file does not speak.
         self._unsaid: dict[int, list[dict[str, str]]] = {}
+        # What the last file says in each cell, by its table, row and column,
+        # that has the words a model wrote there in another order.
+        self._out_of_order: dict[tuple[int, int, int], str] = {}
         # Line -> id, so a line keeps its id however often the file is remade.
         self._line_ids: dict[tuple[object, ...], str] = {}
         self._images: dict[int, str] = {}
@@ -2147,10 +2202,27 @@ class RemediationPlan:
                 ),
                 *(
                     f'- form field {item["index"]}, a {item["field_type"]}: its name is "{item["label"]}"'
+                    + (f', and in it is "{item["value"][:200]}"' if item["value"] else "")
                     for item in found.get("fields", [])[:80]
                 ),
             ]
         )
+
+    def _boxes_of_fields(self, page: int) -> list[tuple[int, dict[str, float]]]:
+        """The number of each form field a listener meets on a page, and where it is."""
+        found = self.annotations[page]["fields"] if page < len(self.annotations) else []
+        frame = self.frames()[page]
+        return [
+            (item["index"], frame.to_docling(dict(zip("lbrt", item["rect"], strict=True))))
+            for item in found
+            if not item["hidden"] and len(item["rect"]) == 4
+        ]
+
+    async def fields_image(self, page: int) -> str | None:
+        """The page with its form fields boxed and numbered, if it has any."""
+        if not (fields := self._boxes_of_fields(page)):
+            return None
+        return await to_thread(_render_page_image_sync, self.input_pdf, page, (), fields)
 
     def fields_to_name(self, page: int) -> list[int]:
         """The form fields of a page that no fixer has named yet, by number."""
@@ -2232,10 +2304,22 @@ class RemediationPlan:
             if any(one is (cell or elem) for one in edited)
         ]
 
+    def other_languages_note(self) -> str:
+        """How much of each page is marked as being in another language than the
+        document's, for who has only small pictures of the pages."""
+        found: dict[str, list[str]] = {}
+        for page, reading in enumerate(self.readings):
+            words = words_by_language(reading)
+            total = sum(words.values())
+            for language in sorted(filter(None, words)):
+                of = "all" if words[language] == total else words[language]
+                found.setdefault(language, []).append(f"page {page + 1} ({of} of its {total} words)")
+        return "\n".join(f"- {language}: {', '.join(pages)}" for language, pages in found.items())
+
     def held_levels_note(self) -> str:
         """The headings that can be no deeper where they are heard, and why, for a reviewer."""
         return "\n".join(
-            f'- "{" ".join(_words_of(heading).split())}" (page {int(elem.get("page", 0)) + 1}): level {why}'
+            f'- "{said_for(heading)}" (page {int(elem.get("page", 0)) + 1}): level {why}'
             for heading, elem, _, why in self._levels_the_file_changes()
         )
 
@@ -2383,7 +2467,7 @@ class RemediationPlan:
                 headings.append(
                     {"id": e["_id"]}
                     | ({"row": cell.get("row", 0), "col": cell.get("col", 0)} if cell else {})
-                    | {"page": p, "level": heading.get("level"), "text": _words_of(heading).strip()}
+                    | {"page": p, "level": heading.get("level"), "text": said_for(heading)}
                     | ({"level_in_the_file": held[id(heading)]} if id(heading) in held else {})
                 )
             if t == "figure":
@@ -2732,7 +2816,7 @@ class RemediationPlan:
         )
 
     async def page_view(self, page: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """A page's elements, and its picture with each one boxed and numbered."""
+        """A page's elements, and its picture with each one, and each form field, boxed and numbered."""
         elements = self.serialize_page_elements(page)
         by_id = self._by_id()
         divided = await self.divided_cells(page)
@@ -2747,7 +2831,7 @@ class RemediationPlan:
                 if urls:
                     item["qr_urls"] = urls
         uri = await to_thread(
-            _render_page_image_sync, self.input_pdf, page, self.page_elements(page)
+            _render_page_image_sync, self.input_pdf, page, self.page_elements(page), self._boxes_of_fields(page)
         )
         return elements, {"type": "image_url", "image_url": {"url": uri}}
 
@@ -3566,6 +3650,7 @@ class RemediationPlan:
             cell.pop("actual_text", None)
         else:
             cell.pop("items", None)
+        cell["as_written"] = table.cells[0].text
         self._announce(page, [(cell, table.cells[0].fields)])
         self._touched(page)
         return found
@@ -3696,7 +3781,7 @@ class RemediationPlan:
                 key: same[key] for key in ("lang", "actual_text") if same.get(key)
             }
             made |= {"row": cell.row, "col": cell.col, "row_span": cell.row_span, "col_span": cell.col_span}
-            made["text"] = cell.spoken
+            made["text"], made["as_written"] = cell.spoken, cell.text
             if pieces := pieces_of(cell):
                 # Words spoken as one piece could not be a list.
                 made["items"] = [piece | {"page": kept["page"]} for piece in pieces]
@@ -4168,6 +4253,30 @@ class RemediationPlan:
             for given in _given_in(owner)
             # What is in a cell is written out as HTML.
             if _squeezed(given["spoken"]) not in _squeezed(unescape(without_marks(heard)))
+        ]
+
+    def _read_in_another_order(self, elem: dict[str, Any], read_back: ReadBack) -> dict[tuple[int, int, int], str]:
+        """Each cell of a table whose words the file has in another order than a
+        model wrote them in, and how it is read."""
+        found = {}
+        for cell in elem.get("cells") or []:
+            at = (elem["_id"], cell["row"], cell["col"])
+            if not cell.get("as_written") or str(cell.get("actual_text") or "").strip() or at not in read_back.cells:
+                continue
+            heard = without_marks(read_back.cells[at])
+            said = " ".join(c.text for c in parse_table(f"<table><tr><td>{heard}</td></tr></table>").cells)
+            if in_another_order(cell["as_written"], said):
+                found[at] = said
+        return found
+
+    def out_of_order(self, page: int, was: dict[str, Any]) -> list[dict[str, Any]]:
+        """The cells of the tables changed since an earlier snapshot of a page
+        that are read in another order than they were written in."""
+        before, now = {e["_id"]: e for e in was["elements"]}, dict(self.page_elements(page))
+        return [
+            {"id": eid, "row": row, "col": col, "is_read_as": said}
+            for (eid, row, col), said in self._out_of_order.items()
+            if eid in now and now[eid] != before.get(eid)
         ]
 
     def _unsaid_on(self, page: int) -> list[tuple[str, dict[str, str]]]:
@@ -4929,6 +5038,10 @@ class RemediationPlan:
             if eid not in elsewhere and made_from.get(eid) == _held_by(elem)
             and (unsaid := self._replaced_but_unsaid(elem, read_back, tagged.headers_repeated))
         }
+        self._out_of_order = {at: said for at, said in self._out_of_order.items() if at[0] in elsewhere}
+        for eid, elem in self._by_id().items():
+            if eid not in elsewhere and made_from.get(eid) == _held_by(elem):
+                self._out_of_order |= self._read_in_another_order(elem, read_back)
         self._read_revision = revision
         for page in made:
             self._headings[page] = [h for h in tagged.headings if h["page_index"] == page]
