@@ -34,18 +34,25 @@ def _resolve_document_language(structure_json: dict[str, Any], explicit_language
     return explicit or "en"
 
 
-def headings_in(elements: Iterable[dict]) -> list[dict]:
-    """The headings among these elements and in the cells of tables, in order."""
-    headings: list[dict] = []
+def placed_headings(elements: Iterable[dict]) -> list[tuple[dict, dict, dict | None]]:
+    """The headings among these elements and in the cells of tables, in order,
+    each with the element it is, or is in, and its cell."""
+    headings: list[tuple[dict, dict, dict | None]] = []
     for elem in elements:
         if elem.get("type") == "heading":
-            headings.append(elem)
+            headings.append((elem, elem, None))
         elif elem.get("type") == "table":
             cells = sorted(elem.get("cells") or [], key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0))))
             headings += [
-                piece for cell in cells for piece in cell.get("items") or [] if piece.get("type") == "heading"
+                (piece, elem, cell)
+                for cell in cells for piece in cell.get("items") or [] if piece.get("type") == "heading"
             ]
     return headings
+
+
+def headings_in(elements: Iterable[dict]) -> list[dict]:
+    """The same headings alone."""
+    return [heading for heading, _, _ in placed_headings(elements)]
 
 
 def _normalize_heading_hierarchy(elements: list[dict]) -> None:
