@@ -123,6 +123,16 @@ def test_what_is_drawn_after_a_corrected_string_does_not_move(tmp_path):
     assert rendered(path) == before
 
 
+def test_strings_that_lie_over_each_other_keep_their_order_and_spaces(tmp_path):
+    path = _tagged(
+        tmp_path / "over.pdf",
+        f"/P <</MCID 0>> BDC BT {UNSEEN}/F1 12 Tf 72 700 Td (poulsonl in ) Tj 48 0 Td (tbe sequence) Tj ET EMC",
+        [("P", [0], "poulsoni in the sequence")],
+    )
+    assert put_corrected_words_in_text(path) == 1
+    assert _text(path).split() == ["poulsoni", "in", "the", "sequence"]
+
+
 def test_words_of_any_script_can_be_written(tmp_path):
     words = "Łódź 東京 Αθήνα 𝑘𝑔"
     path = _tagged(

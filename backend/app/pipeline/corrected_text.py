@@ -22,14 +22,16 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+from itertools import pairwise
 from pathlib import Path
 
 import pikepdf
 from rapidfuzz.distance import Levenshtein
 
 from app.pipeline.fidelity import _pdf_text_sample
-from app.pipeline.fonts.invisible import BLANK_ADVANCE, INVISIBLE, TEXT_SHOWING, blank_font
+from app.pipeline.fonts.invisible import INVISIBLE, TEXT_SHOWING, blank_font, blank_width
 from app.pipeline.page_glyphs import (
+    MeasuredGlyph,
     MeasuredTextOp,
     PageGlyphs,
     PdfGlyphReader,
@@ -85,15 +87,24 @@ class _Shown:
     index: int
     state: _State
     measured: MeasuredTextOp
+    follows: MeasuredTextOp | None = None
 
-    def along(self, glyph: int) -> float:
-        """How far along its line a letter begins, from where the string does.
-        One past the last is where the string ends."""
-        if glyph >= len(self.measured.glyphs):
-            return self.measured.advance
+    def along(self, glyph: MeasuredGlyph) -> tuple[float, float]:
+        """How far along the string's line a letter begins, from where the
+        string does, and how far above the line."""
         a, b, c, d, e, f = self.measured.matrix
-        x, y = self.measured.glyphs[glyph].at
-        return (d * (x - e) - c * (y - f)) / (a * d - b * c) - self.measured.start
+        x, y = glyph.at[0] - e, glyph.at[1] - f
+        whole = a * d - b * c
+        return (d * x - c * y) / whole - self.measured.start, (a * y - b * x) / whole
+
+    def room(self) -> float:
+        """How long the string is, or how far it is to the next one, if that
+        begins before this one ends, as in some scans."""
+        if self.follows is not None and self.follows.glyphs:
+            along, above = self.along(self.follows.glyphs[0])
+            if 0 < along < self.measured.advance and abs(above) < abs(float(self.state.font[1])) / 2:
+                return along
+        return self.measured.advance
 
 
 @dataclass
@@ -124,13 +135,10 @@ def put_corrected_words_in_text(pdf_path: Path) -> int:
         wanted = {element.number for element in _corrections(pdf)}
     rewritten = pdf_path.with_name(f"{pdf_path.name}.corrected")
     try:
-        while wanted:
-            if not (written := _write(pdf_path, rewritten, wanted)):
-                return 0
+        while written := _write(pdf_path, rewritten, wanted):
             if not (changed := _changed(pdf_path, rewritten, written)):
                 rewritten.replace(pdf_path)
                 return len(written)
-            logger.info("%s of %s corrections stay on their tags alone", len(changed), len(written))
             wanted = written - changed
         return 0
     finally:
@@ -199,7 +207,7 @@ def _read_stream(owner, at: StreamAt, ops: list[MeasuredTextOp]) -> _Stream | No
         return None
     resources = (owner if at[1] else owner.obj).get("/Resources")
     stream = _Stream(owner, instructions, resources if isinstance(resources, pikepdf.Dictionary) else None)
-    measured = iter(ops)
+    measured = pairwise([*ops, None])
     state = _State(render=None if at[1] else 0)
     saved: list[_State] = []
     marked: list[int | None] = []
@@ -234,7 +242,7 @@ def _read_stream(owner, at: StreamAt, ops: list[MeasuredTextOp]) -> _Stream | No
         elif operator in TEXT_SHOWING:
             if operator == '"':
                 state = replace(state, words_apart=float(operands[0]), letters_apart=float(operands[1]))
-            shown = _Shown(at, index, state, next(measured))
+            shown = _Shown(at, index, state, *next(measured))
             mcid = next((number for number in reversed(marked) if number is not None), None)
             if mcid is not None and shown.measured.glyphs:
                 stream.shown[mcid].append(shown)
@@ -349,8 +357,8 @@ def _parted(words: list[str], ends_apart: bool = False) -> list[str]:
 
 
 def _replace_text(words: list[str], shown: list[tuple[_Stream, _Shown]], letters: dict[str, int]) -> None:
-    """Show the words, unseen, in place of the strings, each word where the
-    one it corrects was."""
+    """Show the words, unseen, in place of the strings, each where the one it
+    corrects was."""
     texts, glyph_of = [], []
     for _, each in shown:
         texts.append("".join(glyph.text for glyph in each.measured.glyphs))
@@ -364,26 +372,22 @@ def _replace_text(words: list[str], shown: list[tuple[_Stream, _Shown]], letters
         begins = None
         if stands is not None:
             into, first = stands
-            begins = shown[into][1].along(glyph_of[into][first])
+            string = shown[into][1]
+            begins, _ = string.along(string.measured.glyphs[glyph_of[into][first]])
         become[into].append((part, begins))
     for (stream, each), own in zip(shown, become, strict=True):
         stream.instead[each.index] = _instead_of(each, stream, own, letters)
-
-
-# How much of a string's length its new words fill, so that there is some left
-# to begin each where the one it corrects did.
-_FILLS = 0.9
 
 
 def _instead_of(
     shown: _Shown, stream: _Stream, words: list[tuple[str, float | None]], letters: dict[str, int]
 ) -> list:
     """The instructions that show words in place of a string, and leave what
-    follows it where it was. They are one string that begins where it did, as
-    PDFium puts a line in order by where its strings begin."""
+    follows it where it was. As OCR programs write a line, each word is as
+    wide as the room up to the next one, so that no reader finds a gap in it."""
     instruction = stream.instructions[shown.index]
     operator, operands = str(instruction.operator), list(instruction.operands)
-    state, length = shown.state, shown.measured.advance
+    state, room = shown.state, shown.room()
     size = float(state.font[1])
     out: list = []
 
@@ -395,32 +399,42 @@ def _instead_of(
         add("Tc", operands[1])
     if operator in {"'", '"'}:
         add("T*")
-    at = 0.0
-    if words:
-        left = sum(len(text) for text, _ in words)
+    left = sum(len(text) for text, _ in words)
+    usual = room / left if left else 0
+    parts: list[tuple[str, float]] = []
+    for text, begins in words:
+        if not parts:
+            parts.append((text, 0.0))
+        # A new word is shown with the one before it. So is one that would leave
+        # much less room than usual for that one or for itself and those after:
+        # PDFium drops a letter that lies almost on another like it.
+        elif (
+            begins is not None and begins - parts[-1][1] > len(parts[-1][0]) * usual / 2
+            and room - begins > left * usual / 2
+        ):
+            parts.append((text, begins))
+        else:
+            parts[-1] = (parts[-1][0] + text, parts[-1][1])
+        left -= len(text)
+    # The old font is set again last: Firefox takes a change of font for the end
+    # of a run of text.
+    add("Tf", stream.blank, state.font[1])
+    if state.letters_apart:
+        add("Tc", 0)
+    at, scaling = 0.0, float(state.scaling)
+    for (text, begins), (_, ends) in pairwise([*parts, ("", room)]):
+        wide = blank_width(text) * size
         # Never without any width, though the string has none.
-        scaling = max(length * _FILLS / (left * BLANK_ADVANCE / 1000 * size), 0.01)
-        unit = size * scaling / 1000
-        string = pikepdf.Array()
-        for text, begins in words:
-            space = length / unit - left * BLANK_ADVANCE
-            if begins is not None and string and at < (moved := min(begins / unit, space)):
-                string.append(round(at - moved, 3))
-                at = moved
-            string.append(_coded(text, letters))
-            at += len(text) * BLANK_ADVANCE
-            left -= len(text)
-        at *= unit
-        add("Tf", stream.blank, state.font[1])
-        add("Tz", round(scaling * 100, 3))
-        if state.letters_apart:
-            add("Tc", 0)
-        add("TJ", string)
-        add("Tf", *state.font)
-        add("Tz", state.scaling)
-        if state.letters_apart:
-            add("Tc", state.letters_apart)
-    add("TJ", pikepdf.Array([round((at - length) * 1000 / (size * state.scaling / 100), 3)]))
+        scaling = max(round((ends - begins) / wide * 100, 3), 1)
+        add("Tz", scaling)
+        add("Tj", _coded(text, letters))
+        at += wide * scaling / 100
+    if moves := round((at - shown.measured.advance) * 1000 / (size * scaling / 100), 3):
+        add("TJ", pikepdf.Array([moves]))
+    add("Tf", *state.font)
+    add("Tz", state.scaling)
+    if state.letters_apart:
+        add("Tc", state.letters_apart)
     return out
 
 
@@ -447,7 +461,7 @@ def _write_over(words: list[str], stream: _Stream, mcid: int, letters: dict[str,
     size = (box["t"] - box["b"]) / 1.25
     back = (d / whole, -b / whole, -c / whole, a / whole, (c * f - d * e) / whole, (b * e - a * f) / whole)
     line = _mat_multiply((1, 0, 0, 1, box["l"], box["b"] + size / 4), back)
-    wide = (box["r"] - box["l"]) / (len(text) * BLANK_ADVANCE / 1000 * size) * 100
+    wide = (box["r"] - box["l"]) / (blank_width(text) * size) * 100
     last = drawn[-1].end_idx - 1
     stream.instead[last] = [stream.instructions[last], *(
         pikepdf.ContentStreamInstruction(operands, pikepdf.Operator(operator)) for operands, operator in (

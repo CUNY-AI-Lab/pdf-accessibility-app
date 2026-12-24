@@ -323,6 +323,13 @@ def repair_invisible_fonts(pdf) -> dict[str, int]:
 BLANK_ADVANCE = 500
 
 
+def blank_width(text: str) -> float:
+    """How wide a text is in blank_font, in type sizes. A space is half as wide
+    as a letter, as it is in fonts that are seen; Firefox takes a wider one for
+    the end of a run of text."""
+    return (len(text) - text.count(" ") / 2) * BLANK_ADVANCE / 1000
+
+
 def blank_font(pdf, characters: str) -> pikepdf.Dictionary:
     """A font that draws nothing for each of ``characters``, which readers get
     by its ToUnicode map. Their codes are two bytes, from 1, in that order."""
@@ -337,6 +344,7 @@ def blank_font(pdf, characters: str) -> pikepdf.Dictionary:
         Type=pikepdf.Name.Font, Subtype=pikepdf.Name.CIDFontType2, BaseFont=pikepdf.Name.GlyphLessFont,
         CIDSystemInfo=pikepdf.Dictionary(Registry=pikepdf.String("Adobe"), Ordering=pikepdf.String("Identity"), Supplement=0),
         FontDescriptor=pdf.make_indirect(descriptor), DW=BLANK_ADVANCE,
+        W=[each for code, letter in enumerate(characters, 1) if letter == " " for each in (code, [BLANK_ADVANCE // 2])],
         CIDToGIDMap=pdf.make_stream(b"\0\0" + b"\0\1" * len(characters)),
     )
     codes = [f"<{code:04X}> <{letter.encode('utf-16-be').hex().upper()}>" for code, letter in enumerate(characters, 1)]
