@@ -13,7 +13,7 @@ import PipelineProgress from "../components/PipelineProgress";
 import RemediationSummary from "../components/RemediationSummary";
 import ValidationReport from "../components/ValidationReport";
 import { formatBytes, formatClassification } from "../utils/format";
-import { pipelineSteps } from "../utils/steps";
+import { modelCost, pipelineSteps } from "../utils/steps";
 import { asNumber } from "../utils/typeGuards";
 
 export default function JobDetailPage() {
@@ -204,6 +204,7 @@ function JobDetail({ id }: { id: string }) {
             <RemediationSummary
               report={validationReport}
               classification={job.classification}
+              cost={modelCost(job.steps)}
             />
           )}
 

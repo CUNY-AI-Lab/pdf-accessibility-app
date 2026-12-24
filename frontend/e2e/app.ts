@@ -50,7 +50,7 @@ const PIXEL = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQ
 
 export class App {
   jobs = new Map<string, Job>([
-    job("finished", "complete", { original_filename: LONG_NAME, validation_compliant: true, has_html: true }),
+    job("finished", "complete", { original_filename: LONG_NAME, validation_compliant: true, has_html: true, steps: steps(STEPS.length).map((step) => step.step_name === "alt_text" ? { ...step, result: { llm_usage: { cost_usd: 1.416 } } } : step) }),
     job("held", "manual_remediation", { validation_compliant: false, has_html: true, classification: "scanned" }),
     job("running", "processing", { steps: steps(3) }),
     job("failed", "failed", { error: "The document could not be read.", steps: [...steps(2).slice(0, 2), { step_name: "structure", status: "failed", error: "The document could not be read." }] }),
