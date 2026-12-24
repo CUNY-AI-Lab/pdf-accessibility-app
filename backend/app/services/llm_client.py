@@ -130,7 +130,7 @@ class _ModelRatePacer:
                 if ready <= now:
                     break
                 await asyncio.sleep(ready - now)
-                raise_if_model_access_refused()
+                _raise_if_refused()
             if rpm_limit > 0:
                 self._dispatches.append(now)
             self._next_turn = now + self._gap_at(now)
@@ -240,6 +240,11 @@ class ModelAccessRefused(Exception):
         super().__init__(self.user_message)
 
     @property
+    def used_up(self) -> bool:
+        """Whether models were available until a limit was reached."""
+        return self.status_code == 429
+
+    @property
     def user_message(self) -> str:
         if self.code == "lease_lost":
             return "The runner no longer holds this PDF processing task."
@@ -274,6 +279,9 @@ class ModelAccess:
     def __init__(self, endpoint: ModelEndpoint | None = None):
         self.endpoint = endpoint
         self._refusal: ModelAccessRefused | None = None
+        # Set once what the models did is worth finishing without them. Their
+        # calls are still refused, but the job is not stopped for it.
+        self.goes_on_without = False
 
     @property
     def state(self) -> ModelAccessState:
@@ -339,6 +347,12 @@ class RequestAttempt:
         self.turned_away += 1
 
 
+def go_on_without_models() -> None:
+    access = _MODEL_ACCESS.get()
+    if access is not None:
+        access.goes_on_without = True
+
+
 def refuse_model_access(reason: ModelAccessRefused) -> ModelAccessRefused:
     access = _MODEL_ACCESS.get()
     return access.refuse(reason) if access is not None else reason
@@ -374,6 +388,13 @@ def current_model_endpoint(settings: Any) -> ModelEndpoint:
 
 
 def raise_if_model_access_refused() -> None:
+    """Stop the job if its model access is gone, unless it goes on without."""
+    access = _MODEL_ACCESS.get()
+    if access is None or not access.goes_on_without:
+        _raise_if_refused()
+
+
+def _raise_if_refused() -> None:
     access = _MODEL_ACCESS.get()
     if access is not None and access.refusal is not None:
         raise access.refusal
@@ -627,12 +648,12 @@ class LlmClient:
         begin with and charges less to read it again."""
         attempt = RequestAttempt(self.max_retries + 1)
         try:
-            raise_if_model_access_refused()
+            _raise_if_refused()
             prepared = await self.prepare_request(messages, **kwargs)
             messages = prepared.pop("messages")
             prepared.pop("model")
             while True:
-                raise_if_model_access_refused()
+                _raise_if_refused()
                 attempt.transition(RequestState.REQUESTING)
                 try:
                     response = await self._do_chat_completion(
@@ -672,9 +693,9 @@ class LlmClient:
     async def _do_chat_completion(
         self, messages: list[dict], *, conversation: str | None = None, **kwargs
     ) -> dict:
-        raise_if_model_access_refused()
+        _raise_if_refused()
         async with self._semaphore:
-            raise_if_model_access_refused()
+            _raise_if_refused()
             pacer = _pacer_for(self.capability_scope, self.model)
             # Everything a job asks shares its access; without one, a client is a job.
             sent_at = await pacer.acquire(self.rpm_limit, id(_MODEL_ACCESS.get() or self))
@@ -708,7 +729,7 @@ class LlmClient:
             raise refuse_model_access(refusal)
         if response.status_code == 429:
             pacer.slow_down(sent_at)
-        raise_if_model_access_refused()
+        _raise_if_refused()
         response.raise_for_status()
         payload = response.json()
         _record_response_usage(payload)

@@ -1835,6 +1835,16 @@ def test_an_unfinished_review_says_what_was_not_reviewed(tmp_path, unreviewed, t
     assert ("Uploading the PDF again" in task["detail"]) is bool(unreviewed)
 
 
+def test_a_review_the_budget_stopped_says_which_pages_are_not_finished(tmp_path):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    audit = {"review": "incomplete", "unreviewed_pages": [3], "stopped": "Your budget is used up."}
+    report, tasks = _assess_real(path, path, model_led_harness_audit=audit)
+    assert report["passed"] is False
+    task = next(task for task in tasks if task["metadata"].get("check") == "independent_review")
+    assert task["detail"].startswith("Your budget is used up. The other pages were finished")
+    assert task["metadata"]["pages_to_check"] == [3]
+
+
 def test_visual_gap_on_unreadable_pdf_records_error_and_holds_document(tmp_path):
     path = tmp_path / "truncated.pdf"
     path.write_bytes(b"%PDF-1.7\ntruncated")

@@ -4519,6 +4519,72 @@ async def test_refused_model_access_stops_the_job(tmp_path: Path) -> None:
         await _run(path, structure, Model("fixer", refuse), [_happy("a")])
 
 
+BUDGET_USED_UP = ModelAccessRefused(429, "quota_exceeded", "budget")
+
+
+async def test_pages_that_passed_are_kept_when_the_budget_runs_out(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "report.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)], [("The second page", 12, 600)]])
+    structure = _structure(
+        [
+            _element("paragraph", BODY, 600),
+            _element("artifact", NOTICE, 400, artifact_type="page_footer"),
+            _element("paragraph", "The second page", 600, page=1),
+        ],
+        pages=2,
+    )
+    passed = asyncio.Event()
+
+    class RunsOut(Model):
+        async def chat_completion(self, messages: list[dict[str, Any]], **options: Any) -> dict[str, Any]:
+            if "Your job is page 1." in _shown(messages):
+                return await super().chat_completion(messages, **options)
+            await passed.wait()
+            raise BUDGET_USED_UP
+
+    fixer = RunsOut("fixer", _script(_call(("add_element", {"line_ids": ["1:0"], "type": "paragraph"}))))
+    with llm_client.job_model_access() as access:
+        access.refuse(BUDGET_USED_UP)
+        result = await remediate_with_harness(
+            path, structure, path.name, _settings(), llm_client=fixer, review_clients=[_happy("a")],  # type: ignore[arg-type]
+            on_progress=lambda told: passed.set() if told["message"].startswith("1 of 2") else None,
+        )
+        # The file can still be tagged and checked.
+        llm_client.raise_if_model_access_refused()
+
+    assert (result.audit["review"], result.audit["unreviewed_pages"]) == ("incomplete", [2])
+    assert result.audit["stopped"] == BUDGET_USED_UP.user_message
+    assert not result.audit["unresolved"]
+    assert any(e["type"] == "paragraph" and NOTICE in e["text"] for e in result.structure_json["elements"])
+
+
+async def test_a_budget_that_runs_out_before_any_page_has_passed_stops_the_job(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+
+    def refuse(text: str) -> dict[str, Any]:
+        raise BUDGET_USED_UP
+
+    with pytest.raises(ModelAccessRefused):
+        await _run(path, structure, Model("fixer", refuse), [_happy("a")])
+
+
+async def test_when_one_fails_the_others_have_ended() -> None:
+    ended: list[str] = []
+
+    async def works_on() -> None:
+        try:
+            await asyncio.sleep(60)
+        finally:
+            ended.append("other")
+
+    async def fails() -> None:
+        await asyncio.sleep(0)
+        raise BUDGET_USED_UP
+
+    with pytest.raises(ModelAccessRefused):
+        await model_led_remediation.at_once(works_on(), fails())
+    assert ended == ["other"]
+
+
 async def test_when_a_model_is_too_busy_every_request_to_it_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     client = make_llm_client_with_overrides(Settings(llm_model="busy"), max_retries=1)
     asked: list[float] = []
