@@ -117,12 +117,17 @@ export function useEditAppliedChange(jobId: string) {
 export function useCreateJobs() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ file, pipeline }: { file: File; pipeline: Pipeline }) => apiFetch<{ jobs: Job[] }>(
-      `/jobs?filename=${encodeURIComponent(file.name)}${pipeline === "standard" ? "" : `&pipeline=${pipeline}`}`,
+    mutationFn: ({ file, pipeline, email }: { file: File; pipeline: Pipeline; email: boolean }) => apiFetch<{ jobs: Job[] }>(
+      `/jobs?filename=${encodeURIComponent(file.name)}${pipeline === "standard" ? "" : `&pipeline=${pipeline}`}${email ? "&email=1" : ""}`,
       { method: "POST", headers: { "Content-Type": "application/pdf" }, body: file },
     ),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["jobs"] }),
   });
+}
+
+/** What this installation of the app offers. */
+export function useOptions() {
+  return useQuery({ queryKey: ["options"], queryFn: () => apiFetch<{ email_when_done: boolean }>("/options"), retry: false, staleTime: Infinity }).data;
 }
 
 export function useDeleteJob() {

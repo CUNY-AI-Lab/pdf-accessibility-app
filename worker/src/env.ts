@@ -1,9 +1,12 @@
 import type { JobBoard } from "./board";
+import type { PdfNoticesService } from "./notices";
 
 export interface Env {
   ASSETS: Fetcher;
   GATEWAY: Fetcher;
   FILES: R2Bucket;
+  /** Admission's email for a person's PDFs. Without it, the app does not offer one. */
+  PDF_NOTICES?: PdfNoticesService;
   JOB_BOARD: DurableObjectNamespace<JobBoard>;
   PDF_RELAY_MODELS?: string;
   /** "on" lets an upload ask for the model-led pipeline (see PIPELINES in contract.ts). */

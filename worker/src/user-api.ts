@@ -54,6 +54,7 @@ function outputReady(job: JobRecord): boolean {
 export async function handleApi(request: Request, env: Env, path: string, person: Person): Promise<Response> {
   const parts = path.split("/").filter((part) => part !== "");
   const method = request.method;
+  if (path === "/options" && method === "GET") return json({ email_when_done: env.PDF_NOTICES !== undefined });
   if (parts[0] !== "jobs") return detail(404, "Not Found");
   const now = Date.now();
 
@@ -341,6 +342,7 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
       originalFilename: filename,
       fileSizeBytes: length,
       pipeline: pipeline.data,
+      emailWhenDone: env.PDF_NOTICES !== undefined && new URL(request.url).searchParams.get("email") === "1",
       gatewayJwt: person.gatewayJwt,
       gatewayExpiresAt: person.gatewayExpiresAt,
       now: Date.now(),

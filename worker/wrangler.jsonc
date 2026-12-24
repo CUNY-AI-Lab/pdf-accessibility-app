@@ -23,7 +23,12 @@
   },
   // GatewayInternal is the Gateway's entrypoint for product Workers; it keeps
   // accepting Doorway JWTs after the Gateway's public route stops.
-  "services": [{ "binding": "GATEWAY", "service": "cail-model-api", "entrypoint": "GatewayInternal" }],
+  // AdmissionPdfNotices emails a person about their own PDFs. Admission has to
+  // release it before a version that binds it can be uploaded.
+  "services": [
+    { "binding": "GATEWAY", "service": "cail-model-api", "entrypoint": "GatewayInternal" },
+    { "binding": "PDF_NOTICES", "service": "cail-tools-admission", "entrypoint": "AdmissionPdfNotices" }
+  ],
   // jobs/<id>/input.pdf and jobs/<id>/r<revision>/... (views, output, state).
   // The bucket's lifecycle rule expires every object after 2 days, a backstop
   // for the 12-hour deletion the JobBoard does itself.

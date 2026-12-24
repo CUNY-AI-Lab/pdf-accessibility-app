@@ -6,6 +6,7 @@ import { z } from "zod";
 import { JobBoard, LIMITS, MESSAGES } from "../src/board";
 import { jobBoard } from "../src/env";
 import { authenticate } from "../src/identity";
+import { type PdfNotice, pdfNoticeSchema } from "../src/notices";
 import { handleApi } from "../src/user-api";
 import {
   alice,
@@ -39,11 +40,11 @@ const relayedSchema = z.object({
 
 beforeEach(async () => {
   await runInDurableObject(jobBoard(env), (_board, state) => {
-    for (const table of ["jobs", "completions", "artifact_attempts", "cleanup", "uploads", "upload_writes"]) {
+    for (const table of ["jobs", "completions", "artifact_attempts", "cleanup", "uploads", "upload_writes", "notices"]) {
       state.storage.sql.exec(`DELETE FROM ${table}`);
     }
   });
-  const stored = await env.FILES.list({ prefix: "jobs/" });
+  const stored = await env.FILES.list();
   if (stored.objects.length > 0) await env.FILES.delete(stored.objects.map((object) => object.key));
 });
 
@@ -574,6 +575,121 @@ describe("leases and retention", () => {
       state.storage.sql.exec("UPDATE jobs SET gateway_exp = ? WHERE id = 'copy-1'", Date.now());
       expect(board.admit(bob, later, Date.now())).toEqual({ ok: true });
     });
+  });
+});
+
+describe("the email when PDFs are done", () => {
+  /** What Admission was asked to send, oldest call first. */
+  async function asked(): Promise<PdfNotice[]> {
+    const { objects } = await env.FILES.list({ prefix: "notices/" });
+    objects.sort((a, b) => a.uploaded.getTime() - b.uploaded.getTime());
+    return Promise.all(objects.map(async ({ key }) => pdfNoticeSchema.parse(await (await env.FILES.get(key))?.json())));
+  }
+  const uploadAsking = async (as?: Headers) => createdJobId(await upload(as, "syllabus.pdf", PDF, "&email=1"));
+  async function end(status: string): Promise<void> {
+    const task = await claim();
+    if (task === null) throw new Error("no task");
+    if (status === "failed") await runner(`/tasks/${task.job_id}/fail`, { method: "POST", lease: task.lease, body: JSON.stringify({ error: "stopped" }) });
+    else await finishProcess(task, status);
+  }
+
+  it("is offered, and sent once for the whole batch when the last PDF ends", async () => {
+    expect(await (await api("/options")).json()).toEqual({ email_when_done: true });
+    for (let n = 0; n < 3; n += 1) await uploadAsking();
+    await createdJobId(await upload());
+    const board = jobBoard(env);
+    const started = Date.now();
+    await end("complete");
+    await end("manual_remediation");
+    await board.sendNotices(Date.now());
+    expect(await asked()).toEqual([]);
+    await end("failed");
+    // The fourth PDF asked for no email, so it does not hold this one up.
+    await board.sendNotices(Date.now());
+    await board.sendNotices(Date.now());
+    const [notice, ...more] = await asked();
+    expect(more).toEqual([]);
+    expect(notice).toMatchObject({ subject: alice, ready: 1, review: 1, failed: 1, working: 0, paused: 0, returnBy: null });
+    const kept = Date.parse(notice?.downloadBy ?? "") - LIMITS.retentionMs;
+    expect(kept).toBeGreaterThanOrEqual(started);
+    expect(kept).toBeLessThanOrEqual(Date.now());
+  });
+
+  it("goes only to the person whose PDFs ended", async () => {
+    await uploadAsking();
+    await uploadAsking(await signedIn(bob));
+    await end("complete");
+    await jobBoard(env).sendNotices(Date.now());
+    expect((await asked()).map(({ subject }) => subject)).toEqual([alice]);
+  });
+
+  it("does not wait for a long batch once a finished PDF has used half its time", async () => {
+    await uploadAsking();
+    await uploadAsking();
+    await end("complete");
+    const board = jobBoard(env);
+    await board.sendNotices(Date.now() + LIMITS.retentionMs / 2 - 60_000);
+    expect(await asked()).toEqual([]);
+    await board.sendNotices(Date.now() + LIMITS.retentionMs / 2);
+    expect(await asked()).toMatchObject([{ ready: 1, working: 1 }]);
+    await end("complete");
+    await board.sendNotices(Date.now());
+    expect(await asked()).toMatchObject([{ ready: 1, working: 1 }, { ready: 1, working: 0 }]);
+  });
+
+  it("says once that PDFs are on hold when their sign-in ends", async () => {
+    const uploaded = Date.now();
+    await uploadAsking(await signedIn(alice, 2 * 3600));
+    const board = jobBoard(env);
+    const later = uploaded + 3 * 3600_000;
+    await board.sweep(later);
+    await board.sendNotices(later);
+    await board.sendNotices(later + 60_000);
+    const notices = await asked();
+    expect(notices).toMatchObject([{ ready: 0, failed: 0, working: 0, paused: 1, downloadBy: null }]);
+    expect(Date.parse(notices[0]?.returnBy ?? "")).toBeGreaterThanOrEqual(uploaded + LIMITS.waitMaxMs);
+  });
+
+  it("is tried again with the same request until Admission takes it", async () => {
+    await uploadAsking();
+    await end("complete");
+    await env.FILES.put("refuse-notices", "");
+    const board = jobBoard(env);
+    const now = Date.now();
+    await board.sendNotices(now);
+    await env.FILES.delete("refuse-notices");
+    await board.sendNotices(now + 59 * 60_000);
+    expect(await asked()).toHaveLength(1);
+    await board.sendNotices(now + 3600_000);
+    await board.sendNotices(now + 2 * 3600_000);
+    const [first, second, ...more] = await asked();
+    expect(second).toEqual(first);
+    expect(more).toEqual([]);
+  });
+
+  it("is given up when the PDFs it is about are gone", async () => {
+    await uploadAsking();
+    await end("complete");
+    await env.FILES.put("refuse-notices", "");
+    const board = jobBoard(env);
+    await board.sendNotices(Date.now());
+    await env.FILES.delete("refuse-notices");
+    await board.sendNotices(Date.now() + LIMITS.retentionMs);
+    expect(await asked()).toHaveLength(1);
+  });
+
+  it("is sent by the alarm, which stays set while one waits", async () => {
+    const id = await uploadAsking();
+    await end("complete");
+    await env.FILES.put("refuse-notices", "");
+    await runInDurableObject(jobBoard(env), async (board, state) => {
+      await board.alarm();
+      state.storage.sql.exec("DELETE FROM jobs WHERE id = ?", id);
+      await state.storage.deleteAlarm();
+      await board.alarm();
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+    expect(await asked()).toHaveLength(1);
   });
 });
 

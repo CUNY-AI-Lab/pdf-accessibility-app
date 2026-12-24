@@ -149,6 +149,8 @@ jobs:
             .annotations["workers/tag"] == $sha and
             count(.type == "service" and .name == "GATEWAY" and .service == "cail-model-api" and
               .entrypoint == "GatewayInternal") == 1 and
+            count(.type == "service" and .name == "PDF_NOTICES" and .service == "cail-tools-admission" and
+              .entrypoint == "AdmissionPdfNotices") == 1 and
             count(.type == "assets" and .name == "ASSETS") == 1 and
             count(.type == "r2_bucket" and .name == "FILES" and .bucket_name == "cail-pdf-accessibility-files") == 1 and
             count(.type == "durable_object_namespace" and .name == "JOB_BOARD" and .class_name == "JobBoard") == 1 and

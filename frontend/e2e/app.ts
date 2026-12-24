@@ -78,6 +78,7 @@ export class App {
       const [, , , id, view, target, action] = url.pathname.split("/");
       const json = (body: unknown, status = 200) => route.fulfill({ status, json: body });
       if (url.pathname === "/health") return json({ status: "ok" });
+      if (url.pathname.endsWith("/api/options")) return json({ email_when_done: true });
       if (method !== "GET" && this.refuse) return json({ detail: this.refuse }, 409);
       if (!id && method === "POST") return json({ jobs: [this.jobs.get("running")] }, 201);
       if (!id) {

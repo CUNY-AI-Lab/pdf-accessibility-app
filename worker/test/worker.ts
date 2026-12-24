@@ -1,6 +1,8 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { z } from "zod";
+import type { Env } from "../src/env";
 import app from "../src/index";
+import type { NoticeAnswer, PdfNotice } from "../src/notices";
 
 export { JobBoard } from "../src/board";
 export default app;
@@ -31,5 +33,19 @@ export class GatewayDouble extends WorkerEntrypoint {
         conversation: request.headers.get("x-cail-session-id"),
       },
     });
+  }
+}
+
+/**
+ * Admission as the sweep sees it. Every call is kept in the bucket for the test
+ * to read. While the bucket holds `refuse-notices`, it asks for an hour's wait.
+ */
+export class NoticesDouble extends WorkerEntrypoint<Env> {
+  async sendPdfNotice(notice: PdfNotice): Promise<NoticeAnswer> {
+    await this.env.FILES.put(`notices/${crypto.randomUUID()}`, JSON.stringify(notice));
+    if ((await this.env.FILES.head("refuse-notices")) !== null) {
+      return { status: "rejected", code: "rate_limited", retryable: true, retryAfter: 3600 };
+    }
+    return { status: "accepted" };
   }
 }

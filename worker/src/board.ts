@@ -35,6 +35,7 @@ import { CREDENTIAL_LIMITS, credentialEligibility } from "./credential";
 import { applyStepProgress, resetSteps, validateSteps, guardStepTransition } from "./steps";
 import { isRunnerFileName } from "./contract";
 import type { Env } from "./env";
+import { type PdfNotice, pdfNoticeSchema, sendNotice } from "./notices";
 import { randomToken, sha256Hex } from "./http";
 import { type FailureReason, jobFinished, parseReportChecks, parseReviewTasks } from "./outcome";
 
@@ -64,6 +65,8 @@ export const LIMITS = {
   waitMaxMs: 44 * HOUR,
   retentionMs: 12 * HOUR,
   sweepMs: MINUTE,
+  /** How many emails one sweep sends. */
+  noticesPerSweep: 20,
 };
 
 export const MESSAGES = {
@@ -221,6 +224,7 @@ export interface NewJob {
   originalFilename: string;
   fileSizeBytes: number;
   pipeline?: Pipeline;
+  emailWhenDone?: boolean;
   gatewayJwt: string;
   gatewayExpiresAt: number;
   now: number;
@@ -446,6 +450,10 @@ export class JobBoard extends DurableObject<Env> {
     }
     if (!this.sql.exec("PRAGMA table_info(uploads)").toArray().some(column => column["name"] === "owner")) this.sql.exec("ALTER TABLE uploads ADD COLUMN owner TEXT");
     if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "pipeline")) this.sql.exec("ALTER TABLE jobs ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'standard'");
+    // 'wanted' until the person's email reports this PDF; 'paused' once one said it is on hold.
+    if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "mail")) this.sql.exec("ALTER TABLE jobs ADD COLUMN mail TEXT");
+    // Emails written but not yet accepted by Admission.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS notices (id TEXT PRIMARY KEY, notice_json TEXT NOT NULL, next_at INTEGER NOT NULL, expires INTEGER NOT NULL)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS jobs_owner ON jobs (owner, created_at)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS jobs_queue ON jobs (task_state, task_queued_at)");
   }
@@ -507,8 +515,8 @@ export class JobBoard extends DurableObject<Env> {
     if (!admission.ok) return { admission, record: null };
     this.sql.exec(
       `INSERT INTO jobs (id, owner, original_filename, file_size_bytes, status, created_at, updated_at,
-        steps_json, task_kind, task_state, task_queued_at, gateway_jwt, gateway_exp, pipeline)
-       VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, 'process', 'queued', ?, ?, ?, ?)`,
+        steps_json, task_kind, task_state, task_queued_at, gateway_jwt, gateway_exp, pipeline, mail)
+       VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, 'process', 'queued', ?, ?, ?, ?, ?)`,
       job.id,
       job.owner,
       job.originalFilename,
@@ -520,6 +528,7 @@ export class JobBoard extends DurableObject<Env> {
       job.gatewayJwt,
       job.gatewayExpiresAt,
       job.pipeline ?? "standard",
+      job.emailWhenDone === true ? "wanted" : null,
     );
     this.sql.exec("UPDATE uploads SET state = 'admitted' WHERE id = ?", job.id);
     this.sql.exec("DELETE FROM uploads WHERE id = ?", job.id);
@@ -1200,8 +1209,73 @@ export class JobBoard extends DurableObject<Env> {
   override async alarm(): Promise<void> {
     const now = Date.now();
     await this.sweep(now);
-    const remaining = z.object({ n: z.number() }).parse(this.sql.exec("SELECT (SELECT COUNT(*) FROM jobs) + (SELECT COUNT(*) FROM cleanup) + (SELECT COUNT(*) FROM uploads) AS n").one()).n;
+    await this.sendNotices(now);
+    const remaining = z.object({ n: z.number() }).parse(this.sql.exec("SELECT (SELECT COUNT(*) FROM jobs) + (SELECT COUNT(*) FROM cleanup) + (SELECT COUNT(*) FROM uploads) + (SELECT COUNT(*) FROM notices) AS n").one()).n;
     if (remaining > 0) await this.ctx.storage.setAlarm(now + LIMITS.sweepMs);
+  }
+
+  /**
+   * Writes an email for everyone with something to hear about: one for the
+   * whole batch, when their last PDF ends. It goes sooner when a PDF is on hold
+   * until they return, or when a finished one has used half its time here.
+   */
+  private writeNotices(now: number): void {
+    const signInEnds = now + LIMITS.claimMinimumMs;
+    const rows = z.array(z.object({
+      owner: z.string(), ready: z.number(), review: z.number(), failed: z.number(), working: z.number(), paused: z.number(),
+      told: z.number(), uploading: z.number(), first_failed: z.number().nullable(), first_ended: z.number().nullable(), first_paused: z.number().nullable(),
+    })).parse(this.sql.exec(
+      `WITH asked AS (
+         SELECT owner, status, mail, created_at, updated_at,
+           (task_state = 'queued' AND task_kind = 'process' AND gateway_exp < ?) IS TRUE AS on_hold
+         FROM jobs WHERE mail IS NOT NULL)
+       SELECT owner,
+         COUNT(*) FILTER (WHERE status = 'complete') AS ready,
+         COUNT(*) FILTER (WHERE status = 'manual_remediation') AS review,
+         COUNT(*) FILTER (WHERE status = 'failed') AS failed,
+         COUNT(*) FILTER (WHERE status IN ('queued', 'processing') AND NOT on_hold) AS working,
+         COUNT(*) FILTER (WHERE on_hold) AS paused,
+         COUNT(*) FILTER (WHERE on_hold AND mail = 'paused') AS told,
+         (SELECT COUNT(*) FROM uploads WHERE uploads.owner = asked.owner AND expires > ?) AS uploading,
+         MIN(updated_at) FILTER (WHERE status = 'failed') AS first_failed,
+         MIN(updated_at) FILTER (WHERE status IN ('complete', 'manual_remediation')) AS first_ended,
+         MIN(created_at) FILTER (WHERE on_hold) AS first_paused
+       FROM asked GROUP BY owner`, signInEnds, now,
+    ).toArray());
+    for (const row of rows) {
+      const { owner, ready, review, failed, working, paused } = row;
+      const oldest = Math.min(row.first_ended ?? Infinity, row.first_failed ?? Infinity);
+      const batchEnded = ready + review + failed > 0 && working + row.uploading === 0;
+      if (!batchEnded && paused === row.told && now - oldest < LIMITS.retentionMs / 2) continue;
+      const downloadBy = row.first_ended === null ? null : row.first_ended + LIMITS.retentionMs;
+      const returnBy = row.first_paused === null ? null : row.first_paused + LIMITS.waitMaxMs;
+      const notice: PdfNotice = {
+        subject: owner, requestId: crypto.randomUUID(), ready, review, failed, working, paused,
+        downloadBy: downloadBy === null ? null : new Date(downloadBy).toISOString(),
+        returnBy: returnBy === null ? null : new Date(returnBy).toISOString(),
+      };
+      this.sql.exec("INSERT INTO notices (id, notice_json, next_at, expires) VALUES (?, ?, ?, ?)",
+        notice.requestId, JSON.stringify(notice), now, Math.min(downloadBy ?? Infinity, returnBy ?? Infinity, now + LIMITS.retentionMs));
+      this.sql.exec("UPDATE jobs SET mail = NULL WHERE owner = ? AND mail IS NOT NULL AND status IN ('complete', 'manual_remediation', 'failed')", owner);
+      this.sql.exec("UPDATE jobs SET mail = 'paused' WHERE owner = ? AND mail = 'wanted' AND task_state = 'queued' AND task_kind = 'process' AND gateway_exp < ?", owner, signInEnds);
+    }
+  }
+
+  /** Hands written emails to Admission, and keeps those it could not take yet. */
+  async sendNotices(now: number): Promise<void> {
+    this.writeNotices(now);
+    this.sql.exec("DELETE FROM notices WHERE expires <= ?", now);
+    const service = this.env.PDF_NOTICES;
+    if (service === undefined) return;
+    const due = this.sql.exec<{ id: string; notice_json: string }>(
+      "SELECT id, notice_json FROM notices WHERE next_at <= ? ORDER BY next_at LIMIT ?", now, LIMITS.noticesPerSweep,
+    ).toArray();
+    await Promise.all(due.map(async ({ id, notice_json }) => {
+      const result = await sendNotice(service, pdfNoticeSchema.parse(JSON.parse(notice_json)));
+      if (result.done) this.sql.exec("DELETE FROM notices WHERE id = ?", id);
+      else this.sql.exec("UPDATE notices SET next_at = ? WHERE id = ?", now + Math.max(result.retryAfterMs, LIMITS.sweepMs), id);
+      console.log(JSON.stringify({ event: "pdf_notice", notice: id, outcome: result.outcome, final: result.done }));
+    }));
   }
 
   async sweep(now: number): Promise<void> {

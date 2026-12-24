@@ -63,7 +63,8 @@ a window stays sampled, it says so and exits with status 1.
 ## Configuration
 
 - Bindings: `GATEWAY` (service `cail-model-api`, entrypoint
-  `GatewayInternal`), `FILES` (R2
+  `GatewayInternal`), `PDF_NOTICES` (service `cail-tools-admission`,
+  entrypoint `AdmissionPdfNotices`), `FILES` (R2
   `cail-pdf-accessibility-files`), `JOB_BOARD` (Durable Object), `ASSETS`.
 - Secrets: `CAIL_IDENTITY_JWKS` (Doorway's public JWKS, from
   `https://tools.ailab.gc.cuny.edu/cail-sso/.well-known/jwks.json`) and
