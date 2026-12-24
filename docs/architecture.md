@@ -87,8 +87,8 @@ flowchart LR
   waiting file runs on its owner's Gateway leg, which lasts a day at most;
   each visit renews it for all their waiting files. When the leg runs out
   first, the file steps out of the line and lets others by. The owner's next
-  visit gives it its place back. That works until 44 hours after the upload:
-  the bucket deletes files after two days, and a file can take four hours.
+  visit gives it its place back. That works until 92 hours after the upload:
+  the bucket deletes files after four days, and a file can take four hours.
 - **Work.** Three copies of the runner work on two files each. A runner claims
   the first task in the line that it can take, downloads the input or the
   job's saved state, runs v1's pipeline against a per-job SQLite file, reports
@@ -114,7 +114,7 @@ flowchart LR
   answers 429 `job_time_limit`. The runner has one more hour, the task's
   deadline, to write, check and send the file. A lease lasts three minutes
   and is renewed by progress. A job whose runner goes quiet is retried once.
-  Jobs and files are deleted 12 hours after their last change, and never
+  Jobs and files are deleted 48 hours after their last change, and never
   while they wait.
 
 The runner contract (paths, headers, payloads) is defined on both sides,

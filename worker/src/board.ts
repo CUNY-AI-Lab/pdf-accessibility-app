@@ -59,10 +59,11 @@ export const LIMITS = {
   ...CREDENTIAL_LIMITS,
   /**
    * How long after its upload a waiting PDF may still start. The bucket deletes
-   * every object after two days, and a PDF can take four hours once it starts.
+   * every object after four days, and a PDF can take four hours once it starts.
    */
-  waitMaxMs: 44 * HOUR,
-  retentionMs: 12 * HOUR,
+  waitMaxMs: 92 * HOUR,
+  /** Kept inside the bucket's own four-day rule (wrangler.jsonc). */
+  retentionMs: 48 * HOUR,
   sweepMs: MINUTE,
 };
 

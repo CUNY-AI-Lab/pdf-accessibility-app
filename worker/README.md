@@ -70,7 +70,7 @@ a window stays sampled, it says so and exits with status 1.
   `RUNNER_TOKEN` (shared with the runner). `CAIL_IDENTITY_JWKS_NEXT`, a
   second key set, is set only during a key rotation; leave it unset
   otherwise.
-- The R2 bucket needs a lifecycle rule expiring objects after two days; the
+- The R2 bucket needs a lifecycle rule expiring objects after four days; the
   release refuses to ship without it.
 
 ## Release
