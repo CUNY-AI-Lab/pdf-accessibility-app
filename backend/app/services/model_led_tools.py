@@ -63,7 +63,8 @@ PAGE_TOOLS = [
         "list begins with a list item, or it goes on in the list of the item before it, on this page "
         "or the one before. `alt_text`, `decorative`: "
         "for figures. `text_in_description`: a figure's description already says all the text inside "
-        "it, its `text_inside`, which is otherwise spoken after the description. `lang`: a BCP-47 "
+        "it, its `text_inside`, which is otherwise spoken after the description. Text to be heard as text "
+        "or as a table gets elements of its own, with add_element or write_table. `lang`: a BCP-47 "
         "code, for an element in another language. `continued_from_page_before`: whether an element is "
         "the rest of the paragraph or item that the page before breaks off; `continues_on_next_page`: "
         "whether a later page has the rest of this one. The rest is the first text after its page that is "
@@ -490,6 +491,8 @@ async def run_tool(
     if _lowest_page(args) < 1:
         raise ToolError(f"Pages count from 1, up to {plan.page_count}.")
     args = _renumbered(args, -1)
+    if isinstance(args.get("line_ids"), list):
+        args = args | {"line_ids": plan.lines_named(args["line_ids"])}
     before = None if name in _CHANGES_NOTHING else plan.plan_digest(pages)
     result, pictures = await _run(plan, name, args, pages)
     if before is not None and result.get("ok") and plan.plan_digest(pages) == before:

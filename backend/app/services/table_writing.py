@@ -133,6 +133,10 @@ class Found:
     outside: list[list[Glyph]] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
     share: float = 0.0
+    # Which of the words drawn as shapes, or part of an image, somebody wrote.
+    drawn: set[int] = field(default_factory=set)
+    # The elements made of those that nobody wrote.
+    apart: list[dict[str, Any]] = field(default_factory=list)
 
 
 class _Reader(HTMLParser):
@@ -676,6 +680,8 @@ def place_words(table: Table, drawn: list[Glyph], *, all_its_own: bool = False) 
         for g in range(places[i].start, places[i].end):
             owner[g] = slots[s][0]
             within[g] = slot_items[s]
+            if (number := glyphs[g].drawn) is not None:
+                found.drawn.add(number)
     matched = sum(len(places[i].word) for i in chosen)
     found.share = matched / written if written else 0.0
     used = set(chosen.values())

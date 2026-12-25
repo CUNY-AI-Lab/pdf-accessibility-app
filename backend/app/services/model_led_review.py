@@ -66,8 +66,9 @@ Rules for what a screen reader should speak:
   one over pages. An entry set in under another is a level deeper. The row of dots between an
   entry and its number is decoration.
 - A data table has its header row and header column marked. A grid used only for layout is not
-  a table. Cells stay in their own row and column. A table made of real text is a table, even in
-  the middle of a poster or picture: a description can't be read cell by cell.
+  a table. Cells stay in their own row and column. A table whose words the file has as text is a
+  table, even in the middle of a poster, a screenshot or a scan, where a machine may have read them
+  off the picture: a description can't be read cell by cell.
 - A picture's description says what it means here, including any words, numbers or web address
   it shows. One or two sentences; for a chart, what is plotted and what it shows. No "image
   of". Don't repeat the caption. Don't guess who a person is or anything the picture doesn't
@@ -231,6 +232,10 @@ fixed. "undoes" is true if fixing
 it would undo an earlier change you are told about."""
 
 NO_MEANING = "\u25af"
+# Who found a problem the file itself shows, beside the reviewing models.
+CHECKS = "check"
+# Characters of what the checks quote that a fixer or a person is given.
+QUOTED = 300
 UNREADABLE_SYMBOL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd\ufffe\ufeff\ue000-\uf8ff]+")
 
 
@@ -257,11 +262,16 @@ class Problem:
             "id": self.id,
             "page": None if self.page is None else self.page + 1,
             "kind": self.kind,
-            "quote": self.quote,
+            # The checks quote all the words that are missing, which can be a page of them.
+            "quote": _beginning(self.quote) if CHECKS in self.models else self.quote,
             "problem": self.problem,
             "fix": self.fix,
             "models": sorted(self.models),
         }
+
+
+def _beginning(quote: str) -> str:
+    return quote if len(quote) <= QUOTED else f"{quote[:QUOTED]}…"
 
 
 class ReviewUnreadable(Exception):
@@ -279,8 +289,9 @@ def spoken_for_review(text: str) -> str:
 
 
 # A table cell with nothing in it, and a row of them, said over and over.
-_EMPTY_CELLS = re.compile(r"(?P<one><(?P<tag>t[dh])></(?P=tag)>)(?P=one)+")
-_EMPTY_ROWS = re.compile(r"(?P<one><tr>(?:<(?P<tag>t[dh])></(?P=tag)>|<!-- \d+ more empty cells -->)+</tr>\n+)(?P=one)+")
+# Those of a table inside another's cell have a space between them, not a new line.
+_EMPTY_CELLS = re.compile(r"(?P<one><(?P<tag>t[dh])></(?P=tag)>)(?: ?(?P=one))+")
+_EMPTY_ROWS = re.compile(r"(?P<one><tr>(?: ?<(?P<tag>t[dh])></(?P=tag)>|<!-- \d+ more empty cells -->)+</tr>\n*)(?: ?(?P=one))+")
 
 
 def with_empties_counted(text: str) -> str:
@@ -288,7 +299,7 @@ def with_empties_counted(text: str) -> str:
     and its others counted, where that is shorter."""
     def counted(kind: str) -> Callable[[re.Match[str]], str]:
         def short(run: re.Match[str]) -> str:
-            one, more = run["one"], len(run[0]) // len(run["one"]) - 1
+            one, more = run["one"], run[0].count(run["one"]) - 1
             after = one[len(one.rstrip()):]
             return min(run[0], f"{one}<!-- {more} more empty {kind} -->{after}", key=len)
         return short
