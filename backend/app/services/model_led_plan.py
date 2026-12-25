@@ -2095,6 +2095,15 @@ class RemediationPlan:
             "picture, and wrongly. What the picture shows decides whether a listener misses any."
         )
 
+    def _still_heard(self, elem: dict[str, Any]) -> str:
+        """What is spoken from a picture that has no description to stand for it."""
+        rows = "\", \"".join(_by_row(self._lines_inside(elem["_id"])).values())
+        return (
+            f"Figure {elem['_id']} is decorative, so no description is heard in place of the text in it, and "
+            f'that text is spoken: "{rows}". Give what a listener should hear an element with add_element, and '
+            "the rest a reason to stay silent with keep_silent."
+        ) if rows else ""
+
     def silent_note(self, page: int) -> str:
         """What the page shows that is not spoken, and why, for a reviewer."""
         said: dict[str, list[UnspokenLine]] = defaultdict(list)
@@ -2118,7 +2127,9 @@ class RemediationPlan:
         notes += [
             f"- {unsaid}"
             for _, elem in self.page_elements(page)
-            if elem.get("text_in_description") and (unsaid := self._left_out_of_description(elem))
+            if elem.get("text_in_description")
+            and not self._is_hidden(elem)
+            and (unsaid := self._left_out_of_description(elem))
         ]
         same_on_pages = self._same_on_pages(page)
         notes += [
@@ -2199,6 +2210,18 @@ class RemediationPlan:
             for eid, elem in self.page_elements(page)
             if eid in self.wordless and elem.get("type") == "figure" and not self._is_hidden(elem)
         )
+
+    def pictures_with_words(self, page: int) -> list[int]:
+        """The pictures whose words the file has, where no fixer has decided how
+        those are heard."""
+        return [
+            eid
+            for eid, elem in self.page_elements(page)
+            if elem.get("type") == "figure"
+            and not elem.get("text_in_description")
+            and not self._is_hidden(elem)
+            and self._lines_inside(eid)
+        ]
 
     def described_note(self, page: int) -> str:
         """The pictures whose words the file has, where a description is heard
@@ -3128,7 +3151,7 @@ class RemediationPlan:
                     errors.append(f"element {eid} is not a figure")
                 else:
                     elem["text_in_description"] = bool(ed["text_in_description"])
-                    described += [elem] if ed["text_in_description"] else []
+                    described += [elem] if ed["text_in_description"] and not self._is_hidden(elem) else []
                     applied += 1
             if "actual_text" in ed and elem.get("type") == "figure":
                 errors.append(
@@ -3199,10 +3222,16 @@ class RemediationPlan:
             self.edits_count += applied
             self.revision += 1
         unheard = [told for elem in described if (told := self._left_out_of_description(elem))]
+        hushed = {ed["id"] for ed in edits if ed.get("decorative") or ed.get("text_in_description")} & set(id_map)
+        heard = [
+            told
+            for elem in (id_map[eid] for eid in sorted(hushed))
+            if elem.get("type") == "figure" and self._is_hidden(elem) and (told := self._still_heard(elem))
+        ]
         held = self._held_among([id_map[eid] for eid in leveled])
         return {"ok": not errors, "applied": applied, "errors": errors} | (
             {"joined": joined} if joined else {}
-        ) | ({"no_longer_heard": unheard} if unheard else {}) | ({"level_in_the_file": held} if held else {}) | (
+        ) | ({"no_longer_heard": unheard} if unheard else {}) | ({"still_heard": heard} if heard else {}) | ({"level_in_the_file": held} if held else {}) | (
             {"changed_words": reread | {"check": "Each should be what the picture shows, misspellings included."}}
             if reread
             else {}
@@ -4528,6 +4557,20 @@ class RemediationPlan:
 
     def handle_keep_silent(self, line_ids: list[str], reason: str) -> dict[str, Any]:
         """Record why visible text should not be spoken. A reviewer reads the reason."""
+        given = list(map(str, line_ids))
+        # A decorative picture has no description to speak of its text, so its lines are the page's own.
+        loose = {
+            i for eid, elem in self._by_id().items() if elem.get("type") == "figure" and self._is_hidden(elem)
+            for i in self._lines_inside(eid)
+        }
+        if mine := [i for i in given if i in loose]:
+            if len(reason.split()) < 3:
+                return {"ok": False, "error": "Say why a listener loses nothing"}
+            if not (made := self.handle_speak_text(mine, "paragraph"))["ok"]:
+                return made
+            self.handle_update_elements([{"id": made["id"], "silent_because": reason}])
+            rest = [i for i in given if i not in loose]
+            return self.handle_keep_silent(rest, reason) if rest else {"ok": True, "silent": len(mine)}
         if spoken := [
             eid for eid, inside in self.lines_in_pictures.items() if set(map(str, line_ids)) & set(inside)
         ]:

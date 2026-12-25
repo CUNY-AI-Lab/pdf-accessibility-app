@@ -176,6 +176,14 @@ RECOGNIZED_TABLES = (
     "figures and marks for others: {ids}. Compare each cell with the picture, and give those that are "
     "wrong their printed words as `actual_text` with update_cells."
 )
+WORDS_IN_PICTURES = (
+    "The file has the words inside these pictures as text, given as their `text_inside`: {ids}. Look "
+    "at each and decide first how a listener should take it in. What is there to be read, such as a "
+    "table, a form or running text, gets elements of its own in the order it is read, with write_table, "
+    "add_element, and add_drawn_element for words the file lacks; the picture's description then says "
+    "only what those leave out, or it is decorative. Words that only label a picture, as in a chart, a "
+    "diagram or a logo, go in its description, with `text_in_description` set."
+)
 ROW_HEADERS = (
     "No column of these tables is marked as a header: {ids}. A listener deep in a table is told "
     "the header of the row as well as of the column. Where a column says what each row is about, "
@@ -886,6 +894,7 @@ class Fixers:
             *([_text(PRINTED_BEFORE.format(ids=_json(again)))] if (again := plan.printed_before(page)) else []),
             *([_text(RECOGNIZED.format(ids=_json(recognized)))] if recognized else []),
             *([_text(RECOGNIZED_TABLES.format(ids=_json(recognized_tables)))] if recognized_tables else []),
+            *([_text(WORDS_IN_PICTURES.format(ids=_json(pictures)))] if (pictures := plan.pictures_with_words(page)) else []),
             *([_text(ROW_HEADERS.format(ids=_json(tables)))] if (tables := plan.tables_without_row_headers(page)) else []),
             *([_text(FORMULAS.format(ids=_json(formulas)))] if (formulas := plan.formulas_not_in_words(page)) else []),
             *([_text(FIELD_NAMES.format(numbers=_json(fields)))] if (fields := plan.fields_to_name(page)) else []),

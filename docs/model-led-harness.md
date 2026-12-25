@@ -75,7 +75,10 @@ with a close-up and the file's own letters, because a model reads past an author
   problem until it has one or is marked decorative. So is a description, or any other words a
   fixer gave, that the finished file never speaks, down to one replaced word.
 - **Hide text behind a picture unseen.** The layout step can take a poster, or a page of tables,
-  for one picture. The fixer is shown the text the file has inside it from the start. When a
+  for one picture. The fixer is shown the text the file has inside it from the start, and
+  is asked once how a listener should take each such picture in. Before that question, its first
+  move was a description in 34 of 36 trials on tables in pictures, and many stayed one. Text left in a
+  decorative picture is spoken until a fixer says with `keep_silent` why it shouldn't be. When a
   description is heard in place of that text, the fixer and the reviewers are told which of the
   picture's words are not in it. Reviewers are also told that the file has those words, so they
   can ask for text or a table where a description isn't enough.
