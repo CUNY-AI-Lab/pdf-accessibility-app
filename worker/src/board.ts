@@ -221,6 +221,8 @@ export interface NewJob {
   originalFilename: string;
   fileSizeBytes: number;
   pipeline?: Pipeline;
+  /** The browser's own count, for the budget warning only. */
+  pages?: number | null;
   gatewayJwt: string;
   gatewayExpiresAt: number;
   now: number;
@@ -446,6 +448,7 @@ export class JobBoard extends DurableObject<Env> {
     }
     if (!this.sql.exec("PRAGMA table_info(uploads)").toArray().some(column => column["name"] === "owner")) this.sql.exec("ALTER TABLE uploads ADD COLUMN owner TEXT");
     if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "pipeline")) this.sql.exec("ALTER TABLE jobs ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'standard'");
+    if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "pages_expected")) this.sql.exec("ALTER TABLE jobs ADD COLUMN pages_expected INTEGER");
     this.sql.exec("CREATE INDEX IF NOT EXISTS jobs_owner ON jobs (owner, created_at)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS jobs_queue ON jobs (task_state, task_queued_at)");
   }
@@ -507,8 +510,8 @@ export class JobBoard extends DurableObject<Env> {
     if (!admission.ok) return { admission, record: null };
     this.sql.exec(
       `INSERT INTO jobs (id, owner, original_filename, file_size_bytes, status, created_at, updated_at,
-        steps_json, task_kind, task_state, task_queued_at, gateway_jwt, gateway_exp, pipeline)
-       VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, 'process', 'queued', ?, ?, ?, ?)`,
+        steps_json, task_kind, task_state, task_queued_at, gateway_jwt, gateway_exp, pipeline, pages_expected)
+       VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, 'process', 'queued', ?, ?, ?, ?, ?)`,
       job.id,
       job.owner,
       job.originalFilename,
@@ -520,6 +523,7 @@ export class JobBoard extends DurableObject<Env> {
       job.gatewayJwt,
       job.gatewayExpiresAt,
       job.pipeline ?? "standard",
+      job.pages ?? null,
     );
     this.sql.exec("UPDATE uploads SET state = 'admitted' WHERE id = ?", job.id);
     this.sql.exec("DELETE FROM uploads WHERE id = ?", job.id);
@@ -553,6 +557,15 @@ export class JobBoard extends DurableObject<Env> {
     if (signIn !== undefined) this.renewSignIn(owner, signIn);
     const row = this.owned(owner, id);
     return row === null ? null : toRecord(row, this.ahead(owner));
+  }
+
+  /** Pages in a person's model-led PDFs that are waiting or being worked on, and so not yet all in their spending. */
+  pagesUnderWay(owner: string): number {
+    return this.sql.exec<{ pages: number }>(
+      `SELECT COALESCE(SUM(pages_expected), 0) AS pages FROM jobs
+         WHERE owner = ? AND task_kind = 'process' AND task_state IN ('queued', 'claimed') AND pipeline = 'model_led'`,
+      owner,
+    ).one().pages;
   }
 
   /** For each of a person's waiting tasks, how many go before it. */

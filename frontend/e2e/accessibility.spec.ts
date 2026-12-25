@@ -5,13 +5,18 @@ import { expect, steps, test } from "./app";
 async function chooseFiles(page: Page, ...names: string[]) {
   const picker = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: /Upload PDF/ }).press("Enter");
-  await (await picker).setFiles(names.map((name) => ({ name, mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.7") })));
+  const buffer = Buffer.from("%PDF-1.7\n1 0 obj << /Type /Pages /Count 60 /Kids [] >> endobj");
+  await (await picker).setFiles(names.map((name) => ({ name, mimeType: "application/pdf", buffer })));
 }
 
 const PAGES: { name: string; path: string; prepare?: (page: Page) => Promise<void> }[] = [
   { name: "upload", path: "/" },
   { name: "upload with files chosen", path: "/", prepare: (page) => chooseFiles(page, "a.pdf", "b.pdf") },
   { name: "upload with the new version offered", path: "/?version=new" },
+  { name: "upload that would go over the budget", path: "/?version=new", prepare: async (page) => {
+    await chooseFiles(page, "a.pdf", "b.pdf");
+    await expect(page.getByText("Check your budget.")).toBeVisible();
+  } },
   { name: "dashboard", path: "/dashboard" },
   { name: "delete dialog", path: "/dashboard", prepare: (page) => page.getByRole("button", { name: /^Delete Introduction/ }).click() },
   { name: "running job", path: "/jobs/running" },
@@ -47,6 +52,17 @@ test("says what a document cost, when that is known", async ({ app, page }) => {
   await app.open("/jobs/held");
   await expect(page.getByRole("heading", { name: "What we did" })).toBeVisible();
   await expect(page.getByText(/model budget/)).toHaveCount(0);
+});
+
+test("warns about the budget before an upload, and still sends the files", async ({ app, page }) => {
+  await app.open("/?version=new");
+  await chooseFiles(page, "a.pdf");
+  await app.expectAnnounced(/^60 pages: about \$3\.00\. .*could go over/);
+  await chooseFiles(page, "b.pdf");
+  await app.expectAnnounced(/^120 pages: about \$6\.00\. .*will probably go over/);
+  const sent = page.waitForRequest((request) => request.method() === "POST" && request.url().includes("/api/jobs"));
+  await page.getByRole("button", { name: "Start Processing" }).click();
+  expect((await sent).url()).toContain("pages=60");
 });
 
 test("says when a running job finishes, but not when it was already finished", async ({ app, page }) => {
