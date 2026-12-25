@@ -951,6 +951,43 @@ async def test_a_split_gives_each_part_the_words_of_its_own_boxes(tmp_path: Path
     assert plan.reading(0).split("\n\n") == [column, caption]
 
 
+@pytest.mark.parametrize("named_as", ["printed", "spoken"])
+async def test_corrected_words_go_with_their_part_when_text_is_split(tmp_path: Path, named_as: str) -> None:
+    """Every part said all of the corrected words, so each was heard twice."""
+    first, second, third = ("Mr. Avery's motion was carried.", "The Senate adjoumed at 5:10 p.m.", "Subrnitted by A. Reyes")
+    path = _pdf(tmp_path / "minutes.pdf", [[(first, 12, 700), (second, 12, 686), (third, 12, 672)]])
+    whole = _element("paragraph", f"{first} {second} {third}", 672)
+    whole["bbox"]["t"] = 712.0
+    plan = await _compiled(path, _structure([whole]))
+    right = [first, "The Senate adjourned at 5:10 p.m.", "Submitted by A. Reyes"]
+    edit = {"id": 0, "actual_text": " ".join(right)}
+    plan.handle_update_elements([edit])
+    assert plan.handle_update_elements([edit])["ok"]
+    begins = ["The Senate", "Subrnitted" if named_as == "printed" else "Submitted"]
+    split = await plan.handle_split_element(
+        0, [{"type": "paragraph"}, *({"starts_with": words, "type": "paragraph"} for words in begins)]
+    )
+    assert [part["text"] for part in split["parts"]] == right
+    await plan.read_back()
+    assert plan.reading(0).split("\n\n") == right
+
+
+async def test_words_already_heard_are_not_put_in_their_own_place(tmp_path: Path) -> None:
+    """They would be heard as one piece, with a form field between them after it all."""
+    path = _with_fields(_pdf(tmp_path / "form.pdf", [[("Name:", 12, 600)]], shapes="BT /F1 12 Tf 300 600 Td (Date:) Tj ET\n"),
+                        {"name": [110, 596, 280, 612], "date": [335, 596, 450, 612]})
+    plan = await _compiled(path, _structure([_element("paragraph", "Name: Date:", 600)]))
+    before = plan.reading(0)
+    assert before.index("Name:") < before.index("[Field 0") < before.index("Date:") < before.index("[Field 1")
+    same, _ = await run_tool(plan, "update_elements", {"edits": [{"id": 0, "actual_text": "Name:  Date:"}]}, pages={0})
+    assert same["ok"] and same["nothing_replaced"]["elements"] == [0]
+    # Other words would leave the first field behind them.
+    moved = plan.handle_update_elements([{"id": 0, "actual_text": "Full name: Date:"}])
+    assert moved["applied"] == 0 and "field 0" in moved["errors"][0]
+    await _replace(plan, 0, "Name:", "Full name:")
+    assert plan.reading(0) == before.replace("Name:", "Full name:")
+
+
 async def test_a_line_the_layout_step_missed_is_an_element_of_its_own(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "lists.pdf", [[("LISTS", 12, 600), ("List of Tables", 12, 586), (BODY, 12, 400)]])
     plan = await _compiled(
@@ -1429,7 +1466,8 @@ async def test_a_phrase_in_another_language_is_marked_where_it_stands(tmp_path: 
     assert (await plan.handle_mark_language(0, "Conversemos", "es"))["ok"]
     assert (await plan.handle_mark_language(1, "Repaso final", "es", 0, 0))["ok"]
     assert not (await plan.handle_mark_language(0, "Hasta luego", "es"))["ok"]
-    assert not (await plan.handle_mark_language(1, "Repaso final", "es"))["ok"]
+    # One cell has the words, so there is no need to say which.
+    assert (await plan.handle_mark_language(1, "Repaso final", "es"))["ok"]
     checked = await plan.handle_compile_and_verify()
 
     spoken = plan.reading(0)
@@ -1992,6 +2030,12 @@ async def test_an_edit_that_changes_nothing_says_so(tmp_path: Path) -> None:
         assert again["ok"] and "changed_nothing" in again, name
     looked, _ = await run_tool(plan, "read_page", {"page": 1}, pages=[0])
     assert "changed_nothing" not in looked
+
+    # What was asked for is not always what is heard, so it is said.
+    await plan.read_back()
+    edit = {"edits": [{"id": text_id, "type": "paragraph"}]}
+    again, _ = await run_tool(plan, "update_elements", edit, pages=[0])
+    assert again["heard_there"] == {f"element {text_id}": "Forty boats were counted."}
 
 
 async def test_words_left_out_of_a_written_cell_are_named_until_they_are_silent(tmp_path: Path) -> None:
@@ -2806,7 +2850,7 @@ async def test_a_link_is_listed_by_the_words_it_speaks_and_a_replacement_cannot_
     assert f'speaks the page\'s own words "{words}"' in plan.annotation_note(0)
     assert "jump to destination" not in plan.annotation_note(0)
 
-    replaced = plan.handle_update_elements([{"id": 0, "actual_text": BODY}])
+    replaced = plan.handle_update_elements([{"id": 0, "actual_text": BODY.replace("forty", "40")}])
     assert not replaced["ok"] and replaced["applied"] == 0
     assert "replace_words" in replaced["errors"][0]
     assert "actual_text" not in plan.structure["elements"][0]
@@ -3392,6 +3436,16 @@ async def test_labels_reach_the_link_and_field_they_were_written_for(tmp_path: P
 def _widget(name: str, rect: list[float], **more: Any) -> pikepdf.Dictionary:
     keys = {"FT": pikepdf.Name.Tx, "T": pikepdf.String(name), "Rect": rect, "F": 4} | more
     return pikepdf.Dictionary(Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Widget, **keys)
+
+
+def _with_fields(path: Path, boxes: dict[str, list[float]]) -> Path:
+    """Text fields on a file's first page, by name."""
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        fields = pikepdf.Array(pdf.make_indirect(_widget(name, box)) for name, box in boxes.items())
+        pdf.pages[0].Annots = fields
+        pdf.Root.AcroForm = pdf.make_indirect(pikepdf.Dictionary(Fields=fields))
+        pdf.save(path)
+    return path
 
 
 def _pixels(picture: str) -> Image.Image:
@@ -5235,6 +5289,28 @@ async def test_words_read_from_a_picture_are_asked_for_and_can_be_corrected_at_o
     assert "the Council of Presidents met" in plan.reading(0) and typed in plan.reading(0)
 
 
+async def test_words_read_from_a_picture_are_not_lost_unasked(tmp_path: Path) -> None:
+    """A page of sixty names was given three of them. Correcting a word is no loss."""
+    names = "Lorna Avery, Kim Sorel, Dana Whitlock, Pat Osei, Robin Castellanos"
+    path = _read_scan(tmp_path / "scan.pdf", [(names, 600)])
+    plan = await _compiled(path, _structure([_element("paragraph", names, 600)]))
+    corrected = names.replace("Sorel", "Sorell")
+    assert plan.handle_update_elements([{"id": 0, "actual_text": corrected}])["ok"]
+    short = [{"id": 0, "actual_text": "Lorna Avery, Kim Sorell"}]
+    asked = plan.handle_update_elements(short)
+    assert asked["applied"] == 0 and "Robin Castellanos" in asked["errors"][0]
+    assert plan.elements[0]["actual_text"] == corrected
+    assert plan.handle_update_elements(short)["applied"] == 1
+
+
+async def test_words_read_from_a_picture_that_are_right_can_be_given_back(tmp_path: Path) -> None:
+    path = _read_scan(tmp_path / "scan.pdf", [(BODY, 600)])
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    assert await plan.recognized_to_check(0) == ([0], [])
+    assert plan.handle_update_elements([{"id": 0, "actual_text": BODY}])["ok"]
+    assert await plan.recognized_to_check(0) == ([], []) and "actual_text" not in plan.elements[0]
+
+
 async def test_both_a_fixer_and_a_reader_are_told_that_words_were_read_from_a_picture(tmp_path: Path) -> None:
     fixer, reader = Model("fixer", lambda text: _say("Done.")), Model("a", lambda text: _found())
     path = _read_scan(tmp_path / "scan.pdf", [(BODY, 600)])
@@ -5312,9 +5388,9 @@ def _split_line(path: Path) -> tuple[Path, dict[str, Any]]:
 async def test_a_word_is_not_read_again_after_text_that_says_it(tmp_path: Path) -> None:
     plan = await _compiled(*_split_line(tmp_path / "courses.pdf"))
     assert plan.reading(0).split("\n\n")[1].strip() == "These courses are"
-    assert plan.handle_update_elements([{"id": 1, "actual_text": "These courses are"}])["ok"]
+    assert plan.handle_update_elements([{"id": 1, "actual_text": "These Courses are"}])["ok"]
     await plan.read_back()
-    assert plan.reading(0).split("\n\n")[1:] == ["These courses are"]
+    assert plan.reading(0).split("\n\n")[1:] == ["These Courses are"]
 
 
 async def test_a_word_an_edit_leaves_in_no_element_gets_one_of_its_own(tmp_path: Path) -> None:

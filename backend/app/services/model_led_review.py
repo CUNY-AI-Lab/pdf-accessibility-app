@@ -48,7 +48,9 @@ Rules for what a screen reader should speak:
   cites it, or at the end of the page.
 - A paragraph is one piece, even where it runs around a picture or box, on into the next column
   or over a page. So is a list item or a table that a page break cuts. Lines that each say something of their own, such as
-  "Time: 9:00" above "Place: Room 5", are separate paragraphs, not one run together.
+  "Time: 9:00" above "Place: Room 5", are separate paragraphs, not one run together. Where a line ends
+  because its author ended it there, as in a poem, program code or an address, a listener hears it
+  end: each line is a paragraph, or the line breaks are kept in the words that are spoken.
 - Every visible section heading is a heading, and nothing else is. The document's title is
   level 1 and its sections start at level 2. If the title is printed again after a cover page,
   it is a level 1 heading there too. An organization's name on a cover is not a heading. Headings that look alike and do the same job get
@@ -65,7 +67,8 @@ Rules for what a screen reader should speak:
   table, even where the numbers stand in a column, nor an ordinary list, and goes on as the same
   one over pages. An entry set in under another is a level deeper. The row of dots between an
   entry and its number is decoration.
-- A data table has its header row and header column marked. A grid used only for layout is not
+- A data table has its header row and header column marked. A header column says what each row is
+  about, in words or in numbers, such as a year. A grid used only for layout is not
   a table. Cells stay in their own row and column. A table whose words the file has as text is a
   table, even in the middle of a poster, a screenshot or a scan, where a machine may have read them
   off the picture: a description can't be read cell by cell.
@@ -126,7 +129,7 @@ NOT_PROBLEMS = """\
   items or being paragraphs, when all of them are the same
 - text or a table continued from an earlier page being heard before what is printed above it on
   this page, which keeps it whole
-- spacing, hyphens and single line breaks left over from text extraction, outside a heading
+- spacing, hyphens and line breaks left over from text extraction in running text, outside a heading
 - a picture's words being spoken as its description, when it is listed as holding no text, even
   when it shows a table
 - a link in a header or footer that stays silent being announced by its label, once on each page:
@@ -185,6 +188,21 @@ Reply with only JSON:
 the page it concerns", "problem": "what a listener gets wrong", "fix": "what should be spoken
 instead"}}]}}
 An empty list means every page passes."""
+
+# The second reading of a page asks about what the first one, which compares
+# words, tends to pass over.
+SECOND_READING = """\
+Someone has compared the words on this page with what is spoken. Now check how they are set out.
+Indents, lines, columns and sizes reach a listener only through the marks in the spoken text, so
+go down the page in the picture and look for the marks of each thing that is set out in a way that
+means something:
+- Items set in under another item: is their list set in under it?
+- Lines that end where their author ended them: is each heard as a line, or do they run together?
+- A table: are its header row and its header column marked, and is each cell in its place?
+- What works as a heading: is it marked as one, and is nothing else?
+- What stands apart, such as a box, a column or a note: is it heard whole, and where it belongs?
+- A picture or a chart: does its description give a listener what a reader takes from it?
+Report what is lost, and any wrong words you notice, with the same JSON."""
 
 DOCUMENT_REVIEW_PROMPT = f"""\
 You check the document-wide parts of a PDF for a blind reader: its title, its language, its

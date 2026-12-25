@@ -754,6 +754,17 @@ DRAWN_BUT_UNHEARD = (
 )
 
 
+FIELDS_CUT_OFF = (
+    "has form fields between its words ({fields}), and actual_text is spoken as one piece, so they would be heard "
+    "after all of it and not beside their labels. This was not applied. To change only the words that are "
+    "wrong, use replace_words."
+)
+ITS_OWN_WORDS = (
+    "These are already the words that are spoken there, so nothing was put in their place. If something is wrong "
+    "there, it is not the words."
+)
+
+
 SAID_AS_ONE = (
     "Take that back first, by replacing those words with themselves, and replace only the words "
     "that are wrong."
@@ -805,6 +816,23 @@ def _heard_otherwise(found: Found) -> dict[str, Any]:
             "replace_words with the same words as `spoken`.",
         }
     return heard
+
+
+def _places(cells: list[dict[str, Any]]) -> str:
+    """Where some cells of a table are."""
+    named = [f"row {cell.get('row', 0)}, column {cell.get('col', 0)}" for cell in cells[:12]]
+    return "; ".join(named) + ("; and more" if len(cells) > 12 else "")
+
+
+def _clipped(said: str, most: int = 600) -> str:
+    return said if len(said) <= most else f"{said[:most]}\u2026"
+
+
+def _put_back(said: str, now: str, file_has: str) -> str:
+    """Words as they are heard, with what the file has where it was replaced."""
+    if not now or not file_has:
+        return said
+    return re.sub(rf"(?<!\w){re.escape(now)}(?!\w)", lambda _: file_has, said)
 
 
 def _some(words: list[str]) -> str:
@@ -1074,6 +1102,23 @@ def _left_out(own: str, spoken: str) -> list[str]:
     ]
 
 
+def _dropped(own: str, spoken: str) -> list[str]:
+    """Each stretch of an element's words that has a word among it, and less
+    than half as many letters given in its place."""
+
+    def letters(words: list[str]) -> int:
+        return sum(map(str.isalnum, "".join(words)))
+
+    had, says = own.split(), spoken.split()
+    return [
+        " ".join(had[i:j])
+        for same, i, j, k, m in SequenceMatcher(None, had, says, autojunk=False).get_opcodes()
+        if same in {"delete", "replace"}
+        and re.search(r"[^\W\d_]{4,}", " ".join(had[i:j]))
+        and 2 * letters(says[k:m]) < letters(had[i:j])
+    ]
+
+
 def _characters_in_sync(
     input_pdf: Path, page_index: int, boxes: list[dict[str, float]]
 ) -> list[Shown]:
@@ -1234,6 +1279,15 @@ def _marks_cut_off(owner: dict[str, Any]) -> str | None:
         "piece, in one language, so this was not applied. To change only the words that are wrong, "
         "use replace_words."
     ) or None
+
+
+def _fields_among(heard: str) -> list[str]:
+    """The form fields that an element or a cell is heard to have words after."""
+    return [
+        f"field {field[1]}"
+        for field in re.finditer(r"\[Field (\d+): [^\]]*\]", heard)
+        if without_marks(heard[field.end() :]).strip()
+    ]
 
 
 def _said_as_one(owner: dict[str, Any], place: dict[str, Any]) -> str | None:
@@ -1436,10 +1490,19 @@ def _spans(words: str, text: str) -> Iterator[tuple[int, int]]:
 
 
 def _word_places_sync(
-    input_pdf: Path, page_index: int, boxes: list[dict[str, float]], words: str
+    input_pdf: Path, page_index: int, boxes: list[dict[str, float]], words: str, others: Sequence[dict[str, float]] = ()
 ) -> list[WordPlace]:
     """Each place these words stand inside the boxes, in the order the page's
-    text runs, as words of their own or within others. A word broken at the end of a line may be given with its hyphen or without."""
+    text runs, as words of their own or within others. A letter just outside
+    the boxes counts too, unless it is in one of the ``others``. A word broken
+    at the end of a line may be given with its hyphen or without."""
+
+    def is_in(box: CharBox, held: Sequence[dict[str, float]], room: float) -> bool:
+        x, y = 0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3])
+        return any(
+            own["l"] - room <= x <= own["r"] + room and own["b"] - room <= y <= own["t"] + room for own in held
+        )
+
     drawn = _drawn_characters(input_pdf, page_index)
     # Each squeezed letter with its character's box and number, and whether a word starts there.
     letters: list[tuple[str, CharBox, bool, int]] = []
@@ -1448,11 +1511,7 @@ def _word_places_sync(
         if not (squeezed := _squeezed(char)):
             previous = None
             continue
-        if not any(
-            held["l"] - 3 <= 0.5 * (box[0] + box[2]) <= held["r"] + 3
-            and held["b"] - 3 <= 0.5 * (box[1] + box[3]) <= held["t"] + 3
-            for held in boxes
-        ):
+        if not is_in(box, boxes, 3) or (is_in(box, others, 0) and not is_in(box, boxes, 0)):
             previous = box
             continue
         starts = previous is None or _word_break(_as_box(previous), _as_box(box))
@@ -1514,6 +1573,54 @@ def _found_after(text: str, needle: str, at: int) -> int | None:
     if found == -1:
         found = text.lower().find(needle.lower(), at + 1)
     return found if found > at else None
+
+
+def _words_at(text: str) -> list[tuple[str, int]]:
+    """Each word of a text, and where it starts."""
+    return [(match[0], match.start()) for match in re.finditer(r"\S+", text)]
+
+
+def _same_point(text: str, other: str, at: int) -> int:
+    """Where in another wording of a text the word that starts at ``at`` is, or
+    the one that stands in its place."""
+    words, others = _words_at(text), _words_at(other)
+    number = sum(start < at for _, start in words)
+    same = SequenceMatcher(None, [word for word, _ in words], [word for word, _ in others], autojunk=False)
+    for _, i, j, k, m in same.get_opcodes():
+        if number < j:
+            # Where words differ, those that are as far along stand for each other.
+            along = k + round((number - i) * (m - k) / (j - i))
+            return others[along][1] if along < len(others) else len(other)
+    return len(other)
+
+
+def _cut_at(text: str, spoken: str, needles: list[str]) -> tuple[list[int], list[int]] | str:
+    """Where each part begins in an element's own words and in those spoken in
+    their place, or the words that are in neither. A part may be named by
+    either."""
+    cuts, said = [0], [0]
+    for needle in needles:
+        own = _found_after(text, needle, cuts[-1])
+        given = own if spoken == text else _found_after(spoken, needle, said[-1])
+        if own is None and given is None:
+            return needle
+        if spoken == text:
+            assert own is not None
+            cuts.append(own)
+            said.append(own)
+            continue
+        if own is None:
+            assert given is not None
+            own = _same_point(spoken, text, given)
+        meant = _same_point(text, spoken, own)
+        # The same words can be there more than once.
+        while given is not None and (later := _found_after(spoken, needle, given)) is not None and (
+            abs(later - meant) < abs(given - meant)
+        ):
+            given = later
+        cuts.append(own)
+        said.append(meant if given is None else given)
+    return cuts, said
 
 
 def _places_in(text: str, shown: list[Shown]) -> list[int]:
@@ -1763,6 +1870,10 @@ class RemediationPlan:
         # Elements the last file made has no tag for, so that the words given
         # them are never heard.
         self._untagged: set[int] = set()
+        # What the last file says for each element, and in each cell by its
+        # table, row and column.
+        self.heard: dict[int, str] = {}
+        self.heard_in_cells: dict[tuple[int, int, int], str] = {}
         # The replaced words of each element that the last file does not speak.
         self._unsaid: dict[int, list[dict[str, str]]] = {}
         # What the last file says in each cell, by its table, row and column,
@@ -1774,8 +1885,10 @@ class RemediationPlan:
         self._images: dict[int, str] = {}
         # See _recognized_sync, by page.
         self._recognized: dict[int, list[tuple[CharBox, bool]]] = {}
-        # Tables whose recognized words a fixer has been asked to compare.
+        # Tables whose recognized words a fixer has been asked to compare, and
+        # other elements whose own words a fixer has said are right.
         self._compared: set[int] = set()
+        self._as_printed: set[int] = set()
         self._together: dict[tuple[int, ...], str] = {}
 
     def _new_id(self) -> int:
@@ -1854,7 +1967,9 @@ class RemediationPlan:
         return [
             eid
             for eid, elem in found
-            if elem.get("type") != "table" and not str(elem.get("actual_text") or "").strip()
+            if elem.get("type") != "table"
+            and not str(elem.get("actual_text") or "").strip()
+            and eid not in self._as_printed
         ], tables
 
     async def has_recognized_words(self, page: int) -> bool:
@@ -1864,9 +1979,19 @@ class RemediationPlan:
     def _question(self, where: str, elem: dict[str, Any], owner: dict[str, Any], spoken: str) -> str | None:
         """Why a replacement of ``owner``'s words, an element or a part of it,
         may be wrong, the first time it is sent. Words that text recognition
-        read are not the author's typing."""
+        read are not the author's typing, and other words may well take their
+        place, but not nothing."""
         if self._was_recognized(elem):
-            return None
+            dropped = _dropped(said_for(owner), spoken)
+            if not dropped or (where, spoken) in self._questioned:
+                return None
+            self._questioned.add((where, spoken))
+            quoted = ", ".join(f'"{_some(words.split())}"' for words in dropped[:8])
+            return (
+                f"Not applied yet: {where} says {quoted} now, and nothing you gave stands in its place, so a "
+                "listener would no longer hear it. Give all the words of it that the picture shows. If it "
+                "shows none, send this again and it will be applied."
+            )
         left_out = _left_out(str(owner.get("text") or ""), spoken)
         if not left_out or owner.get("type") == "formula" or (where, spoken) in self._questioned:
             return None
@@ -3088,6 +3213,7 @@ class RemediationPlan:
         go_on: list[dict[str, Any]] = []
         items: list[dict[str, Any]] = []
         described: list[dict[str, Any]] = []
+        its_own: list[int] = []
         reread: dict[str, Any] = {}
         # What is parted from a text makes room for what is joined to it.
         joins = ("continued_from_page_before", "continues_on_next_page")
@@ -3186,6 +3312,10 @@ class RemediationPlan:
                     f"element {eid} is a figure: what it says is its alt_text. To stop the text "
                     "inside it being spoken as well, set text_in_description."
                 )
+            elif (own := str(ed.get("actual_text") or "").strip()) and self._are_its_own(elem, own):
+                self._say_instead(elem, own)
+                its_own += [] if self._was_recognized(elem) else [eid]
+                applied += 1
             elif "actual_text" in ed:
                 txt = str(ed["actual_text"] or "").strip()
                 if txt and (held := self._links_cut_off_by_replacing(elem)):
@@ -3203,6 +3333,9 @@ class RemediationPlan:
                     continue
                 if txt and (question := self._question(f"Element {eid}", elem, elem, txt)):
                     errors.append(question)
+                    continue
+                if txt and (among := _fields_among(self.heard.get(eid, ""))):
+                    errors.append(f"Element {eid} {FIELDS_CUT_OFF.format(fields=', '.join(among))}")
                     continue
                 if txt:
                     if self._was_recognized(elem) and (
@@ -3263,7 +3396,39 @@ class RemediationPlan:
             {"changed_words": reread | {"check": "Each should be what the picture shows, misspellings included."}}
             if reread
             else {}
+        ) | ({"nothing_replaced": {"elements": its_own, "why": ITS_OWN_WORDS}} if its_own else {})
+
+    def _why_not_replaced(self, table: dict[str, Any], cell: dict[str, Any], words: str) -> str | None:
+        """Why these words can't be spoken in place of all a cell's, or not yet."""
+        row, col = cell.get("row", 0), cell.get("col", 0)
+        at = f"The cell at row {row}, column {col} of {table['_id']}"
+        if cut := _marks_cut_off(cell):
+            return f"{at} {cut}"
+        if question := self._question(at, table, cell, words):
+            return question
+        if among := _fields_among(self.heard_in_cells.get((table["_id"], row, col), "")):
+            return f"{at} {FIELDS_CUT_OFF.format(fields=', '.join(among))}"
+        return None
+
+    def _are_its_own(self, owner: dict[str, Any], words: str) -> bool:
+        """Whether an element or a cell says these words by itself. In their own
+        place they would change nothing but be spoken as one piece."""
+        return (
+            " ".join(words.split()) == " ".join(_words_of(owner).split())
+            and owner.get("_id") not in self.wordless
+            and not owner.get("drawn_words")
+            and not owner.get("drawn")
+            and owner.get("type") != "formula"
+            and not any(map(is_replaced, owner.get("passages") or []))
         )
+
+    def _say_instead(self, elem: dict[str, Any], words: str) -> None:
+        """Have these words spoken in place of all an element's own, unless they are its own."""
+        if self._are_its_own(elem, words):
+            self._as_printed.add(elem["_id"])
+            elem.pop("actual_text", None)
+        else:
+            elem["actual_text"] = words
 
     def _link_holding(self, page: int, char: CharBox) -> int | None:
         """The link, by index, that holds the middle of a character in user
@@ -3344,7 +3509,8 @@ class RemediationPlan:
                 ("page_before", elem, continued_from_page_before, row_continued_from_page_before),
                 ("next_page", self._table_after(elem), continues_on_next_page, row_continues_on_next_page),
             )
-            if not table is row is None
+            # A table that is said not to go on needs none to go on to.
+            if (table or row if rest is None else not table is row is None)
         ]
         for side, rest, _, _ in breaks:
             if rest is None:
@@ -3484,6 +3650,7 @@ class RemediationPlan:
         _fill_grid(elem)
         changed: list[dict[str, Any]] = []
         emptied: list[dict[str, Any]] = []
+        its_own: list[dict[str, Any]] = []
         errors: list[str] = []
         for ed in edits:
             row, col = (None if ed.get(key) == EVERY else ed.get(key) for key in ("row", "col"))
@@ -3520,24 +3687,24 @@ class RemediationPlan:
                 ):
                     errors.append(error)
                     continue
-                for key in ("lang", "actual_text"):
-                    if key in ed:
-                        value = str(ed[key] or "").strip()
-                        at = f"The cell at row {cell.get('row')}, column {cell.get('col')} of {elem_id}"
-                        if key == "actual_text" and value and (cut := _marks_cut_off(cell)):
-                            errors.append(f"{at} {cut}")
+                if "lang" in ed:
+                    if lang := str(ed["lang"] or "").strip():
+                        cell["lang"] = lang
+                    else:
+                        cell.pop("lang", None)
+                if "actual_text" in ed:
+                    words = str(ed["actual_text"] or "").strip()
+                    if not words:
+                        cell.pop("actual_text", None)
+                    elif self._are_its_own(cell, words):
+                        cell.pop("actual_text", None)
+                        its_own.append(cell)
+                    elif error := self._why_not_replaced(elem, cell, words):
+                        errors.append(error)
+                        if not ed.keys() - {"row", "col", "actual_text"}:
                             continue
-                        if (
-                            key == "actual_text"
-                            and value
-                            and (question := self._question(at, elem, cell, value))
-                        ):
-                            errors.append(question)
-                            continue
-                        if value:
-                            cell[key] = value
-                        else:
-                            cell.pop(key, None)
+                    else:
+                        cell["actual_text"] = words
                 if cell not in changed:
                     changed.append(cell)
                 if ed.get("actual_text") == "" and not any(ed[key] for key in ed.keys() - {"row", "col"}):
@@ -3555,6 +3722,8 @@ class RemediationPlan:
         }
         if held := self._held_among([cell for cell in changed if cell.get("items")]):
             result["level_in_the_file"] = held
+        if its_own:
+            result["nothing_replaced"] = {"cells": _places(its_own), "why": ITS_OWN_WORDS}
         if own := [cell for cell in emptied if str(cell.get("text") or "").strip()]:
             result["still_spoken"] = {
                 "cells": [{"row": c.get("row"), "col": c.get("col"), "says": str(c["text"])[:60]} for c in own[:60]],
@@ -4100,10 +4269,10 @@ class RemediationPlan:
             return {"ok": False, "error": "A formula is spoken as one piece. Give all its words with actual_text."}
         owner = elem
         if elem.get("type") == "table" and elem.get("cells"):
-            hit = [c for c in elem["cells"] if row is not None and col is not None and _cell_is_at(c, row, col)]
-            if not hit:
-                return {"ok": False, "error": "Give the row and column of a cell in this table."}
-            [owner, *_] = hit
+            meant = self._cell_meant(elem, row, col, words)
+            if isinstance(meant, str):
+                return {"ok": False, "error": meant}
+            owner = meant
         if str(owner.get("actual_text") or "").strip():
             return {
                 "ok": False,
@@ -4145,16 +4314,76 @@ class RemediationPlan:
         frame = self.frames()[page]
         boxes = [*(_boxes_of(owner) or _boxes_of(elem)), *(owner.get("beyond") or [])]
         within = [frame.to_user_space(box) for box in boxes]
-        printed = words
+        others = [
+            frame.to_user_space(box)
+            for _, e in self.page_elements(page)
+            for other in (e, *(e.get("cells") or []))
+            if other is not owner and other is not elem and e.get("type") not in {"figure", "artifact"}
+            for box in _boxes_of(other)
+        ]
+        # Printed words are replaced whole, with the punctuation beside them,
+        # which may be what was changed.
+        bare = whole = words
         for passage in owner.get("passages") or []:
-            # Printed words are replaced whole, with the punctuation beside them.
-            now, file_has = (re.sub(r"^\W+|\W+$", "", str(passage.get(key) or "")) for key in ("spoken", "words"))
-            if now and file_has:
-                printed = re.sub(rf"(?<!\w){re.escape(now)}(?!\w)", lambda _, said=file_has: said, printed)
-        for wanted in dict.fromkeys((words, printed)):
-            if found := await to_thread(_word_places_sync, self.input_pdf, page, within, wanted):
-                return found
+            now, file_has = (str(passage.get(key) or "").strip() for key in ("spoken", "words"))
+            whole = _put_back(whole, now, file_has)
+            bare = _put_back(bare, *(re.sub(r"^\W+|\W+$", "", said) for said in (now, file_has)))
+        for theirs in (others, ()):
+            for wanted in dict.fromkeys((words, bare, whole)):
+                if found := await to_thread(_word_places_sync, self.input_pdf, page, within, wanted, theirs):
+                    return found
         return []
+
+    def _cells_with(self, table: dict[str, Any], words: str) -> list[dict[str, Any]]:
+        """The cells of a table that have these words, or are heard to."""
+        wanted = _squeezed(words)
+        return [
+            cell
+            for cell in table.get("cells") or []
+            if wanted in _squeezed(_words_of(cell)) or wanted in _squeezed(self._heard_in(table, cell))
+        ]
+
+    def _cell_meant(self, table: dict[str, Any], row: int | None, col: int | None, words: str) -> dict[str, Any] | str:
+        """The cell at a row and column, or else the only one with these
+        words, or why it can't be told."""
+        if row is not None and col is not None and (
+            at := next((cell for cell in table["cells"] if _cell_is_at(cell, row, col)), None)
+        ):
+            return at
+        having = [cell for cell in self._cells_with(table, words) if _cell_is_at(cell, row, col)]
+        if not having:
+            return f'No cell {"there" if row is not None or col is not None else "of this table"} has "{words[:80]}".'
+        if len(having) > 1:
+            return f'Give the row and column of the cell you mean. "{words[:80]}" is in {_places(having)}.'
+        return having[0]
+
+    def _heard_in(self, elem: dict[str, Any], cell: dict[str, Any] | None = None) -> str:
+        """What the last file says for an element or a cell, without the marks
+        a reading adds."""
+        said = (
+            self.heard.get(elem["_id"], "")
+            if cell is None
+            else self.heard_in_cells.get((elem["_id"], cell.get("row", 0), cell.get("col", 0)), "")
+        )
+        return " ".join(unescape(without_marks(said)).split())
+
+    def is_read(self) -> bool:
+        """Whether what was last read back is what the plan makes now."""
+        return self._read_revision == self.revision
+
+    def spoken_there(self, args: dict[str, Any]) -> dict[str, str]:
+        """What the last file says where a call's arguments point: for each
+        element, or each cell of a table."""
+        spoken: dict[str, str] = {}
+        ids = [args.get("id"), *(edit.get("id") for edit in args.get("edits") or [])]
+        places = [place for place in (args, *(args.get("cells") or [])) if "row" in place]
+        for elem in filter(None, map(self._by_id().get, ids)):
+            if elem.get("type") != "table":
+                spoken[f"element {elem['_id']}"] = self._heard_in(elem)
+            for cell in elem.get("cells") or []:
+                if any(_cell_is_at(cell, place["row"], place.get("col")) for place in places):
+                    spoken[f"element {elem['_id']}, {_places([cell])}"] = self._heard_in(elem, cell)
+        return {at: _clipped(said) for at, said in list(spoken.items())[:20]}
 
     async def handle_replace_words(
         self,
@@ -4176,10 +4405,10 @@ class RemediationPlan:
             return {"ok": False, "error": "A formula is spoken as one piece. Give all its words with actual_text."}
         owner = elem
         if elem.get("type") == "table" and elem.get("cells"):
-            hit = [c for c in elem["cells"] if row is not None and col is not None and _cell_is_at(c, row, col)]
-            if not hit:
-                return {"ok": False, "error": "Give the row and column of a cell in this table."}
-            [owner, *_] = hit
+            meant = self._cell_meant(elem, row, col, words)
+            if isinstance(meant, str):
+                return {"ok": False, "error": meant}
+            owner = meant
         if str(owner.get("actual_text") or "").strip():
             return {
                 "ok": False,
@@ -4205,14 +4434,22 @@ class RemediationPlan:
                 "add_drawn_element. Write what the cell says with update_cells, as html, and what you leave out "
                 "is an element of its own again.",
             }
-        if not found and owner is not elem and _squeezed(words) in _squeezed(
-            unescape(without_marks("".join(self.readings[page : page + 1])))
+        if not found and owner is not elem and (
+            having := [cell for cell in self._cells_with(elem, words) if cell is not owner]
         ):
             return {
                 "ok": False,
-                "error": f'"{words[:80]}" is heard on this page, but is not printed in that cell as one run of words: '
-                "it, or a word of it, is another cell's. To move a word to the cell it is printed in, write "
-                "both cells in one update_cells call, each with the words printed in it.",
+                "error": f'"{words[:80]}" is not in that cell. It is in {_places(having)}. To move words to the cell '
+                "they are printed in, write both cells in one update_cells call, each with the words printed in it.",
+            }
+        if not found and _squeezed(words) in _squeezed(self._heard_in(elem, None if owner is elem else owner)):
+            return {
+                "ok": False,
+                "error": f'"{words[:80]}" is heard there, but the file has other words or signs between those, or has '
+                "them in another order, so they can't be replaced as one. Replace each piece that is wrong by itself, "
+                f"or give all the words of the {'element' if owner is elem else 'cell'} at once with actual_text."
+                + ("" if owner is elem else " If a word printed between them is heard in another cell, write both "
+                "cells in one update_cells call, each with the words printed in it."),
             }
         # As a word of its own, where it is one: "o" as a bullet, not every o.
         # A sign is one wherever it stands. Within longer words, only as it is
@@ -4220,7 +4457,12 @@ class RemediationPlan:
         own = [place for place in found if not any(char.isalnum() for char in place.before + place.after)]
         found = [place for place in found if place in own or place.same_case]
         if not found:
-            return {"ok": False, "error": f'"{words[:80]}" is not in its text as the file has it.'}
+            says = self._heard_in(elem, None if owner is elem else owner)
+            return {
+                "ok": False,
+                "error": f'"{words[:80]}" is not in its text as the file has it.'
+                + (f' What is heard there is: "{_clipped(says)}"' if says else ""),
+            }
         inside = 0
         if own and any(char.isalnum() for char in words):
             found, inside = own, len(found) - len(own)
@@ -4950,16 +5192,15 @@ class RemediationPlan:
                 "write_table with this id makes a table of that text, or several, and gives the words "
                 "outside them elements of their own; add_element makes an element of the lines you name.",
             }
-        text, cuts = str(elem.get("text") or ""), [0]
-        for needle in needles:
-            at = cuts[-1]
-            found = _found_after(text, needle.strip(), at)
-            if found is None:
-                where = "after the start of the element's text" if at == 0 else f"after {text[at:at + 40]!r}"
-                return {"ok": False, "error": f"Could not find {needle.strip()!r} {where}"}
-            cuts.append(found)
-        texts = [text[start:end].strip() for start, end in pairwise([*cuts, len(text)])]
-        if not all(texts):
+        text, spoken = str(elem.get("text") or ""), str(elem.get("actual_text") or "").strip()
+        found = _cut_at(text, spoken or text, [needle.strip() for needle in needles])
+        if isinstance(found, str):
+            return {"ok": False, "error": f"Could not find {found!r} after the start of the part before it."}
+        texts, says = (
+            [words[start:end].strip() for start, end in pairwise([*at, len(words)])]
+            for words, at in zip((text, spoken or text), found, strict=True)
+        )
+        if not all(texts) or not all(says):
             return {"ok": False, "error": "Split would produce an empty part"}
 
         page = int(elem.get("page", 0))
@@ -4990,7 +5231,7 @@ class RemediationPlan:
         if pos is None:
             return {"ok": False, "error": f"Element {elem_id} was changed meanwhile"}
         made = []
-        for number, (part, own_text, share) in enumerate(zip(parts, texts, shares, strict=True)):
+        for number, (part, own_text, says_now, share) in enumerate(zip(parts, texts, says, shares, strict=True)):
             new = copy.deepcopy(elem) | {"text": own_text}
             # Which part a form field is in shows from where it is printed.
             new.pop(ANNOUNCES, None)
@@ -5007,13 +5248,17 @@ class RemediationPlan:
             _set_boxes(new, share)
             self._set_type(new, str(part["type"]))
             self._set_level(new, part.get("level"))
+            if spoken:
+                self._say_instead(new, says_now)
+            elif elem_id in self._as_printed:
+                self._as_printed.add(new["_id"])
             made.append(new)
         _share_passages(elem.get("passages") or [], made)
         self.elements[pos : pos + 1] = made
         self._touched(page)
         result: dict[str, Any] = {
             "ok": True,
-            "parts": [{"id": new["_id"], "type": new["type"], "text": new["text"][:100]} for new in made],
+            "parts": [{"id": new["_id"], "type": new["type"], "text": said_for(new)[:100]} for new in made],
         }
         opening = str(parts[0].get("starts_with") or "").strip()
         if not text.strip().lower().startswith(opening.lower()):
@@ -5043,6 +5288,8 @@ class RemediationPlan:
         merged = id_map[keep_id]
         for elem in targets[1:]:
             self._join_overleaf(merged, elem)
+        if not all(e["_id"] in self._as_printed or e.get("actual_text") for e in targets):
+            self._as_printed.discard(keep_id)
         _join_spoken(merged, targets)
         merged["text"] = " ".join(
             str(e.get("text") or "").strip() for e in targets if str(e.get("text") or "").strip()
@@ -5193,6 +5440,11 @@ class RemediationPlan:
             to_thread(self._read_in_pictures, tagged.text_behind_figures),
         )
         self._take_in(read_back, made, tagged.headers_repeated)
+        on_page = {eid: int(elem.get("page", 0)) for eid, elem in self._by_id().items()}
+        self.heard = {i: said for i, said in self.heard.items() if on_page.get(i, -1) not in made} | read_back.held
+        self.heard_in_cells = {
+            at: said for at, said in self.heard_in_cells.items() if on_page.get(at[0], -1) not in made
+        } | read_back.cells
         self.lines_in_pictures, self.lines_behind_pictures = (
             {
                 eid: lines

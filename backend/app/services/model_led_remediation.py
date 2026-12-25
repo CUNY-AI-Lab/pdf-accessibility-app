@@ -56,6 +56,7 @@ from app.services.model_led_review import (
     DOCUMENT_KINDS,
     DOCUMENT_REVIEW_PROMPT,
     PAGE_REVIEW_PROMPT,
+    SECOND_READING,
     SILENT_SECONDS,
     SPOKEN_FORM,
     THINKING_SECONDS,
@@ -698,7 +699,12 @@ class Reviewers:
             found = await review_with(
                 client,
                 PAGE_REVIEW_PROMPT,
-                [*await self.page_content(place), *map(_text, self.changed(place))],
+                [
+                    *await self.page_content(place),
+                    *map(_text, self.changed(place)),
+                    # The same words before it, which are cheap to read again.
+                    *([_text(SECOND_READING)] if reader > 0 else []),
+                ],
                 pages=[place],
                 effort=self.effort,
                 conversation=self.conversation(place),
@@ -1188,6 +1194,9 @@ class Fixers:
             if repeats == len(calls):
                 run.ended = "repeating"
                 return
+            if self.plan.revision != before:
+                # What the file says after the changes, not before them.
+                await self.plan.read_back()
             left = self.plan.unfinished(p for p in run.places if p is not None)
             names = {call["function"]["name"] for call in calls}
             if worked and not left and (

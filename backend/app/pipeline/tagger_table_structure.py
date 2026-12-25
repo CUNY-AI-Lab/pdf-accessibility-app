@@ -143,11 +143,30 @@ def _header_rows(table: dict) -> list[list[tuple[int, int, str]]] | None:
     return header if any(text for row in header for _, _, text in row) else None
 
 
+def _by_column(rows: list[list[tuple[int, int, str]]]) -> dict[tuple[int, int], str]:
+    """What some rows say in each column, or in each run of columns a cell of
+    theirs is over. Which row a label is in is left out: one beside two others
+    can be listed in either's row, and one printed on two lines in both."""
+    said: dict[tuple[int, int], str] = {}
+    for col, span, text in (cell for row in rows for cell in row):
+        said[col, span] = f"{said[col, span]} {text}" if (col, span) in said else text
+    return said
+
+
 def _repeated_rows(header: list[list[tuple[int, int, str]]], table: dict) -> int:
-    """How many leading rows of ``table`` repeat ``header`` exactly."""
-    cells = _cells(table)
-    if all(_row(cells, row) == cells_of for row, cells_of in enumerate(header)):
-        return len(header)
+    """How many leading rows of ``table`` repeat ``header``, saying the same in
+    every column."""
+    cells, wanted = _cells(table), _by_column(header)
+    rows: list[list[tuple[int, int, str]]] = []
+    for row in range(1 + max((c.get("row", 0) for c in cells), default=-1)):
+        rows.append(_row(cells, row))
+        said = _by_column(rows)
+        if any(not wanted.get(at, "").startswith(text) for at, text in said.items()):
+            break
+        if said == wanted:
+            while len(rows) < len(header) and not _row(cells, len(rows)):
+                rows.append([])
+            return len(rows)
     return 0
 
 

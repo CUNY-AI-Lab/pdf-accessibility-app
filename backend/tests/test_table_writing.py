@@ -826,6 +826,69 @@ async def test_a_table_said_to_go_on_from_the_page_before_does(tmp_path: Path, b
     assert not checked["verapdf"]["failed_rules"]
 
 
+async def test_a_header_printed_again_is_silent_whichever_of_its_rows_a_label_is_in(tmp_path: Path) -> None:
+    """A label as tall as two rows is in the first of them on one page, as the
+    layout step has it, and in the second on the next."""
+    import pikepdf
+
+    tops = ([["", "Fall", "Spring"], ["Account", "Budget", "Budget"]], [["Account", "Fall", "Spring"], ["", "Budget", "Budget"]])
+    rows = [[["5100", "12.50", "13.75"]], [["5200", "8.25", "9.10"]]]
+    first, second = (top + own for top, own in zip(tops, rows, strict=True))
+    path, later = _draw_grid(tmp_path / "t.pdf", first), _draw_grid(tmp_path / "later.pdf", second)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf, pikepdf.open(later) as rest:
+        pdf.pages.extend(rest.pages)
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_grid(first), _grid(second, page=1)], pages=2))
+    for table in (0, 1):
+        assert plan.handle_update_table(table, header_rows=2, header_cols=1)["ok"]
+    assert plan.handle_update_table(1, continued_from_page_before=True)["ok"]
+    await plan.read_back()
+    assert plan.reading(0).count("Budget") == 2 and "Budget" not in plan.reading(1)
+    assert "<tr><th>5200</th><td>8.25</td><td>9.10</td></tr>" in plan.reading(1)
+
+    # Another header is not a repeat of it, and is read.
+    plan = await _compiled(path, _structure([_grid(first), _grid(second, page=1)], pages=2))
+    assert plan.handle_update_table(0, header_rows=1)["ok"] and plan.handle_update_table(1, header_rows=2)["ok"]
+    assert plan.handle_update_table(1, continued_from_page_before=True)["ok"]
+    await plan.read_back()
+    assert plan.reading(1).count("Budget") == 2
+
+
+async def test_a_table_can_be_said_to_end_on_its_page_when_no_other_follows(tmp_path: Path) -> None:
+    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", HOURS), _structure([_grid(HOURS)]))
+    ends = {"continues_on_next_page": False, "row_continues_on_next_page": False, "continued_from_page_before": False}
+    assert plan.handle_update_table(0, header_rows=1, **ends)["ok"]
+    assert not plan.handle_update_table(0, continues_on_next_page=True)["ok"]
+
+
+async def test_words_of_a_cell_are_found_beside_a_mark_of_the_next_one(tmp_path: Path) -> None:
+    """The mark is printed within the room a cell is given around its box."""
+    lines = [[("Week", 72), ("Plan", 172)], [("3", 72), (".", 167), (": Field trip on May 4: meet at noon", 177)]]
+    table = _grid([["Week", "Plan"], ["3 .", ": Field trip on May 4: meet at noon"]])
+    table["bbox"]["r"] = table["cells"][3]["bbox"]["r"] = 400.0
+    table["cells"][2]["bbox"]["r"] = 170.5
+    table["cells"][3]["bbox"]["l"] = 171.0
+    plan = await _compiled(_draw(tmp_path / "t.pdf", lines), _structure([table]))
+    for words, spoken in ((": Field", "Field"), ("4:", "4"), ("4 meet", "4, meet")):
+        done = await plan.handle_replace_words(0, words, spoken, row=1, col=1)
+        assert done["ok"], (words, done)
+        await plan.read_back()
+    assert "<td>Field trip on May 4, meet at noon</td>" in plan.reading(0)
+
+
+async def test_a_cell_is_found_by_its_words_when_one_has_them(tmp_path: Path) -> None:
+    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", HOURS), _structure([_grid(HOURS)]))
+    assert (await plan.handle_replace_words(0, "weekdays", "on weekdays"))["ok"]
+    await plan.read_back()
+    assert "on weekdays" in plan.reading(0)
+    nowhere = await plan.handle_replace_words(0, "Sunday", "Monday")
+    elsewhere = await plan.handle_replace_words(0, "Studio", "The studio", row=1, col=0)
+    twice = await plan.handle_replace_words(0, "5", "five")
+    assert not nowhere["ok"] and not elsewhere["ok"] and not twice["ok"]
+    assert "row 3, column 0" in elsewhere["error"]
+    assert "row 2, column 1; row 3, column 1" in twice["error"]
+
+
 async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
     import pikepdf
 
