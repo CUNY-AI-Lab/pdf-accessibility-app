@@ -75,9 +75,13 @@ with a close-up and the file's own letters, because a model reads past an author
   problem until it has one or is marked decorative. So is a description, or any other words a
   fixer gave, that the finished file never speaks, down to one replaced word.
 - **Hide text behind a picture unseen.** The layout step can take a poster, or a page of tables,
-  for one picture. The fixer is shown the text the file has inside it from the start. When a
+  for one picture. The fixer is shown the text the file has inside it from the start, and
+  is asked once how a listener should take each such picture in. Before that question, its first
+  move was a description in 34 of 36 trials on tables in pictures, and many stayed one. Text left in a
+  decorative picture is spoken until a fixer says with `keep_silent` why it shouldn't be. When a
   description is heard in place of that text, the fixer and the reviewers are told which of the
-  picture's words are not in it.
+  picture's words are not in it. Reviewers are also told that the file has those words, so they
+  can ask for text or a table where a description isn't enough.
 - **Approve by failing to answer.** A review that can't be read is asked for again and never
   counts as a pass.
 
@@ -100,6 +104,12 @@ with a close-up and the file's own letters, because a model reads past an author
   of the old table that the new one doesn't have become elements of their own. Words the file has no text for, such as a check mark
   drawn as a shape or a row a scan's text recognition missed, are first made an element with
   `add_drawn_element` and then written in their cell like any others.
+  Unlike printed words, they can leave again: written without them, a table or cell lets them go,
+  and they become an element of their own. The app reads part of a picture aloud only where the
+  picture is opaque, so a box over two pictures, such as a screenshot and its shadow, is matched to
+  the opaque one.
+- **Words that stay silent.** After each change the file is made again, and the fixer is told at
+  once of any words it gave that the file does not say.
 - **Words.** `replace_words` changes some words of an element and `mark_language` marks some as
   another language. The two work on the same words: a corrected word inside a French title is
   read in French, where it stands. An element's `actual_text` replaces all its words as one
