@@ -40,6 +40,7 @@ from app.services.model_led_remediation import (
 )
 from app.services.model_led_review import (
     NO_MEANING,
+    SECOND_READING,
     Problem,
     merge_problems,
     parse_problems,
@@ -3657,6 +3658,18 @@ async def test_a_fixer_cannot_finish_with_text_unaccounted_for(tmp_path: Path) -
     assert result.audit["fixers"][0]["summary"] == "Spoken."
 
 
+async def test_a_fixer_is_done_once_what_it_changed_is_heard(tmp_path: Path) -> None:
+    """The file is made again before anyone is told what it still leaves silent."""
+    path, structure = _report(tmp_path)
+    structure["elements"].append(_element("artifact", NOTICE, 560))
+    speak = ("update_elements", {"edits": [{"id": 2, "type": "paragraph"}]})
+    fixer = Model("fixer", _script(_call(speak, ("finish", {"summary": "Spoke the notice."}))))
+    result = await _run(path, structure, fixer, [_happy("a")])
+
+    assert result.audit["review"] == "passed"
+    assert result.audit["fixers"][0]["turns"] == 1
+
+
 async def test_a_fixer_that_goes_on_sees_what_its_changes_did(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
     fixer = Model(
@@ -4550,6 +4563,16 @@ async def test_a_report_is_not_weighed_against_one_that_asked_for_the_same(tmp_p
     assert "Earlier changes" in judge.sent[-1] and len(reviewers.decisions) == 1
 
 
+async def test_the_second_reading_of_a_page_is_about_how_it_is_set_out(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "page.pdf", [[(BODY, 12, 600)]])
+    first, second = _happy("a"), _happy("b")
+    await _run(path, _structure([_element("paragraph", BODY, 600)]), Model("fixer", lambda _: _say("Done.")), [first, second])
+    [once], [again] = ([text for text in reader.sent if "Page 1, as a" in text] for reader in (first, second))
+    assert SECOND_READING not in once
+    # After all that the first one was sent, which costs less to read again.
+    assert again == f"{once}\n{SECOND_READING}"
+
+
 async def test_two_readers_who_want_different_things_are_settled(tmp_path: Path) -> None:
     """One wants a heading and the other does not. One decision ends it."""
     path = _pdf(tmp_path / "goals.pdf", [[(TITLE, 24, 700), (NOTICE, 12, 600)], [(BODY, 12, 600)]])
@@ -5124,6 +5147,20 @@ async def test_replaced_words_the_file_does_not_say_are_reported(tmp_path: Path)
 
     await _replace(plan, 1, "Alpha", "Alpha")
     assert not plan.found_by_checks() and not plan.unfinished([0])
+
+
+async def test_a_power_is_pointed_out_until_it_is_heard_as_one(tmp_path: Path) -> None:
+    raised = "BT /F1 12 Tf 72 600 Td (It grew by 10) Tj /F1 7 Tf 5 Ts (3) Tj /F1 12 Tf 0 Ts ( cells.) Tj ET\n"
+    path = _pdf(tmp_path / "power.pdf", [[(TITLE, 24, 700)]], shapes=raised)
+    body = _element("paragraph", "It grew by 103 cells.", 600)
+    plan = await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), body]))
+    assert "10^3" in await plan.raised_note(0)
+    fixer, reader = Model("fixer", lambda _: _say("Done.")), _happy("a")
+    await _run(path, _structure([_element("heading", TITLE, 700, size=24, level=1), body]), fixer, [reader])
+    assert "10^3" in fixer.sent[0] and "10^3" in reader.sent[0]
+
+    await _replace(plan, 1, "103", "10 cubed")
+    assert "10 cubed cells" in plan.reading(0) and not await plan.raised_note(0)
 
 
 async def test_a_formula_is_given_all_its_words_at_once(tmp_path: Path) -> None:

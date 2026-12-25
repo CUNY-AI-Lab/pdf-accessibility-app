@@ -6,7 +6,7 @@ from pathlib import Path
 import pikepdf
 import pytest
 
-from app.pipeline.pdfium_text import PdfiumText
+from app.pipeline.pdfium_text import PdfiumText, raised_letters
 from tests.pdf_fixtures import helvetica
 
 WHOLE_PAGE = {"l": 0, "b": 0, "r": 400, "t": 300}
@@ -97,3 +97,24 @@ def test_broken_words_are_those_a_line_end_may_have_broken(tmp_path):
     content = b"\n".join(b"BT /F1 12 Tf 20 %d Td (%s) Tj ET" % (250 - 14 * n, line) for n, line in enumerate(lines))
     with PdfiumText(_page(tmp_path, content)) as pdfium_text:
         assert pdfium_text.broken_words(0) == ["evalu-/ation", "well-/known"]
+
+
+@pytest.mark.parametrize(
+    ("content", "raised"),
+    [
+        (b"BT /F1 12 Tf 20 250 Td (some 10) Tj /F1 7 Tf 5 Ts (-4) Tj /F1 12 Tf 0 Ts ( more) Tj ET", [("10", "-4")]),
+        # Moved up as TeX does it, on a page set sideways, and in a font of size 1 that its matrix makes larger.
+        (b"BT /F1 12 Tf 20 250 Td (some E) Tj /F1 8 Tf 40.7 4.3 Td (2) Tj ET", [("E", "2")]),
+        (b"BT /F1 12 Tf 0 1 -1 0 200 20 Tm (E) Tj /F1 8 Tf 0 1 -1 0 195.7 28 Tm (2) Tj ET", [("E", "2")]),
+        (b"BT /F1 1 Tf 12 0 0 12 20 250 Tm (E) Tj 8 0 0 8 28 254.3 Tm (2) Tj ET", [("E", "2")]),
+        # Lowered, small capitals on the line, the start of a larger line above, and no word before it.
+        (b"BT /F1 12 Tf 20 250 Td (H) Tj /F1 8 Tf 8.7 -3 Td (2) Tj ET", []),
+        (b"BT /F1 12 Tf 20 250 Td (N) Tj /F1 9 Tf (ASA) Tj ET", []),
+        (b"BT /F1 12 Tf 20 250 Td (E) Tj /F1 9 Tf 8 14 Td (Next) Tj ET", []),
+        (b"BT /F1 7 Tf 20 254 Td (1) Tj /F1 12 Tf 4 -4 Td (See the inn.) Tj ET", []),
+        # Words behind a scan, which are not drawn, are as large as a computer guessed.
+        (b"BT 3 Tr /F1 12 Tf 20 250 Td (E) Tj /F1 8 Tf 8 4.3 Td (2) Tj ET", []),
+    ],
+)
+def test_what_is_printed_small_and_raised(tmp_path, content, raised):
+    assert raised_letters(_page(tmp_path, content), 0) == raised

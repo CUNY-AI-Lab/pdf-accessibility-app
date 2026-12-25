@@ -86,7 +86,9 @@ Rules for what a screen reader should speak:
   the question and the option. Words that are already in a field, such as "Choose one", are its
   value. A listener hears them after the name, so leave them out of it.
 - Footnotes and endnotes are notes. A note's mark stays with the words it is printed beside,
-  in a heading too. Displayed equations are formulas, read as a person would say them.
+  in a heading too. Displayed equations are formulas, read as a person would say them. A power is
+  said as one in running text and tables too: nothing tells a listener that a figure is raised, so
+  10³ is "10 cubed" and not "103". The mark of a note, and the letters of "19th", stay as they are.
 - A passage in another language is marked with that language. Names, and words borrowed into a
   sentence, need no mark.
 - The words on the page are never changed, corrected, translated or summarized, and nothing is
@@ -136,7 +138,8 @@ NOT_PROBLEMS = """\
   a PDF has to keep every link in reach
 - where a link can be clicked and where it goes: those are the author's. A link may cover only
   part of an address, and underlined words may not be a link in the file
-- letters, signs and subscripts inside a sentence of math, when each of them is spoken
+- letters, signs and subscripts inside a sentence of math, when each of them is spoken, other than
+  a power that is heard as an ordinary figure
 - a mistake the author made, such as a misspelling, a wrong number or a broken cross-reference,
   being spoken as it is printed: only the author can correct it
 - wording or level choices that are a matter of taste"""

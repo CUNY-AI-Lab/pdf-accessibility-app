@@ -33,6 +33,7 @@ import pypdfium2.raw as pdfium_c
 from app.pdfium_guard import PDFIUM_LOCK
 from app.pipeline.element_text import SPACING_ACCENTS, accented
 from app.pipeline.page_glyphs import StreamKey, is_in_passage
+from app.pipeline.page_orientation import INVISIBLE_MODES
 from app.services.pdf_inspection import inspection_pdf, inspection_pdfium
 from app.services.pdf_objects import pdf_named_resource
 
@@ -446,6 +447,85 @@ def letter_turn(textpage: pdfium.PdfTextPage, index: int) -> int:
     if not pdfium_c.FPDFText_GetMatrix(textpage.raw, index, ctypes.byref(matrix)):
         return 0
     return round(math.atan2(matrix.b, matrix.a) / (math.pi / 2)) % 4
+
+
+# A raised figure or letter is no larger than this share of the one before it,
+# and drawn above that one's line by a share of its size between these.
+RAISED_SIZE = 0.85
+RAISED_BY = (0.1, 0.8)
+# How much of the word before it is given with it, in characters.
+WORD_BEFORE = 14
+
+
+def raised_letters(input_pdf: Path, page_index: int) -> list[tuple[str, str]]:
+    """What a page prints small and raised against the word before it, such as
+    a power or the mark of a note, each as that word and what is raised. Text
+    drawn invisibly, as behind a scan, has sizes no reader sees."""
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(str(input_pdf))
+        try:
+            page = doc[page_index].get_textpage()
+            letters = [_set_letter(page, index) for index in range(page.count_chars())]
+        finally:
+            doc.close()
+    found = []
+    at = 1
+    while at < len(letters):
+        before, first = letters[at - 1], letters[at]
+        low, high = RAISED_BY
+        if not (
+            before
+            and first
+            and first.size <= RAISED_SIZE * before.size
+            and low * before.size < first.height - before.height < high * before.size
+        ):
+            at += 1
+            continue
+        end = at
+        while end < len(letters) and (letter := letters[end]) and letter.is_level_with(first):
+            end += 1
+        start = at
+        while start and letters[start - 1] and at - start < WORD_BEFORE:
+            start -= 1
+        found.append(
+            ("".join(x.text for x in letters[start:at] if x), "".join(x.text for x in letters[at:end] if x))
+        )
+        at = end
+    return found
+
+
+@dataclass(frozen=True)
+class _SetLetter:
+    """A letter as it is set on the page: its size, and how high its line is
+    on an axis that points the way its text does."""
+
+    text: str
+    size: float
+    height: float
+
+    def is_level_with(self, other: _SetLetter) -> bool:
+        return abs(self.size - other.size) < 0.05 * other.size and abs(self.height - other.height) < 0.05 * other.size
+
+
+def _set_letter(textpage: pdfium.PdfTextPage, index: int) -> _SetLetter | None:
+    """None for a space, or a letter that is not drawn to be seen."""
+    text = chr(pdfium_c.FPDFText_GetUnicode(textpage.raw, index))
+    matrix = pdfium_c.FS_MATRIX()
+    if (
+        not text.strip()
+        or pdfium_c.FPDFText_IsGenerated(textpage.raw, index)
+        or not (drawn := pdfium_c.FPDFText_GetTextObject(textpage.raw, index))
+        or pdfium_c.FPDFTextObj_GetTextRenderMode(drawn) in INVISIBLE_MODES
+        or not pdfium_c.FPDFText_GetMatrix(textpage.raw, index, ctypes.byref(matrix))
+        or not (scale := math.hypot(matrix.c, matrix.d))
+    ):
+        return None
+    x, y = letter_point(textpage, index)
+    return _SetLetter(
+        text,
+        pdfium_c.FPDFText_GetFontSize(textpage.raw, index) * scale,
+        (x * matrix.c + y * matrix.d) / scale,
+    )
 
 
 def _page_words(page: pdfium.PdfPage) -> tuple[PageText, list[Word]]:

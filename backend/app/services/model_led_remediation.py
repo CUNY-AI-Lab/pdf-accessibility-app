@@ -196,6 +196,10 @@ FORMULAS = (
     "index, a fraction or a bar over a letter: {ids}. Write the `actual_text` of each from the "
     "picture, in words, as a person would read it aloud in the document's language."
 )
+RAISED = (
+    "These are printed small and raised, after the ^, but heard as if they stood on the line: {words}. "
+    "Where that changes what is said, as it does for a power, give what is heard in words with replace_words."
+)
 FIELD_NAMES = (
     "A listener hears only a form field's name to know what goes in it, and the names in the file "
     "are often codes, or part of a label. Write the `tooltip` of each of these form fields, as in "
@@ -553,6 +557,11 @@ class Reviewers:
                 "recognition, which takes letters, figures and marks for others. Compare each word that is "
                 "spoken with the picture, names and numbers too, and report those that differ."
             )
+        if raised := await plan.raised_note(page):
+            notes.append(
+                f"On page {page + 1} these are printed small and raised, after the ^, but heard as if they "
+                f"stood on the line. Report those that change what is said, as a power does:\n{raised}"
+            )
         if replaced := plan.replaced_note(page):
             notes.append(
                 f"On page {page + 1}, these words replace the file's own text. Only garbled symbols, "
@@ -906,6 +915,7 @@ class Fixers:
             *([_text(WORDS_IN_PICTURES.format(ids=_json(pictures)))] if (pictures := plan.pictures_with_words(page)) else []),
             *([_text(ROW_HEADERS.format(ids=_json(tables)))] if (tables := plan.tables_without_row_headers(page)) else []),
             *([_text(FORMULAS.format(ids=_json(formulas)))] if (formulas := plan.formulas_not_in_words(page)) else []),
+            *([_text(RAISED.format(words=raised))] if (raised := await plan.raised_note(page)) else []),
             *([_text(FIELD_NAMES.format(numbers=_json(fields)))] if (fields := plan.fields_to_name(page)) else []),
         ]
 

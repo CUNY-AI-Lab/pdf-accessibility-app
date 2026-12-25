@@ -45,7 +45,13 @@ from app.pipeline.fidelity import (
 )
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import is_in_passage
-from app.pipeline.pdfium_text import LINE_END_HYPHEN, PdfiumText, dropped_spaces, letter_point
+from app.pipeline.pdfium_text import (
+    LINE_END_HYPHEN,
+    PdfiumText,
+    dropped_spaces,
+    letter_point,
+    raised_letters,
+)
 from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import SourceReading, TaggingResult, annotation_rect, tag_pdf
 from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
@@ -1883,6 +1889,8 @@ class RemediationPlan:
         self._line_ids: dict[tuple[object, ...], str] = {}
         self._lines_numbered: Counter[int] = Counter()
         self._images: dict[int, str] = {}
+        # See raised_letters, by page.
+        self._raised: dict[int, list[tuple[str, str]]] = {}
         # See _recognized_sync, by page.
         self._recognized: dict[int, list[tuple[CharBox, bool]]] = {}
         # Tables whose recognized words a fixer has been asked to compare, and
@@ -1971,6 +1979,18 @@ class RemediationPlan:
             and not str(elem.get("actual_text") or "").strip()
             and eid not in self._as_printed
         ], tables
+
+    async def raised_note(self, page: int) -> str:
+        """What the page prints small and raised that is still heard as if it
+        stood on the line, with ^ before it."""
+        if page not in self._raised:
+            self._raised[page] = await to_thread(raised_letters, self.input_pdf, page)
+        heard = _squeezed(self.reading(page))
+        return ", ".join(
+            dict.fromkeys(
+                f"{before}^{raised}" for before, raised in self._raised[page] if _squeezed(before + raised) in heard
+            )
+        )
 
     async def has_recognized_words(self, page: int) -> bool:
         await to_thread(self._recognized_on, page)
