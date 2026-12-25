@@ -150,6 +150,10 @@ NOTE_BEFORE_RESTART = (
     "Reply with only that, and call no tool."
 )
 
+PUT_TOGETHER = (
+    "How each page is put together, as it is spoken now, with the most letters heard without a break in brackets:"
+)
+
 SPOKEN_AGAIN = "Printed in the same place on several pages, and spoken on some but silent on others:"
 
 MISSED_LINES = (
@@ -203,7 +207,8 @@ RAISED = (
 FIELD_NAMES = (
     "A listener hears only a form field's name to know what goes in it, and the names in the file "
     "are often codes, or part of a label. Write the `tooltip` of each of these form fields, as in "
-    "the rules, also where it stays the same: {numbers}. In a table, name its column and its row."
+    "the rules, also where it stays the same: {numbers}. In a table, name its column and its row, and "
+    "elsewhere which person, job or part of the form it is for if another has the same label."
 )
 
 Place = int | None  # a zero-based page, or None for the document as a whole
@@ -239,7 +244,8 @@ How to work:
 - Account for every line listed as never spoken: speak it, or say why it should stay silent.
   Words you can see that are in no list and no element are drawn, or part of an image:
   add_drawn_element.
-- Zoom in when you can't read something. Never guess at words, numbers or names.
+- Zoom in when you can't read something. Never guess at words, numbers or names. Ask for every
+  look you need in the same turn, such as one zoom for each part of a dense page.
 - The first heading in the file is always spoken as level 1, and a skipped level is closed up,
   so set the levels you mean and check the result.
 - If you are given problems, fix the cause of every one before you finish. If the page already
@@ -392,6 +398,9 @@ class Reviewers:
         self._verdicts: dict[tuple[Place, str, int], list[Problem]] = {}
         # How the rest of the document was when a page's problems were reported.
         self._around: dict[tuple[Place, str, int], str] = {}
+        # Whether the pages can be compared: until each has been fixed, they
+        # differ because nobody has got to them.
+        self.pages_are_done = False
         # What each reader found wrong with each place when it last looked.
         self._found: dict[tuple[Place, int], list[Problem]] = {}
         # Problems a fresh reader decided were real, each with the state of its
@@ -450,8 +459,11 @@ class Reviewers:
         structure = self.plan.structure
         return page_digest(
             structure.get("title"), structure.get("language"), self.plan.outline(), self.plan.bookmarks,
-            self.plan.spoken_again(), self.plan.other_languages_note(),
+            self.plan.spoken_again(), self.plan.other_languages_note(), self._makeup(),
         )
+
+    def _makeup(self) -> str:
+        return self.plan.makeup_note() if self.pages_are_done and self.plan.page_count > 1 else ""
 
     def places(self) -> list[Place]:
         return [*range(self.plan.page_count), None]
@@ -671,6 +683,7 @@ class Reviewers:
             *([_text(f"{HELD_LEVELS}\n{held}")] if (held := plan.held_levels_note()) else []),
             *([_text(f"{SPOKEN_AGAIN}\n{again}")] if (again := _spoken_again(plan)) else []),
             _text(f"{OTHER_LANGUAGES}\n{plan.other_languages_note() or '(none)'}"),
+            *([_text(f"{PUT_TOGETHER}\n{makeup}")] if (makeup := self._makeup()) else []),
             *map(_text, self.decided(None)),
         ]
 
@@ -1408,6 +1421,7 @@ async def remediate_with_harness(
         await at_once(*working)
         # What suits the outline can be wrong on a page, and the other way
         # round. If they still disagree after this, a person decides.
+        reviewers.pages_are_done = True
         for _ in range(STUCK_ROUNDS):
             await work.finish_left()
             changed = [s for s in sections if reviewers.score(s) != (0, 0) and s not in work.stuck]

@@ -33,6 +33,7 @@ from app.services.figure_state import FigureStatus
 from app.services.llm_client import ModelAccessRefused, make_llm_client_with_overrides
 from app.services.model_led_plan import RemediationPlan, words_by_language
 from app.services.model_led_remediation import (
+    PUT_TOGETHER,
     Fixers,
     Reviewers,
     _difference,
@@ -3449,6 +3450,18 @@ def _with_fields(path: Path, boxes: dict[str, list[float]]) -> Path:
     return path
 
 
+async def test_form_fields_with_the_same_name_are_pointed_out(tmp_path: Path) -> None:
+    boxes = {"Employer": [100.0, 400, 200, 420], "City": [100.0, 300, 200, 320], "employer": [100.0, 200, 200, 220]}
+    path = _with_fields(_pdf(tmp_path / "form.pdf", [[(BODY, 12, 600)]]), boxes)
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
+    first, city, second = plan.annotation_note(0).splitlines()
+    assert "same as field 2" in first and "same as field 0" in second and "same" not in city
+
+    plan.handle_update_form_fields([{"page": 0, "index": 2, "tooltip": "Second employer"}])
+    await plan.read_back()
+    assert "same" not in plan.annotation_note(0)
+
+
 def _pixels(picture: str) -> Image.Image:
     return Image.open(io.BytesIO(base64.b64decode(picture.split(",", 1)[1]))).convert("RGB")
 
@@ -4741,6 +4754,34 @@ async def test_a_page_fixer_cannot_use_the_documents_tools(tmp_path: Path) -> No
     assert [e["type"] for e in result.structure_json["elements"]] == ["paragraph", "paragraph"]
 
 
+async def test_pages_are_compared_once_each_of_them_is_done(tmp_path: Path) -> None:
+    """Every page is fixed alone, so pages of one list can come out differently."""
+    names = [("Ada Alba", 12, 600), ("Ben Bose", 12, 580)]
+    path = _pdf(tmp_path / "names.pdf", [names, names])
+    apart = [_element("paragraph", text, y, page=1) for text, _, y in names]
+    together = _element("paragraph", "Ada Alba Ben Bose", 600)
+    together["bbox"]["b"] = 576.0
+    uneven = {"page": 1, "kind": "other", "quote": "Ada Alba", "problem": "One paragraph here, two on page 2"}
+
+    def review(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            return _say(json.dumps({"real": "Ada Alba Ben" in text, "why": "seen"}))
+        return _found(uneven) if "page 1: 1 paragraph" in text else _found()
+
+    def fix(text: str) -> dict[str, Any]:
+        if "One paragraph here" not in text:
+            return _call(("finish", {"summary": "Looks right."}))
+        parts = [{"starts_with": name, "type": "paragraph"} for name in ("Ada", "Ben")]
+        return _call(("split_element", {"id": 0, "parts": parts}), ("finish", {"summary": "One each."}))
+
+    reader = Model("a", review)
+    result = await _run(path, _structure([together, *apart], 2), Model("fixer", fix), [reader])
+    assert result.audit["review"] == "passed"
+    assert [e["text"] for e in result.structure_json["elements"]] == ["Ada Alba", "Ben Bose"] * 2
+    told = [PUT_TOGETHER in text for text in reader.sent if _is_document_review(text) and not _is_arbiter(text)]
+    assert not told[0] and told[-1]
+
+
 async def test_the_documents_fixer_is_shown_what_it_changed_and_no_more(tmp_path: Path) -> None:
     """One change can be to every page, and a long document has many."""
     path = _pdf(tmp_path / "pages.pdf", [[(BODY, 12, 600), (NOTICE, 12, 40)] for _ in range(3)])
@@ -5324,6 +5365,19 @@ async def test_words_read_from_a_picture_are_asked_for_and_can_be_corrected_at_o
     assert await plan.recognized_to_check(0) == ([], [])
     await plan.handle_compile_and_verify()
     assert "the Council of Presidents met" in plan.reading(0) and typed in plan.reading(0)
+
+
+async def test_lines_can_be_heard_where_their_author_ended_them(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "verse.pdf", [[("I kept a stick", 12, 600), ("beside the oar", 12, 585)]])
+    verse = _element("paragraph", "I kept a stick beside the oar", 600)
+    verse["bbox"]["b"] = 581.0
+    plan = await _compiled(path, _structure([verse]))
+    assert "I kept a stick beside the oar" in plan.reading(0)
+
+    result = plan.handle_update_elements([{"id": 0, "actual_text": "I kept a stick\nbeside the oar"}])
+    assert result["ok"] and "nothing_replaced" not in result
+    await plan.read_back()
+    assert "I kept a stick\nbeside the oar" in plan.reading(0)
 
 
 async def test_words_read_from_a_picture_are_not_lost_unasked(tmp_path: Path) -> None:

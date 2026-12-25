@@ -2472,6 +2472,9 @@ class RemediationPlan:
 
     def annotation_note(self, page: int) -> str:
         found = self.annotations[page] if page < len(self.annotations) else {}
+        named_alike = defaultdict(list)
+        for item in found.get("fields", []):
+            named_alike[" ".join(str(item["label"]).split()).lower()].append(item["index"])
         return "\n".join(
             [
                 *(
@@ -2489,11 +2492,43 @@ class RemediationPlan:
                 ),
                 *(
                     f'- form field {item["index"]}, a {item["field_type"]}: its name is "{item["label"]}"'
+                    + (f", the same as field {others}" if (others := ", ".join(
+                        str(n)
+                        for alike in named_alike.values()
+                        if item["index"] in alike
+                        for n in alike
+                        if n != item["index"]
+                    )) else "")
                     + (f', and in it is "{item["value"][:200]}"' if item["value"] else "")
                     for item in found.get("fields", [])[:80]
                 ),
             ]
         )
+
+    def makeup_note(self) -> str:
+        """How each page is put together: how many there are of each kind of
+        thing a listener meets, and the most letters heard without a break."""
+        return "\n".join(
+            f"- page {page + 1}: {', '.join(self._makeup(page)) or 'nothing is spoken'}"
+            for page in range(self.page_count)
+        )
+
+    def _makeup(self, page: int) -> list[str]:
+        kinds: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for _, elem in self.page_elements(page):
+            if not self._is_hidden(elem):
+                kinds[str(elem["type"])].append(elem)
+        parts = []
+        for kind, elems in kinds.items():
+            many = f"{len(elems)} {kind.replace('_', ' ')}{'s' if len(elems) > 1 else ''}"
+            if kind == "table":
+                sizes = [f"{elem.get('num_rows') or 0} rows by {elem.get('num_cols') or 0} columns" for elem in elems]
+                many += f" ({', '.join(sizes)})"
+            elif kind not in {"figure", "formula"}:
+                longest = max(len(line) for elem in elems for line in [*said_for(elem).splitlines(), ""])
+                many += f" ({longest})"
+            parts.append(many)
+        return parts
 
     def _boxes_of_fields(self, page: int) -> list[tuple[int, dict[str, float]]]:
         """The number of each form field a listener meets on a page, and where it is."""
@@ -3432,9 +3467,12 @@ class RemediationPlan:
 
     def _are_its_own(self, owner: dict[str, Any], words: str) -> bool:
         """Whether an element or a cell says these words by itself. In their own
-        place they would change nothing but be spoken as one piece."""
+        place they would change nothing but be spoken as one piece. The file's
+        own text is heard without its line ends, so words given with some are
+        not the same."""
         return (
-            " ".join(words.split()) == " ".join(_words_of(owner).split())
+            "\n" not in words.strip()
+            and " ".join(words.split()) == " ".join(_words_of(owner).split())
             and owner.get("_id") not in self.wordless
             and not owner.get("drawn_words")
             and not owner.get("drawn")

@@ -5,7 +5,8 @@ picture next to the exact words a screen reader speaks for it, read back from
 the compiled file. Every page is read twice: in December 2026 tests with 31
 planted mistakes, Inkling caught 29 on average in one reading and 30 or 31 in
 two. Adding DeepSeek instead of a second reading caught no more and took up to
-a minute a page.
+a minute a page. The first reading compares words, and the second asks how the
+page is set out, which the first tends to pass over.
 
 A page passes when no reviewer names a problem. An answer that can't be read is
 asked for again and is never counted as a pass.
@@ -83,7 +84,8 @@ Rules for what a screen reader should speak:
   as well.
 - A link says where it goes and includes its visible words. A form field's name is the label
   printed on the page beside it, plus any format or "required"; a checkbox or radio button names
-  the question and the option. Words that are already in a field, such as "Choose one", are its
+  the question and the option. It tells a listener which field this is and all that goes in it:
+  where the same label is printed for several, as for three employers, the name says which one. Words that are already in a field, such as "Choose one", are its
   value. A listener hears them after the name, so leave them out of it.
 - Footnotes and endnotes are notes. A note's mark stays with the words it is printed beside,
   in a heading too. Displayed equations are formulas, read as a person would say them. A power is
@@ -218,13 +220,19 @@ Use the small pages to see what each heading in the outline is where it is print
 look alike, what each one heads, and which only repeat a running header. Every heading in the
 outline is real text in the file, whatever it looks like in the picture.
 
+You may also be told how each page is put together. Pages that hold the same kind of thing, such
+as the pages of one long list of names, are spoken in the same way: not each name by itself on
+one and all of them in a single paragraph on the next. Look at such pages in the pictures, and
+report each one that is spoken otherwise than most, with the way it should be. Pages that hold
+different things are put together differently, and that is right.
+
 {ACCESSIBILITY_RULES}
 
 Report a problem only when it would cost a listener something: a title that doesn't identify the
 document (a file name, the wrong title, run-together words), the wrong language, an outline
 where sections of the same rank have different levels or a part sits under the wrong section,
-headings that are clearly not headings, or a running header or footer that is listed as spoken
-on some pages and silent on others. Matters of taste are not problems.
+headings that are clearly not headings, a running header or footer that is listed as spoken
+on some pages and silent on others, or a page that is spoken otherwise than the ones like it. Matters of taste are not problems.
 
 Reply with only JSON:
 {{"problems": [{{"page": 1, "kind": "title" | "language" | "heading" | "bookmarks" | "other",
