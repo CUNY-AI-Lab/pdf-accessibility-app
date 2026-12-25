@@ -104,6 +104,12 @@ with a close-up and the file's own letters, because a model reads past an author
   of the old table that the new one doesn't have become elements of their own. Words the file has no text for, such as a check mark
   drawn as a shape or a row a scan's text recognition missed, are first made an element with
   `add_drawn_element` and then written in their cell like any others.
+  Unlike printed words, they can leave again: written without them, a table or cell lets them go,
+  and they become an element of their own. The app reads part of a picture aloud only where the
+  picture is opaque, so a box over two pictures, such as a screenshot and its shadow, is matched to
+  the opaque one.
+- **Words that stay silent.** After each change the file is made again, and the fixer is told at
+  once of any words it gave that the file does not say.
 - **Words.** `replace_words` changes some words of an element and `mark_language` marks some as
   another language. The two work on the same words: a corrected word inside a French title is
   read in French, where it stands. An element's `actual_text` replaces all its words as one
