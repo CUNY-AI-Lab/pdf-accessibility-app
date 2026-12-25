@@ -3073,8 +3073,8 @@ class RemediationPlan:
         after = self._tables(int(table.get("page", 0)) + 1)
         return next((e for e in after if e.get("num_cols") == table.get("num_cols")), after[0] if after else None)
 
-    def _begin_lists(self, page: int) -> set[int]:
-        """The items on a page that a list begins with, as the tagger will have it."""
+    def _in_lists(self, page: int) -> list[dict[str, Any]]:
+        """What is heard on a page and the one before it, with the lists the tagger will make of it."""
         around = [dict(e) for near in (page - 1, page) for _, e in self.page_elements(near)]
         silent = {
             e["figure_index"]
@@ -3082,11 +3082,55 @@ class RemediationPlan:
             if e.get("type") == "figure" and self.figure_overrides.get(e["_id"], {}).get("decorative")
         }
         group_lists_in_order(around, silent)
+        return [e for e in around if not (e.get("type") == "artifact" or e.get("figure_index", -1) in silent)]
+
+    def _begin_lists(self, page: int) -> set[int]:
+        """The items on a page that a list begins with, as the tagger will have it."""
         return {
             e["_id"]
-            for e in around
+            for e in self._in_lists(page)
             if int(e.get("page", 0)) == page and e.get("type") == "list_item" and e.get("begins_list")
         }
+
+    def _list_levels_the_file_changes(self, page: int) -> dict[int, str]:
+        """The list items on a page that come out less deep than the plan has
+        them, and what was given a level to go in an item and is in none, each
+        with why."""
+        found: dict[int, str] = {}
+        inside: dict[str, str | None] = {}
+        # What each list begins with and after, and the last item above that.
+        opened: dict[str, tuple[int, dict[str, Any] | None, dict[str, Any] | None]] = {}
+        before = above = None
+        for elem in self._in_lists(page):
+            level = int(elem.get("list_level") or 0)
+            if elem.get("type") == "list_item":
+                name = elem["list_group_ref"]
+                inside[name] = elem["parent_list_group_ref"]
+                first, ended_by, last = opened.setdefault(name, (elem["_id"], before, above))
+                depth, around = 1, inside[name]
+                while around is not None:
+                    depth, around = depth + 1, inside.get(around)
+                if depth < level:
+                    why = "no item it could be inside is heard before it"
+                    if first != elem["_id"]:
+                        why = f"its list, which begins with element {first}, is"
+                    elif depth > 1:
+                        why = f"the item it is inside is level {depth - 1}"
+                    elif last is not None and ended_by is not None and ended_by["type"] != "list_item":
+                        why = f"element {ended_by['_id']}, a {ended_by['type']} that is part of no list item, ends the list above it"
+                        if ended_by["type"] in GO_IN_LIST_ITEMS:
+                            why += (
+                                f". Set to level {last.get('list_level') or 1}, element {ended_by['_id']} goes in the "
+                                "item above it, and the list goes on"
+                            )
+                    found[elem["_id"]] = f"{depth}, because {why}"
+                above = elem
+            elif level and elem.get("type") in GO_IN_LIST_ITEMS and not elem.get("in_list_item_of"):
+                found[elem["_id"]] = f"part of no list item, because no list of level {level} is open there" + (
+                    f". The item above it is level {above.get('list_level') or 1}" if above is not None else ""
+                )
+            before = elem if not elem.get("in_list_item_of") else before
+        return {eid: why for eid, why in found.items() if eid in {i for i, _ in self.page_elements(page)}}
 
     def _heard_before(self, elem: dict[str, Any]) -> dict[str, Any] | None:
         """What is heard just before an element, on its page or the one before."""
@@ -3115,6 +3159,8 @@ class RemediationPlan:
         for heading, elem, cell, why in self._levels_the_file_changes():
             at = {"row": cell.get("row", 0), "col": cell.get("col", 0), "level": heading.get("level")} if cell else {}
             held[elem["_id"]].append(at | {"level_in_the_file": why})
+        for eid, why in self._list_levels_the_file_changes(page).items():
+            held[eid].append({"level_in_the_file": why})
         for eid, elem in self.page_elements(page):
             ov = self.figure_overrides.get(eid, {})
             entry: dict[str, Any] = {"id": eid, "type": elem.get("type")}
@@ -3516,6 +3562,12 @@ class RemediationPlan:
             if elem.get("type") == "figure" and self._is_hidden(elem) and (told := self._still_heard(elem))
         ]
         held = self._held_among([id_map[eid] for eid in leveled])
+        held += [
+            f"Element {eid} is {'level ' if why[0].isdigit() else ''}{why}."
+            for page in sorted({int(id_map[eid].get("page", 0)) for eid in leveled})
+            for eid, why in self._list_levels_the_file_changes(page).items()
+            if eid in leveled
+        ]
         return {"ok": not errors, "applied": applied, "errors": errors} | (
             {"joined": joined} if joined else {}
         ) | ({"no_longer_heard": unheard} if unheard else {}) | ({"still_heard": heard} if heard else {}) | ({"level_in_the_file": held} if held else {}) | (

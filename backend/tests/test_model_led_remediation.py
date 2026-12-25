@@ -3120,6 +3120,29 @@ async def test_words_given_for_a_whole_element_settle_a_replacement_that_went_un
     assert not plan.unfinished([0])
 
 
+async def test_a_level_that_a_list_item_cannot_have_is_said_with_what_would_give_it(tmp_path: Path) -> None:
+    """An equation between a question and its choices ends the list they are in."""
+    lines = [("1. X is most likely", 600), ("A + B = X", 580), ("a. light", 560), ("b. starch", 540)]
+    path = _pdf(tmp_path / "exam.pdf", [[(text, 12, y) for text, y in lines]])
+    kinds = ["list_item", "formula", "list_item", "list_item"]
+    plan = await _compiled(path, _structure([_element(k, text, y) for k, (text, y) in zip(kinds, lines, strict=True)]))
+
+    def told() -> dict[int, str]:
+        return {e["id"]: e["level_in_the_file"] for e in plan.serialize_page_elements(0) if "level_in_the_file" in e}
+
+    assert not told()
+    done = plan.handle_update_elements([{"id": 2, "level": 2}, {"id": 3, "level": 2}])
+    assert len(done["level_in_the_file"]) == 2 and "element 1," in done["level_in_the_file"][0]
+    assert set(told()) == {2, 3}
+    # No list is that deep where the equation stands, so it goes in no item.
+    assert len(plan.handle_update_elements([{"id": 1, "level": 2}])["level_in_the_file"]) == 1
+    assert set(told()) == {1, 2, 3}
+    assert "level_in_the_file" not in plan.handle_update_elements([{"id": 1, "level": 1}])
+    assert not told()
+    await plan.read_back()
+    assert "\n\n  - a. light\n\n  - b. starch" in plan.reading(0)
+
+
 async def test_a_split_inside_words_spoken_as_one_piece_says_why_not(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "words.pdf", [[("harbor.", 12, 600)]])
     plan = await _compiled(path, _structure([_element("paragraph", "harbor.", 600)]))
@@ -3221,6 +3244,21 @@ async def test_a_reader_is_told_what_was_changed_and_why(tmp_path: Path) -> None
     assert all("It heads a part" in text and "Make it a heading" in text for text in after)
     # The second reading is of the page afresh, and what it finds goes to the judge.
     assert pages(second) and not any("Make it a heading" in text for text in pages(second))
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+async def test_who_checks_a_report_again_is_told_if_the_page_is_no_longer_read_so(tmp_path: Path, fixed: bool) -> None:
+    """A report quotes a flat list. The words stay when it is fixed; how deep they are does not."""
+    lines = [("1. X is most likely", 600), ("a. light", 580)]
+    path = _pdf(tmp_path / "exam.pdf", [[(text, 12, y) for text, y in lines]])
+    structure = _structure([_element("list_item", text, y) for text, y in lines])
+    problem = {"page": 1, "kind": "list", "quote": "- a. light", "problem": "It is flat", "fix": "Nest it"}
+    edit = _call(("update_elements", {"edits": [{"id": 1, "level": 2} if fixed else {"id": 0, "actual_text": "1. X is most likely this"}]}))
+    judge = Model("j", lambda text: _say(json.dumps({"real": "changed since" not in text, "why": "I looked."})))
+    fixer = Model("fixer", _script(_say("Done."), edit))
+    await _run(path, structure, fixer, [_happy("a"), _content_with("b", problem, "- a. light")], judge)
+    [again] = [text for text in judge.sent if "changed since" in text]
+    assert ("no longer spoken so" in again) == fixed
 
 
 @pytest.mark.parametrize("real", [True, False])

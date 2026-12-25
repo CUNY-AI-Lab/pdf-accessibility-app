@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -253,6 +254,13 @@ How to work:
   say so with `cannot_fix`, and a person will check it. Don't make a change you think is wrong to
   satisfy a reviewer.
 - If nothing needs changing, just call `finish`."""
+
+
+def _is_spoken_so(quote: str, reading: str) -> bool:
+    """Whether a page is still read as a report quotes it, down to how deep a
+    list item or a heading that the quote begins with is."""
+    quote = quote.strip()
+    return re.search(("^" if quote[:1] in {"-", "#"} else "") + re.escape(quote), reading, re.MULTILINE) is not None
 
 
 @dataclass
@@ -745,15 +753,18 @@ class Reviewers:
     async def still_wrong(self, before: list[Problem]) -> list[Problem]:
         """Which of these problems are left now that the file has changed."""
         left = [p for p in before if not self.closed(p)]
-        opinions = await at_once(
-            *(
-                self._judge(
-                    self.judge or self.clients[0],
-                    problem,
-                    "The file has been changed since. Say whether this is still wrong as it is now.",
+
+        def since(problem: Problem) -> str:
+            changed = "The file has been changed since."
+            if problem.page is not None and not _is_spoken_so(problem.quote, self.plan.reading(problem.page)):
+                changed += (
+                    " The report quotes how it was spoken then, and it is no longer spoken so: go by how it "
+                    "is spoken now, which is above."
                 )
-                for problem in left
-            )
+            return f"{changed} Say whether this is still wrong as it is now."
+
+        opinions = await at_once(
+            *(self._judge(self.judge or self.clients[0], problem, since(problem)) for problem in left)
         )
         return [p for p, opinion in zip(left, opinions, strict=True) if opinion.real]
 

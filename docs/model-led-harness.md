@@ -32,7 +32,9 @@ as they are.
    or verse run together in 12 (3 and 5) and a missing header column in 4 to 10 (0). Anything only
    the second reading finds is checked once more before a fixer gets it. The second reading isn't told
    what was reported before: with that in front of it, it caught the flattened list in 18 of 24. Whoever
-   checks its reports is told, and says whether one would undo an earlier fix. The PDF/UA check needs
+   checks its reports is told, and says whether one would undo an earlier fix. When a page has changed,
+   that check is made again, and is told if the page is no longer read the way the report quotes it.
+   Without that, it went by the quote and called a mended list still flat in 12 of 24 (3 with it). The PDF/UA check needs
    the whole file, so it runs when everything else has passed.
 4. **Fix again.** Every problem goes to a fixer, with what was tried before. This repeats until
    the page passes.
@@ -150,6 +152,8 @@ with a close-up and the file's own letters, because a model reads past an author
   An item's level says how deep its list is, so a list can sit inside another.
   Lines given a level belong to the item they are read after, in the order they are read, whatever
   order the file draws them in.
+  A level can go unheard, as when an equation between a question and its choices ends their list. The
+  fixer is told so, with what stands in the way and what would let the list go on (`level_in_the_file`).
   A list goes on over a page break when nothing is read between its items. The layout step groups
   items a page at a time, and in 42 sample documents with items on both sides of a break, about 36
   were one list. Two of its groups on the same page stay two lists. A fixer can say otherwise for
