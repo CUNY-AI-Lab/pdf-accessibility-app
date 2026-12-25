@@ -25,8 +25,8 @@
   // accepting Doorway JWTs after the Gateway's public route stops.
   "services": [{ "binding": "GATEWAY", "service": "cail-model-api", "entrypoint": "GatewayInternal" }],
   // jobs/<id>/input.pdf and jobs/<id>/r<revision>/... (views, output, state).
-  // The bucket's lifecycle rule expires every object after 2 days, a backstop
-  // for the 12-hour deletion the JobBoard does itself.
+  // The bucket's lifecycle rule expires every object after 4 days, a backstop
+  // for the 48-hour deletion the JobBoard does itself.
   "r2_buckets": [{ "binding": "FILES", "bucket_name": "cail-pdf-accessibility-files" }],
   "durable_objects": { "bindings": [{ "name": "JOB_BOARD", "class_name": "JobBoard" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["JobBoard"] }],

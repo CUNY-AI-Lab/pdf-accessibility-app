@@ -77,7 +77,7 @@ export default function DashboardPage() {
             </p>
           )}
           {data && data.jobs.length > 0 && (
-            <p className="text-sm text-ink-muted mt-1">Files are deleted 12 hours after they finish.</p>
+            <p className="text-sm text-ink-muted mt-1">Files are deleted 48 hours after they finish.</p>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-3">

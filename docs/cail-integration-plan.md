@@ -179,7 +179,7 @@ Design (2026-10-27), in [architecture.md](architecture.md#version-2):
   leg has under an hour left. Leases last three minutes and are renewed by
   progress; a job whose host disappears is retried once, then failed. Up to 50
   files a person wait in one line and take turns with other people's (see
-  "The line" in `architecture.md`). Finished jobs and files are deleted 12
+  "The line" in `architecture.md`). Finished jobs and files are deleted 48
   hours after the last change, with an R2 lifecycle rule as a backstop.
 - **Callers and receivers, in deployment order:** (1) Worker
   `cail-pdf-accessibility` with its R2 bucket, Durable Object, `GATEWAY`
@@ -209,7 +209,7 @@ Design (2026-10-27), in [architecture.md](architecture.md#version-2):
 - A Docling timeout that scales with page count instead of one fixed 300s.
 - Timeouts that actually cancel paid model calls (no `wait_for` over
   `to_thread` leaving the call running).
-- Clean up `debug/` with the rest of the 12-hour retention sweep.
+- Clean up `debug/` with the rest of the 48-hour retention sweep.
 - Keep internal hostnames and paths out of the public `/health/ready` body.
 
 ### 5. Human-readable reports

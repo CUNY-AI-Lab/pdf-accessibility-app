@@ -559,6 +559,8 @@ describe("leases and retention", () => {
     const id = await createdJobId(await upload());
     const task = await claim();
     await runner(`/tasks/${id}/fail`, { method: "POST", lease: task?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
+    await jobBoard(env).sweep(Date.now() + 47 * 60 * 60_000);
+    expect((await api(`/jobs/${id}`)).status).toBe(200);
     await jobBoard(env).sweep(Date.now() + LIMITS.retentionMs + 1000);
     expect((await api(`/jobs/${id}`)).status).toBe(404);
     expect((await env.FILES.list({ prefix: `jobs/${id}/` })).objects).toHaveLength(0);
