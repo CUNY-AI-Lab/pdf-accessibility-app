@@ -18,7 +18,7 @@ import ctypes
 import math
 import re
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -150,6 +150,8 @@ class Word:
     box: Box
     # The point its first letter is drawn at.
     at: tuple[float, float]
+    # How many quarter turns counterclockwise it runs (as MeasuredGlyph.turn).
+    turn: int = 0
 
 
 class PdfiumText:
@@ -180,8 +182,16 @@ class PdfiumText:
         Indices share the character frame of ``read_page_text``. Filtering
         happens before word assembly, including line-end hyphen joining.
         """
+        return [
+            (text, box) for text, box, _ in self.turned_words(page_index, excluded_indices=excluded_indices)
+        ]
+
+    def turned_words(
+        self, page_index: int, *, excluded_indices: set[int] | None = None
+    ) -> list[tuple[str, Box, int]]:
+        """The same, each with the direction it runs in (see Word.turn)."""
         page, words = self._page(page_index)
-        result: list[tuple[str, Box]] = []
+        result: list[tuple[str, Box, int]] = []
         previous_end: int | None = None
         for index, word in enumerate(words):
             indices = [i for i in range(word.start, word.end) if i not in (excluded_indices or ())]
@@ -190,10 +200,10 @@ class PdfiumText:
                 continue
             text = page.text(indices)
             if index and previous_end is not None and page.chars[previous_end - 1] == LINE_END_HYPHEN:
-                previous, box = result[-1]
-                result[-1] = (previous + text, box)
+                previous, box, turn = result[-1]
+                result[-1] = (previous + text, box, turn)
             else:
-                result.append((text, word.box))
+                result.append((text, word.box, word.turn))
             previous_end = word.end
         return result
 
@@ -335,6 +345,12 @@ class PdfiumText:
             and all(any(_share_inside(part.box, area) >= 0.5 for area in areas) for part in parts)
         ]
 
+    def turn_in(self, page_index: int, box: dict[str, float]) -> int:
+        """The direction most of the words inside a box run in (see Word.turn)."""
+        area = (box["l"], box["b"], box["r"], box["t"])
+        turns = Counter(word.turn for word in self._page(page_index)[1] if _share_inside(word.box, area) >= 0.5)
+        return max(turns, key=turns.__getitem__, default=0)
+
     def in_boxes(
         self, page_index: int, boxes: list[dict[str, float]], passages: list[dict[str, Any]] | None = None
     ) -> str:
@@ -423,6 +439,15 @@ def letter_point(textpage: pdfium.PdfTextPage, index: int) -> tuple[float, float
     return x.value, y.value
 
 
+def letter_turn(textpage: pdfium.PdfTextPage, index: int) -> int:
+    """How many quarter turns counterclockwise a character runs, from its
+    matrix in user space (as MeasuredGlyph.turn)."""
+    matrix = pdfium_c.FS_MATRIX()
+    if not pdfium_c.FPDFText_GetMatrix(textpage.raw, index, ctypes.byref(matrix)):
+        return 0
+    return round(math.atan2(matrix.b, matrix.a) / (math.pi / 2)) % 4
+
+
 def _page_words(page: pdfium.PdfPage) -> tuple[PageText, list[Word]]:
     # One lock hold per page: the guard would otherwise pass the lock
     # between threads on every character call.
@@ -455,7 +480,7 @@ def _textpage_words(textpage: pdfium.PdfTextPage) -> tuple[PageText, list[Word]]
                 max(word.box[3], box[3]),
             )
         else:
-            words.append(Word(index, index + 1, box, letter_point(textpage, index)))
+            words.append(Word(index, index + 1, box, letter_point(textpage, index), letter_turn(textpage, index)))
     result.reads_as = _accented_letters(textpage, result.chars)
     return result, words
 

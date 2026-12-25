@@ -1,17 +1,20 @@
 import type { ValidationReport } from "../types";
-import { formatList, pluralize } from "../utils/format";
+import { formatCost, formatList, pluralize } from "../utils/format";
 import { asBool, asNumber } from "../utils/typeGuards";
 
-type IconName = "wrench" | "scan" | "layout" | "image" | "eye-off" | "bookmark" | "link" | "file-text";
+type IconName = "wrench" | "scan" | "layout" | "image" | "eye-off" | "bookmark" | "link" | "file-text" | "coins";
 
 interface RemediationSummaryProps {
   report: ValidationReport;
   classification?: "scanned" | "digital" | "mixed" | "ocr_scan";
+  /** What the models charged, in dollars. */
+  cost?: number | null;
 }
 
 export default function RemediationSummary({
   report,
   classification,
+  cost = null,
 }: RemediationSummaryProps) {
   const remediation =
     report.remediation && typeof report.remediation === "object"
@@ -120,6 +123,10 @@ export default function RemediationSummary({
       icon: "file-text",
       text: `Set document ${formatList(parts)}`,
     });
+  }
+
+  if (cost !== null) {
+    lines.push({ icon: "coins", text: `Used ${formatCost(cost)} of your model budget` });
   }
 
   const harness =
@@ -303,6 +310,13 @@ function LineIcon({ name }: { name: IconName }) {
           <polyline points="14 2 14 8 20 8" />
           <line x1="16" y1="13" x2="8" y2="13" />
           <line x1="16" y1="17" x2="8" y2="17" />
+        </svg>
+      );
+    case "coins":
+      return (
+        <svg aria-hidden="true" {...props}>
+          <circle cx="8" cy="8" r="6" />
+          <path d="M18.09 10.37A6 6 0 1 1 10.34 18" />
         </svg>
       );
     default:

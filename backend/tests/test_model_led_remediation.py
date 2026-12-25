@@ -32,7 +32,12 @@ from app.services import llm_client, model_led_plan, model_led_remediation
 from app.services.figure_state import FigureStatus
 from app.services.llm_client import ModelAccessRefused, make_llm_client_with_overrides
 from app.services.model_led_plan import RemediationPlan, words_by_language
-from app.services.model_led_remediation import Fixers, Reviewers, remediate_with_harness
+from app.services.model_led_remediation import (
+    Fixers,
+    Reviewers,
+    _difference,
+    remediate_with_harness,
+)
 from app.services.model_led_review import (
     NO_MEANING,
     Problem,
@@ -266,12 +271,195 @@ async def test_whoever_silences_a_line_as_repeated_is_told_when_it_is_not(tmp_pa
         plan = await _compiled(
             path, _structure([header, _element("paragraph", BODY, 600), _element("paragraph", TITLE, 600, page=1)], pages=2)
         )
-        [found] = [line for line in plan.undecided_note(0) if line["text"] == NOTICE]
-        assert bool(found.get("printed_on_no_other_page")) == alone
-        done = plan.handle_keep_silent([found["line_id"]], why)
+        [found] = plan.undecided_note(0)
+        [(line_id, text)] = found["lines"].items()
+        assert text == NOTICE and found["printed_on_no_other_page"] == alone
+        done = plan.handle_keep_silent([line_id], why)
         assert done.get("printed_on_no_other_page", []) == ([NOTICE] if alone else [])
         [noted] = [note for note in plan.silent_note(0).splitlines() if NOTICE in note]
         assert why in noted and ("on no other page" in noted) == alone
+
+
+async def _page_of_numbers(tmp_path: Path, *, sideways: bool = False) -> tuple[RemediationPlan, list[list[str]]]:
+    """A page a layout step called an artifact: a table of numbers, printed cell by cell."""
+    rows = [[str(100 * row + col) for col in range(6)] for row in range(1, 25)]
+    drawn = "".join(
+        f"BT /F1 9 Tf {f'0 1 -1 0 {80 + 18 * down} {90 + 70 * across}' if sideways else f'1 0 0 1 {90 + 70 * across} {600 - 18 * down}'}"
+        f" Tm ({text}) Tj ET\n"
+        for down, row in enumerate(rows)
+        for across, text in enumerate(row)
+    )
+    path = _pdf(tmp_path / "numbers.pdf", [[(TITLE, 24, 700)]], shapes=drawn)
+    table = {"type": "artifact", "text": "", "page": 0, "bbox": {"l": 60.0, "b": 60.0, "r": 560.0, "t": 640.0}}
+    return await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), table])), rows
+
+
+@pytest.mark.parametrize("sideways", [False, True])
+async def test_a_page_of_numbers_never_spoken_is_shown_once_and_row_by_row(tmp_path: Path, sideways: bool) -> None:
+    """Each number was a record, a problem and a sentence of its own: 200,000
+    tokens for one page, and more after every change."""
+    plan, rows = await _page_of_numbers(tmp_path, sideways=sideways)
+    fixers = Fixers(plan, cast(Any, None), Reviewers(plan, [], "low"), "", "low")
+    [note] = plan.undecided_note(0)
+    assert list(note["lines"].values()) == [" | ".join(row) for row in rows]
+    [problem] = plan.found_by_checks()
+    [left] = plan.unfinished([0])
+    words = " ".join(" ".join(row) for row in rows)
+    assert problem.quote == words
+    sent = "".join([fixers._now(0), json.dumps(problem.as_dict()), left])
+    assert len(sent) < 5 * len(words)
+    # A person who gets this problem reads how it begins.
+    assert len(problem.as_dict()["quote"]) < len(words)
+
+
+async def test_cells_a_file_draws_late_are_listed_where_they_are_printed(tmp_path: Path) -> None:
+    """A row of 17 numbers was listed as one of 15 and one of 2, and a fixer
+    wrote a number in the wrong column."""
+    late = {(3, 2), (3, 4), (5, 1)}
+    cells = {(row, col): str(100 * row + col) for row in range(1, 9) for col in range(6)}
+    order = [cell for cell in cells if cell not in late] + sorted(late)
+    drawn = "".join(
+        f"BT /F1 9 Tf {90 + 70 * col} {600 - 18 * row} Td ({cells[row, col]}) Tj ET\n" for row, col in order
+    )
+    path = _pdf(tmp_path / "late.pdf", [[(TITLE, 24, 700)]], shapes=drawn + "72 440 480 160 re S\n")
+    picture = {"type": "figure", "text": "", "page": 0, "figure_index": 0,
+               "bbox": {"l": 60.0, "b": 430.0, "r": 560.0, "t": 610.0}}
+    heading = _element("heading", TITLE, 700, size=24, level=1)
+    printed = [" | ".join(cells[row, col] for col in range(6)) for row in range(1, 9)]
+    plan = await _compiled(path, _structure([heading, picture]))
+    assert list(plan.serialize_page_elements(0)[1]["text_inside"].values()) == printed
+    silent = await _compiled(path, _structure([heading, picture | {"type": "artifact"}]))
+    [note] = silent.undecided_note(0)
+    assert list(note["lines"].values()) == printed
+
+
+async def test_columns_of_text_never_spoken_are_listed_one_after_the_other(tmp_path: Path) -> None:
+    left, right = ([f"{side} line {n} of a column" for n in range(5)] for side in ("Left", "Right"))
+    drawn = "".join(
+        f"BT /F1 9 Tf {x} {600 - 14 * n} Td ({text}) Tj ET\n"
+        for x, column in ((90, left), (320, right)) for n, text in enumerate(column)
+    )
+    path = _pdf(tmp_path / "columns.pdf", [[(TITLE, 24, 700)]], shapes=drawn)
+    both = {"type": "artifact", "text": "", "page": 0, "bbox": {"l": 60.0, "b": 510.0, "r": 560.0, "t": 625.0}}
+    plan = await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), both]))
+    [note] = plan.undecided_note(0)
+    assert list(note["lines"].values()) == left + right
+
+
+async def test_lines_can_be_named_as_a_run(tmp_path: Path) -> None:
+    plan, rows = await _page_of_numbers(tmp_path)
+    [note] = plan.undecided_note(0)
+    shown = list(note["lines"])
+    first, last = shown[1].split("-")[0], shown[-1].split("-")[1]
+    why = "The same numbers are in the table on the next page."
+    done, _ = await run_tool(plan, "keep_silent", {"line_ids": [f"{first}-{last}"], "reason": why}, pages=[0])
+    assert done["ok"] and done["silent"] == sum(map(len, rows[1:]))
+    [problem] = plan.found_by_checks()
+    assert problem.quote == " ".join(rows[0])
+    # Those of another page are not this fixer's, and a run of none is refused.
+    refused, _ = await run_tool(plan, "keep_silent", {"line_ids": ["1:900-1:950"], "reason": why}, pages=[0])
+    assert not refused["ok"] and "1:900-1:950" in refused["error"]
+
+    assert (await run_tool(plan, "keep_silent", {"line_ids": [shown[0]], "reason": why}, pages=[0]))[0]["ok"]
+    assert not plan.found_by_checks()
+    assert why in plan.silent_note(0) and " | ".join(rows[3]) in plan.silent_note(0)
+
+
+async def test_a_number_kept_silent_leaves_the_others_to_decide(tmp_path: Path) -> None:
+    plan, rows = await _page_of_numbers(tmp_path)
+    line = next(key for key, line in plan.undecided_lines().items() if line.text == rows[2][0])
+    assert plan.handle_keep_silent([line], "It is the number of the row.")["ok"]
+    assert len(plan.undecided_lines()) == sum(map(len, rows)) - 1
+
+
+async def test_one_reason_accounts_for_all_a_silent_element_holds(tmp_path: Path) -> None:
+    plan, _ = await _page_of_numbers(tmp_path)
+    why = "The same numbers are in the table on the next page."
+    assert plan.handle_update_elements([{"id": 1, "silent_because": why}])["ok"]
+    assert not plan.found_by_checks() and not plan.unfinished([0])
+    assert why in plan.silent_note(0)
+
+
+async def test_the_words_in_a_picture_are_not_sent_again_when_it_is_described(tmp_path: Path) -> None:
+    plan, rows = await _page_of_numbers(tmp_path)
+    assert plan.handle_update_elements([{"id": 1, "type": "figure"}])["ok"]
+    await plan.read_back()
+    fixers = Fixers(plan, cast(Any, None), Reviewers(plan, [], "low"), "", "low")
+    was = fixers._now(0)
+    assert all(" | ".join(row) in was for row in rows)
+    assert plan.handle_update_elements([{"id": 1, "alt_text": "Numbers in 24 rows."}])["ok"]
+    changed = _difference("page 1", was, fixers._now(0))
+    assert "Numbers in 24 rows." in changed and " | ".join(rows[3]) not in changed
+
+
+async def test_a_reviewer_sees_the_whole_row_a_description_leaves_a_number_out_of(tmp_path: Path) -> None:
+    """A description said "all other counts are 0" of a table with a 5 in it.
+    The reviewers were shown the words it left out, once each and run together,
+    and passed it."""
+    plan, rows = await _page_of_numbers(tmp_path)
+    left_out, others = rows[7], [row for row in rows if row != rows[7]]
+    said = " ".join(word for row in others for word in row)
+    assert plan.handle_update_elements([{"id": 1, "type": "figure"}])["ok"]
+    await plan.read_back()
+    described = {"id": 1, "alt_text": f"A table of numbers. {said}", "text_in_description": True}
+    [told] = plan.handle_update_elements([described])["no_longer_heard"]
+    await plan.read_back()
+    for shown in (told, plan.silent_note(0)):
+        assert " | ".join(left_out) in shown
+        assert not any(" | ".join(row) in shown for row in others)
+
+    # Once that row is spoken on its own, nothing is left out.
+    inside = plan.serialize_page_elements(0)[1]["text_inside"]
+    speak = {"line_ids": [ids for ids, text in inside.items() if text == " | ".join(left_out)], "type": "paragraph"}
+    assert (await run_tool(plan, "add_element", speak))[0]["ok"]
+    assert "leaves out" not in plan.silent_note(0)
+
+
+async def test_a_reviewer_is_told_that_the_file_has_the_words_a_description_stands_for(tmp_path: Path) -> None:
+    """A table in a screenshot was heard as one long description. That left no
+    word out, so nothing told the reviewers that the file had the words of its
+    cells, and they passed it."""
+    plan, rows = await _page_of_numbers(tmp_path)
+    said = f"A table of numbers. {' '.join(word for row in rows for word in row)}"
+    described = {"id": 1, "type": "figure", "alt_text": said}
+
+    async def times_shown() -> int:
+        await plan.read_back()
+        content = await Reviewers(plan, [], "low").page_content(0)
+        return " ".join(str(part.get("text")) for part in content).count(said[:80])
+
+    assert plan.handle_update_elements([described])["ok"]
+    assert await times_shown() == 0
+    assert plan.handle_update_elements([{"id": 1, "text_in_description": True}])["ok"]
+    # Once where it is spoken, and once beside the words it stands for.
+    assert await times_shown() == 2
+
+    cells = "".join(f"<tr>{''.join(f'<td>{word}</td>' for word in row)}</tr>" for row in rows)
+    assert (await run_tool(plan, "write_table", {"ids": [1], "html": f"<table>{cells}</table>"}))[0]["ok"]
+    assert await times_shown() == 0
+
+
+async def test_a_fixer_is_asked_how_to_hear_a_picture_until_it_has_decided(tmp_path: Path) -> None:
+    """A picture with a table inside came with an empty description to fill in,
+    and that is what nearly every fixer did first."""
+    for decide in ("description", "table", "nothing to hear"):
+        plan, rows = await _page_of_numbers(tmp_path)
+        assert plan.pictures_with_words(0) == []
+        assert plan.handle_update_elements([{"id": 1, "type": "figure"}])["ok"]
+        await plan.read_back()
+        assert plan.pictures_with_words(0) == [1]
+        # A description alone leaves the words inside to be spoken after it.
+        assert plan.handle_update_elements([{"id": 1, "alt_text": "A table of numbers."}])["ok"]
+        await plan.read_back()
+        assert plan.pictures_with_words(0) == [1]
+        if decide == "description":
+            assert plan.handle_update_elements([{"id": 1, "text_in_description": True}])["ok"]
+        elif decide == "table":
+            cells = "".join(f"<tr>{''.join(f'<td>{word}</td>' for word in row)}</tr>" for row in rows)
+            assert (await run_tool(plan, "write_table", {"ids": [1], "html": f"<table>{cells}</table>"}))[0]["ok"]
+        else:
+            assert plan.handle_update_elements([{"id": 1, "silent_because": "It repeats the table above."}])["ok"]
+        assert plan.pictures_with_words(0) == []
 
 
 async def test_text_kept_silent_needs_a_reason_that_reviewers_see(tmp_path: Path) -> None:
@@ -434,7 +622,7 @@ async def test_text_in_a_picture_is_spoken_unless_the_description_covers_it(tmp_
     [told] = [note for note in plan.silent_note(0).split("\n") if label in note]
     assert "Line chart of boats by month." in told
     [shown] = [e for e in plan.serialize_page_elements(0) if e["id"] == 1]
-    assert [line["text"] for line in shown["text_inside"]] == [label]
+    assert list(shown["text_inside"].values()) == [label]
 
     # It has them whatever punctuation is around them there.
     for said in (label, f'It is labeled "{label}".'):
@@ -458,8 +646,8 @@ async def test_a_table_taken_for_a_picture_can_be_written_as_a_table(tmp_path: P
     plan = await _compiled(path, _structure([_element("heading", TITLE, 700, size=24, level=1), picture]))
     [shown] = [e for e in plan.serialize_page_elements(0) if e["type"] == "figure"]
     inside = shown["text_inside"]
-    assert " ".join(line["text"] for line in inside) == "Year Boats 2024 31 2025 48"
-    refused = plan.handle_keep_silent([inside[0]["line_id"]], "It is part of the picture")
+    assert list(inside.values()) == ["Year | Boats", "2024 | 31", "2025 | 48"]
+    refused = plan.handle_keep_silent(plan.lines_named([next(iter(inside))]), "It is part of the picture")
     assert not refused["ok"] and str(shown["id"]) in refused["error"]
     parts = [{"starts_with": "Year", "type": "paragraph"}, {"starts_with": "2024", "type": "paragraph"}]
     assert "write_table" in (await plan.handle_split_element(shown["id"], parts))["error"]
@@ -502,13 +690,40 @@ async def test_a_stray_mark_inside_a_picture_can_be_silenced(tmp_path: Path) -> 
     [picture] = [e for e in plan.serialize_page_elements(0) if e["type"] == "figure"]
     [line] = picture["text_inside"]
     refused = await plan.handle_replace_words(picture["id"], "~", "")
-    assert not refused["ok"] and line["line_id"] in refused["error"] and "add_element" in refused["error"]
+    assert not refused["ok"] and line in refused["error"] and "add_element" in refused["error"]
 
-    made = plan.handle_speak_text([line["line_id"]], "paragraph")
+    made = plan.handle_speak_text([line], "paragraph")
     assert (await plan.handle_replace_words(made["id"], "~", ""))["ok"]
     await plan.read_back()
     assert "Follow us online" in plan.reading(0) and "~" not in plan.reading(0)
     assert "alt_text" in (await plan.handle_replace_words(picture["id"], "~", ""))["error"]
+
+
+async def test_text_left_in_a_decorative_picture_can_be_kept_silent(tmp_path: Path) -> None:
+    """The words of a screenshot had elements of their own, and the picture was
+    decorative. What text recognition had made of its arrows was still spoken,
+    whatever the fixer set, and the tools said that all was well."""
+    path = _pdf(tmp_path / "screen.pdf", [[("5 a 4 ay", 12, 600), ("Save the rubric", 12, 580), (BODY, 12, 200)]],
+                shapes="72 540 300 90 re S\n")
+    screen = {"type": "figure", "text": "", "page": 0, "figure_index": 0,
+              "bbox": {"l": 70.0, "b": 538.0, "r": 374.0, "t": 632.0}}
+    plan = await _compiled(path, _structure([screen, _element("paragraph", BODY, 200)]))
+    [picture] = [e for e in plan.serialize_page_elements(0) if e["type"] == "figure"]
+    marks, words = picture["text_inside"]
+    assert plan.handle_speak_text([words], "paragraph")["ok"]
+    for edit in ({"decorative": True}, {"text_in_description": True}):
+        told = plan.handle_update_elements([{"id": picture["id"]} | edit])
+        assert "5 a 4 ay" in str(told["still_heard"]) and "Save" not in str(told["still_heard"])
+        await plan.read_back()
+        assert "5 a 4 ay" in plan.reading(0)
+
+    reason = "These are arrows, misread as letters."
+    assert "why" in plan.handle_keep_silent([marks], "arrows")["error"]
+    assert plan.handle_keep_silent([marks], reason)["ok"]
+    await plan.read_back()
+    assert "5 a 4 ay" not in plan.reading(0) and "Save the rubric" in plan.reading(0)
+    assert reason in plan.silent_note(0)
+    assert "still_heard" not in plan.handle_update_elements([{"id": picture["id"], "decorative": True}])
 
 
 async def test_the_end_of_a_headline_a_photo_covers_can_join_the_rest(tmp_path: Path) -> None:
@@ -527,11 +742,11 @@ async def test_the_end_of_a_headline_a_photo_covers_can_join_the_rest(tmp_path: 
     plan.handle_update_elements([{"id": 1, "alt_text": "A hand holding a phone."}])
     await plan.read_back()
     [shown] = [e for e in plan.serialize_page_elements(0) if e["id"] == 1]
-    [inside] = shown["text_inside"]
-    assert inside["text"] == "into work"
-    assert not plan.handle_keep_silent([inside["line_id"]], "It is only part of the photo")["ok"]
+    [(inside, text)] = shown["text_inside"].items()
+    assert text == "into work"
+    assert not plan.handle_keep_silent([inside], "It is only part of the photo")["ok"]
 
-    made = plan.handle_speak_text([inside["line_id"]], "paragraph")
+    made = plan.handle_speak_text([inside], "paragraph")
     assert made["ok"]
     assert plan.handle_merge_elements([0, made["id"]], "heading", 1)["ok"]
     await plan.read_back()
@@ -1567,6 +1782,47 @@ def _scan(path: Path) -> Path:
     return path
 
 
+def _with_shadow(path: Path) -> Path:
+    """The same page, with its picture smaller, on a wider one that is see-through."""
+    _scan(path)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        shadow = pdf.make_stream(bytes(12))
+        shadow.Type, shadow.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+        shadow.Width, shadow.Height, shadow.BitsPerComponent = 2, 2, 8
+        shadow.ColorSpace = pikepdf.Name.DeviceRGB
+        shadow.SMask = pdf.make_stream(
+            bytes([40] * 4), Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Image, Width=2, Height=2,
+            BitsPerComponent=8, ColorSpace=pikepdf.Name.DeviceGray,
+        )
+        pdf.pages[0].Resources.XObject.Im1 = shadow
+        pdf.pages[0].Contents = pdf.make_stream(
+            b"q 612 0 0 792 0 0 cm /Im1 Do Q\nq 306 0 0 792 0 0 cm /Im0 Do Q\n"
+            + f"BT 3 Tr /F1 12 Tf 72 600 Td ({BODY}) Tj ET\n".encode()
+        )
+        pdf.save(path)
+    return path
+
+
+async def test_a_box_that_runs_off_a_picture_onto_its_shadow_is_heard(tmp_path: Path) -> None:
+    plan = await _compiled(_with_shadow(tmp_path / "shadow.pdf"), _structure([_element("paragraph", BODY, 600)]))
+    # Most of the box is beside the picture, which ends at 500 of 1000.
+    assert plan.handle_speak_drawn_words(0, [440, 470, 620, 500], NOTICE, "paragraph", None, 0)["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert NOTICE in plan.reading(0) and not plan.unfinished([0])
+    assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
+
+
+async def test_a_fixer_is_told_at_once_and_once_of_words_the_file_does_not_say(tmp_path: Path) -> None:
+    plan = await _compiled(_with_shadow(tmp_path / "shadow.pdf"), _structure([_element("paragraph", BODY, 600)]))
+    beside = ("add_drawn_element", {"page": 1, "box": [700, 470, 900, 500], "type": "paragraph", "spoken": NOTICE})
+    kinds = iter(["note", "paragraph"])
+    turns = iter([_call(beside), *(_call(("update_elements", {"edits": [{"id": 0, "type": kind}]})) for kind in kinds)])
+    fixer = Model("fixer", lambda _: next(turns, None) or _say("Done."))
+    await Fixers(plan, fixer, Reviewers(plan, [], "low"), "", "low").fix((0,))  # type: ignore[arg-type]
+    [silent] = plan.given_but_unheard(0)
+    assert [sent.count(silent) for sent in fixer.sent[:4]] == [0, 1, 1, 1]
+
+
 async def test_words_that_text_recognition_missed_on_a_scan_can_be_added(tmp_path: Path) -> None:
     plan = await _compiled(_scan(tmp_path / "scan.pdf"), _structure([_element("paragraph", BODY, 600)]))
     assert BODY in plan.reading(0) and NOTICE not in plan.reading(0)
@@ -1880,6 +2136,27 @@ async def test_a_cell_can_say_words_that_are_only_drawn(tmp_path: Path) -> None:
     assert plan.handle_take_apart_table(table, [1])["ok"]
     await plan.read_back()
     assert plan.reading(0).split("</table>")[1].split() == ["Final", "Ready", "No"]
+
+
+async def test_words_that_were_given_to_a_table_can_leave_it(tmp_path: Path) -> None:
+    plan, table = await _compared(tmp_path)
+
+    async def left(result: dict[str, Any]) -> str:
+        [apart] = result["left_out"]["elements"]
+        assert plan.handle_update_elements([{"id": apart["id"], "type": "artifact"}])["ok"]
+        await plan.read_back()
+        assert not plan.unfinished([0])
+        return " ".join(plan.reading(0).split())
+
+    refused, _ = await run_tool(plan, "replace_words", {"id": table, "row": 0, "col": 2, "words": "Yes", "spoken": ""})
+    assert not refused["ok"] and "update_cells" in refused["error"]
+    emptied = await plan.handle_write_cells(table, [{"row": 0, "col": 2, "html": ""}])
+    read = await left(emptied["changed"][0])
+    assert "Yes" not in read and "<td>Needs work</td><td></td>" in read and "<td>Ready</td><td>No</td>" in read
+
+    without = "<table><tr><td>Draft</td><td>Needs work</td></tr><tr><td>Final</td><td>Ready</td></tr></table>"
+    read = await left(await plan.handle_write_table([table], without))
+    assert read.endswith("<tr><th>Final</th><td>Ready</td></tr> </table>")
 
 
 async def test_emptying_a_cell_says_what_it_still_speaks(tmp_path: Path) -> None:
@@ -2229,7 +2506,7 @@ async def test_lines_that_others_are_printed_between_take_no_words_of_those(tmp_
                    "bbox": {"l": 60.0, "b": 540.0, "r": 400.0, "t": 620.0}}
         plan = await _compiled(path, _structure([picture]))
         [shown] = plan.serialize_page_elements(0)
-        return plan, {line["text"]: line["line_id"] for line in shown["text_inside"]}
+        return plan, {text: line_id for line_id, text in shown["text_inside"].items()}
 
     plan, ids = await schedule()
     made = plan.handle_speak_text([ids[lines[0]], ids[lines[2]]], "paragraph")
@@ -2392,6 +2669,18 @@ async def test_empty_cells_and_rows_of_a_table_are_counted_not_listed(tmp_path: 
     said = plan.reading(0)
     assert f"{wide - 2} more empty cells" in said and f"{long - 3} more empty rows" in said
     assert said.count("<td></td>") < 5
+    assert " ".join(without_marks(said).split()) == "Name Total"
+
+
+async def test_blank_cells_of_a_table_inside_a_cell_are_counted_too(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "form.pdf", [[("Name", 12, 600), ("Total", 12, 580)]])
+    plan = await _compiled(path, _structure([_element("paragraph", "Name", 600), _element("paragraph", "Total", 580)]))
+    blanks = f"<table>{('<tr>' + '<td></td>' * 9 + '</tr>') * 20}<tr><td>Total</td></tr></table>"
+    made = await plan.handle_write_table([0, 1], f"<table><tr><td>Name</td><td>{blanks}</td></tr></table>")
+    assert made["ok"], made
+    await plan.read_back()
+    said = plan.reading(0)
+    assert "8 more empty cells" in said and "19 more empty rows" in said and said.count("<td></td>") < 5
     assert " ".join(without_marks(said).split()) == "Name Total"
 
 

@@ -51,8 +51,10 @@ bun dev/outcomes.ts --days 7 --price-in 0.53 --price-out 2.66
 ```
 
 It needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. The Gateway
-reports no cost per call, so the cost comes from the tokens at the prices
-given (the model's catalog price per million tokens).
+reports no cost per call. The runner works one out for each document from its
+tokens, cached ones at their own price (`LLM_PRICES`), and the script prints
+the sum. The prices given (the model's catalog price per million tokens) add
+an estimate for all the tokens, as if none were cached.
 
 Workers Logs stores each event without its null fields and empty arrays and
 objects, and Cloudflare samples the events of a long query window. The script

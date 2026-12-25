@@ -50,6 +50,7 @@ from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import SourceReading, TaggingResult, annotation_rect, tag_pdf
 from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
 from app.pipeline.tagger_bookmarks import _bookmark_plan_entries, follow_headings
+from app.pipeline.tagger_content_geometry import _extract_painted_regions
 from app.pipeline.tagger_fields import ANNOUNCED_AFTER, ANNOUNCES
 from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, ContentTarget, place_by_position
 from app.pipeline.tagger_layout_tables import MARKER
@@ -75,6 +76,7 @@ from app.pipeline.validator import ValidationResult, validate_pdf
 from app.services.figure_state import FigureStatus
 from app.services.form_fields import field_value, spoken_field
 from app.services.model_led_review import (
+    CHECKS,
     NO_MEANING,
     UNREADABLE_SYMBOL,
     Problem,
@@ -105,6 +107,8 @@ from app.services.table_writing import squeezed as _squeezed
 from app.services.thread_work import to_thread
 from app.services.unspoken_text import (
     UnspokenLine,
+    goes_on_from,
+    in_rows,
     line_key,
     unspoken_lines,
     with_running_lines,
@@ -127,8 +131,6 @@ SHARPEST_DPI = 400
 TOGETHER_PAGES, TOGETHER_COLUMNS = 8, 4
 TOGETHER_WIDTH, TOGETHER_HEIGHT = 420, 600
 MAX_PAGES_ACROSS = 40
-# Who found a problem the file itself shows, beside the reviewing models.
-CHECKS = "check"
 # A heading in a page's reading: a line of its own, or one in a table cell.
 _HEADING = re.compile(r"^(#{1,6}) (.+)$|<h([1-6])>(.*?)</h\3>", re.MULTILINE)
 
@@ -660,6 +662,16 @@ def _images_sync(pdf_path: Path, page_index: int) -> list[dict[str, float]]:
     return with_images
 
 
+def _opaque_images_sync(pdf_path: Path, page_index: int) -> list[dict[str, float]]:
+    """Where a page paints images that hide what is under them, in PDF user
+    space. Only these can be spoken in part (see
+    tagger_content._image_region_targets)."""
+    with pikepdf.open(pdf_path) as pdf:
+        page = pdf.pages[page_index]
+        regions = _extract_painted_regions(list(pikepdf.parse_content_stream(page)), page)
+        return [region.bbox for region in regions if region.kind == "image" and region.bbox and region.opaque]
+
+
 def _row_texts(table: dict[str, Any], at: int) -> dict[int, str]:
     """What each cell says of one of a table's rows, counted from its end if
     below 0, by its column."""
@@ -708,10 +720,11 @@ def _held_by(elem: dict[str, Any]) -> str:
 
 
 UNHEARD = (
-    "everything drawn in its box belongs to other elements. If those say all that it shows, mark a "
-    "picture decorative, or make anything else an artifact. If a picture's description should be heard "
-    "in place of silent text there, set its text_in_description. If its box is wrong, make another one "
-    "with add_drawn_element."
+    "everything drawn in its box belongs to other elements, or is part of a larger see-through picture, "
+    "which is only heard whole. If those elements say all that it shows, mark a picture decorative, or "
+    "make anything else an artifact. If a larger picture holds it, say it in that picture's description. "
+    "If a picture's description should be heard in place of silent text there, set its "
+    "text_in_description. If its box is wrong, make another one with add_drawn_element."
 )
 
 
@@ -730,6 +743,14 @@ GIVE_ELEMENT = (
 DRAWN = (
     "nothing drawn there is without an element, or the cell's words are not text in the file. "
     + GIVE_ELEMENT
+)
+
+
+DRAWN_BUT_UNHEARD = (
+    "what is drawn in the box they were given belongs to other elements, or is part of a larger see-through "
+    "picture, which is only heard whole. Write the cell without them. Then, if a larger picture holds them, say "
+    "them in that picture's description, or if the box was wrong, make another with add_drawn_element and "
+    "write the table again with its id as well."
 )
 
 
@@ -759,9 +780,18 @@ IN_THE_SAME_COLUMNS = (
 )
 
 
+def _apart_from_it(elements: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "left_out": {
+            "why": "These words are outside what you wrote, so they are elements of their own.",
+            "elements": [{"id": e["_id"], "text": e["text"][:80]} for e in elements],
+        }
+    }
+
+
 def _heard_otherwise(found: Found) -> dict[str, Any]:
     """What a tool says when what is heard is not what a model wrote."""
-    heard: dict[str, Any] = {}
+    heard: dict[str, Any] = _apart_from_it(found.apart) if found.apart else {}
     if spoken := [*found.kept, *found.unwritten]:
         heard["still_spoken"] = {
             "words": spoken[:60],
@@ -780,6 +810,57 @@ def _heard_otherwise(found: Found) -> dict[str, Any]:
 def _some(words: list[str]) -> str:
     listed = " ".join(words[:60])
     return f"{listed} (and {len(words) - 60} more)" if len(words) > 60 else listed
+
+
+# Lines as _by_row gives them: "3:4-3:9".
+_RUN_OF_LINES = re.compile(r"\s*(?P<page>\d+):(?P<first>\d+)\s*[-\u2013]\s*(?:(?P=page):)?(?P<last>\d+)\s*")
+
+
+def _drawn_where(line: UnspokenLine) -> tuple[object, ...]:
+    """The same for the same line whenever the file is made again."""
+    return line.page, line.text, round(line.bbox["l"]), round(line.bbox["b"])
+
+
+def _by_row(lines: dict[str, UnspokenLine]) -> dict[str, str]:
+    """Lines by their ids. A table has a line for each cell, and a page can have
+    thousands of them, so those printed along one row are given together."""
+    rows: list[list[str]] = []
+    for key, line in lines.items():
+        if rows and goes_on_from(line, lines[rows[-1][-1]]):
+            rows[-1].append(key)
+        else:
+            rows.append([key])
+    return {
+        row[0] if len(row) == 1 else f"{row[0]}-{row[-1]}": " | ".join(lines[key].text for key in row)
+        for row in rows
+    }
+
+
+def _quoted_by_row(lines: list[UnspokenLine]) -> str:
+    """The words of lines, those printed along one row together."""
+    quoted = [f'"{lines[0].text}']
+    for before, line in pairwise(lines):
+        quoted.append(f" | {line.text}" if goes_on_from(line, before) else f'", "{line.text}')
+    return "".join(quoted) + '"'
+
+
+def _text_of(lines: dict[str, UnspokenLine]) -> str:
+    return " ".join(line.text for line in lines.values())
+
+
+def _these_lines(holder: int | None, lines: dict[str, UnspokenLine]) -> str:
+    first, last = next(iter(lines)), next(reversed(lines))
+    named = f"line {first}" if first == last else f"lines {first}-{last}"
+    return named if holder is None else f"{named} in element {holder}, which is silent"
+
+
+def _what_to_do(holder: int | None) -> str:
+    """How to account for lines that are never spoken, in no element or in a silent one."""
+    each = "Speak what a listener needs with add_element, and say why not of the rest with keep_silent."
+    return each if holder is None else (
+        f"Speak element {holder}, or say why not with its `silent_because`. Or line by line: "
+        f"{each[0].lower()}{each[1:]}"
+    )
 
 
 def _cell_is_at(cell: dict[str, Any], row: int | None, col: int | None) -> bool:
@@ -1130,9 +1211,9 @@ def _given_in(owner: dict[str, Any]) -> list[dict[str, str]]:
     words = str(owner.get("text") or "")
     given = [replaced | {"fix": UNSAID} for replaced in _replaced_words(owner)]
     if "row" in owner and (spoken := str(owner.get("actual_text") or "").strip()):
-        given.append({"words": words, "spoken": spoken, "fix": DRAWN})
+        given.append({"words": words, "spoken": spoken, "fix": DRAWN_BUT_UNHEARD if owner.get("drawn") else DRAWN})
     elif drawn := owner.get("drawn"):
-        given += [{"words": piece["text"], "spoken": piece["text"], "fix": DRAWN} for piece in drawn]
+        given += [{"words": piece["text"], "spoken": piece["text"], "fix": DRAWN_BUT_UNHEARD} for piece in drawn]
     return given
 
 
@@ -1656,8 +1737,9 @@ class RemediationPlan:
         # Lines in a picture's box that are not spoken: its description is
         # heard instead, or it has none yet.
         self.lines_behind_pictures: dict[int, dict[str, UnspokenLine]] = {}
-        # Text the fixer decided stays silent, and why: (page, line) -> reason.
-        self.kept_silent: dict[tuple[int, str], str] = {}
+        # Text the fixer decided stays silent, and why, by page, words and line id:
+        # another line on the page can have the same words.
+        self.kept_silent: dict[tuple[int, str, str], str] = {}
         # What the layout step guessed, until someone who looks at the page has
         # been asked: elements that are each one line it missed, with nothing to
         # say what they belong with, and those it joined from pieces that stand
@@ -1688,6 +1770,7 @@ class RemediationPlan:
         self._out_of_order: dict[tuple[int, int, int], str] = {}
         # Line -> id, so a line keeps its id however often the file is remade.
         self._line_ids: dict[tuple[object, ...], str] = {}
+        self._lines_numbered: Counter[int] = Counter()
         self._images: dict[int, str] = {}
         # See _recognized_sync, by page.
         self._recognized: dict[int, list[tuple[CharBox, bool]]] = {}
@@ -1974,7 +2057,7 @@ class RemediationPlan:
     def _why_silent(self, line: UnspokenLine) -> str:
         """The reason given for leaving a line silent, for itself or for the
         element that holds it."""
-        given = self.kept_silent.get((line.page, line_key(line.text)))
+        given = self.kept_silent.get((line.page, line.text, self._line_ids.get(_drawn_where(line), "")))
         return given or str((self._hidden_over(line) or {}).get("silent_because") or "")
 
     def _only_here(self, line: UnspokenLine) -> bool:
@@ -1990,36 +2073,68 @@ class RemediationPlan:
         pictures = (*self.lines_in_pictures.values(), *self.lines_behind_pictures.values())
         return {key: line for lines in (*pictures, self.lines_by_id) for key, line in lines.items()}
 
+    def _lines_inside(self, eid: int) -> dict[str, UnspokenLine]:
+        """The text in a picture that has no element of its own."""
+        inside = self.lines_in_pictures.get(eid, {}) | self.lines_behind_pictures.get(eid, {})
+        return {key: line for key, line in inside.items() if key not in self._claimed}
+
+    def lines_named(self, line_ids: Iterable[Any]) -> list[str]:
+        """The id of each line a model names. "3:4-3:9" is every line from the
+        first to the last, in the order the model was shown them."""
+        named: list[str] = []
+        for given in map(str, line_ids):
+            if not (run := _RUN_OF_LINES.fullmatch(given)):
+                named.append(given)
+                continue
+            page, first, last = int(run["page"]) - 1, f"{run['page']}:{run['first']}", f"{run['page']}:{run['last']}"
+            pictures = self.lines_in_pictures.keys() | self.lines_behind_pictures.keys()
+            lists = [
+                *self._never_spoken(page).values(),
+                self.undecided_lines(page),
+                *map(self._lines_inside, sorted(pictures)),
+            ]
+            listed = next((list(lines) for lines in lists if first in lines and last in lines), [])
+            named += listed[listed.index(first) : listed.index(last) + 1] if listed else [given]
+        return list(dict.fromkeys(named))
+
     def line(self, line_id: str) -> UnspokenLine | None:
         """A line of the page that has no element of its own."""
         return self._all_lines().get(line_id)
 
     def _left_out_of_description(self, elem: dict[str, Any]) -> str:
-        """Which words the file has in a picture are not in the description
-        that is heard in their place."""
+        """What the file has in a picture that is not in the description heard
+        in its place: each printed row with a word the description lacks, whole,
+        as a number says nothing without the rest of its row."""
         eid = elem["_id"]
-        lines = self.lines_in_pictures.get(eid, {}) | self.lines_behind_pictures.get(eid, {})
         described = str(self.figure_overrides.get(eid, {}).get("text") or "")
         said = Counter(_word_key(word) for word in described.split())
-        unsaid = []
-        for word in (word for line in lines.values() for word in line.text.split()):
-            if not (key := _word_key(word)):
-                continue
-            if said[key] > 0:
-                said[key] -= 1
-            else:
-                unsaid.append(word)
-        if not unsaid:
+        left_out = []
+        for row in _by_row(self._lines_inside(eid)).values():
+            words = Counter(key for word in row.split() if (key := _word_key(word)))
+            if words - said:
+                left_out.append(row)
+            said -= words
+        if not left_out:
             return ""
+        rows = "\", \"".join(left_out)
         return (
             f'The description "{described[:60]}…" leaves out words that the file\'s own text has in that '
-            f"picture: {_some(list(dict.fromkeys(unsaid)))}. A machine may have read that text off the "
+            f'picture, in these printed rows: "{rows}". A machine may have read that text off the '
             "picture, and wrongly. What the picture shows decides whether a listener misses any."
         )
 
+    def _still_heard(self, elem: dict[str, Any]) -> str:
+        """What is spoken from a picture that has no description to stand for it."""
+        rows = "\", \"".join(_by_row(self._lines_inside(elem["_id"])).values())
+        return (
+            f"Figure {elem['_id']} is decorative, so no description is heard in place of the text in it, and "
+            f'that text is spoken: "{rows}". Give what a listener should hear an element with add_element, and '
+            "the rest a reason to stay silent with keep_silent."
+        ) if rows else ""
+
     def silent_note(self, page: int) -> str:
         """What the page shows that is not spoken, and why, for a reviewer."""
-        notes = []
+        said: dict[str, list[UnspokenLine]] = defaultdict(list)
         for line in self.silent[page] if page < len(self.silent) else []:
             reason = self._why_silent(line)
             why = (
@@ -2035,11 +2150,14 @@ class RemediationPlan:
                 else "nobody has decided this should be silent"
             )
             alone = "; printed on no other page" if line.kind == "unexplained" and self._only_here(line) else ""
-            notes.append(f'- "{line.text}" ({why}{alone})')
+            said[f"{why}{alone}"].append(line)
+        notes = [f"- {_quoted_by_row(lines)} ({why})" for why, lines in said.items()]
         notes += [
             f"- {unsaid}"
             for _, elem in self.page_elements(page)
-            if elem.get("text_in_description") and (unsaid := self._left_out_of_description(elem))
+            if elem.get("text_in_description")
+            and not self._is_hidden(elem)
+            and (unsaid := self._left_out_of_description(elem))
         ]
         same_on_pages = self._same_on_pages(page)
         notes += [
@@ -2119,6 +2237,30 @@ class RemediationPlan:
             f'- "{str(self.figure_overrides.get(eid, {}).get("text") or "")[:80]}"'
             for eid, elem in self.page_elements(page)
             if eid in self.wordless and elem.get("type") == "figure" and not self._is_hidden(elem)
+        )
+
+    def pictures_with_words(self, page: int) -> list[int]:
+        """The pictures whose words the file has, where no fixer has decided how
+        those are heard."""
+        return [
+            eid
+            for eid, elem in self.page_elements(page)
+            if elem.get("type") == "figure"
+            and not elem.get("text_in_description")
+            and not self._is_hidden(elem)
+            and self._lines_inside(eid)
+        ]
+
+    def described_note(self, page: int) -> str:
+        """The pictures whose words the file has, where a description is heard
+        in place of them."""
+        return "\n".join(
+            f'- "{str(self.figure_overrides.get(eid, {}).get("text") or "")[:80]}"'
+            for eid, elem in self.page_elements(page)
+            if elem.get("type") == "figure"
+            and elem.get("text_in_description")
+            and not self._is_hidden(elem)
+            and self._lines_inside(eid)
         )
 
     def replaced_note(self, page: int) -> str:
@@ -2747,14 +2889,8 @@ class RemediationPlan:
                 entry["decorative"] = ov.get("decorative")
                 if elem.get("text_in_description"):
                     entry["text_in_description"] = True
-                if inside := [
-                    {"line_id": key, "text": line.text}
-                    for key, line in (
-                        self.lines_in_pictures.get(eid, {}) | self.lines_behind_pictures.get(eid, {})
-                    ).items()
-                    if key not in self._claimed
-                ]:
-                    entry["text_inside"] = inside
+                if inside := self._lines_inside(eid):
+                    entry["text_inside"] = _by_row(inside)
                 if eid in self.read_as_text:
                     entry["note"] = (
                         "This is real text in a plain box, so its text is spoken and its "
@@ -3043,7 +3179,7 @@ class RemediationPlan:
                     errors.append(f"element {eid} is not a figure")
                 else:
                     elem["text_in_description"] = bool(ed["text_in_description"])
-                    described += [elem] if ed["text_in_description"] else []
+                    described += [elem] if ed["text_in_description"] and not self._is_hidden(elem) else []
                     applied += 1
             if "actual_text" in ed and elem.get("type") == "figure":
                 errors.append(
@@ -3114,10 +3250,16 @@ class RemediationPlan:
             self.edits_count += applied
             self.revision += 1
         unheard = [told for elem in described if (told := self._left_out_of_description(elem))]
+        hushed = {ed["id"] for ed in edits if ed.get("decorative") or ed.get("text_in_description")} & set(id_map)
+        heard = [
+            told
+            for elem in (id_map[eid] for eid in sorted(hushed))
+            if elem.get("type") == "figure" and self._is_hidden(elem) and (told := self._still_heard(elem))
+        ]
         held = self._held_among([id_map[eid] for eid in leveled])
         return {"ok": not errors, "applied": applied, "errors": errors} | (
             {"joined": joined} if joined else {}
-        ) | ({"no_longer_heard": unheard} if unheard else {}) | ({"level_in_the_file": held} if held else {}) | (
+        ) | ({"no_longer_heard": unheard} if unheard else {}) | ({"still_heard": heard} if heard else {}) | ({"level_in_the_file": held} if held else {}) | (
             {"changed_words": reread | {"check": "Each should be what the picture shows, misspellings included."}}
             if reread
             else {}
@@ -3620,7 +3762,17 @@ class RemediationPlan:
         glyphs = await to_thread(_glyphs_sync, self.input_pdf, page, self.frames()[page])
         drawn, roomier = self._letters_in(elem, cell, page, glyphs)
         found = place_words(table, drawn, all_its_own=True)
-        if found.share < 0.5:
+        # What the page prints stays in the cell. Words that were only given to it can leave.
+        blank = not table.cells[0].text.strip()
+        given = cell.get("drawn") or []
+        leave = [piece for number, piece in enumerate(given) if number not in found.drawn]
+        if leave and (blank or (found.share >= 0.5 and not found.missing)):
+            table = parse_table(f"<table><tr><td>{html}</td></tr></table>")
+            drawn = [g for g in drawn if g.drawn is None or g.drawn in found.drawn]
+            found = place_words(table, drawn, all_its_own=True)
+        else:
+            leave = []
+        if found.share < 0.5 and (drawn or not blank):
             return f"Nothing was changed: most of those words are not in {where}, which holds: {_words_of(cell)[:300]}"
         question = (where, " ".join((*found.unwritten, "/", *found.missing)))
         if (found.unwritten or found.missing) and question not in self._questioned:
@@ -3651,6 +3803,14 @@ class RemediationPlan:
         else:
             cell.pop("items", None)
         cell["as_written"] = table.cells[0].text
+        if leave:
+            found.apart = [self._drawn_element(page, piece) for piece in leave]
+            after = next(i for i, e in enumerate(self.elements) if e is elem) + 1
+            self.elements[after:after] = found.apart
+            cell["text"], cell["drawn"] = table.cells[0].spoken, [piece for piece in given if piece not in leave]
+            for key in ("bbox", "beyond"):
+                cell.pop(key, None)
+            _set_boxes(cell, cell_boxes(table.cells)[0] if table.cells[0].lines else [])
         self._announce(page, [(cell, table.cells[0].fields)])
         self._touched(page)
         return found
@@ -3714,6 +3874,11 @@ class RemediationPlan:
                 "with add_drawn_element and write the table with those ids.",
             }
         found = place_words(table, drawn)
+        if found.share >= 0.5 and not found.missing and len(found.drawn) < len(only_drawn):
+            # What the page prints stays in the table. Words that were only given to it can leave.
+            table = parse_table(html)
+            drawn = [g for g in drawn if g.drawn is None or g.drawn in found.drawn]
+            found = place_words(table, drawn)
         spare = Counter(map(_squeezed, found.missing))
         holding = [
             e["_id"]
@@ -3905,10 +4070,7 @@ class RemediationPlan:
                 "such as a logo, give that an element with add_drawn_element."
             )
         if apart := [e for n in range(len(written) + 1) for e in outside[n]]:
-            result["left_out"] = {
-                "why": "These words are outside what you wrote, so they are elements of their own.",
-                "elements": [{"id": e["_id"], "text": e["text"][:80]} for e in apart],
-            }
+            result |= _apart_from_it(apart)
         return result
 
     def _why_no_words(self, elem_id: int, elem: dict[str, Any] | None) -> str:
@@ -4036,6 +4198,13 @@ class RemediationPlan:
             return {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}
         frame = self.frames()[page]
         found = await self._places_of(elem, owner, words)
+        if not found and _squeezed(words) in _squeezed(" ".join(p["text"] for p in owner.get("drawn") or [])):
+            return {
+                "ok": False,
+                "error": f'"{words[:80]}" is not text in the file there, but was given to that cell with '
+                "add_drawn_element. Write what the cell says with update_cells, as html, and what you leave out "
+                "is an element of its own again.",
+            }
         if not found and owner is not elem and _squeezed(words) in _squeezed(
             unescape(without_marks("".join(self.readings[page : page + 1])))
         ):
@@ -4303,19 +4472,24 @@ class RemediationPlan:
         left = []
         for page in pages:
             left += [
-                f'Line {key}, "{line.text}", is still never spoken. Speak it, or say why not.'
-                for key, line in self.undecided_lines(page).items()
+                f'Still never spoken: {_these_lines(holder, lines)}, "{_some(_text_of(lines).split())}". '
+                f"{_what_to_do(holder)}"
+                for holder, lines in self._unaccounted(page)
             ]
             left += [
                 f"Picture {eid} has no description. Describe it, or mark it decorative."
                 for eid in self._undescribed(page)
             ]
-            left += [f"Element {eid} is never heard: {UNHEARD}" for eid in self._unheard(page)]
-            left += [
-                f'{where} does not say "{replaced["spoken"]}" for "{replaced["words"]}": {replaced["fix"]}'
-                for where, replaced in self._unsaid_on(page)
-            ]
+            left += self.given_but_unheard(page)
         return left
+
+    def given_but_unheard(self, page: int) -> list[str]:
+        """What a fixer gave this page to say that the file as last made never
+        says, and what to do about it."""
+        return [f"Element {eid} is never heard: {UNHEARD}" for eid in self._unheard(page)] + [
+            f'{where} does not say "{replaced["spoken"]}" for "{replaced["words"]}": {replaced["fix"]}'
+            for where, replaced in self._unsaid_on(page)
+        ]
 
     def _insert(self, page: int, elem: dict[str, Any], after_id: int | None) -> None:
         on_page = [i for i, e in enumerate(self.elements) if int(e.get("page", 0)) == page]
@@ -4421,7 +4595,7 @@ class RemediationPlan:
         )
 
     def _unknown_lines(self, line_ids: list[str]) -> str:
-        unknown = [i for i in map(str, line_ids) if i not in self.lines_by_id]
+        unknown = [i for i in map(str, line_ids) if self.line(i) is None]
         elements = [i for i in unknown if i.isdigit() and int(i) in self._by_id()]
         if elements:
             return (
@@ -4442,6 +4616,20 @@ class RemediationPlan:
 
     def handle_keep_silent(self, line_ids: list[str], reason: str) -> dict[str, Any]:
         """Record why visible text should not be spoken. A reviewer reads the reason."""
+        given = list(map(str, line_ids))
+        # A decorative picture has no description to speak of its text, so its lines are the page's own.
+        loose = {
+            i for eid, elem in self._by_id().items() if elem.get("type") == "figure" and self._is_hidden(elem)
+            for i in self._lines_inside(eid)
+        }
+        if mine := [i for i in given if i in loose]:
+            if len(reason.split()) < 3:
+                return {"ok": False, "error": "Say why a listener loses nothing"}
+            if not (made := self.handle_speak_text(mine, "paragraph"))["ok"]:
+                return made
+            self.handle_update_elements([{"id": made["id"], "silent_because": reason}])
+            rest = [i for i in given if i not in loose]
+            return self.handle_keep_silent(rest, reason) if rest else {"ok": True, "silent": len(mine)}
         if spoken := [
             eid for eid, inside in self.lines_in_pictures.items() if set(map(str, line_ids)) & set(inside)
         ]:
@@ -4465,11 +4653,13 @@ class RemediationPlan:
         if len(reason.split()) < 3:
             return {"ok": False, "error": "Say why a listener loses nothing"}
         for line in lines:
-            self.kept_silent[(line.page, line_key(line.text))] = reason.strip()
+            self.kept_silent[line.page, line.text, self._line_id(line)] = reason.strip()
             self.edited_pages.add(line.page)
         self.edits_count += 1
-        alone = [line.text for line in lines if self._only_here(line)]
-        return {"ok": True, "silent": len(lines)} | ({"printed_on_no_other_page": alone} if alone else {})
+        alone = {self._line_id(line): line for line in lines if self._only_here(line)}
+        return {"ok": True, "silent": len(lines)} | (
+            {"printed_on_no_other_page": list(_by_row(alone).values())} if alone else {}
+        )
 
     def _part_of_page(self, page: int, box: list[float]) -> dict[str, float] | str:
         """The part of a page a model gave as [left, top, right, bottom] from
@@ -4525,15 +4715,18 @@ class RemediationPlan:
         ]
         if not drawn:
             # A part of a scan, or of another larger image, is tagged by
-            # itself (see tagger_content._image_region_targets).
-            # A box drawn by eye may run past the image's edge.
-            images = [frame.to_docling(image) for image in _images_sync(self.input_pdf, page)]
-            image = max(images, key=lambda box: _share_of(asked, box), default=None)
-            if image is None or not _share_of(asked, image):
-                return "Nothing without an element is drawn inside that box"
-            inside = {side: max(asked[side], image[side]) for side in ("l", "b")}
-            inside |= {side: min(asked[side], image[side]) for side in ("r", "t")}
-            return {side: round(value, 2) for side, value in inside.items()}
+            # itself (see tagger_content._image_region_targets). A see-through
+            # one, such as another's shadow, is only spoken whole.
+            for images in (_opaque_images_sync(self.input_pdf, page), _images_sync(self.input_pdf, page)):
+                shown = [frame.to_docling(image) for image in images]
+                image = max(shown, key=lambda box: _share_of(asked, box), default=None)
+                if image is None or not _share_of(asked, image):
+                    continue
+                # A box drawn by eye may run past the image's edge.
+                inside = {side: max(asked[side], image[side]) for side in ("l", "b")}
+                inside |= {side: min(asked[side], image[side]) for side in ("r", "t")}
+                return {side: round(value, 2) for side, value in inside.items()}
+            return "Nothing without an element is drawn inside that box"
         return {
             "l": round(min(b["l"] for b in drawn) - 0.5, 2),
             "b": round(min(b["b"] for b in drawn) - 0.5, 2),
@@ -5118,9 +5311,11 @@ class RemediationPlan:
             elem["text"] = words
 
     def _line_id(self, line: UnspokenLine) -> str:
-        where = (line.page, line.text, round(line.bbox["l"]), round(line.bbox["b"]))
-        number = sum(key[0] == line.page for key in self._line_ids)
-        return self._line_ids.setdefault(where, f"{line.page + 1}:{number}")
+        where = _drawn_where(line)
+        if where not in self._line_ids:
+            self._line_ids[where] = f"{line.page + 1}:{self._lines_numbered[line.page]}"
+            self._lines_numbered[line.page] += 1
+        return self._line_ids[where]
 
     def _read_in_pictures(
         self, boxes: dict[int, list[dict[str, float]]]
@@ -5128,11 +5323,11 @@ class RemediationPlan:
         pages = {eid: int(elem.get("page", 0)) for eid, elem in self._by_id().items()}
         with PdfiumText(self.input_pdf) as words:
             return {
-                eid: [
-                    UnspokenLine(pages[eid], text, box, "in_picture")
+                eid: in_rows([
+                    UnspokenLine(pages[eid], text, box, "in_picture", words.turn_in(pages[eid], box))
                     for box in lines
                     if (text := words.in_boxes(pages[eid], [box]).strip())
-                ]
+                ])
                 for eid, lines in boxes.items()
                 if eid in pages
             }
@@ -5174,19 +5369,31 @@ class RemediationPlan:
         }
 
     def undecided_note(self, page: int | None = None) -> list[dict[str, Any]]:
-        notes = []
+        return [
+            {"page": on, "hidden_by_element": holder, "printed_on_no_other_page": alone, "lines": _by_row(lines)}
+            for (on, holder, alone), lines in self._never_spoken(page).items()
+        ]
+
+    def _never_spoken(self, page: int | None) -> dict[tuple[int, int | None, bool], dict[str, UnspokenLine]]:
+        """The same lines, by page, by the silent element that holds them, and
+        by whether another page has them too."""
+        found: dict[tuple[int, int | None, bool], dict[str, UnspokenLine]] = defaultdict(dict)
         for key, line in self.undecided_lines(page).items():
             holder = self._hidden_over(line)
-            notes.append(
-                {
-                    "line_id": key,
-                    "page": line.page,
-                    "text": line.text,
-                    "hidden_by_element": holder["_id"] if holder else None,
-                }
-                | ({"printed_on_no_other_page": True} if self._only_here(line) else {})
-            )
-        return notes
+            found[line.page, holder["_id"] if holder else None, self._only_here(line)][key] = line
+        return dict(found)
+
+    def _unaccounted(self, page: int | None = None) -> list[tuple[int | None, dict[str, UnspokenLine]]]:
+        """The same lines, those to decide on together: all that one silent
+        element holds, and those in no element that come one after another."""
+        found: dict[tuple[int, int], tuple[int | None, dict[str, UnspokenLine]]] = {}
+        alone = 0
+        for key, line in self.undecided_lines(page).items():
+            holder = self._hidden_over(line)
+            alone += holder is not None
+            group = (line.page, -alone) if holder is None else (line.page, holder["_id"] + 1)
+            found.setdefault(group, (holder["_id"] if holder else None, {}))[1][key] = line
+        return list(found.values())
 
     def found_by_checks(self) -> list[Problem]:
         """What the file itself shows to be wrong: what it says, as last read
@@ -5196,14 +5403,14 @@ class RemediationPlan:
         pictures = verify.get("visual_fidelity") or {}
         problems = [
             Problem(
-                page=line.page,
+                page=next(iter(lines.values())).page,
                 kind="missing_text",
-                quote=line.text,
-                problem=f"This is on the page but never spoken (line {key}).",
-                fix="Speak it with add_element, or say why not with keep_silent.",
+                quote=_text_of(lines),
+                problem=f"This is on the page but never spoken: {_these_lines(holder, lines)}.",
+                fix=_what_to_do(holder),
                 models={CHECKS},
             )
-            for key, line in self.undecided_lines().items()
+            for holder, lines in self._unaccounted()
         ]
         problems += [
             Problem(

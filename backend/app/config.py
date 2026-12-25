@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://tools.ailab.gc.cuny.edu/v1"
     llm_api_key: str = ""
     llm_model: str = "inkling-2-small"
+    # What each model charges, in dollars a million tokens: to read, to read
+    # again what it has cached, and to write. The Gateway reports no cost per
+    # call, so a document's cost is worked out from its tokens at these.
+    # Workers AI's published prices, December 2026.
+    llm_prices: dict[str, tuple[float, float, float]] = {"inkling-2-small": (0.30, 0.10, 1.00)}
     # Ask for a strict JSON schema only for a model the Gateway lists with
     # structured output (GET /v1/models). It refuses json_schema for this
     # model, so requests ask for json_object and state the schema instead.
