@@ -2,8 +2,9 @@
 
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from itertools import takewhile
 from typing import Any
 
 import pikepdf
@@ -192,10 +193,15 @@ class StructTreeBuilder:
             dict[str, Any],
         ] = {}
         self._content_owner_order = 0
-        # The body of each list's last item, and the one the blocks being
-        # added now go in (see group_lists_in_order), if not the document.
-        self._last_body: dict[str, pikepdf.Object] = {}
+        # The bodies of each list's items, by where each is read: those of this
+        # page, after the last one of the pages before it.
+        self._bodies: dict[str, list[tuple[float, pikepdf.Object]]] = {}
+        # What the block being added now goes in, if not the document: a table
+        # cell, or the item it goes on in a list (see group_lists_in_order).
+        # That is found once the page's items are all made.
         self.within: pikepdf.Object | None = None
+        self.in_item_of: str | None = None
+        self._blocks_of_items: list[tuple[pikepdf.Object, str]] = []
         self._struct_parents_counter = 0
         self._object_parent_entries: list[tuple[pikepdf.Object, pikepdf.Object]] = []
         self._replacement_spans = {}
@@ -390,6 +396,7 @@ class StructTreeBuilder:
             parent.K = pikepdf.Array(entries[:before] + [
                 kid for _, _, kid in sorted(zip(places, range(len(places)), entries[before:], strict=True))
             ])
+        self._put_blocks_in_items(position)
         kids = self.doc_elem.get("/K")
         if not isinstance(kids, pikepdf.Array):
             return
@@ -401,6 +408,8 @@ class StructTreeBuilder:
         ordered = [kid for _key, _i, kid in sorted(zip(keys, range(len(keys)), page_kids))]
         self.doc_elem["/K"] = pikepdf.Array([kids[i] for i in range(start)] + ordered)
         self._added_to = {}
+        # Each page counts from the start.
+        self._reading_order_of = {}
 
     def note_part(
         self, owner: pikepdf.Object, mcid: int, part: tuple[int, ...], elem: pikepdf.Object | None = None
@@ -447,6 +456,37 @@ class StructTreeBuilder:
             self._append_child(around, inner)
             inner.P = around
         self._begun_inside = []
+
+    def _put_blocks_in_items(self, position: Callable[[pikepdf.Object], float | None]) -> None:
+        """Move each block that goes on an item of a list into the last item
+        read before it, whatever order the page draws them in, after the item's
+        own words and any list inside it that is read first."""
+
+        def place(node: pikepdf.Object) -> float:
+            return -1 if (at := position(node)) is None else at
+
+        def move(node: pikepdf.Object, into: pikepdf.Object) -> None:
+            node.P.K = pikepdf.Array([kid for kid in node.P.K if kid.objgen != node.objgen])
+            kids = into.K if isinstance(into.K, pikepdf.Array) else [into.K]
+            into.K = pikepdf.Array([*kids, node])
+            node.P = into
+
+        for block, name in sorted(self._blocks_of_items, key=lambda held: place(held[0])):
+            before = [held for held in self._bodies.get(name, []) if held[0] < place(block)]
+            if not before:
+                continue
+            _, body = max(before, key=lambda held: held[0])
+            # Words given for the item are only its own.
+            self._set_replacement_apart(body)
+            entries = list(body.P.P.K)
+            after = entries[[entry.objgen for entry in entries].index(body.P.objgen) + 1:]
+            for inner in takewhile(lambda entry: _is_list(entry) and place(entry) < place(block), after):
+                move(inner, body)
+            move(block, body)
+        self._blocks_of_items = []
+        self._bodies = {
+            name: [(-1, max(bodies, key=lambda held: held[0])[1])] for name, bodies in self._bodies.items()
+        }
 
     def _struct_elem_for_mcid(self, owner: pikepdf.Object, mcid: int) -> pikepdf.Object | None:
         owner_key = self._content_owner_key(owner)
@@ -557,6 +597,8 @@ class StructTreeBuilder:
         elem = self.pdf.make_indirect(pikepdf.Dictionary(elem_dict))
         self._register_mcid(owner=owner, page_index=page_index, mcid=mcid, elem=elem)
         self._append_child(parent, elem)
+        if self.in_item_of and parent.objgen == self.doc_elem.objgen:
+            self._blocks_of_items.append((elem, self.in_item_of))
         self._struct_elems_created += 1
         return mcid
 
@@ -1126,16 +1168,12 @@ class StructTreeBuilder:
         }))
         li_elem["/K"].append(lbody_elem)
         if list_group_ref:
-            self._last_body[list_group_ref] = lbody_elem
+            at = -1 if self.reading_order is None else self.reading_order
+            self._bodies.setdefault(list_group_ref, []).append((at, lbody_elem))
         self._register_mcid(owner=owner, page_index=page_index, mcid=mcid, elem=lbody_elem)
         self._struct_elems_created += 1
 
         return mcid
-
-    def body_of_last_item(self, list_group_ref: str | None) -> pikepdf.Object | None:
-        """The body of the last item made so far in a list, which later
-        paragraphs of that item go in."""
-        return self._last_body.get(list_group_ref) if list_group_ref else None
 
     def _set_replacement_apart(self, parent: pikepdf.Object) -> pikepdf.Object | None:
         """ActualText replaces an element's whole subtree for a screen reader.

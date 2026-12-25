@@ -723,9 +723,10 @@ class Reviewers:
                 PAGE_REVIEW_PROMPT,
                 [
                     *await self.page_content(place),
-                    *map(_text, self.changed(place)),
-                    # The same words before it, which are cheap to read again.
-                    *([_text(SECOND_READING)] if reader > 0 else []),
+                    # Told what was reported before, a reader looks at that and
+                    # misses more of the rest. The second reads a page once, and
+                    # the judge knows what its reports would undo (see confirm).
+                    *map(_text, [SECOND_READING] if reader > 0 else self.changed(place)),
                 ],
                 pages=[place],
                 effort=self.effort,

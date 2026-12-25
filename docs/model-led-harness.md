@@ -30,8 +30,10 @@ as they are.
    headings, boxes and descriptions. Asked only to compare words, a reviewer passed most of those.
    Of twelve readings each in December 2026, it now catches a flattened list in 12 (it was 3), code
    or verse run together in 12 (3 and 5) and a missing header column in 4 to 10 (0). Anything only
-   the second reading finds is checked once more before a fixer gets it. The PDF/UA check needs the whole
-   file, so it runs when everything else has passed.
+   the second reading finds is checked once more before a fixer gets it. The second reading isn't told
+   what was reported before: with that in front of it, it caught the flattened list in 18 of 24. Whoever
+   checks its reports is told, and says whether one would undo an earlier fix. The PDF/UA check needs
+   the whole file, so it runs when everything else has passed.
 4. **Fix again.** Every problem goes to a fixer, with what was tried before. This repeats until
    the page passes.
 5. **Document.** The title, language, heading levels and bookmarks are settled the same way. This
@@ -127,6 +129,11 @@ with a close-up and the file's own letters, because a model reads past an author
   column of a table's cell when only one cell has the words. Words a computer read from a scan can be
   given back as they are, which says they are right. Where a replacement has nothing in the place
   of some of them, the fixer is asked once whether the picture shows any.
+- **Corrected words that are divided.** A replacement stays with the letters it is for. When those end
+  up in two elements, cells, or paragraphs of a cell, each says its own share. Said whole, the
+  replacement was heard twice in a cell split in two, and no edit could mend it.
+- **Drawn words over the file's own.** Where words added for a picture lie over text the file also
+  has, a listener hears the added ones only.
 - **What a reply says.** A change that alters nothing is answered with what is heard there now, and
   each part of a split element with what that part says. A listener hears an element's `actual_text`
   and not its own words, so a split shares it out between the parts. A fixer that was told only
@@ -141,6 +148,8 @@ with a close-up and the file's own letters, because a model reads past an author
 - **Lists.** A list is whatever list items follow one another in the decided order. A heading or
   picture between two items ends one list and starts another.
   An item's level says how deep its list is, so a list can sit inside another.
+  Lines given a level belong to the item they are read after, in the order they are read, whatever
+  order the file draws them in.
   A list goes on over a page break when nothing is read between its items. The layout step groups
   items a page at a time, and in 42 sample documents with items on both sides of a break, about 36
   were one list. Two of its groups on the same page stay two lists. A fixer can say otherwise for

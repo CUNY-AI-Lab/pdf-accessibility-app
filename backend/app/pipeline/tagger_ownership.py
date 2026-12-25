@@ -54,8 +54,13 @@ def _content_targets(elements: list[dict]) -> list[ContentTarget]:
     each box of a text or artifact element (a table without cells is read
     as text)."""
     targets: list[ContentTarget] = []
-    # Preserve ownership tie breaks when the page vote reorders elements.
-    for idx, elem in sorted(enumerate(elements), key=lambda pair: pair[1].get("_docling_order", pair[0])):
+    # Of equal boxes the first has the text. One made for drawn words says any
+    # the file has under them too, so that nothing around it says them again.
+    # Otherwise the order stays when the page vote reorders elements.
+    for idx, elem in sorted(
+        enumerate(elements),
+        key=lambda pair: (not pair[1].get("drawn_words"), pair[1].get("_docling_order", pair[0])),
+    ):
         elem_type = elem.get("type")
         cells = [cell for cell in elem.get("cells") or [] if isinstance(cell, dict)]
         if elem_type == "table" and cells:

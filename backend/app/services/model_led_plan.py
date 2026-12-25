@@ -1333,26 +1333,84 @@ def _same_cell(cells: list[dict[str, Any]], words: str, boxes: list[dict[str, fl
     )
 
 
+def _parts_in(lines: list[dict[str, float]], boxes: list[dict[str, float]]) -> list[dict[str, float]]:
+    """The stretch of each of these lines that is in each of these boxes. A
+    line's box reaches a little into the lines beside it, so it is in a box
+    when the middle of one is in the other."""
+    return [
+        line | {"l": left, "r": right}
+        for line in lines
+        for box in boxes
+        if line["b"] <= (box["b"] + box["t"]) / 2 <= line["t"] or box["b"] <= (line["b"] + line["t"]) / 2 <= box["t"]
+        for left, right in [(max(line["l"], box["l"]), min(line["r"], box["r"]))]
+        if left < right
+    ]
+
+
+def _divided(passage: dict[str, Any], parts: list[tuple[str, list[dict[str, float]]]]) -> dict[int, dict[str, Any]]:
+    """The replaced words of a passage that ends up in several parts, each with
+    its text and its boxes, as one passage for each: its own words, and those
+    of the spoken ones that stand for them. None when the parts do not divide
+    them between words, one after another."""
+    words = str(passage["words"])
+    runs = []
+    for number, (text, boxes) in enumerate(parts):
+        inside = _parts_in(passage["boxes"], boxes)
+        same = SequenceMatcher(None, text, words, autojunk=False).find_longest_match()
+        if inside and words[same.b : same.b + same.size].strip():
+            runs.append((same.b, same.b + same.size, number, inside))
+    runs.sort(key=lambda run: run[0])
+    ends = [0, *(end for _, end, *_ in runs)]
+    if len(runs) < 2 or any(words[min(end, start) : max(end, start)].strip() for end, (start, *_) in zip(ends, runs)) or (
+        words[ends[-1] :].strip()
+    ):
+        return {}
+    spoken = str(passage.get("spoken") or "")
+    starts = [words[start:end].strip() for start, end, *_ in runs[1:]]
+    cuts = _cut_at(words, spoken, starts) if spoken else ([start for start, *_ in runs], [0] * len(runs))
+    if isinstance(cuts, str) or any(re.match(r"\S\S", words[max(cut - 1, 0) :]) for cut in cuts[0][1:]):
+        return {}
+    made = {}
+    for (_, _, number, boxes), own, said in zip(
+        runs, pairwise([*cuts[0], len(words)]), pairwise([*cuts[1], len(spoken)]), strict=True
+    ):
+        says = spoken[slice(*said)].strip()
+        made[number] = passage | {"words": words[slice(*own)].strip(), "spoken": says, "silent": not says, "boxes": boxes}
+        if "letters" in passage:
+            made[number]["letters"] = [
+                at
+                for at in passage["letters"]
+                if any(b["l"] - 0.5 <= at["l"] <= b["r"] and b["b"] <= at["b"] <= b["t"] for b in boxes)
+            ]
+            if not made[number]["letters"]:
+                return {}
+    return made
+
+
+def _runs_over(words: str, before: str, after: str) -> bool:
+    """Whether these words end one text and go on in the next."""
+    return any(
+        before.endswith(words[:at].strip()) and after.startswith(words[at:].strip())
+        for _, at in _words_at(words)[1:]
+    )
+
+
 def _share_passages(passages: list[dict[str, Any]], parts: list[dict[str, Any]]) -> None:
     """Replaced words, and words marked with a language, go with the letters
     they are printed as when what held them is made into other elements or
-    cells. Replaced words are spoken as one piece, in the part that has most
-    of them; a language is marked in every part that has some of its words."""
+    cells. Replaced words that are not divided between words are spoken as one
+    piece, in the part that has most of them; a language is marked in every
+    part that has some of its words."""
     shared: list[list[dict[str, Any]]] = [[] for _ in parts]
     for passage in passages:
-        held = [
-            sum(
-                _share_of(line, own) * (line["r"] - line["l"]) * (line["t"] - line["b"])
-                for line in passage["boxes"]
-                for own in _boxes_of(part)
-                if _meet(line, own)
-            )
-            for part in parts
-        ]
+        held = [sum(map(_area, _parts_in(passage["boxes"], _boxes_of(part)))) for part in parts]
         if not any(held):
             continue
         if is_replaced(passage):
-            shared[held.index(max(held))].append(passage)
+            divided = _divided(passage, [(str(part.get("text") or ""), _boxes_of(part)) for part in parts])
+            for number, own in (divided or {held.index(max(held)): passage}).items():
+                if own["words"] != own["spoken"]:
+                    shared[number].append(own)
             continue
         for part, own, size in zip(parts, shared, held, strict=True):
             text, words = str(part.get("text") or ""), str(passage["words"])
@@ -1363,6 +1421,20 @@ def _share_passages(passages: list[dict[str, Any]], parts: list[dict[str, Any]])
         part.pop("passages", None)
         if own:
             part["passages"] = own
+
+
+def _share_in_pieces(cell: dict[str, Any]) -> None:
+    """Have each paragraph, list item or heading in a cell say its own part of
+    the words replaced in it, as one that spans two would be said in both."""
+    if not (pieces := [(str(piece.get("text") or ""), piece["boxes"]) for piece in cell.get("items") or []]):
+        return
+    if passages := cell.get("passages"):
+        cell["passages"] = [
+            own
+            for passage in passages
+            for own in ((is_replaced(passage) and list(_divided(passage, pieces).values())) or [passage])
+            if own.get("words") != own.get("spoken")
+        ]
 
 
 def _join_spoken(merged: dict[str, Any], targets: list[dict[str, Any]]) -> None:
@@ -2472,9 +2544,14 @@ class RemediationPlan:
 
     def annotation_note(self, page: int) -> str:
         found = self.annotations[page] if page < len(self.annotations) else {}
-        named_alike = defaultdict(list)
-        for item in found.get("fields", []):
-            named_alike[" ".join(str(item["label"]).split()).lower()].append(item["index"])
+
+        def name(field: dict[str, Any]) -> str:
+            return " ".join(str(field["label"]).split()).lower()
+
+        def namesakes(field: dict[str, Any]) -> str:
+            others = [other for other in found["fields"] if other is not field and name(other) == name(field)]
+            return ", ".join(str(other["index"]) for other in others)
+
         return "\n".join(
             [
                 *(
@@ -2492,13 +2569,7 @@ class RemediationPlan:
                 ),
                 *(
                     f'- form field {item["index"]}, a {item["field_type"]}: its name is "{item["label"]}"'
-                    + (f", the same as field {others}" if (others := ", ".join(
-                        str(n)
-                        for alike in named_alike.values()
-                        if item["index"] in alike
-                        for n in alike
-                        if n != item["index"]
-                    )) else "")
+                    + (f", the same as field {others}" if (others := namesakes(item)) else "")
                     + (f', and in it is "{item["value"][:200]}"' if item["value"] else "")
                     for item in found.get("fields", [])[:80]
                 ),
@@ -4027,6 +4098,7 @@ class RemediationPlan:
             cell["tables"] = table.cells[0].tables
             # Words spoken as one piece could not be a list.
             cell.pop("actual_text", None)
+            _share_in_pieces(cell)
         else:
             cell.pop("items", None)
         cell["as_written"] = table.cells[0].text
@@ -4200,6 +4272,8 @@ class RemediationPlan:
             ],
             cells,
         )
+        for made in cells:
+            _share_in_pieces(made)
         written: list[dict[str, Any]] = []
         for start, end in zip(table.starts, [*table.starts[1:], table.num_rows], strict=True):
             # A cell with nothing in it, such as one a page break cut, says nothing about headers.
@@ -4561,6 +4635,7 @@ class RemediationPlan:
             if then != now:
                 passages.append({"words": now, "spoken": then, "silent": not then} | drawn_at)
         owner["passages"] = passages
+        _share_in_pieces(owner)
         self._touched(page)
         done = {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}
         if inside:
@@ -5265,7 +5340,11 @@ class RemediationPlan:
         shares: list[list[dict[str, float]]] = [[] for _ in texts]
         if boxes := _boxes_of(elem):
             frame = self.frames()[page]
-            replaced = [p for p in elem.get("passages") or [] if is_replaced(p)]
+            replaced = [
+                p
+                for p in elem.get("passages") or []
+                if is_replaced(p) and not any(_runs_over(str(p["words"]), *pair) for pair in pairwise(texts))
+            ]
             found_boxes = await to_thread(
                 _split_boxes_sync,
                 self.input_pdf,

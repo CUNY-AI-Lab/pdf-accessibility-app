@@ -2184,6 +2184,26 @@ async def test_a_cell_can_say_words_that_are_only_drawn(tmp_path: Path) -> None:
     assert plan.reading(0).split("</table>")[1].split() == ["Final", "Ready", "No"]
 
 
+async def test_drawn_words_with_the_files_own_under_them_are_heard_once(tmp_path: Path) -> None:
+    """A date in a picture of the page that text recognition has read as well."""
+    path = _pdf(tmp_path / "dates.pdf", [[(BODY, 12, 700), ("12", 12, 600)]], shapes=_beside(("13", 600)))
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        image = pdf.make_stream(
+            bytes(12), Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Image, Width=2, Height=2,
+            BitsPerComponent=8, ColorSpace=pikepdf.Name.DeviceRGB,
+        )
+        pdf.pages[0].Resources.XObject = pikepdf.Dictionary(Im0=image)
+        pdf.pages[0].contents_add(b"q 612 0 0 792 0 0 cm /Im0 Do Q\n", prepend=True)
+        pdf.save(path)
+    plan = await _compiled(path, _structure([_element("paragraph", BODY, 700), _element("paragraph", "12 13", 600)]))
+    [_, (dates, _)] = plan.page_elements(0)
+    drawn = plan.handle_speak_drawn_words(0, [322, 222, 358, 248], "13", "paragraph")
+    html = "<table><tr><td>12</td><td>13</td></tr></table>"
+    assert (await plan.handle_write_table([dates, drawn["id"]], html))["ok"]
+    await plan.read_back()
+    assert plan.reading(0).count("13") == 1
+
+
 async def test_words_that_were_given_to_a_table_can_leave_it(tmp_path: Path) -> None:
     plan, table = await _compared(tmp_path)
 
@@ -3101,14 +3121,48 @@ async def test_words_given_for_a_whole_element_settle_a_replacement_that_went_un
 
 
 async def test_a_split_inside_words_spoken_as_one_piece_says_why_not(tmp_path: Path) -> None:
-    path = _pdf(tmp_path / "words.pdf", [[(BODY, 12, 600)]])
-    plan = await _compiled(path, _structure([_element("paragraph", BODY, 600)]))
-    assert (await plan.handle_replace_words(0, BODY, f"{BODY} now"))["ok"]
-    parts = [{"type": "paragraph"}, {"starts_with": BODY.split()[-1], "type": "paragraph"}]
+    path = _pdf(tmp_path / "words.pdf", [[("harbor.", 12, 600)]])
+    plan = await _compiled(path, _structure([_element("paragraph", "harbor.", 600)]))
+    assert (await plan.handle_replace_words(0, "harbor.", "harbor now."))["ok"]
+    parts = [{"type": "paragraph"}, {"starts_with": "bor.", "type": "paragraph"}]
     cut = await plan.handle_split_element(0, parts)
-    assert not cut["ok"] and BODY in cut["error"] and len(plan.elements) == 1
-    assert (await plan.handle_replace_words(0, BODY, BODY))["ok"]
+    assert not cut["ok"] and "harbor now." in cut["error"] and len(plan.elements) == 1
+    assert (await plan.handle_replace_words(0, "harbor.", "harbor."))["ok"]
     assert (await plan.handle_split_element(0, parts))["ok"]
+
+
+REPORTS = "Reports, 1842 (excerpts) : Field trip on the bridge"
+
+
+async def test_a_split_between_replaced_words_shares_out_what_is_said_for_them(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "words.pdf", [[(REPORTS, 12, 600)]])
+    plan = await _compiled(path, _structure([_element("paragraph", REPORTS, 600)]))
+    assert (await plan.handle_replace_words(0, "1842 (excerpts) : Field trip", "1842 (excerpts) Field trips"))["ok"]
+    parts = [{"type": "paragraph"}, {"starts_with": "Field trip", "type": "list_item"}]
+    assert (await plan.handle_split_element(0, parts))["ok"]
+    await plan.read_back()
+    assert plan.reading(0) == "Reports, 1842 (excerpts)\n\n- Field trips on the bridge"
+
+
+@pytest.mark.parametrize("replaced_first", [True, False])
+async def test_replaced_words_in_two_paragraphs_of_a_cell_are_said_once(tmp_path: Path, replaced_first: bool) -> None:
+    path = _pdf(tmp_path / "words.pdf", [[("Week four", 12, 600)]], shapes=_beside((REPORTS, 600)))
+    cells = [
+        {"row": 0, "col": 0, "text": "Week four", "bbox": {"l": 70.0, "b": 596.0, "r": 130.0, "t": 612.0}},
+        {"row": 0, "col": 1, "text": REPORTS, "bbox": {"l": 198.0, "b": 596.0, "r": 500.0, "t": 612.0}},
+    ]
+    table = {"type": "table", "page": 0, "num_rows": 1, "num_cols": 2, "cells": cells}
+    plan = await _compiled(path, _structure([table | {"bbox": {"l": 68.0, "b": 594.0, "r": 502.0, "t": 614.0}}]))
+    replace = ("(excerpts) : Field trip", "(excerpts) Field trip", 0, 1)
+    if replaced_first:
+        assert (await plan.handle_replace_words(0, *replace))["ok"]
+    html = "<p>Reports, 1842 (excerpts) :</p><p>Field trip on the bridge</p>"
+    assert (await plan.handle_write_cells(0, [{"row": 0, "col": 1, "html": html}]))["ok"]
+    if not replaced_first:
+        assert (await plan.handle_replace_words(0, *replace))["ok"]
+    await plan.read_back()
+    assert "<p>Reports, 1842 (excerpts)</p> <p>Field trip on the bridge</p>" in plan.reading(0)
+    assert not plan.unfinished([0])
 
 
 async def test_a_language_is_marked_in_both_parts_of_words_that_are_split(tmp_path: Path) -> None:
@@ -3142,7 +3196,7 @@ async def test_replacing_words_must_name_one_place_of_whole_words_on_one_side_of
     assert "The survey" in plan.reading(0) and "in a harbor." in plan.reading(0)
 
 
-async def test_a_later_reader_is_told_what_was_changed_and_why(tmp_path: Path) -> None:
+async def test_a_reader_is_told_what_was_changed_and_why(tmp_path: Path) -> None:
     """A reader who sees only how things are now can ask for the opposite of
     what another reader had changed, page or whole document."""
     path = _pdf(tmp_path / "changed.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]])
@@ -3157,12 +3211,16 @@ async def test_a_later_reader_is_told_what_was_changed_and_why(tmp_path: Path) -
     first, second = Model("a", reader), Model("b", reader)
     await _run(path, structure, fixer, [first, second])
 
-    pages = [text for text in [*first.sent, *second.sent] if "Page 1, as a" in text and not _is_document_review(text)]
-    before = [text for text in pages if f"# {NOTICE}" not in text]
-    after = [text for text in pages if f"# {NOTICE}" in text]
+    def pages(model: Model) -> list[str]:
+        return [text for text in model.sent if "Page 1, as a" in text and not _is_document_review(text)]
+
+    before = [text for text in pages(first) if f"# {NOTICE}" not in text]
+    after = [text for text in pages(first) if f"# {NOTICE}" in text]
     assert before and after
     assert "Make it a heading" not in before[0]
     assert all("It heads a part" in text and "Make it a heading" in text for text in after)
+    # The second reading is of the page afresh, and what it finds goes to the judge.
+    assert pages(second) and not any("Make it a heading" in text for text in pages(second))
 
 
 @pytest.mark.parametrize("real", [True, False])
