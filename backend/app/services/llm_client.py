@@ -521,7 +521,10 @@ def _usage_float(value) -> float:
         return 0.0
 
 
-def _record_response_usage(response_json: dict) -> None:
+def _record_response_usage(response_json: dict, price: tuple[float, float, float] | None = None) -> None:
+    """Count a response's tokens and cost. ``price`` is dollars a million tokens
+    to read, to read from the cache and to write, for a provider that gives no
+    cost of its own."""
     recorder = _ACTIVE_USAGE_RECORDER.get()
     if recorder is None or not isinstance(response_json, dict):
         return
@@ -535,7 +538,15 @@ def _record_response_usage(response_json: dict) -> None:
         usage.get("completion_tokens", usage.get("output_tokens", 0))
     )
     total_tokens = _usage_int(usage.get("total_tokens", prompt_tokens + completion_tokens))
+    details = usage.get("prompt_tokens_details")
+    cached_tokens = _usage_int(details.get("cached_tokens")) if isinstance(details, dict) else 0
+    cached_tokens = min(max(0, cached_tokens), prompt_tokens)
     cost_usd = _usage_float(usage.get("cost", usage.get("total_cost", 0.0)))
+    if not cost_usd and price is not None:
+        read, read_again, write = price
+        cost_usd = (
+            (prompt_tokens - cached_tokens) * read + cached_tokens * read_again + completion_tokens * write
+        ) / 1_000_000
     recorder.record(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
@@ -609,11 +620,13 @@ class LlmClient:
         rpm_limit: int = 0,
         thinking_seconds: float | None = None,
         conversation_header: str = ModelEndpoint.conversation_header,
+        price: tuple[float, float, float] | None = None,
     ):
         if headers is None:
             token = api_key.strip()
             headers = {"Authorization": f"Bearer {token}"} if token else {}
 
+        self.price = price
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_base = max(1.0, float(retry_backoff_base))
         self.max_backoff_seconds = max(1.0, float(max_backoff_seconds))
@@ -719,7 +732,7 @@ class LlmClient:
                     await response.aread()
                     return self._taken(response, pacer, sent_at)
                 payload = await _read_stream(response, self.thinking_seconds)
-                _record_response_usage(payload)
+                _record_response_usage(payload, self.price)
                 return payload
 
     def _taken(self, response: httpx.Response, pacer: _ModelRatePacer, sent_at: float) -> dict:
@@ -740,7 +753,7 @@ class LlmClient:
         _raise_if_refused()
         response.raise_for_status()
         payload = response.json()
-        _record_response_usage(payload)
+        _record_response_usage(payload, self.price)
         return payload
 
     async def close(self):
@@ -799,4 +812,5 @@ def make_llm_client_with_overrides(
         max_concurrency=settings.llm_max_concurrency if max_concurrency is None else max_concurrency,
         rpm_limit=int(getattr(settings, "llm_model_rpm_limit", 0) or 0),
         thinking_seconds=thinking_seconds,
+        price=getattr(settings, "llm_prices", {}).get(resolved_model),
     )

@@ -41,6 +41,14 @@ for (const { name, path, prepare } of PAGES) {
   });
 }
 
+test("says what a document cost, when that is known", async ({ app, page }) => {
+  await app.open("/jobs/finished");
+  await expect(page.getByText("Used about $1.42 of your model budget")).toBeVisible();
+  await app.open("/jobs/held");
+  await expect(page.getByRole("heading", { name: "What we did" })).toBeVisible();
+  await expect(page.getByText(/model budget/)).toHaveCount(0);
+});
+
 test("says when a running job finishes, but not when it was already finished", async ({ app, page }) => {
   await app.open("/jobs/running");
   const progress = page.getByRole("listitem");

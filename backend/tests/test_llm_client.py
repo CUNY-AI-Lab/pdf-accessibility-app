@@ -11,6 +11,7 @@ from app.services.llm_client import (
     ModelAccessRefused,
     ModelEndpoint,
     StillThinking,
+    _record_response_usage,
     job_model_access,
     make_llm_client,
     model_service_failure,
@@ -206,6 +207,25 @@ def test_llm_client_tracks_usage_cost(monkeypatch):
     assert usage.completion_tokens == 45
     assert usage.total_tokens == 168
     assert usage.cost_usd == 0.01234
+
+
+@pytest.mark.parametrize(
+    ("given", "cost"),
+    [
+        ({"prompt_tokens_details": {"cached_tokens": 800_000}}, 0.06 + 0.08 + 0.05),
+        ({}, 0.30 + 0.05),
+        ({"prompt_tokens_details": None}, 0.30 + 0.05),
+        ({"cost": 0.5}, 0.5),
+    ],
+)
+def test_a_cost_the_provider_does_not_give_is_worked_out_from_the_tokens(given, cost):
+    with track_llm_usage() as usage:
+        _record_response_usage(
+            {"usage": {"prompt_tokens": 1_000_000, "completion_tokens": 50_000, **given}}, (0.30, 0.10, 1.00)
+        )
+        assert usage.cost_usd == pytest.approx(cost)
+        _record_response_usage({"usage": {"prompt_tokens": 1000}})  # a model with no price
+    assert usage.cost_usd == pytest.approx(cost)
 
 
 def test_a_read_timeout_is_not_repeated(monkeypatch):
