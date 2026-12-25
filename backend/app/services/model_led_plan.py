@@ -50,6 +50,7 @@ from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.tagger import SourceReading, TaggingResult, annotation_rect, tag_pdf
 from app.pipeline.tagger_annotations import WHOLE_LINK_SHARE
 from app.pipeline.tagger_bookmarks import _bookmark_plan_entries, follow_headings
+from app.pipeline.tagger_content_geometry import _extract_painted_regions
 from app.pipeline.tagger_fields import ANNOUNCED_AFTER, ANNOUNCES
 from app.pipeline.tagger_geometry import LINK_TEXT_ELEMENT_TYPES, ContentTarget, place_by_position
 from app.pipeline.tagger_layout_tables import MARKER
@@ -661,6 +662,16 @@ def _images_sync(pdf_path: Path, page_index: int) -> list[dict[str, float]]:
     return with_images
 
 
+def _opaque_images_sync(pdf_path: Path, page_index: int) -> list[dict[str, float]]:
+    """Where a page paints images that hide what is under them, in PDF user
+    space. Only these can be spoken in part (see
+    tagger_content._image_region_targets)."""
+    with pikepdf.open(pdf_path) as pdf:
+        page = pdf.pages[page_index]
+        regions = _extract_painted_regions(list(pikepdf.parse_content_stream(page)), page)
+        return [region.bbox for region in regions if region.kind == "image" and region.bbox and region.opaque]
+
+
 def _row_texts(table: dict[str, Any], at: int) -> dict[int, str]:
     """What each cell says of one of a table's rows, counted from its end if
     below 0, by its column."""
@@ -735,6 +746,14 @@ DRAWN = (
 )
 
 
+DRAWN_BUT_UNHEARD = (
+    "what is drawn in the box they were given belongs to other elements, or is part of a larger see-through "
+    "picture, which is only heard whole. Write the cell without them. Then, if a larger picture holds them, say "
+    "them in that picture's description, or if the box was wrong, make another with add_drawn_element and "
+    "write the table again with its id as well."
+)
+
+
 SAID_AS_ONE = (
     "Take that back first, by replacing those words with themselves, and replace only the words "
     "that are wrong."
@@ -761,9 +780,18 @@ IN_THE_SAME_COLUMNS = (
 )
 
 
+def _apart_from_it(elements: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "left_out": {
+            "why": "These words are outside what you wrote, so they are elements of their own.",
+            "elements": [{"id": e["_id"], "text": e["text"][:80]} for e in elements],
+        }
+    }
+
+
 def _heard_otherwise(found: Found) -> dict[str, Any]:
     """What a tool says when what is heard is not what a model wrote."""
-    heard: dict[str, Any] = {}
+    heard: dict[str, Any] = _apart_from_it(found.apart) if found.apart else {}
     if spoken := [*found.kept, *found.unwritten]:
         heard["still_spoken"] = {
             "words": spoken[:60],
@@ -1183,9 +1211,9 @@ def _given_in(owner: dict[str, Any]) -> list[dict[str, str]]:
     words = str(owner.get("text") or "")
     given = [replaced | {"fix": UNSAID} for replaced in _replaced_words(owner)]
     if "row" in owner and (spoken := str(owner.get("actual_text") or "").strip()):
-        given.append({"words": words, "spoken": spoken, "fix": DRAWN})
+        given.append({"words": words, "spoken": spoken, "fix": DRAWN_BUT_UNHEARD if owner.get("drawn") else DRAWN})
     elif drawn := owner.get("drawn"):
-        given += [{"words": piece["text"], "spoken": piece["text"], "fix": DRAWN} for piece in drawn]
+        given += [{"words": piece["text"], "spoken": piece["text"], "fix": DRAWN_BUT_UNHEARD} for piece in drawn]
     return given
 
 
@@ -3734,7 +3762,17 @@ class RemediationPlan:
         glyphs = await to_thread(_glyphs_sync, self.input_pdf, page, self.frames()[page])
         drawn, roomier = self._letters_in(elem, cell, page, glyphs)
         found = place_words(table, drawn, all_its_own=True)
-        if found.share < 0.5:
+        # What the page prints stays in the cell. Words that were only given to it can leave.
+        blank = not table.cells[0].text.strip()
+        given = cell.get("drawn") or []
+        leave = [piece for number, piece in enumerate(given) if number not in found.drawn]
+        if leave and (blank or (found.share >= 0.5 and not found.missing)):
+            table = parse_table(f"<table><tr><td>{html}</td></tr></table>")
+            drawn = [g for g in drawn if g.drawn is None or g.drawn in found.drawn]
+            found = place_words(table, drawn, all_its_own=True)
+        else:
+            leave = []
+        if found.share < 0.5 and (drawn or not blank):
             return f"Nothing was changed: most of those words are not in {where}, which holds: {_words_of(cell)[:300]}"
         question = (where, " ".join((*found.unwritten, "/", *found.missing)))
         if (found.unwritten or found.missing) and question not in self._questioned:
@@ -3765,6 +3803,14 @@ class RemediationPlan:
         else:
             cell.pop("items", None)
         cell["as_written"] = table.cells[0].text
+        if leave:
+            found.apart = [self._drawn_element(page, piece) for piece in leave]
+            after = next(i for i, e in enumerate(self.elements) if e is elem) + 1
+            self.elements[after:after] = found.apart
+            cell["text"], cell["drawn"] = table.cells[0].spoken, [piece for piece in given if piece not in leave]
+            for key in ("bbox", "beyond"):
+                cell.pop(key, None)
+            _set_boxes(cell, cell_boxes(table.cells)[0] if table.cells[0].lines else [])
         self._announce(page, [(cell, table.cells[0].fields)])
         self._touched(page)
         return found
@@ -3828,6 +3874,11 @@ class RemediationPlan:
                 "with add_drawn_element and write the table with those ids.",
             }
         found = place_words(table, drawn)
+        if found.share >= 0.5 and not found.missing and len(found.drawn) < len(only_drawn):
+            # What the page prints stays in the table. Words that were only given to it can leave.
+            table = parse_table(html)
+            drawn = [g for g in drawn if g.drawn is None or g.drawn in found.drawn]
+            found = place_words(table, drawn)
         spare = Counter(map(_squeezed, found.missing))
         holding = [
             e["_id"]
@@ -4019,10 +4070,7 @@ class RemediationPlan:
                 "such as a logo, give that an element with add_drawn_element."
             )
         if apart := [e for n in range(len(written) + 1) for e in outside[n]]:
-            result["left_out"] = {
-                "why": "These words are outside what you wrote, so they are elements of their own.",
-                "elements": [{"id": e["_id"], "text": e["text"][:80]} for e in apart],
-            }
+            result |= _apart_from_it(apart)
         return result
 
     def _why_no_words(self, elem_id: int, elem: dict[str, Any] | None) -> str:
@@ -4150,6 +4198,13 @@ class RemediationPlan:
             return {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}
         frame = self.frames()[page]
         found = await self._places_of(elem, owner, words)
+        if not found and _squeezed(words) in _squeezed(" ".join(p["text"] for p in owner.get("drawn") or [])):
+            return {
+                "ok": False,
+                "error": f'"{words[:80]}" is not text in the file there, but was given to that cell with '
+                "add_drawn_element. Write what the cell says with update_cells, as html, and what you leave out "
+                "is an element of its own again.",
+            }
         if not found and owner is not elem and _squeezed(words) in _squeezed(
             unescape(without_marks("".join(self.readings[page : page + 1])))
         ):
@@ -4425,12 +4480,16 @@ class RemediationPlan:
                 f"Picture {eid} has no description. Describe it, or mark it decorative."
                 for eid in self._undescribed(page)
             ]
-            left += [f"Element {eid} is never heard: {UNHEARD}" for eid in self._unheard(page)]
-            left += [
-                f'{where} does not say "{replaced["spoken"]}" for "{replaced["words"]}": {replaced["fix"]}'
-                for where, replaced in self._unsaid_on(page)
-            ]
+            left += self.given_but_unheard(page)
         return left
+
+    def given_but_unheard(self, page: int) -> list[str]:
+        """What a fixer gave this page to say that the file as last made never
+        says, and what to do about it."""
+        return [f"Element {eid} is never heard: {UNHEARD}" for eid in self._unheard(page)] + [
+            f'{where} does not say "{replaced["spoken"]}" for "{replaced["words"]}": {replaced["fix"]}'
+            for where, replaced in self._unsaid_on(page)
+        ]
 
     def _insert(self, page: int, elem: dict[str, Any], after_id: int | None) -> None:
         on_page = [i for i, e in enumerate(self.elements) if int(e.get("page", 0)) == page]
@@ -4656,15 +4715,18 @@ class RemediationPlan:
         ]
         if not drawn:
             # A part of a scan, or of another larger image, is tagged by
-            # itself (see tagger_content._image_region_targets).
-            # A box drawn by eye may run past the image's edge.
-            images = [frame.to_docling(image) for image in _images_sync(self.input_pdf, page)]
-            image = max(images, key=lambda box: _share_of(asked, box), default=None)
-            if image is None or not _share_of(asked, image):
-                return "Nothing without an element is drawn inside that box"
-            inside = {side: max(asked[side], image[side]) for side in ("l", "b")}
-            inside |= {side: min(asked[side], image[side]) for side in ("r", "t")}
-            return {side: round(value, 2) for side, value in inside.items()}
+            # itself (see tagger_content._image_region_targets). A see-through
+            # one, such as another's shadow, is only spoken whole.
+            for images in (_opaque_images_sync(self.input_pdf, page), _images_sync(self.input_pdf, page)):
+                shown = [frame.to_docling(image) for image in images]
+                image = max(shown, key=lambda box: _share_of(asked, box), default=None)
+                if image is None or not _share_of(asked, image):
+                    continue
+                # A box drawn by eye may run past the image's edge.
+                inside = {side: max(asked[side], image[side]) for side in ("l", "b")}
+                inside |= {side: min(asked[side], image[side]) for side in ("r", "t")}
+                return {side: round(value, 2) for side, value in inside.items()}
+            return "Nothing without an element is drawn inside that box"
         return {
             "l": round(min(b["l"] for b in drawn) - 0.5, 2),
             "b": round(min(b["b"] for b in drawn) - 0.5, 2),

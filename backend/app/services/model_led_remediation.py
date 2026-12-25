@@ -140,6 +140,7 @@ IN_ANOTHER_ORDER = (
     "them. Where that would confuse a listener, give the cell the words in the right order as `actual_text`:"
 )
 
+NOT_HEARD = "These were given words that the file does not say:"
 NOTHING_READS_DIFFERENTLY = "After your changes, everything is read exactly as it was before them."
 
 NOTE_BEFORE_RESTART = (
@@ -260,6 +261,8 @@ class FixerRun:
     summary: str = ""
     # Each of its places, as the fixer was last shown it.
     shown: dict[Place, str] = field(default_factory=dict)
+    # What it was last told it gave the file to say that is not heard.
+    unheard: list[str] = field(default_factory=list)
 
 
 # Pages one fixer looks after together, or (None,) for the document as a whole.
@@ -955,6 +958,10 @@ class Fixers:
                 notes.append(f"What is different on page {page + 1}:\n{_json(pages_from_one(different))}")
             if cells := plan.out_of_order(page, before[page][0]):
                 notes.append(f"On page {page + 1}: {IN_ANOTHER_ORDER}\n{_json(cells)}")
+        unheard = [told for page in before for told in plan.given_but_unheard(page)]
+        if new := [told for told in unheard if told not in run.unheard]:
+            notes.append("\n".join([NOT_HEARD, *new]))
+        run.unheard = unheard
         for place in run.places:
             if (now := self._now(place)) != run.shown[place]:
                 name = "the document" if place is None else f"what you were shown of page {place + 1}"

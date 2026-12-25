@@ -1782,6 +1782,47 @@ def _scan(path: Path) -> Path:
     return path
 
 
+def _with_shadow(path: Path) -> Path:
+    """The same page, with its picture smaller, on a wider one that is see-through."""
+    _scan(path)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        shadow = pdf.make_stream(bytes(12))
+        shadow.Type, shadow.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+        shadow.Width, shadow.Height, shadow.BitsPerComponent = 2, 2, 8
+        shadow.ColorSpace = pikepdf.Name.DeviceRGB
+        shadow.SMask = pdf.make_stream(
+            bytes([40] * 4), Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Image, Width=2, Height=2,
+            BitsPerComponent=8, ColorSpace=pikepdf.Name.DeviceGray,
+        )
+        pdf.pages[0].Resources.XObject.Im1 = shadow
+        pdf.pages[0].Contents = pdf.make_stream(
+            b"q 612 0 0 792 0 0 cm /Im1 Do Q\nq 306 0 0 792 0 0 cm /Im0 Do Q\n"
+            + f"BT 3 Tr /F1 12 Tf 72 600 Td ({BODY}) Tj ET\n".encode()
+        )
+        pdf.save(path)
+    return path
+
+
+async def test_a_box_that_runs_off_a_picture_onto_its_shadow_is_heard(tmp_path: Path) -> None:
+    plan = await _compiled(_with_shadow(tmp_path / "shadow.pdf"), _structure([_element("paragraph", BODY, 600)]))
+    # Most of the box is beside the picture, which ends at 500 of 1000.
+    assert plan.handle_speak_drawn_words(0, [440, 470, 620, 500], NOTICE, "paragraph", None, 0)["ok"]
+    checked = await plan.handle_compile_and_verify()
+    assert NOTICE in plan.reading(0) and not plan.unfinished([0])
+    assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
+
+
+async def test_a_fixer_is_told_at_once_and_once_of_words_the_file_does_not_say(tmp_path: Path) -> None:
+    plan = await _compiled(_with_shadow(tmp_path / "shadow.pdf"), _structure([_element("paragraph", BODY, 600)]))
+    beside = ("add_drawn_element", {"page": 1, "box": [700, 470, 900, 500], "type": "paragraph", "spoken": NOTICE})
+    kinds = iter(["note", "paragraph"])
+    turns = iter([_call(beside), *(_call(("update_elements", {"edits": [{"id": 0, "type": kind}]})) for kind in kinds)])
+    fixer = Model("fixer", lambda _: next(turns, None) or _say("Done."))
+    await Fixers(plan, fixer, Reviewers(plan, [], "low"), "", "low").fix((0,))  # type: ignore[arg-type]
+    [silent] = plan.given_but_unheard(0)
+    assert [sent.count(silent) for sent in fixer.sent[:4]] == [0, 1, 1, 1]
+
+
 async def test_words_that_text_recognition_missed_on_a_scan_can_be_added(tmp_path: Path) -> None:
     plan = await _compiled(_scan(tmp_path / "scan.pdf"), _structure([_element("paragraph", BODY, 600)]))
     assert BODY in plan.reading(0) and NOTICE not in plan.reading(0)
@@ -2095,6 +2136,27 @@ async def test_a_cell_can_say_words_that_are_only_drawn(tmp_path: Path) -> None:
     assert plan.handle_take_apart_table(table, [1])["ok"]
     await plan.read_back()
     assert plan.reading(0).split("</table>")[1].split() == ["Final", "Ready", "No"]
+
+
+async def test_words_that_were_given_to_a_table_can_leave_it(tmp_path: Path) -> None:
+    plan, table = await _compared(tmp_path)
+
+    async def left(result: dict[str, Any]) -> str:
+        [apart] = result["left_out"]["elements"]
+        assert plan.handle_update_elements([{"id": apart["id"], "type": "artifact"}])["ok"]
+        await plan.read_back()
+        assert not plan.unfinished([0])
+        return " ".join(plan.reading(0).split())
+
+    refused, _ = await run_tool(plan, "replace_words", {"id": table, "row": 0, "col": 2, "words": "Yes", "spoken": ""})
+    assert not refused["ok"] and "update_cells" in refused["error"]
+    emptied = await plan.handle_write_cells(table, [{"row": 0, "col": 2, "html": ""}])
+    read = await left(emptied["changed"][0])
+    assert "Yes" not in read and "<td>Needs work</td><td></td>" in read and "<td>Ready</td><td>No</td>" in read
+
+    without = "<table><tr><td>Draft</td><td>Needs work</td></tr><tr><td>Final</td><td>Ready</td></tr></table>"
+    read = await left(await plan.handle_write_table([table], without))
+    assert read.endswith("<tr><th>Final</th><td>Ready</td></tr> </table>")
 
 
 async def test_emptying_a_cell_says_what_it_still_speaks(tmp_path: Path) -> None:
