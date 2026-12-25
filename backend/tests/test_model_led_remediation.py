@@ -415,6 +415,53 @@ async def test_a_reviewer_sees_the_whole_row_a_description_leaves_a_number_out_o
     assert "leaves out" not in plan.silent_note(0)
 
 
+async def test_a_reviewer_is_told_that_the_file_has_the_words_a_description_stands_for(tmp_path: Path) -> None:
+    """A table in a screenshot was heard as one long description. That left no
+    word out, so nothing told the reviewers that the file had the words of its
+    cells, and they passed it."""
+    plan, rows = await _page_of_numbers(tmp_path)
+    said = f"A table of numbers. {' '.join(word for row in rows for word in row)}"
+    described = {"id": 1, "type": "figure", "alt_text": said}
+
+    async def times_shown() -> int:
+        await plan.read_back()
+        content = await Reviewers(plan, [], "low").page_content(0)
+        return " ".join(str(part.get("text")) for part in content).count(said[:80])
+
+    assert plan.handle_update_elements([described])["ok"]
+    assert await times_shown() == 0
+    assert plan.handle_update_elements([{"id": 1, "text_in_description": True}])["ok"]
+    # Once where it is spoken, and once beside the words it stands for.
+    assert await times_shown() == 2
+
+    cells = "".join(f"<tr>{''.join(f'<td>{word}</td>' for word in row)}</tr>" for row in rows)
+    assert (await run_tool(plan, "write_table", {"ids": [1], "html": f"<table>{cells}</table>"}))[0]["ok"]
+    assert await times_shown() == 0
+
+
+async def test_a_fixer_is_asked_how_to_hear_a_picture_until_it_has_decided(tmp_path: Path) -> None:
+    """A picture with a table inside came with an empty description to fill in,
+    and that is what nearly every fixer did first."""
+    for decide in ("description", "table", "nothing to hear"):
+        plan, rows = await _page_of_numbers(tmp_path)
+        assert plan.pictures_with_words(0) == []
+        assert plan.handle_update_elements([{"id": 1, "type": "figure"}])["ok"]
+        await plan.read_back()
+        assert plan.pictures_with_words(0) == [1]
+        # A description alone leaves the words inside to be spoken after it.
+        assert plan.handle_update_elements([{"id": 1, "alt_text": "A table of numbers."}])["ok"]
+        await plan.read_back()
+        assert plan.pictures_with_words(0) == [1]
+        if decide == "description":
+            assert plan.handle_update_elements([{"id": 1, "text_in_description": True}])["ok"]
+        elif decide == "table":
+            cells = "".join(f"<tr>{''.join(f'<td>{word}</td>' for word in row)}</tr>" for row in rows)
+            assert (await run_tool(plan, "write_table", {"ids": [1], "html": f"<table>{cells}</table>"}))[0]["ok"]
+        else:
+            assert plan.handle_update_elements([{"id": 1, "silent_because": "It repeats the table above."}])["ok"]
+        assert plan.pictures_with_words(0) == []
+
+
 async def test_text_kept_silent_needs_a_reason_that_reviewers_see(tmp_path: Path) -> None:
     plan = await _compiled(*_report(tmp_path))
     [line] = plan.undecided_lines()
@@ -650,6 +697,33 @@ async def test_a_stray_mark_inside_a_picture_can_be_silenced(tmp_path: Path) -> 
     await plan.read_back()
     assert "Follow us online" in plan.reading(0) and "~" not in plan.reading(0)
     assert "alt_text" in (await plan.handle_replace_words(picture["id"], "~", ""))["error"]
+
+
+async def test_text_left_in_a_decorative_picture_can_be_kept_silent(tmp_path: Path) -> None:
+    """The words of a screenshot had elements of their own, and the picture was
+    decorative. What text recognition had made of its arrows was still spoken,
+    whatever the fixer set, and the tools said that all was well."""
+    path = _pdf(tmp_path / "screen.pdf", [[("5 a 4 ay", 12, 600), ("Save the rubric", 12, 580), (BODY, 12, 200)]],
+                shapes="72 540 300 90 re S\n")
+    screen = {"type": "figure", "text": "", "page": 0, "figure_index": 0,
+              "bbox": {"l": 70.0, "b": 538.0, "r": 374.0, "t": 632.0}}
+    plan = await _compiled(path, _structure([screen, _element("paragraph", BODY, 200)]))
+    [picture] = [e for e in plan.serialize_page_elements(0) if e["type"] == "figure"]
+    marks, words = picture["text_inside"]
+    assert plan.handle_speak_text([words], "paragraph")["ok"]
+    for edit in ({"decorative": True}, {"text_in_description": True}):
+        told = plan.handle_update_elements([{"id": picture["id"]} | edit])
+        assert "5 a 4 ay" in str(told["still_heard"]) and "Save" not in str(told["still_heard"])
+        await plan.read_back()
+        assert "5 a 4 ay" in plan.reading(0)
+
+    reason = "These are arrows, misread as letters."
+    assert "why" in plan.handle_keep_silent([marks], "arrows")["error"]
+    assert plan.handle_keep_silent([marks], reason)["ok"]
+    await plan.read_back()
+    assert "5 a 4 ay" not in plan.reading(0) and "Save the rubric" in plan.reading(0)
+    assert reason in plan.silent_note(0)
+    assert "still_heard" not in plan.handle_update_elements([{"id": picture["id"], "decorative": True}])
 
 
 async def test_the_end_of_a_headline_a_photo_covers_can_join_the_rest(tmp_path: Path) -> None:

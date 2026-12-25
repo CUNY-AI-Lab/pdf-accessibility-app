@@ -66,8 +66,9 @@ Rules for what a screen reader should speak:
   one over pages. An entry set in under another is a level deeper. The row of dots between an
   entry and its number is decoration.
 - A data table has its header row and header column marked. A grid used only for layout is not
-  a table. Cells stay in their own row and column. A table made of real text is a table, even in
-  the middle of a poster or picture: a description can't be read cell by cell.
+  a table. Cells stay in their own row and column. A table whose words the file has as text is a
+  table, even in the middle of a poster, a screenshot or a scan, where a machine may have read them
+  off the picture: a description can't be read cell by cell.
 - A picture's description says what it means here, including any words, numbers or web address
   it shows. One or two sentences; for a chart, what is plotted and what it shows. No "image
   of". Don't repeat the caption. Don't guess who a person is or anything the picture doesn't

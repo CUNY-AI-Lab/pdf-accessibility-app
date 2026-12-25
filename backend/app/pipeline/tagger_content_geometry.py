@@ -3,7 +3,8 @@
 import dataclasses
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 
 import pikepdf
@@ -38,6 +39,18 @@ logger = logging.getLogger(__name__)
 # Content region extraction — positions from content streams
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _hides_nothing(mask: pikepdf.Object) -> bool:
+    """Whether a soft mask lets all of its image through, as one that is white
+    all over does."""
+    try:
+        if [float(end) for end in mask.get("/Decode") or (0, 1)] != [0, 1]:
+            return False
+        shown = mask.read_bytes()
+    except (pikepdf.PdfError, TypeError, ValueError):
+        return False
+    return bool(shown) and not shown.strip(b"\xff")
+
+
 @dataclass
 class ContentRegion:
     """A region in the content stream with its computed page position."""
@@ -53,7 +66,17 @@ class ContentRegion:
     bbox: dict[str, float] | None = None  # {l,b,r,t}
     text: str = ""
     ctm: tuple[float, float, float, float, float, float] = IDENTITY
-    opaque: bool = False  # for image regions: hides all that is under it
+    image: pikepdf.Object | None = field(default=None, compare=False, repr=False)
+    see_through: bool = False  # for image regions: painted with transparency set
+
+    @cached_property
+    def opaque(self) -> bool:
+        """Whether an image hides all that is under it."""
+        image = self.image
+        if image is None or self.see_through or "/SMaskInData" in image or image.get("/ImageMask", False):
+            return False
+        # A soft mask takes the place of the image's /Mask (ISO 32000-1, table 89).
+        return _hides_nothing(image.SMask) if "/SMask" in image else "/Mask" not in image
 
 
 @dataclass
@@ -358,11 +381,10 @@ def _extract_painted_regions(
             image = xobjects.get(name)
             shown = _bbox_intersection_box(box_of(corners(0, 0, 1, 1)), clip)
             if image is not None and image.get("/Subtype") == pikepdf.Name.Image and shown:
-                masked = any(key in image for key in ("/SMask", "/Mask", "/SMaskInData"))
                 regions.append(ContentRegion(
                     kind="image", start_idx=index, end_idx=index + 1, instructions=[instr],
                     xobject_name=name, bbox=shown, ctm=ctm,
-                    opaque=not (see_through or masked or image.get("/ImageMask", False)),
+                    image=image, see_through=bool(see_through),
                 ))
         elif op == "sh":
             start, box = index, clip
