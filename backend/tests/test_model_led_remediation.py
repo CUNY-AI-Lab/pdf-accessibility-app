@@ -3167,6 +3167,24 @@ async def test_a_split_between_replaced_words_shares_out_what_is_said_for_them(t
     assert plan.reading(0) == "Reports, 1842 (excerpts)\n\n- Field trips on the bridge"
 
 
+async def test_words_replaced_again_as_they_are_heard_can_still_be_split(tmp_path: Path) -> None:
+    """The second replacement is given in the words the first left, which the file doesn't have."""
+    text = "Telephone __________ E-mail __________"
+    path = _pdf(tmp_path / "words.pdf", [[(text, 12, 600)]])
+    plan = await _compiled(path, _structure([_element("paragraph", text, 600)]))
+    for words, spoken, which in (
+        ("__________", "__", 1),
+        ("Telephone __ E-mail", "Telephone E-mail", None),
+        ("__________", "", 2),
+    ):
+        assert (await plan.handle_replace_words(0, words, spoken, occurrence=which))["ok"]
+    parts = [{"type": "paragraph"}, {"starts_with": "E-mail", "type": "paragraph"}]
+    assert (await plan.handle_split_element(0, parts))["ok"]
+    await plan.read_back()
+    assert plan.reading(0) == "Telephone\n\nE-mail"
+    assert not plan.unfinished([0])
+
+
 @pytest.mark.parametrize("replaced_first", [True, False])
 async def test_replaced_words_in_two_paragraphs_of_a_cell_are_said_once(tmp_path: Path, replaced_first: bool) -> None:
     path = _pdf(tmp_path / "words.pdf", [[("Week four", 12, 600)]], shapes=_beside((REPORTS, 600)))

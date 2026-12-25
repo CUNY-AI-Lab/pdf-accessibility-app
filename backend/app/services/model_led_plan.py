@@ -1353,12 +1353,13 @@ def _divided(passage: dict[str, Any], parts: list[tuple[str, list[dict[str, floa
     of the spoken ones that stand for them. None when the parts do not divide
     them between words, one after another."""
     words = str(passage["words"])
+    printed = list(re.finditer(r"\S+", words))
     runs = []
     for number, (text, boxes) in enumerate(parts):
         inside = _parts_in(passage["boxes"], boxes)
-        same = SequenceMatcher(None, text, words, autojunk=False).find_longest_match()
-        if inside and words[same.b : same.b + same.size].strip():
-            runs.append((same.b, same.b + same.size, number, inside))
+        same = SequenceMatcher(None, text.split(), words.split(), autojunk=False).find_longest_match()
+        if inside and same.size:
+            runs.append((printed[same.b].start(), printed[same.b + same.size - 1].end(), number, inside))
     runs.sort(key=lambda run: run[0])
     ends = [0, *(end for _, end, *_ in runs)]
     if len(runs) < 2 or any(words[min(end, start) : max(end, start)].strip() for end, (start, *_) in zip(ends, runs)) or (
@@ -4473,7 +4474,7 @@ class RemediationPlan:
             owner["passages"] = [p for p in owner["passages"] if p not in marked]
             self._touched(page)
             return {"ok": True, "id": elem_id, "marked": _marked_words(owner)}
-        found = await self._places_of(elem, owner, words)
+        found, _ = await self._places_of(elem, owner, words)
         if not found:
             return {"ok": False, "error": f'"{words[:80]}" is not in its text as the file has it.'}
         frame = self.frames()[page]
@@ -4491,9 +4492,12 @@ class RemediationPlan:
         self._touched(page)
         return {"ok": True, "id": elem_id, "marked": _marked_words(owner)}
 
-    async def _places_of(self, elem: dict[str, Any], owner: dict[str, Any], words: str) -> list[WordPlace]:
+    async def _places_of(
+        self, elem: dict[str, Any], owner: dict[str, Any], words: str
+    ) -> tuple[list[WordPlace], str]:
         """Where an element, or one of its cells, has these words: as the file
-        has them, or else as they are spoken now, where some are replaced."""
+        has them, or else as they are spoken now, where some are replaced. With
+        the words the file has there."""
         page = int(elem.get("page", 0))
         frame = self.frames()[page]
         boxes = [*(_boxes_of(owner) or _boxes_of(elem)), *(owner.get("beyond") or [])]
@@ -4515,8 +4519,8 @@ class RemediationPlan:
         for theirs in (others, ()):
             for wanted in dict.fromkeys((words, bare, whole)):
                 if found := await to_thread(_word_places_sync, self.input_pdf, page, within, wanted, theirs):
-                    return found
-        return []
+                    return found, wanted
+        return [], words
 
     def _cells_with(self, table: dict[str, Any], words: str) -> list[dict[str, Any]]:
         """The cells of a table that have these words, or are heard to."""
@@ -4610,7 +4614,9 @@ class RemediationPlan:
             self._touched(page)
             return {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}
         frame = self.frames()[page]
-        found = await self._places_of(elem, owner, words)
+        found, file_has = await self._places_of(elem, owner, words)
+        if found and file_has != words and _squeezed(words) == _squeezed(spoken):
+            return {"ok": True, "id": elem_id, "replaced": _replaced_words(owner)}
         if not found and _squeezed(words) in _squeezed(" ".join(p["text"] for p in owner.get("drawn") or [])):
             return {
                 "ok": False,
@@ -4674,7 +4680,9 @@ class RemediationPlan:
         passages = list(owner.get("passages") or [])
         for place in places:
             # Printed words are tagged whole.
-            now, then = (f"{place.before}{' '.join(text.split())}{place.after}" for text in (words, spoken))
+            now, then, printed = (
+                f"{place.before}{' '.join(text.split())}{place.after}" for text in (words, spoken, file_has)
+            )
             if place is places[0] and (
                 question := self._question(f'"{now[:80]}" in element {elem_id}', elem, {"text": now}, then)
             ):
@@ -4684,8 +4692,8 @@ class RemediationPlan:
                 return {"ok": False, "error": f'"{words[:80]}" is {one}. {SAID_AS_ONE}'}
             # What was said for some of these words before, this is said for now.
             passages = [p for p in passages if not (is_replaced(p) and mostly_in(p, drawn_at))]
-            if then != now:
-                passages.append({"words": now, "spoken": then, "silent": not then} | drawn_at)
+            if then != printed:
+                passages.append({"words": printed, "spoken": then, "silent": not then} | drawn_at)
         owner["passages"] = passages
         _share_in_pieces(owner)
         self._touched(page)

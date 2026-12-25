@@ -34,8 +34,8 @@ as they are.
    what was reported before: with that in front of it, it caught the flattened list in 18 of 24. Whoever
    checks its reports is told, and says whether one would undo an earlier fix. When a page has changed,
    that check is made again, and is told if the page is no longer read the way the report quotes it.
-   Without that, it went by the quote and called a mended list still flat in 12 of 24 (3 with it). The PDF/UA check needs
-   the whole file, so it runs when everything else has passed.
+   Without that, it went by the quote and called a mended list still flat in 12 of 24 (3 with it). The
+   PDF/UA check needs the whole file, so it runs when everything else has passed.
 4. **Fix again.** Every problem goes to a fixer, with what was tried before. This repeats until
    the page passes.
 5. **Document.** The title, language, heading levels and bookmarks are settled the same way. This
@@ -133,7 +133,8 @@ with a close-up and the file's own letters, because a model reads past an author
   of some of them, the fixer is asked once whether the picture shows any.
 - **Corrected words that are divided.** A replacement stays with the letters it is for. When those end
   up in two elements, cells, or paragraphs of a cell, each says its own share. Said whole, the
-  replacement was heard twice in a cell split in two, and no edit could mend it.
+  replacement was heard twice in a cell split in two, and no edit could mend it. What is kept
+  with a replacement is what the file prints there, also when the fixer gives the words as they are heard.
 - **Drawn words over the file's own.** Where words added for a picture lie over text the file also
   has, a listener hears the added ones only.
 - **What a reply says.** A change that alters nothing is answered with what is heard there now, and
