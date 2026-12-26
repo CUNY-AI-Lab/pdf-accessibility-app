@@ -176,16 +176,13 @@ def _allocate_fragment_mcid(
             return "Span", mcid, None
         return tag, mcid, None
 
-    builder.within = (
-        builder.table_cell(*elem["in_cell"])
-        if elem.get("in_cell")
-        else builder.body_of_last_item(elem.get("in_list_item_of"))
-    )
+    builder.within = builder.table_cell(*elem["in_cell"]) if elem.get("in_cell") else None
+    builder.in_item_of = elem.get("in_list_item_of")
     try:
         return _allocate_new_mcid(builder, elem, tag, elem_type, page_index, page_ref, alt_lookup,
                                   decorative_figures, part_text, stream_owner=stream_owner)
     finally:
-        builder.within = None
+        builder.within = builder.in_item_of = None
 
 
 def _allocate_new_mcid(

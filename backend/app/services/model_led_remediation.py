@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -56,6 +57,7 @@ from app.services.model_led_review import (
     DOCUMENT_KINDS,
     DOCUMENT_REVIEW_PROMPT,
     PAGE_REVIEW_PROMPT,
+    SECOND_READING,
     SILENT_SECONDS,
     SPOKEN_FORM,
     THINKING_SECONDS,
@@ -149,6 +151,10 @@ NOTE_BEFORE_RESTART = (
     "Reply with only that, and call no tool."
 )
 
+PUT_TOGETHER = (
+    "How each page is put together, as it is spoken now, with the most letters heard without a break in brackets:"
+)
+
 SPOKEN_AGAIN = "Printed in the same place on several pages, and spoken on some but silent on others:"
 
 MISSED_LINES = (
@@ -195,10 +201,15 @@ FORMULAS = (
     "index, a fraction or a bar over a letter: {ids}. Write the `actual_text` of each from the "
     "picture, in words, as a person would read it aloud in the document's language."
 )
+RAISED = (
+    "These are printed small and raised, after the ^, but heard as if they stood on the line: {words}. "
+    "Where that changes what is said, as it does for a power, give what is heard in words with replace_words."
+)
 FIELD_NAMES = (
     "A listener hears only a form field's name to know what goes in it, and the names in the file "
     "are often codes, or part of a label. Write the `tooltip` of each of these form fields, as in "
-    "the rules, also where it stays the same: {numbers}. In a table, name its column and its row."
+    "the rules, also where it stays the same: {numbers}. In a table, name its column and its row, and "
+    "elsewhere which person, job or part of the form it is for if another has the same label."
 )
 
 Place = int | None  # a zero-based page, or None for the document as a whole
@@ -234,7 +245,8 @@ How to work:
 - Account for every line listed as never spoken: speak it, or say why it should stay silent.
   Words you can see that are in no list and no element are drawn, or part of an image:
   add_drawn_element.
-- Zoom in when you can't read something. Never guess at words, numbers or names.
+- Zoom in when you can't read something. Never guess at words, numbers or names. Ask for every
+  look you need in the same turn, such as one zoom for each part of a dense page.
 - The first heading in the file is always spoken as level 1, and a skipped level is closed up,
   so set the levels you mean and check the result.
 - If you are given problems, fix the cause of every one before you finish. If the page already
@@ -242,6 +254,13 @@ How to work:
   say so with `cannot_fix`, and a person will check it. Don't make a change you think is wrong to
   satisfy a reviewer.
 - If nothing needs changing, just call `finish`."""
+
+
+def _is_spoken_so(quote: str, reading: str) -> bool:
+    """Whether a page is still read as a report quotes it, down to how deep a
+    list item or a heading that the quote begins with is."""
+    quote = quote.strip()
+    return re.search(("^" if quote[:1] in {"-", "#"} else "") + re.escape(quote), reading, re.MULTILINE) is not None
 
 
 @dataclass
@@ -387,6 +406,9 @@ class Reviewers:
         self._verdicts: dict[tuple[Place, str, int], list[Problem]] = {}
         # How the rest of the document was when a page's problems were reported.
         self._around: dict[tuple[Place, str, int], str] = {}
+        # Whether the pages can be compared: until each has been fixed, they
+        # differ because nobody has got to them.
+        self.pages_are_done = False
         # What each reader found wrong with each place when it last looked.
         self._found: dict[tuple[Place, int], list[Problem]] = {}
         # Problems a fresh reader decided were real, each with the state of its
@@ -445,8 +467,11 @@ class Reviewers:
         structure = self.plan.structure
         return page_digest(
             structure.get("title"), structure.get("language"), self.plan.outline(), self.plan.bookmarks,
-            self.plan.spoken_again(), self.plan.other_languages_note(),
+            self.plan.spoken_again(), self.plan.other_languages_note(), self._makeup(),
         )
+
+    def _makeup(self) -> str:
+        return self.plan.makeup_note() if self.pages_are_done and self.plan.page_count > 1 else ""
 
     def places(self) -> list[Place]:
         return [*range(self.plan.page_count), None]
@@ -551,6 +576,11 @@ class Reviewers:
                 f"The words that page {page + 1} shows only as part of a picture were read from it by text "
                 "recognition, which takes letters, figures and marks for others. Compare each word that is "
                 "spoken with the picture, names and numbers too, and report those that differ."
+            )
+        if raised := await plan.raised_note(page):
+            notes.append(
+                f"On page {page + 1} these are printed small and raised, after the ^, but heard as if they "
+                f"stood on the line. Report those that change what is said, as a power does:\n{raised}"
             )
         if replaced := plan.replaced_note(page):
             notes.append(
@@ -661,6 +691,7 @@ class Reviewers:
             *([_text(f"{HELD_LEVELS}\n{held}")] if (held := plan.held_levels_note()) else []),
             *([_text(f"{SPOKEN_AGAIN}\n{again}")] if (again := _spoken_again(plan)) else []),
             _text(f"{OTHER_LANGUAGES}\n{plan.other_languages_note() or '(none)'}"),
+            *([_text(f"{PUT_TOGETHER}\n{makeup}")] if (makeup := self._makeup()) else []),
             *map(_text, self.decided(None)),
         ]
 
@@ -698,7 +729,13 @@ class Reviewers:
             found = await review_with(
                 client,
                 PAGE_REVIEW_PROMPT,
-                [*await self.page_content(place), *map(_text, self.changed(place))],
+                [
+                    *await self.page_content(place),
+                    # Told what was reported before, a reader looks at that and
+                    # misses more of the rest. The second reads a page once, and
+                    # the judge knows what its reports would undo (see confirm).
+                    *map(_text, [SECOND_READING] if reader > 0 else self.changed(place)),
+                ],
                 pages=[place],
                 effort=self.effort,
                 conversation=self.conversation(place),
@@ -716,15 +753,18 @@ class Reviewers:
     async def still_wrong(self, before: list[Problem]) -> list[Problem]:
         """Which of these problems are left now that the file has changed."""
         left = [p for p in before if not self.closed(p)]
-        opinions = await at_once(
-            *(
-                self._judge(
-                    self.judge or self.clients[0],
-                    problem,
-                    "The file has been changed since. Say whether this is still wrong as it is now.",
+
+        def since(problem: Problem) -> str:
+            changed = "The file has been changed since."
+            if problem.page is not None and not _is_spoken_so(problem.quote, self.plan.reading(problem.page)):
+                changed += (
+                    " The report quotes how it was spoken then, and it is no longer spoken so: go by how it "
+                    "is spoken now, which is above."
                 )
-                for problem in left
-            )
+            return f"{changed} Say whether this is still wrong as it is now."
+
+        opinions = await at_once(
+            *(self._judge(self.judge or self.clients[0], problem, since(problem)) for problem in left)
         )
         return [p for p, opinion in zip(left, opinions, strict=True) if opinion.real]
 
@@ -900,6 +940,7 @@ class Fixers:
             *([_text(WORDS_IN_PICTURES.format(ids=_json(pictures)))] if (pictures := plan.pictures_with_words(page)) else []),
             *([_text(ROW_HEADERS.format(ids=_json(tables)))] if (tables := plan.tables_without_row_headers(page)) else []),
             *([_text(FORMULAS.format(ids=_json(formulas)))] if (formulas := plan.formulas_not_in_words(page)) else []),
+            *([_text(RAISED.format(words=raised))] if (raised := await plan.raised_note(page)) else []),
             *([_text(FIELD_NAMES.format(numbers=_json(fields)))] if (fields := plan.fields_to_name(page)) else []),
         ]
 
@@ -1188,6 +1229,9 @@ class Fixers:
             if repeats == len(calls):
                 run.ended = "repeating"
                 return
+            if self.plan.revision != before:
+                # What the file says after the changes, not before them.
+                await self.plan.read_back()
             left = self.plan.unfinished(p for p in run.places if p is not None)
             names = {call["function"]["name"] for call in calls}
             if worked and not left and (
@@ -1389,6 +1433,7 @@ async def remediate_with_harness(
         await at_once(*working)
         # What suits the outline can be wrong on a page, and the other way
         # round. If they still disagree after this, a person decides.
+        reviewers.pages_are_done = True
         for _ in range(STUCK_ROUNDS):
             await work.finish_left()
             changed = [s for s in sections if reviewers.score(s) != (0, 0) and s not in work.stuck]

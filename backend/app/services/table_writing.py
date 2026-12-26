@@ -887,8 +887,8 @@ def _marks_of_lists(cell: Cell) -> dict[int, str]:
 
 def pieces_of(cell: Cell) -> list[dict[str, Any]]:
     """The pieces of a cell that holds several, each with where it is in the
-    cell and a box for each of its lines. One that is a heading is made like a
-    heading of the page, with its level and words. The first is marked when it
+    cell, its words and a box for each of its lines. One that is a heading is
+    made like a heading of the page, with its level. The first is marked when it
     is the rest of one that began on the page before. The first of each list has
     the mark printed at its items."""
     pieces = []
@@ -896,9 +896,10 @@ def pieces_of(cell: Cell) -> list[dict[str, Any]]:
     for (number, place), lines in sorted(cell.listed.items()):
         piece: dict[str, Any] = {
             "path": [[role, n] for role, n in place], "boxes": [_around(line) for line in lines],
+            "text": cell.said[number, place],
         }
         if place and (role := place[-1][0]).lower() in _HEADINGS:
-            piece |= {"type": "heading", "level": int(role[1:]), "text": cell.said[number, place]}
+            piece |= {"type": "heading", "level": int(role[1:])}
         if cell.goes_on and number == 0:
             piece["goes_on"] = True
         if found := {n: marks.pop(n) for role, n in place if role == "L" and n in marks}:

@@ -5,7 +5,8 @@ picture next to the exact words a screen reader speaks for it, read back from
 the compiled file. Every page is read twice: in December 2026 tests with 31
 planted mistakes, Inkling caught 29 on average in one reading and 30 or 31 in
 two. Adding DeepSeek instead of a second reading caught no more and took up to
-a minute a page.
+a minute a page. The first reading compares words, and the second asks how the
+page is set out, which the first tends to pass over.
 
 A page passes when no reviewer names a problem. An answer that can't be read is
 asked for again and is never counted as a pass.
@@ -48,7 +49,9 @@ Rules for what a screen reader should speak:
   cites it, or at the end of the page.
 - A paragraph is one piece, even where it runs around a picture or box, on into the next column
   or over a page. So is a list item or a table that a page break cuts. Lines that each say something of their own, such as
-  "Time: 9:00" above "Place: Room 5", are separate paragraphs, not one run together.
+  "Time: 9:00" above "Place: Room 5", are separate paragraphs, not one run together. Where a line ends
+  because its author ended it there, as in a poem, program code or an address, a listener hears it
+  end: each line is a paragraph, or the line breaks are kept in the words that are spoken.
 - Every visible section heading is a heading, and nothing else is. The document's title is
   level 1 and its sections start at level 2. If the title is printed again after a cover page,
   it is a level 1 heading there too. An organization's name on a cover is not a heading. Headings that look alike and do the same job get
@@ -65,7 +68,8 @@ Rules for what a screen reader should speak:
   table, even where the numbers stand in a column, nor an ordinary list, and goes on as the same
   one over pages. An entry set in under another is a level deeper. The row of dots between an
   entry and its number is decoration.
-- A data table has its header row and header column marked. A grid used only for layout is not
+- A data table has its header row and header column marked. A header column says what each row is
+  about, in words or in numbers, such as a year. A grid used only for layout is not
   a table. Cells stay in their own row and column. A table whose words the file has as text is a
   table, even in the middle of a poster, a screenshot or a scan, where a machine may have read them
   off the picture: a description can't be read cell by cell.
@@ -80,10 +84,13 @@ Rules for what a screen reader should speak:
   as well.
 - A link says where it goes and includes its visible words. A form field's name is the label
   printed on the page beside it, plus any format or "required"; a checkbox or radio button names
-  the question and the option. Words that are already in a field, such as "Choose one", are its
+  the question and the option. It tells a listener which field this is and all that goes in it:
+  where the same label is printed for several, as for three employers, the name says which one. Words that are already in a field, such as "Choose one", are its
   value. A listener hears them after the name, so leave them out of it.
 - Footnotes and endnotes are notes. A note's mark stays with the words it is printed beside,
-  in a heading too. Displayed equations are formulas, read as a person would say them.
+  in a heading too. Displayed equations are formulas, read as a person would say them. A power is
+  said as one in running text and tables too: nothing tells a listener that a figure is raised, so
+  10³ is "10 cubed" and not "103". The mark of a note, and the letters of "19th", stay as they are.
 - A passage in another language is marked with that language. Names, and words borrowed into a
   sentence, need no mark.
 - The words on the page are never changed, corrected, translated or summarized, and nothing is
@@ -126,14 +133,15 @@ NOT_PROBLEMS = """\
   items or being paragraphs, when all of them are the same
 - text or a table continued from an earlier page being heard before what is printed above it on
   this page, which keeps it whole
-- spacing, hyphens and single line breaks left over from text extraction, outside a heading
+- spacing, hyphens and line breaks left over from text extraction in running text, outside a heading
 - a picture's words being spoken as its description, when it is listed as holding no text, even
   when it shows a table
 - a link in a header or footer that stays silent being announced by its label, once on each page:
   a PDF has to keep every link in reach
 - where a link can be clicked and where it goes: those are the author's. A link may cover only
   part of an address, and underlined words may not be a link in the file
-- letters, signs and subscripts inside a sentence of math, when each of them is spoken
+- letters, signs and subscripts inside a sentence of math, when each of them is spoken, other than
+  a power that is heard as an ordinary figure
 - a mistake the author made, such as a misspelling, a wrong number or a broken cross-reference,
   being spoken as it is printed: only the author can correct it
 - wording or level choices that are a matter of taste"""
@@ -186,6 +194,21 @@ the page it concerns", "problem": "what a listener gets wrong", "fix": "what sho
 instead"}}]}}
 An empty list means every page passes."""
 
+# The second reading of a page asks about what the first one, which compares
+# words, tends to pass over.
+SECOND_READING = """\
+Someone has compared the words on this page with what is spoken. Now check how they are set out.
+Indents, lines, columns and sizes reach a listener only through the marks in the spoken text, so
+go down the page in the picture and look for the marks of each thing that is set out in a way that
+means something:
+- Items set in under another item: is their list set in under it?
+- Lines that end where their author ended them: is each heard as a line, or do they run together?
+- A table: are its header row and its header column marked, and is each cell in its place?
+- What works as a heading: is it marked as one, and is nothing else?
+- What stands apart, such as a box, a column or a note: is it heard whole, and where it belongs?
+- A picture or a chart: does its description give a listener what a reader takes from it?
+Report what is lost, and any wrong words you notice, with the same JSON."""
+
 DOCUMENT_REVIEW_PROMPT = f"""\
 You check the document-wide parts of a PDF for a blind reader: its title, its language, its
 heading outline and its bookmarks. You get the first page's picture, the pages small and
@@ -197,13 +220,19 @@ Use the small pages to see what each heading in the outline is where it is print
 look alike, what each one heads, and which only repeat a running header. Every heading in the
 outline is real text in the file, whatever it looks like in the picture.
 
+You may also be told how each page is put together. Pages that hold the same kind of thing, such
+as the pages of one long list of names, are spoken in the same way: not each name by itself on
+one and all of them in a single paragraph on the next. Look at such pages in the pictures, and
+report each one that is spoken otherwise than most, with the way it should be. Pages that hold
+different things are put together differently, and that is right.
+
 {ACCESSIBILITY_RULES}
 
 Report a problem only when it would cost a listener something: a title that doesn't identify the
 document (a file name, the wrong title, run-together words), the wrong language, an outline
 where sections of the same rank have different levels or a part sits under the wrong section,
-headings that are clearly not headings, or a running header or footer that is listed as spoken
-on some pages and silent on others. Matters of taste are not problems.
+headings that are clearly not headings, a running header or footer that is listed as spoken
+on some pages and silent on others, or a page that is spoken otherwise than the ones like it. Matters of taste are not problems.
 
 Reply with only JSON:
 {{"problems": [{{"page": 1, "kind": "title" | "language" | "heading" | "bookmarks" | "other",

@@ -188,7 +188,7 @@ PAGE_TOOLS = [
         "are all the elements that hold its words, those add_drawn_element made of words that are "
         "only drawn among them; words of theirs outside the table become elements of their own. `html` is the whole table as this page prints "
         "it, or several <table>s if it is really more than one, with <table>, <tr>, <th>, <td>, colspan and rowspan; on a <th> that heads its row, put "
-        'scope="row". A cell can hold lists (<ul> or <ol>, with <li>, without their bullets), lists inside their items, headings (<h1> to <h6>), a <p> for each paragraph when it has several, and a <table> printed inside it. <table continued> is the rest of a table that began on the page before, and <tr continued> its first row, if the page break cut that row; in its cells, <p continued>, <li continued> or <table continued> is the rest of what each cell broke off. Copy every word into its cell and leave empty cells empty. A form field goes in its cell as [Field 0], with its index. What is spoken is '
+        'scope="row". A cell can hold lists (<ul> or <ol>, with <li>, without their bullets), lists inside their items, headings (<h1> to <h6>), a <p> for each paragraph when it has several, and a <table> printed inside it. <table continued> is the rest of a table that began on the page before, and <tr continued> its first row, if the page break cut that row; in its cells, <p continued>, <li continued> or <table continued> is the rest of what each cell broke off, heard as one with it; what begins on this page is not continued. Copy every word into its cell and leave empty cells empty. A form field goes in its cell as [Field 0], with its index. What is spoken is '
         "still the file's own text: your words only show which cell each belongs in.",
         {"ids": {**_list(INTEGER), "minItems": 1}, "html": TEXT},
         "ids",
@@ -224,7 +224,7 @@ PAGE_TOOLS = [
         "Speak other words in place of some words of an element as the file has them, such as "
         "garbled characters, a lost letter or a symbol said aloud. The rest of the element, and its "
         "links, stay as they are. If the `words` are there more than once, `occurrence` says which, "
-        f"counting from 1, or {EVERY} for all of them. For a table, give the cell's row and column. An empty `spoken` makes those words silent; the same words again "
+        f"counting from 1, or {EVERY} for all of them. For a table, give the cell's row and column if more than one cell has them. An empty `spoken` makes those words silent; the same words again "
         "as `spoken` undo a replacement.",
         {"id": INTEGER, "words": TEXT, "spoken": TEXT, "row": PLACE, "col": PLACE, "occurrence": {"type": "integer", "minimum": EVERY}},
         "id",
@@ -494,9 +494,13 @@ async def run_tool(
     if isinstance(args.get("line_ids"), list):
         args = args | {"line_ids": plan.lines_named(args["line_ids"])}
     before = None if name in _CHANGES_NOTHING else plan.plan_digest(pages)
+    as_heard = plan.is_read()
     result, pictures = await _run(plan, name, args, pages)
     if before is not None and result.get("ok") and plan.plan_digest(pages) == before:
         result["changed_nothing"] = "It was like this already."
+        if as_heard and (spoken := plan.spoken_there(args)):
+            result["changed_nothing"] = "It was like this already, and this is what is heard there."
+            result["heard_there"] = spoken
     return pages_from_one(result), pictures
 
 

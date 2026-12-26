@@ -151,6 +151,42 @@ async def test_a_list_inside_another_can_begin_on_the_next_page(tmp_path: Path, 
     ]
 
 
+@pytest.mark.parametrize("drawn", [[0, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0], [0, 4, 2, 1, 5, 3], [2, 5, 0, 4, 1, 3]])
+async def test_lines_are_in_the_entry_they_are_read_after_however_they_are_drawn(
+    tmp_path: Path, drawn: list[int]
+) -> None:
+    decided = [
+        _line("1. Address", 700, list_level=1),
+        _line("Street", 680, "paragraph", list_level=1),
+        _line("a. City", 660, list_level=2),
+        _line("Or town", 640, "paragraph", list_level=2),
+        _line("In full.", 620, "paragraph", list_level=1),
+        _line("2. Phone", 600, list_level=1),
+    ]
+    assert await _tagged(tmp_path, decided, [decided[number]["text"] for number in drawn]) == [
+        (
+            "/L",
+            (
+                "/LBody", "1. Address", ("/P", "Street"),
+                ("/L", ("/LBody", "a. City", ("/P", "Or town"))), ("/P", "In full."),
+            ),
+            "2. Phone",
+        )
+    ]
+
+
+async def test_an_entry_goes_on_after_the_page_break_and_its_inner_list(tmp_path: Path) -> None:
+    decided = [
+        _line("1. Choose", 100, list_level=1),
+        _line("a. red", 80, list_level=2),
+        _line("Say why.", 700, "paragraph", page=1, list_level=1),
+        _line("2. Next", 680, page=1, list_level=1),
+    ]
+    assert await _tagged(tmp_path, decided, ["1. Choose", "a. red", "2. Next", "Say why."]) == [
+        ("/L", ("/LBody", "1. Choose", ("/L", "a. red"), ("/P", "Say why.")), "2. Next")
+    ]
+
+
 async def test_a_list_goes_on_over_the_page_past_the_footer(tmp_path: Path) -> None:
     group = _in_list("#/groups/0")
     decided = [

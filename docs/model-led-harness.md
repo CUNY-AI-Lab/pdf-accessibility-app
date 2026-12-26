@@ -25,9 +25,17 @@ as they are.
    each name belongs to the field it is on.
 3. **Check.** The changed pages are made again and read back. The file's own checks run, and a
    reviewer compares the page's picture with its spoken text, without being told how the page
-   was made. When it finds nothing, the page is read a second time. Anything only the second
-   reading finds is checked once more before a fixer gets it. The PDF/UA check needs the whole
-   file, so it runs when everything else has passed.
+   was made. When it finds nothing, the page is read a second time, and that reading asks how the
+   page is set out: lists inside lists, lines that end where the author ended them, table headers,
+   headings, boxes and descriptions. Asked only to compare words, a reviewer passed most of those.
+   Of twelve readings each in December 2026, it now catches a flattened list in 12 (it was 3), code
+   or verse run together in 12 (3 and 5) and a missing header column in 4 to 10 (0). Anything only
+   the second reading finds is checked once more before a fixer gets it. The second reading isn't told
+   what was reported before: with that in front of it, it caught the flattened list in 18 of 24. Whoever
+   checks its reports is told, and says whether one would undo an earlier fix. When a page has changed,
+   that check is made again, and is told if the page is no longer read the way the report quotes it.
+   Without that, it went by the quote and called a mended list still flat in 12 of 24 (3 with it). The
+   PDF/UA check needs the whole file, so it runs when everything else has passed.
 4. **Fix again.** Every problem goes to a fixer, with what was tried before. This repeats until
    the page passes.
 5. **Document.** The title, language, heading levels and bookmarks are settled the same way. This
@@ -35,7 +43,10 @@ as they are.
    up. The second reading waits until every page is done. Pages this changed are read again.
    Each page is fixed on its own, so a running footer can end up silent on some pages and spoken on
    others. Whoever works on the whole document is given a list of those, and whoever works on one
-   page is told which of its text is printed in the same place on other pages. A fixer can look at
+   page is told which of its text is printed in the same place on other pages. In the same way, pages
+   of one long list of names can come out as 180 paragraphs on one and a single paragraph on the
+   next. Once every page is done, the document's reviewer is told how many of each kind of thing each
+   page has, and reports a page that is spoken otherwise than the ones like it. A fixer can look at
    any page, and change only its own. A table that runs
    over pages has one header row, the one it began with, and one header column, as a fixer of any
    of its pages last said.
@@ -110,14 +121,40 @@ with a close-up and the file's own letters, because a model reads past an author
   the opaque one.
 - **Words that stay silent.** After each change the file is made again, and the fixer is told at
   once of any words it gave that the file does not say.
+- **Repeated headers.** A table's header printed again where the table goes on is silent. The two are
+  compared column by column, since a label can stand in another of the header's rows the second time.
 - **Words.** `replace_words` changes some words of an element and `mark_language` marks some as
   another language. The two work on the same words: a corrected word inside a French title is
   read in French, where it stands. An element's `actual_text` replaces all its words as one
-  piece, so it is refused where it would swallow a link or a language mark, and the fixer is
-  told to use `replace_words`.
+  piece, so it is refused where it would swallow a link or a language mark, or move a form field
+  to after all the words, and the fixer is told to use `replace_words`. Neither needs the row and
+  column of a table's cell when only one cell has the words. Words a computer read from a scan can be
+  given back as they are, which says they are right. Where a replacement has nothing in the place
+  of some of them, the fixer is asked once whether the picture shows any.
+- **Corrected words that are divided.** A replacement stays with the letters it is for. When those end
+  up in two elements, cells, or paragraphs of a cell, each says its own share. Said whole, the
+  replacement was heard twice in a cell split in two, and no edit could mend it. What is kept
+  with a replacement is what the file prints there, also when the fixer gives the words as they are heard.
+- **Drawn words over the file's own.** Where words added for a picture lie over text the file also
+  has, a listener hears the added ones only.
+- **What a reply says.** A change that alters nothing is answered with what is heard there now, and
+  each part of a split element with what that part says. A listener hears an element's `actual_text`
+  and not its own words, so a split shares it out between the parts. A fixer that was told only
+  "done" or "it was like this already" believed the page was right.
+- **Raised figures.** A screen reader says 10³ as "103". Figures and letters printed small and
+  raised are found by their size and the line they stand on, and those still heard as if they were
+  on the line are listed for the fixer and the reviewers. They decide which change what is said, as
+  a power does and the mark of a note does not. Letters behind a scan are left out: their sizes are
+  a computer's guess.
+- **Form fields.** Fields with the same name are pointed out, since a listener who hears "Employer
+  name" three times can't tell which is which.
 - **Lists.** A list is whatever list items follow one another in the decided order. A heading or
   picture between two items ends one list and starts another.
   An item's level says how deep its list is, so a list can sit inside another.
+  Lines given a level belong to the item they are read after, in the order they are read, whatever
+  order the file draws them in.
+  A level can go unheard, as when an equation between a question and its choices ends their list. The
+  fixer is told so, with what stands in the way and what would let the list go on (`level_in_the_file`).
   A list goes on over a page break when nothing is read between its items. The layout step groups
   items a page at a time, and in 42 sample documents with items on both sides of a break, about 36
   were one list. Two of its groups on the same page stay two lists. A fixer can say otherwise for

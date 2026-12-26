@@ -115,6 +115,19 @@ async def test_a_field_between_the_parts_of_one_text_is_among_its_words(tmp_path
     assert _heard(await _compiled(path, [text])) == "Action: Add [A] Drop [D] Swap"
 
 
+async def test_an_entry_with_a_field_is_heard_whole_before_the_lines_in_it(tmp_path: Path) -> None:
+    words = [("A. Address ____ in full", 72, 700), ("Street", 90, 688), ("____ City", 90, 676), ("B. Phone", 72, 660)]
+    path = _form(tmp_path / "in.pdf", words, {"Address": [138, 696, 162, 710], "City": [90, 672, 114, 686]})
+    texts = [_paragraph(text, x, y - 4, x + 6 * len(text), y + 10, list_level=1) for text, x, y in words]
+    entries = [text | ({"type": "list_item"} if text["text"][1] == "." else {}) for text in texts]
+    heard = "- A. Address [Address] ____ in full Street [City] ____ City - B. Phone"
+    assert _heard(await _compiled(path, entries)) == heard
+
+    # What is said for the entry is not said for the lines in it.
+    entries[0]["actual_text"] = "A. Your address"
+    assert _heard(await _compiled(path, entries)) == "- A. Your address [Address] Street [City] ____ City - B. Phone"
+
+
 async def test_a_field_over_a_heading_comes_after_it(tmp_path: Path) -> None:
     words = [("Awards received", 72, 700), ("Other talents", 72, 640)]
     path = _form(tmp_path / "in.pdf", words, {"Awards": [72, 670, 300, 704]})
