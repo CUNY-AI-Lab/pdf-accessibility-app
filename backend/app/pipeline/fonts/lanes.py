@@ -73,8 +73,12 @@ def _font_remediation_lanes(
     pdf_features: dict[str, int | bool],
     settings: Settings,
     unicode_gate: dict[str, object] | None = None,
+    words_settled: bool = False,
 ) -> tuple[list[str], list[str]]:
-    """Choose remediation lanes based on rule family and document risk profile."""
+    """Choose remediation lanes based on rule family and document risk profile.
+
+    With ``words_settled``, the document's words have been checked against its
+    pages, and no lane may read them again."""
     error_rule_ids = [str(v.rule_id) for v in violations if v.severity == "error"]
     has_embed_rules = any(
         any(marker in rule_id for marker in FONT_EMBED_RULE_MARKERS) for rule_id in error_rule_ids
@@ -113,7 +117,11 @@ def _font_remediation_lanes(
 
     # OCR-based lanes are only used for Unicode/.notdef families and only when low-risk.
     if has_unicode_rules:
-        ocr_skip_reasons = _ocr_lane_skip_reasons(classification, pdf_features, settings)
+        ocr_skip_reasons = (
+            ["the words were checked against the pages"]
+            if words_settled
+            else _ocr_lane_skip_reasons(classification, pdf_features, settings)
+        )
         if ocr_skip_reasons:
             skipped.append("OCR lanes skipped: " + "; ".join(ocr_skip_reasons))
         else:

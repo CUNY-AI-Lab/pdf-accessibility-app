@@ -7,6 +7,7 @@ import re
 import unicodedata
 from bisect import bisect_right
 from collections import Counter
+from collections.abc import Collection
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -603,10 +604,14 @@ def _table_review_targets(
 
 
 def _table_semantics_risk(
-    structure_json: dict[str, Any], *, continued: frozenset[str] = frozenset()
+    structure_json: dict[str, Any],
+    *,
+    continued: frozenset[str] = frozenset(),
+    checked_pages: Collection[int] = (),
 ) -> dict[str, Any]:
     """Tables whose review ids are in ``continued`` were tagged as rows of
-    the table they continue on the page before, and are judged with it."""
+    the table they continue on the page before, and are judged with it. Those
+    on ``checked_pages`` (1-based) were judged from their pictures already."""
     elements = structure_json.get("elements", [])
     if not isinstance(elements, list):
         return {
@@ -633,7 +638,7 @@ def _table_semantics_risk(
 
         page_raw = element.get("page")
         page = int(page_raw) + 1 if isinstance(page_raw, int) and page_raw >= 0 else None
-        if page is None:
+        if page is None or page in checked_pages:
             continue
 
         num_rows = int(element.get("num_rows", 0) or 0)
@@ -855,13 +860,17 @@ def _reading_order_metrics(fragments: list[str], output_text: str) -> dict[str, 
 
 
 def _grounded_text_risk(
-    output_pdf: Path, structure_json: dict[str, Any], ocr_language: str | None = None
+    output_pdf: Path,
+    structure_json: dict[str, Any],
+    ocr_language: str | None = None,
+    checked_pages: Collection[int] = (),
 ) -> dict[str, Any]:
     return collect_grounded_text_candidates(
         output_pdf,
         structure_json,
         target_limit=GROUNDED_TEXT_TARGET_LIMIT,
         ocr_language=ocr_language,
+        checked_pages=checked_pages,
     )
 
 
@@ -1978,6 +1987,17 @@ def _passed_review(inputs: _FidelityInputs, page: int) -> bool:
     )
 
 
+def _passed_pages(inputs: _FidelityInputs) -> frozenset[int]:
+    """The pages (1-based) that passed the models' review."""
+    elements = inputs.structure_json.get("elements")
+    pages = {
+        element["page"] + 1
+        for element in (elements if isinstance(elements, list) else [])
+        if isinstance(element, dict) and isinstance(element.get("page"), int)
+    }
+    return frozenset(page for page in pages if _passed_review(inputs, page))
+
+
 def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     try:
         heard_text, heard_pages, replaced, marked = screen_reader_coverage_text(
@@ -2152,7 +2172,9 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
 
 
 def _check_grounded_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
-    grounded_text = _grounded_text_risk(inputs.output_pdf, inputs.structure_json, inputs.ocr_language)
+    grounded_text = _grounded_text_risk(
+        inputs.output_pdf, inputs.structure_json, inputs.ocr_language, _passed_pages(inputs)
+    )
     if grounded_text["target_count"] > 0:
         out.add_task(
             "review:content_fidelity:grounded_text",
@@ -2499,7 +2521,9 @@ def _check_table_headers(inputs: _FidelityInputs, out: _FidelityCollector) -> No
 
 def _check_table_risk(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     if inputs.table_count > 0:
-        table_risk = _table_semantics_risk(inputs.structure_json, continued=inputs.continued_tables)
+        table_risk = _table_semantics_risk(
+            inputs.structure_json, continued=inputs.continued_tables, checked_pages=_passed_pages(inputs)
+        )
         if table_risk["complex_tables"] > 0:
             risk_targets = table_risk["targets"]
             severity = "medium"

@@ -889,6 +889,34 @@ def test_fidelity_warns_on_single_grounded_spacing_issue(monkeypatch):
     assert task["blocking"] is False
 
 
+@pytest.mark.parametrize(
+    ("audit", "to_check"),
+    [({"review": "incomplete", "unreviewed_pages": [2]}, [2]), ({"review": "off"}, [1, 2])],
+    ids=["page-two-unreviewed", "not-reviewed"],
+)
+def test_words_and_tables_are_questioned_only_on_pages_the_reviewers_did_not_pass(monkeypatch, audit, to_check):
+    monkeypatch.setattr(fidelity, "_extract_pdf_text_sample", lambda path: "sample text " * 50)
+    monkeypatch.setattr("app.services.text_grounding.extract_ocr_text_from_bbox", lambda *_args, **_kwargs: "Data Book")
+    elements = []
+    for page in (0, 1):
+        elements += [
+            {"type": "heading", "page": page, "text": "D a t a  B o o k", "bbox": {"l": 72, "t": 700, "r": 240, "b": 660}},
+            {
+                "type": "table", "page": page, "num_rows": 2, "num_cols": 4, "bbox": {"l": 72, "t": 600, "r": 500, "b": 500},
+                "cells": [{"row": row, "col": col, "text": f"cell {row} {col}"} for row in (0, 1) for col in range(4)],
+            },
+        ]
+    _, tasks = assess_fidelity(
+        input_pdf=Path("in.pdf"), output_pdf=Path("out.pdf"),
+        structure_json={"elements": elements, "model_led_harness_audit": audit},
+        alt_entries=[], validation_report=_validation_report(compliant=True, violations=[]),
+        tagging_metrics={"tables_tagged": 2}, classification="digital",
+    )
+    (words,) = [task for task in tasks if task["metadata"].get("grounded_text_candidate")]
+    (tables,) = [task for task in tasks if "complex_tables" in task["metadata"]]
+    assert words["metadata"]["pages_to_check"] == tables["metadata"]["pages_to_check"] == to_check
+
+
 def test_grounded_text_risk_skips_leaky_ocr_candidate(monkeypatch):
     monkeypatch.setattr(
         "app.services.text_grounding.extract_ocr_text_from_bbox",
