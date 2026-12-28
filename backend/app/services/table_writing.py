@@ -4,6 +4,9 @@ A model that sees a page can say what its tables are, as HTML. That says which
 words share a cell. What a cell holds, and so what is spoken, is the file's own
 text: every word written is matched to one drawn on the page, by the words
 beside it and by the row and column the rest of the table puts it in.
+
+On a scan the file's text is what a machine read from the picture. There the
+words written are the better reading, and a cell says them (Cell.corrections).
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from itertools import zip_longest
 from statistics import median
 from typing import Any
 
+from rapidfuzz.distance import Indel
 from scipy.optimize import linear_sum_assignment
 
 from app.pipeline.element_text import beside_leaders
@@ -64,6 +68,8 @@ class Glyph:
     # Whether it is silent, or other words are spoken for it, so nobody has to write it.
     replaced: bool = False
     silent: bool = False
+    # Whether a machine read it from a picture, so that it can be another letter there.
+    recognized: bool = False
     # The point it is drawn at (see page_glyphs.is_in_passage).
     at: tuple[float, float] | None = None
 
@@ -74,6 +80,20 @@ class Glyph:
     @property
     def y(self) -> float:
         return (self.box["b"] + self.box["t"]) / 2
+
+
+@dataclass
+class Correction:
+    """What a cell, or one of its pieces, was written with, where text
+    recognition read something else."""
+
+    read: str
+    written: str
+    lines: list[list[Glyph]]
+
+    @property
+    def boxes(self) -> list[Box]:
+        return [_around(line) for line in self.lines]
 
 
 @dataclass
@@ -102,10 +122,47 @@ class Cell:
     # The same characters for each of those pieces, line by line and as text.
     listed: dict[Piece, list[list[Glyph]]] = field(default_factory=dict)
     said: dict[Piece, str] = field(default_factory=dict)
+    # Whether it shares a word of the page with another cell.
+    cuts_a_word: bool = False
+    # Where it is when none of its words were read from the picture there.
+    place: Box | None = None
 
     @property
     def glyphs(self) -> list[Glyph]:
         return [glyph for line in self.lines for glyph in line]
+
+    @property
+    def is_recognized(self) -> bool:
+        """Whether all of its letters were read from a picture, so that it can
+        say other words in their place."""
+        own = [glyph for glyph in self.glyphs if glyph.drawn is None]
+        return bool(own) and all(glyph.recognized for glyph in own)
+
+    @property
+    def corrections(self) -> dict[Piece | None, Correction]:
+        """What was written otherwise than text recognition read it, or was read
+        as one word with what another cell has: for the cell, or for each of its
+        pieces when it has several, which can't be given as one."""
+        if not self.is_recognized or not self.text:
+            return {}
+        if not any(self.items):
+            found: dict[Piece | None, Correction] = {None: Correction(self.spoken, self.text, self.lines)}
+        else:
+            wrote: dict[Piece | None, list[str]] = defaultdict(list)
+            for word, item in zip(self.text.split(), self.items, strict=False):
+                wrote[item].append(word)
+            found = {
+                item: _without_mark(Correction(self.said[item], " ".join(wrote[item]), lines))
+                for item, lines in self.listed.items()
+                if wrote[item]
+            }
+        return {
+            item: made
+            for item, made in found.items()
+            if self.cuts_a_word
+            or made.written.split() != made.read.split()
+            or any(glyph.replaced for line in made.lines for glyph in line)
+        }
 
 
 @dataclass
@@ -132,6 +189,10 @@ class Found:
     unwritten: list[str] = field(default_factory=list)
     outside: list[list[Glyph]] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
+    # The same in the cells that say what was written (Cell.corrections): the words
+    # read from the picture that nobody wrote, and those written that it was not read as.
+    misread: list[str] = field(default_factory=list)
+    instead: list[str] = field(default_factory=list)
     share: float = 0.0
     # Which of the words drawn as shapes, or part of an image, somebody wrote.
     drawn: set[int] = field(default_factory=set)
@@ -550,15 +611,69 @@ def _outside(value: float, lines: list[float], first: int, last: int) -> float:
     return max(low - value, value - high, 0.0)
 
 
+def _edge_between(
+    glyphs: list[Glyph], placed: list[tuple[Cell, float, float]], beside: list[tuple[Cell, float, float]]
+) -> tuple[int, int, float]:
+    """The line that one table's words are on this side of and another's beyond,
+    as the way there, rightward and upward, and how far along that it is. One
+    printed after another is below it, unless fewer words are then on the wrong side."""
+    options = []
+    for right, up in ((0, -1), (1, 0), (-1, 0), (0, 1)):
+        marks = [
+            (number, number, right * x + up * y) for number, words in enumerate((placed, beside)) for _, x, y in words
+        ]
+        along = [right * g.x + up * g.y for g in glyphs]
+        [edge] = _bands(2, marks, min(along), max(along))
+        wrong = sum((at > edge) != bool(number) for number, _, at in marks)
+        options.append((wrong, right, up, edge))
+    _, right, up, edge = min(options, key=lambda option: option[0])
+    return right, up, edge
+
+
 class _Grid:
-    """Where the rows and columns are, judging by the words placed so far."""
+    """Where the rows and columns are, judging by the words placed so far.
+    Each of several tables has its own, and they can be printed side by side."""
 
     def __init__(self, table: Table, glyphs: list[Glyph], placed: list[tuple[Cell, float, float]]):
-        xs, ys = [g.x for g in glyphs], [-g.y for g in glyphs]
         self.unit = max(1.0, median(g.box["t"] - g.box["b"] for g in glyphs))
-        self.rows = _bands(
-            table.num_rows,
-            [(c.row, c.row + c.row_span - 1, -y) for c, _, y in placed],
+        self.starts = table.starts
+        within: list[list[tuple[Cell, float, float]]] = [[] for _ in table.starts]
+        for cell, x, y in placed:
+            within[self._table_of(cell)].append((cell, x, y))
+        ends = [*table.starts[1:], table.num_rows]
+        columns = [1] * len(ends)
+        for cell in table.cells:
+            at = self._table_of(cell)
+            columns[at] = max(columns[at], cell.col + cell.col_span)
+        self.tables = [
+            self._bands_of(glyphs, start, end - start, across, own)
+            for start, end, across, own in zip(table.starts, ends, columns, within, strict=True)
+        ]
+        self.reach = [
+            _around(glyphs) if len(within) == 1 else {
+                "l": min((x for _, x, _ in own), default=0.0) - self.unit,
+                "b": min((y for _, _, y in own), default=0.0) - 0.5 * self.unit,
+                "r": max((x for _, x, _ in own), default=0.0) + self.unit,
+                "t": max((y for _, _, y in own), default=0.0) + 0.5 * self.unit,
+            }
+            for own in within
+        ]
+        self.edges = [
+            [_edge_between(glyphs, own, other) for other in within if other is not own] for own in within
+        ]
+
+    def _table_of(self, cell: Cell) -> int:
+        return bisect_right(self.starts, cell.row) - 1
+
+    @staticmethod
+    def _bands_of(
+        glyphs: list[Glyph], start: int, num_rows: int, num_cols: int, placed: list[tuple[Cell, float, float]]
+    ) -> tuple[list[float], list[float], int]:
+        """The lines between a table's rows and between its columns, and which way those go."""
+        xs, ys = [g.x for g in glyphs], [-g.y for g in glyphs]
+        rows = _bands(
+            num_rows,
+            [(c.row - start, c.row - start + c.row_span - 1, -y) for c, _, y in placed],
             min(ys), max(ys),
         )
         # A table in a script that runs leftward has its first column at the right.
@@ -566,17 +681,33 @@ class _Grid:
         for way in (1, -1):
             marks = [(c.col, c.col + c.col_span - 1, way * x) for c, x, _ in placed]
             ends = sorted((way * min(xs), way * max(xs)))
-            lines = _bands(table.num_cols, marks, ends[0], ends[1])
+            lines = _bands(num_cols, marks, ends[0], ends[1])
             wrong = sum(_outside(at, lines, first, last) > 0 for first, last, at in marks)
             across.append((wrong, way == -1, lines))
-        _, mirrored, self.cols = min(across, key=lambda option: option[:2])
-        self.way = -1 if mirrored else 1
+        _, mirrored, cols = min(across, key=lambda option: option[:2])
+        return rows, cols, -1 if mirrored else 1
+
+    def place(self, cell: Cell) -> Box:
+        """The part of the page that is in a cell's rows and columns."""
+        at = self._table_of(cell)
+        rows, cols, way = self.tables[at]
+        row, reach = cell.row - self.starts[at], self.reach[at]
+        across = sorted((way * reach["l"], way * reach["r"]))
+        left, right = (
+            way * edge for edge in ([across[0], *cols, across[1]][n] for n in (cell.col, cell.col + cell.col_span))
+        )
+        top, bottom = (-[-reach["t"], *rows, -reach["b"]][n] for n in (row, row + cell.row_span))
+        return {"l": min(left, right), "b": bottom, "r": max(left, right), "t": top}
 
     def distance(self, cell: Cell, x: float, y: float) -> float:
         """How far a place is from a cell, in lines of text."""
+        at = self._table_of(cell)
+        rows, cols, way = self.tables[at]
+        row = cell.row - self.starts[at]
         return (
-            _outside(-y, self.rows, cell.row, cell.row + cell.row_span - 1)
-            + _outside(self.way * x, self.cols, cell.col, cell.col + cell.col_span - 1)
+            _outside(-y, rows, row, row + cell.row_span - 1)
+            + _outside(way * x, cols, cell.col, cell.col + cell.col_span - 1)
+            + max((0.0, *(right * x + up * y - edge for right, up, edge in self.edges[at])))
         ) / self.unit
 
 
@@ -685,20 +816,29 @@ def place_words(table: Table, drawn: list[Glyph], *, all_its_own: bool = False) 
     matched = sum(len(places[i].word) for i in chosen)
     found.share = matched / written if written else 0.0
     used = set(chosen.values())
-    missing = [(slots[s][0], word) for s, word in enumerate(as_written) if s not in used]
+    silent: list[tuple[Cell, str]] = []
+    missing = [(slots[s][0], slot_items[s], word) for s, word in enumerate(as_written) if s not in used]
     for i in sorted(chosen):
         word = glyphs[places[i].start : places[i].end]
         if all(g.silent for g in word):
-            found.silent.append("".join(g.text for g in word))
+            silent.append((slots[chosen[i]][0], "".join(g.text for g in word)))
+    for (start, end), number in _misread(glyphs, owner, [(cell, word) for cell, _, word in missing], grid()):
+        cell, item, _ = missing[number]
+        owner[start:end] = [cell] * (end - start)
+        within |= dict.fromkeys(range(start, end), item)
     first = _first_of_items(slots, slot_items)
     numbered = {places[i].start for i, s in chosen.items() if s in first}
-    _place_the_rest(table, glyphs, owner, grid(), found, all_its_own, numbered)
+    kept, unwritten = _place_the_rest(table, glyphs, owner, grid(), found, all_its_own, numbered)
+    if glyphs is drawn and _is_scan(glyphs):
+        _find_unread(table, glyphs, owner, grid())
     found.outside = [[as_drawn[id(glyph)] for glyph in word] for word in found.outside]
     _list_the_rest(glyphs, owner, within)
     for i, cell in enumerate(owner):
         if cell is None:
             continue
         apart = i == 0 or owner[i - 1] is not cell
+        if apart and (before := owner[i - 1] if i else None) and not _breaks_before(glyphs, i):
+            before.cuts_a_word = cell.cuts_a_word = True
         if apart or _new_line(glyphs[i - 1], glyphs[i]):
             cell.lines.append([])
         if cell.spoken and (apart or _breaks_before(glyphs, i)):
@@ -714,11 +854,54 @@ def place_words(table: Table, drawn: list[Glyph], *, all_its_own: bool = False) 
             said = cell.said.get(item, "")
             space = " " if said and (begins or _breaks_before(glyphs, i)) else ""
             cell.said[item] = f"{said}{space}{drawn[i].text}"
-    for cell, word in missing:
-        # A word broken over two lines may be there with another hyphen.
-        if _bare(word) not in _bare(cell.spoken):
-            found.missing.append(word)
+    # A word broken over two lines may be there with another hyphen.
+    missing = [(cell, item, word) for cell, item, word in missing if _bare(word) not in _bare(cell.spoken)]
+    corrected = {id(cell): cell.corrections for cell in table.cells}
+    found.kept, found.unwritten, found.silent = (
+        [word for cell, word in words if not corrected[id(cell)]] for words in (kept, unwritten, silent)
+    )
+    found.misread = [word for cell, word in (*kept, *unwritten) if corrected[id(cell)]]
+    for cell, item, word in missing:
+        (found.instead if item in corrected[id(cell)] else found.missing).append(word)
     return found
+
+
+def _misread(
+    glyphs: list[Glyph], owner: list[Cell | None], words: list[tuple[Cell, str]], grid: _Grid
+) -> list[tuple[tuple[int, int], int]]:
+    """Words read from a picture that nobody wrote, each with the number of the
+    one of ``words`` that it is a reading of: one for one, as near and as alike
+    as can be together, and each with more of its letters the same than not."""
+    parts: list[tuple[int, int]] = []
+    for i, glyph in enumerate(glyphs):
+        if owner[i] is not None or not glyph.recognized:
+            continue
+        if parts and parts[-1][1] == i and not _breaks_before(glyphs, i):
+            parts[-1] = (parts[-1][0], i + 1)
+        else:
+            parts.append((i, i + 1))
+    if not parts or not words:
+        return []
+    alike, costs = [], []
+    for start, end in parts:
+        part = glyphs[start:end]
+        read = squeezed("".join(glyph.text for glyph in part))
+        x, y = sum(glyph.x for glyph in part) / len(part), part[0].y
+        alike.append([Indel.normalized_similarity(read, squeezed(word)) for _, word in words])
+        costs.append(
+            [
+                grid.distance(cell, x, y) - NEIGHBOR * same if same > 0.5 else 0.0
+                for (cell, _), same in zip(words, alike[-1], strict=True)
+            ]
+        )
+    farthest = max(map(max, costs))
+    costs = [
+        [cost if same > 0.5 else farthest + 1.0 for cost, same in zip(row, likeness, strict=True)]
+        for row, likeness in zip(costs, alike, strict=True)
+    ]
+    return [
+        (parts[i], int(j)) for i, j in zip(*linear_sum_assignment(costs), strict=True) if alike[i][j] > 0.5
+    ]
 
 
 def in_another_order(written: str, heard: str) -> bool:
@@ -749,16 +932,19 @@ def _first_of_items(slots: list[tuple[Cell, int, list[str]]], pieces: list[Piece
 def _place_the_rest(
     table: Table, glyphs: list[Glyph], owner: list[Cell | None], grid: _Grid, found: Found, all_its_own: bool,
     numbered: set[int],
-) -> None:
+) -> tuple[list[tuple[Cell, str]], list[tuple[Cell, str]]]:
     """Words of the page that nobody wrote. One between two words of a cell is
     that cell's, however it was spelled, and so is one just before an item of
-    an ordered list (``numbered``)."""
+    an ordered list (``numbered``). Returns those, and the others inside the
+    table, each with the cell it went to."""
+    kept: list[tuple[Cell, str]] = []
+    unwritten: list[tuple[Cell, str]] = []
     held: dict[int, list[Glyph]] = defaultdict(list)
     for glyph, cell in zip(glyphs, owner):
         if cell is not None:
             held[bisect_right(table.starts, cell.row)].append(glyph)
-    if not held:
-        return
+    if not held and not (all_its_own and _is_scan(glyphs)):
+        return kept, unwritten
     # What is printed between two tables is in neither.
     edges = [
         {
@@ -790,7 +976,7 @@ def _place_the_rest(
         word = "".join(g.text for g in part)
         told = any(char.isalnum() for char in word) and not all(g.replaced for g in part)
         if cell is not None and not joined and told and end not in numbered:
-            found.kept.append(word)
+            kept.append((cell, word))
         if cell is None:
             if not all_its_own and not any(
                 edge["l"] <= x <= edge["r"] and edge["b"] <= y <= edge["t"] for edge in edges
@@ -798,11 +984,56 @@ def _place_the_rest(
                 found.outside.append(part)
                 start = end
                 continue
-            cell = min(table.cells, key=lambda c: grid.distance(c, x, y))
+            # What was read from a picture there is a reading of something that was written.
+            misread = all(g.recognized for g in part)
+            cells = [c for c in table.cells if c.text] if misread else table.cells
+            cell = min(cells, key=lambda c: grid.distance(c, x, y))
             if told:
-                found.unwritten.append(word)
+                unwritten.append((cell, word))
         owner[start:end] = [cell] * (end - start)
         start = end
+    return kept, unwritten
+
+
+def _is_scan(glyphs: list[Glyph]) -> bool:
+    """Whether all the text the file has here was read from a picture. Words
+    that were given for a part of the picture say nothing about that."""
+    own = [glyph for glyph in glyphs if glyph.drawn is None]
+    return bool(own) and all(glyph.recognized for glyph in own)
+
+
+def _find_unread(table: Table, glyphs: list[Glyph], owner: list[Cell | None], grid: _Grid) -> None:
+    """Find where in the picture each cell is that none of the words read from
+    it are in: in its row and column, clear of what is in other cells."""
+    taken = word_boxes(glyphs)
+    for cell in table.cells:
+        if cell.text and not any(other is cell for other in owner):
+            cell.place = clear_of(grid.place(cell), taken)
+
+
+def place_in_table(table: dict[str, Any], cell: dict[str, Any], glyphs: list[Glyph]) -> Box | None:
+    """The same for one cell of a table as the plan has it, with the letters of its page."""
+    placed: list[tuple[Cell, float, float]] = []
+    cells = {
+        id(own): Cell(
+            int(own.get("row") or 0), int(own.get("col") or 0), int(own.get("row_span") or 1),
+            int(own.get("col_span") or 1), "",
+        )
+        for own in table["cells"]
+    }
+    held: list[Glyph] = []
+    said: list[Box] = []
+    for own in table["cells"]:
+        boxes = [box for box in (own.get("bbox"), *(own.get("extra_bboxes") or [])) if box]
+        said += [piece["bbox"] for piece in own.get("drawn") or []]
+        for glyph in glyphs:
+            if any(box["l"] <= glyph.x <= box["r"] and box["b"] <= glyph.y <= box["t"] for box in boxes):
+                held.append(glyph)
+                placed.append((cells[id(own)], glyph.x, glyph.y))
+    if not held:
+        return None
+    grid = _Grid(Table(list(cells.values()), int(table["num_rows"]), int(table["num_cols"])), held, placed)
+    return clear_of(grid.place(cells[id(cell)]), [*word_boxes(glyphs), *said])
 
 
 def _list_the_rest(
@@ -854,6 +1085,29 @@ def _around(glyphs: list[Glyph]) -> Box:
     }
 
 
+def word_boxes(glyphs: list[Glyph]) -> list[Box]:
+    """The box of each word of the page."""
+    words: list[list[Glyph]] = []
+    for at, glyph in enumerate(glyphs):
+        if not at or _breaks_before(glyphs, at):
+            words.append([])
+        words[-1].append(glyph)
+    return list(map(_around, words))
+
+
+def clear_of(place: Box, taken: Iterable[Box]) -> Box | None:
+    """What is left of a place without the boxes that are something else's, as
+    large as it can be. None where that is less than a letter could be in."""
+    for box in taken:
+        if not (box["l"] < place["r"] and place["l"] < box["r"] and box["b"] < place["t"] and place["b"] < box["t"]):
+            continue
+        place = max(
+            (place | {"r": box["l"]}, place | {"l": box["r"]}, place | {"t": box["b"]}, place | {"b": box["t"]}),
+            key=lambda part: max(0.0, part["r"] - part["l"]) * max(0.0, part["t"] - part["b"]),
+        )
+    return place if min(place["r"] - place["l"], place["t"] - place["b"]) >= 1.0 else None
+
+
 def letters_of(words: str, box: Box, number: int) -> list[Glyph]:
     """Characters for words the file has no text for, set out evenly over the
     box they are drawn in."""
@@ -869,6 +1123,24 @@ def letters_of(words: str, box: Box, number: int) -> list[Glyph]:
         for at, char in enumerate(text)
         if char != " "
     ]
+
+
+def _without_mark(made: Correction) -> Correction:
+    """The same without the bullet or number printed before a piece, when that
+    was not written: `<ul>` and `<ol>` stand for those."""
+    mark = MARKER.match(made.read)
+    if not mark or MARKER.match(made.written):
+        return made
+    left, lines = len(squeezed(mark[0])), []
+    for line in made.lines:
+        rest = []
+        for glyph in line:
+            if left > 0:
+                left -= len(squeezed(glyph.text))
+            else:
+                rest.append(glyph)
+        lines += [rest] if rest else []
+    return Correction(made.read[mark.end() :].strip(), made.written, lines) if lines else made
 
 
 def _marks_of_lists(cell: Cell) -> dict[int, str]:
@@ -906,6 +1178,17 @@ def pieces_of(cell: Cell) -> list[dict[str, Any]]:
             piece["list_marks"] = [[n, mark] for n, mark in found.items()]
         pieces.append(piece)
     return pieces
+
+
+def letters_apart(own: list[Glyph], boxes: list[Box], others: Iterable[Glyph]) -> dict[str, list[Box]]:
+    """Where a cell's boxes also hold letters of other cells, as text recognition
+    can draw one word over the next, the points its own letters and theirs are
+    drawn at (see page_glyphs.is_in_passage)."""
+    theirs = [g for g in others if any(b["l"] <= g.x <= b["r"] and b["b"] <= g.y <= b["t"] for b in boxes)]
+    points, other_points = (
+        [{"l": g.at[0], "b": g.at[1], "r": g.at[0], "t": g.at[1]} for g in glyphs if g.at] for glyphs in (own, theirs)
+    )
+    return {"letters": points, "other_letters": other_points} if points and other_points else {}
 
 
 def cell_boxes(cells: list[Cell]) -> list[list[Box]]:

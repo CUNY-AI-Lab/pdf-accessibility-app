@@ -46,10 +46,24 @@ as they are.
    page is told which of its text is printed in the same place on other pages. In the same way, pages
    of one long list of names can come out as 180 paragraphs on one and a single paragraph on the
    next. Once every page is done, the document's reviewer is told how many of each kind of thing each
-   page has, and reports a page that is spoken otherwise than the ones like it. A fixer can look at
+   page has, and what was wrong with how a page was put together before it was fixed. Where pages alike
+   are spoken in different ways it reports the ones a listener is served worse by, even if that is most
+   of them. Told only to go by most, it had the one page of three that was right made like the other
+   two, and it and that page's reviewer went on undoing each other. What it says of the order, a list
+   or a table of one page goes to that page's fixer, who has the page's words in front of it, and
+   pages are worked on side by side. Whoever looks after the whole document sees each page small; given
+   five pages with their columns mixed in December 2026, it left all five for a person. A fixer can look at
    any page, and change only its own. A table that runs
    over pages has one header row, the one it began with, and one header column, as a fixer of any
    of its pages last said.
+   `undo` takes back what a fixer's last reply changed, and again the one before. On a page that another
+   fixer has worked on since, only what is still as that reply left it goes back. `bulk_update_elements`
+   needs a type or words to go by. In a December 2026 trial the document's fixer gave it only a range of
+   pages, silenced 42 of 45, saw it at once and could not put them back; making them again cost almost as
+   much as the whole file had. A fixer of the whole document is also told, as a page's is, of words that
+   its changes to a page left unspoken.
+   A reviewer is told that a reason for silence is only what the fixer gave. In that trial one passed a page
+   that said nothing but its heading, because the reason said the words were in other elements.
    After a change, a fixer is shown only what is different, as lines gone and lines new, and can ask
    for the whole page with `inspect_pages`. All that it was shown stays in the conversation and is
    paid for again with every turn. In December 2026 trials sending a changed page whole took about
@@ -70,8 +84,13 @@ work on the rest. What is still wrong after that is named for a person.
 
 A reviewer can be wrong. A problem that outlives a fix gets a fresh look, from a reviewer that is
 only asked whether it is real. A fixer can also dispute a problem, which asks for the same look.
-If fixing it would undo an earlier fix to the same words, that look decides between the two, and
-the decision stands for the rest of the job. A report about spelling or missing words is judged
+If fixing it would undo an earlier fix to the same words, or to how the same page is put together,
+that look decides between the two, and
+the decision stands for the rest of the job. A decision made about the whole document counts for the
+page it named. A report of the same kind that quotes the same words about another page gets the same look,
+because what is printed on every page is what reports on quite different things quote: in a December 2026
+trial, 15 pages with two columns heard mixed were dropped, unseen by anyone, because a running header they
+all quoted had been decided to be no problem. A report about spelling or missing words is judged
 with a close-up and the file's own letters, because a model reads past an author's misspelling.
 
 ## What the models can't do
@@ -104,6 +123,17 @@ with a close-up and the file's own letters, because a model reads past an author
   cell. Printed words the fixer left out are never dropped: one between two words of a cell stays
   there, and the fixer is told it is still spoken; for any other, nothing changes until the fixer
   writes it or sends the same table again. `replace_words` is what makes words silent.
+  In a scan the file's text is only what a machine read from the picture, so there a cell says what
+  the fixer wrote. The table is made at once, and the fixer is told which words that changed. Where
+  it wrote nothing in place of a word that was read, that one cell keeps what it had until the fixer
+  answers for it. Words the machine misread are matched to the most similar word written near them.
+  A cell with several paragraphs or items says what was written for each of them.
+  A cell it read nothing in is heard for the part of the picture where its row and column put it.
+  Where it drew one cell's words over the next cell's, a box can't tell them apart, so each cell keeps
+  the points its own letters are drawn at.
+  Several tables can be written in one call, in the order they are read, whether they are printed one
+  below the other or side by side.
+  A title printed with a table is an element of its own, of type `caption`.
   A list inside a cell is written with `<ul>` and `<li>`, and becomes a real list in that cell,
   as does a list inside its items. A heading in a cell is written with `<h1>` to `<h6>`,
   separate paragraphs with `<p>`, and a table printed inside the cell with a `<table>` of its
