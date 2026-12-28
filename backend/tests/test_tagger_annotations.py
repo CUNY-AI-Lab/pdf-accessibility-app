@@ -7,6 +7,7 @@ import pikepdf
 from docling_core.types.doc.page import TextCellUnit
 from docling_parse.pdf_parser import DoclingPdfParser
 
+from app.pipeline.docling_pages import open_pages
 from app.pipeline.tagger import (
     StructTreeBuilder,
     _add_bookmarks,
@@ -20,6 +21,7 @@ from app.pipeline.tagger import (
     _tag_generic_annotations,
     _tag_link_annotations,
     _tag_widget_annotations,
+    tag_pdf,
 )
 from app.pipeline.tagger_annotations import (
     _extract_docling_parse_text_cells,
@@ -348,39 +350,7 @@ def test_tag_link_annotations_keeps_generic_contents_when_paragraph_context_is_w
     assert str(annotation.get("/Contents")) == "Link"
 
 
-def test_tag_widget_annotations_uses_docling_widget_metadata_for_missing_tooltip():
-    pdf = pikepdf.new()
-    page = pdf.add_blank_page(page_size=(300, 300))
-    annotation = pdf.make_indirect(pikepdf.Dictionary({
-        "/Type": pikepdf.Name("/Annot"),
-        "/Subtype": pikepdf.Name("/Widget"),
-        "/Rect": pikepdf.Array([40, 40, 180, 58]),
-    }))
-    page["/Annots"] = pikepdf.Array([annotation])
-
-    builder = StructTreeBuilder(pdf)
-    builder.setup()
-
-    tagged = _tag_widget_annotations(
-        page,
-        page.obj,
-        builder,
-        docling_page_widgets=[
-            {
-                "bbox": {"l": 39, "b": 39, "r": 181, "t": 59},
-                "field_name": "Last Name (Family Name)",
-                "description": "",
-                "text": "",
-            }
-        ],
-    )
-    builder.finalize()
-
-    assert tagged == 1
-    assert str(annotation.get("/TU")) == "Last Name (Family Name)"
-
-
-def test_field_merged_with_its_widget_is_named_without_docling_metadata():
+def test_field_merged_with_its_widget_is_named_by_its_own_field_name():
     pdf = pikepdf.new()
     page = pdf.add_blank_page(page_size=(300, 300))
     on = pdf.make_stream(b"")
@@ -451,7 +421,7 @@ def _tag_page_widgets(pdf):
     builder = StructTreeBuilder(pdf)
     builder.setup()
     page = pdf.pages[0]
-    tagged = _tag_widget_annotations(page, page.obj, builder, docling_page_widgets=[])
+    tagged = _tag_widget_annotations(page, page.obj, builder)
     builder.finalize()
     return tagged
 
@@ -526,6 +496,25 @@ def test_named_button_fields_and_options_keep_their_names():
 
         assert str(field["/TU"]) == "Semester of the change"
         assert _widget_names(field) == ["Autumn", "Spring"]
+
+
+async def test_choices_of_a_named_group_are_told_apart_in_a_tagged_file(tmp_path):
+    source, tagged = tmp_path / "form.pdf", tmp_path / "tagged.pdf"
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(300, 100))
+        field = _button_group(
+            pdf, page, name="major", flags=49152, field_name="Intended major",
+            options=[("/Biology", None), ("/Chemistry", None)],
+        )
+        pdf.Root.AcroForm = pdf.make_indirect(pikepdf.Dictionary(Fields=pikepdf.Array([field])))
+        pdf.save(source)
+
+    await tag_pdf(input_path=source, output_path=tagged, structure_json={"title": "Form", "elements": []})
+
+    with pikepdf.open(tagged) as pdf:
+        field = pdf.pages[0].Annots[0].Parent
+        assert str(field["/TU"]) == "Intended major"
+        assert _widget_names(field) == ["Biology", "Chemistry"]
 
 
 def test_infer_link_contents_rejects_sentence_length_paragraph_overlap():
@@ -979,7 +968,7 @@ def test_tagging_reads_page_text_and_links_without_decoding_its_images(tmp_path)
         pdf.save(path)
 
     full = DoclingPdfParser(loglevel="fatal").load(str(path)).get_page(1)
-    tagging = _get_docling_parse_page(DoclingPdfParser(loglevel="fatal").load(str(path)), 0)
+    tagging = _get_docling_parse_page(open_pages(path), 0)
     # docling-parse's default decodes the scan; tagging needs only text and links.
     assert len(full.bitmap_resources) == 1
     assert tagging.bitmap_resources == []

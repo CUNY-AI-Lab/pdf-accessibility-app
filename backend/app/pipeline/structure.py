@@ -264,7 +264,7 @@ def _normalize_native_toc(node: Any) -> dict[str, Any] | None:
 def _extract_native_toc_from_pdf(pdf_path: Path) -> dict[str, Any] | None:
     """Read the parser-native TOC tree when the source PDF exposes one."""
     try:
-        from docling_parse.pdf_parser import DoclingPdfParser
+        from app.pipeline.docling_pages import open_pages
     except ImportError as exc:
         # docling-parse is an optional dependency; absence is expected in some
         # deployments (e.g. slim images without the native parser).
@@ -272,7 +272,7 @@ def _extract_native_toc_from_pdf(pdf_path: Path) -> dict[str, Any] | None:
         return None
 
     try:
-        parser_doc = DoclingPdfParser(loglevel="fatal").load(str(pdf_path), lazy=True)
+        parser_doc = open_pages(pdf_path)
         try:
             native_toc = parser_doc.get_table_of_contents()
         finally:
@@ -1085,12 +1085,12 @@ def _rebuild_toc_with_docling_parse(elements: list[dict], pdf_path: Path) -> lis
         return elements
 
     try:
-        from docling_parse.pdf_parser import DoclingPdfParser
+        from app.pipeline.docling_pages import open_pages
     except Exception:
         return elements
 
     try:
-        parser_doc = DoclingPdfParser(loglevel="fatal").load(str(pdf_path), lazy=True)
+        parser_doc = open_pages(pdf_path)
     except Exception as exc:
         logger.info("TOC word-row reconstruction unavailable for %s: %s", pdf_path.name, exc)
         return elements

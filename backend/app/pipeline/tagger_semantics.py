@@ -63,7 +63,7 @@ def _elements_in_user_space(elements: list[dict], frames: list[PageFrame]) -> li
 
 
 def _items_in_user_space(items: list[dict], frame: PageFrame) -> list[dict]:
-    """docling-parse's lines, words, links, or widgets, their boxes moved from
+    """docling-parse's lines, words or links, their boxes moved from
     Docling's page frame into PDF user space."""
     return [
         {**item, "bbox": frame.to_user_space(item["bbox"])}
