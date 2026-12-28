@@ -264,7 +264,7 @@ def _normalize_native_toc(node: Any) -> dict[str, Any] | None:
 def _extract_native_toc_from_pdf(pdf_path: Path) -> dict[str, Any] | None:
     """Read the parser-native TOC tree when the source PDF exposes one."""
     try:
-        from docling_parse.pdf_parser import DoclingPdfParser
+        from app.pipeline.docling_pages import open_pages
     except ImportError as exc:
         # docling-parse is an optional dependency; absence is expected in some
         # deployments (e.g. slim images without the native parser).
@@ -272,7 +272,7 @@ def _extract_native_toc_from_pdf(pdf_path: Path) -> dict[str, Any] | None:
         return None
 
     try:
-        parser_doc = DoclingPdfParser(loglevel="fatal").load(str(pdf_path), lazy=True)
+        parser_doc = open_pages(pdf_path)
         try:
             native_toc = parser_doc.get_table_of_contents()
         finally:
@@ -849,6 +849,11 @@ def _rect_to_bbox(rect: Any) -> dict[str, float] | None:
     }
 
 
+def _middle_is_in(inner: dict[str, Any], outer: dict[str, Any]) -> bool:
+    x, y = (inner["l"] + inner["r"]) / 2, (inner["b"] + inner["t"]) / 2
+    return outer["l"] <= x <= outer["r"] and outer["b"] <= y <= outer["t"]
+
+
 def _toc_rows_from_word_cells(word_cells: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Group word cells into visual TOC rows using shared y-position."""
     rows: list[dict[str, Any]] = []
@@ -963,11 +968,29 @@ def _extract_docling_parse_toc_page_rows(page: Any) -> list[dict[str, Any]]:
     return _toc_rows_from_word_cells(word_cells)
 
 
+def _join_toc_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The rows of one entry, as one row."""
+    boxes = [row["bbox"] for row in rows]
+    return {
+        "text": " ".join(" ".join(str(row["text"]).split()) for row in rows),
+        "bbox": {
+            "l": min(box["l"] for box in boxes),
+            "b": min(box["b"] for box in boxes),
+            "r": max(box["r"] for box in boxes),
+            "t": max(box["t"] for box in boxes),
+        },
+    }
+
+
 def _rebuild_toc_elements_from_page_rows(
     elements: list[dict[str, Any]],
     toc_page_rows: dict[int, list[dict[str, Any]]],
 ) -> list[dict[str, Any]]:
-    """Replace malformed TOC items with rows reconstructed from visible page words."""
+    """Replace malformed TOC items with rows reconstructed from visible page words.
+
+    A row inside the items it replaces that has no page number, and is not a
+    short label, begins an entry that wraps: it is kept with the rows after it,
+    up to the page number."""
     groups: dict[str, list[dict[str, Any]]] = {}
     for element in elements:
         if not isinstance(element, dict):
@@ -1002,6 +1025,11 @@ def _rebuild_toc_elements_from_page_rows(
             if not page_rows:
                 continue
 
+            replaced = [
+                entry["bbox"] for entry in group_entries
+                if entry.get("page") == page_index and isinstance(entry.get("bbox"), dict)
+            ]
+            wrapped: list[dict[str, Any]] = []
             started = found_caption
             for row in page_rows:
                 row_text = " ".join(str(row.get("text") or "").split()).strip()
@@ -1028,6 +1056,9 @@ def _rebuild_toc_elements_from_page_rows(
                     continue
 
                 if _looks_like_toc_entry(row_text):
+                    row = _join_toc_rows([*wrapped, row])
+                    row_text = row["text"]
+                    wrapped = []
                     if pending_group_heading:
                         if not _looks_like_structured_toc_section(row_text):
                             rebuilt_group.append({
@@ -1051,10 +1082,22 @@ def _rebuild_toc_elements_from_page_rows(
                     })
                     continue
 
-                if _looks_like_toc_group_heading(row_text):
+                if not wrapped and _looks_like_toc_group_heading(row_text):
                     pending_group_heading = row_text
                     pending_group_bbox = row.get("bbox")
-                    continue
+                elif any(_middle_is_in(row["bbox"], box) for box in replaced):
+                    wrapped.append(row)
+
+            if wrapped:
+                row = _join_toc_rows(wrapped)
+                rebuilt_group.append({
+                    "type": "toc_item",
+                    "page": page_index,
+                    "bbox": row["bbox"],
+                    "text": row["text"],
+                    "toc_group_ref": toc_group_ref,
+                    "toc_source": "word_rows",
+                })
 
         if rebuilt_group:
             replacements[toc_group_ref] = rebuilt_group
@@ -1085,12 +1128,12 @@ def _rebuild_toc_with_docling_parse(elements: list[dict], pdf_path: Path) -> lis
         return elements
 
     try:
-        from docling_parse.pdf_parser import DoclingPdfParser
+        from app.pipeline.docling_pages import open_pages
     except Exception:
         return elements
 
     try:
-        parser_doc = DoclingPdfParser(loglevel="fatal").load(str(pdf_path), lazy=True)
+        parser_doc = open_pages(pdf_path)
     except Exception as exc:
         logger.info("TOC word-row reconstruction unavailable for %s: %s", pdf_path.name, exc)
         return elements

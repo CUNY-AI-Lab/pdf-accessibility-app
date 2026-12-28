@@ -1,12 +1,12 @@
 """Prepare and tag page links, widgets and other annotations."""
 
+import logging
 import math
 from collections import Counter
 from typing import Any
 
 import pikepdf
 from docling_core.types.doc.page import TextCellUnit
-from docling_parse.pdf_parsers import DecodePageConfig
 
 from app.pipeline.tagger_fields import FieldPlace, field_box, field_key
 from app.pipeline.tagger_geometry import (
@@ -26,7 +26,6 @@ from app.pipeline.tagger_geometry import (
 from app.pipeline.tagger_link_labels import (
     _best_annotation_source_element,
     _infer_link_contents,
-    _infer_widget_accessible_name,
     _is_generated_label,
 )
 from app.pipeline.tagger_ownership import _best_bbox_match
@@ -35,20 +34,7 @@ from app.pipeline.tagger_structure import StructTreeBuilder
 from app.services.form_fields import button_option_name, name_widget_field, spoken_field
 from app.services.pdf_objects import pdf_text
 
-
-def _tagging_page_config() -> DecodePageConfig:
-    """Decode a page's text, links and widgets as docling-parse's default does.
-
-    The default also decodes every image on the page, re-encodes it as PNG and
-    keeps it in the page cache for the life of the document, so tagging a scan
-    held all of its image data at once. Tagging reads no images or shapes.
-    """
-    config = DecodePageConfig()
-    config.page_boundary = "crop_box"
-    config.do_sanitization = False
-    config.keep_bitmaps = False
-    config.keep_shapes = False
-    return config
+logger = logging.getLogger(__name__)
 
 
 def _get_docling_parse_page(parser_doc: Any | None, page_index: int) -> Any | None:
@@ -60,8 +46,9 @@ def _get_docling_parse_page(parser_doc: Any | None, page_index: int) -> Any | No
     try:
         if page_no > parser_doc.number_of_pages():
             return None
-        return parser_doc.get_page(page_no, config=_tagging_page_config())
-    except Exception:
+        return parser_doc.get_page(page_no)
+    except Exception as exc:
+        logger.warning("docling-parse could not read page %s: %s", page_no, exc)
         return None
 
 
@@ -140,40 +127,6 @@ def _build_docling_parse_page_hyperlinks(
 
     cache[page_index] = hyperlinks
     return hyperlinks
-
-
-def _build_docling_parse_page_widgets(
-    parser_doc: Any | None,
-    page_index: int,
-    cache: dict[int, list[dict]],
-) -> list[dict]:
-    """Extract widget rectangles and metadata from docling-parse for one page."""
-    if parser_doc is None:
-        return []
-    if page_index in cache:
-        return cache[page_index]
-
-    page = _get_docling_parse_page(parser_doc, page_index)
-    if page is None:
-        cache[page_index] = []
-        return []
-
-    widgets: list[dict] = []
-    for widget in getattr(page, "widgets", []) or []:
-        bbox = _rect_to_bbox(getattr(widget, "rect", None))
-        if not bbox:
-            continue
-        widgets.append({
-            "bbox": bbox,
-            "field_name": " ".join(str(getattr(widget, "widget_field_name", "") or "").split()).strip(),
-            "description": " ".join(str(getattr(widget, "widget_description", "") or "").split()).strip(),
-            "text": " ".join(str(getattr(widget, "widget_text", "") or "").split()).strip(),
-            "field_type": str(getattr(widget, "widget_field_type", "") or "").strip(),
-            "index": _as_positive_int(getattr(widget, "index", len(widgets) + 1), default=len(widgets) + 1),
-        })
-
-    cache[page_index] = widgets
-    return widgets
 
 
 # The share of an element a link covers when the element is the link.
@@ -407,7 +360,6 @@ def _tag_widget_annotations(
     page: pikepdf.Page,
     page_ref: pikepdf.Object,
     builder: StructTreeBuilder,
-    docling_page_widgets: list[dict[str, Any]] | None = None,
     page_elements: list[dict[str, Any]] | None = None,
     places: dict[tuple[float, ...], FieldPlace] | None = None,
 ) -> int:
@@ -427,15 +379,10 @@ def _tag_widget_annotations(
 
         _normalize_annotation_rect(annotation)
         if not pdf_text(annotation.get("/TU")).strip():
-            inferred_name = _infer_widget_accessible_name(
-                annotation, docling_page_widgets
-            ) or button_option_name(annotation)
-            if inferred_name:
-                annotation["/TU"] = pikepdf.String(inferred_name)
+            if option := button_option_name(annotation):
+                annotation["/TU"] = pikepdf.String(option)
         # A kid widget's /TU names one option; readers and PDF/UA take the
-        # field's name from the terminal field itself. docling-parse does not
-        # report every widget (choice fields, some radio buttons), so a field
-        # it leaves unnamed is named from its own /T.
+        # field's name from the terminal field itself.
         name_widget_field(annotation)
 
         if not getattr(annotation, "is_indirect", False):

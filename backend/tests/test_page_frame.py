@@ -10,6 +10,7 @@ import pytest
 from pdfminer.high_level import extract_pages
 from pdfminer.layout import LTChar
 
+from app.pipeline.docling_pages import open_pages
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.pdfium_text import PdfiumText
 from tests.pdf_fixtures import helvetica
@@ -49,6 +50,29 @@ def test_displayed_box_reads_its_word_in_user_space(tmp_path: Path, rotation: in
     with PdfiumText(path) as pdfium_text:
         frame = PageFrame.of(pdfium_text.document[0])
         assert pdfium_text.in_boxes(0, [frame.to_user_space(displayed)]) == "Corner"
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_links_are_placed_where_the_file_has_them(tmp_path: Path, rotation: int):
+    from app.pipeline.tagger import _items_in_user_space
+    from app.pipeline.tagger_annotations import _build_docling_parse_page_hyperlinks
+
+    place = [60, 250, 160, 270]
+    path = tmp_path / "page.pdf"
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(400, 300))
+    page.obj["/MediaBox"] = pikepdf.Array([30, 20, 430, 320])
+    page.obj["/Rotate"] = rotation
+    page.Annots = pdf.make_indirect(pikepdf.Array([pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Link, Rect=place,
+        A=pikepdf.Dictionary(S=pikepdf.Name.URI, URI=pikepdf.String("https://www.cuny.edu/")),
+    ))]))
+    pdf.save(path)
+
+    frame = PageFrame.of(pdfium.PdfDocument(path)[0])
+    links = _items_in_user_space(_build_docling_parse_page_hyperlinks(open_pages(path), 0, {}), frame)
+
+    assert [list(link["bbox"].values()) for link in links] == [pytest.approx(place)]
 
 
 def test_visible_box_is_the_crop_box_clipped_to_the_media_box(tmp_path: Path):

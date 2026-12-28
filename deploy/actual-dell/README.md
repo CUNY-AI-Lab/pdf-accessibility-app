@@ -28,6 +28,23 @@ docker compose pull && docker compose up -d
 curl -fsS http://127.0.0.1:5001/version
 ```
 
+We compared 1.43.0 with 1.35.0 on 1,732 test files on 2026-12-28 and stayed on
+1.35.0. The scores for reading order and tables were level or slightly better,
+but 1.43.0 has two faults to recheck before any update:
+
+- When a table is too long for the table model to finish, 1.43.0 discards the
+  rows it did read and returns one empty cell, with the text in a child of the
+  table that the app does not read. This happened in 8 files. 1.35.0 returns
+  the rows it read.
+- In scans whose text layer stretches words to fit the picture, 1.43.0 splits
+  words ("t o"). The finished files read correctly, because the app takes the
+  words it speaks from the PDF.
+
+1.35.0 has Pillow 12.3.0, which has known holes in reading JPEG and JPEG 2000
+pictures. PDFium draws the pages, and Pillow opened no picture while the service
+converted 11 PDFs with JPEG, JPEG 2000, fax and JBIG2 pictures. An image file
+sent straight to the service would reach Pillow. The app sends only PDFs.
+
 Tailscale Serve also publishes it to the tailnet as
 `https://actual-dell-1.taila37893.ts.net:8444`, which `worker/dev/e2e.mjs`
 uses.
