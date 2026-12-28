@@ -4317,6 +4317,7 @@ class RemediationPlan:
                     f"Nothing was changed in {where}, because the one at column {beside[0]} says those words. If they "
                     "belong here, write both in one call. If both hold them, send the same again."
                 )
+            was = dict(cell)
             for key in ("bbox", "drawn", "actual_text"):
                 cell.pop(key, None)
             cell["text"] = ""
@@ -4324,6 +4325,12 @@ class RemediationPlan:
                 any(written.items) or not self._is_scanned(elem, glyphs)
                 or not self._say_unread(page, place_in_table(elem, cell, glyphs), cell, written.text)
             ):
+                cell.update(was)
+                if was.get("drawn"):
+                    return (
+                        f"Nothing was changed: text recognition read nothing in {where}, so what is written there is "
+                        "spoken as plain words, without lists, headings or paragraphs."
+                    )
                 return f"There are no words in {where}. If another cell holds them, write both in one call."
             self._announce(page, [(cell, written.fields)])
             self._touched(page)

@@ -235,6 +235,11 @@ async def test_a_scanned_table_can_be_written_however_little_of_it_was_read(tmp_
     assert [line for line in plan.reading(0).splitlines() if line.startswith("<tr>")] == AS_PRINTED
     assert not plan.given_but_unheard(0)
     assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
+    # What can't be written there leaves it as it was.
+    assert not (await plan.handle_write_cells(0, [{"row": 2, "col": 2, "html": "<ul><li>Soup</li><li>Tea</li></ul>"}]))["ok"]
+    assert (await plan.handle_write_cells(0, [{"row": 0, "col": 0, "html": "Day"}]))["ok"]
+    await plan.read_back()
+    assert [line for line in plan.reading(0).splitlines() if line.startswith("<tr>")] == AS_PRINTED
     # It can be changed again, by itself or with the whole table.
     assert (await plan.handle_write_cells(0, [{"row": 2, "col": 2, "html": "Dinner"}]))["ok"]
     await plan.read_back()
