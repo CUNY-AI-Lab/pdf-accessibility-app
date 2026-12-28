@@ -112,6 +112,234 @@ async def test_the_files_own_words_are_spoken_not_the_models(tmp_path: Path) -> 
     assert "Presentationes" in plan.reading(0) and "Presentations" not in plan.reading(0)
 
 
+# The schedule as text recognition read it: letters taken for others, a mark for the edge of the paper,
+# two words run together.
+MISREAD = [
+    [("Oay", 72), ("Time", 172), ("Activity |", 272)],
+    [("Monday", 72), ("9:0O am", 172), ("Codreview", 272)],
+    [("1O:00 am", 172), ("Lunch", 272)],
+    [("Tuesday", 72), ("9:00 arn", 172), ("Cod review", 272)],
+]
+AS_PRINTED = [
+    "<tr><th>Day</th><th>Time</th><th>Activity</th></tr>",
+    "<tr><th>Monday</th><td>9:00 am</td><td>Cod review</td></tr>",
+    "<tr><td></td><td>10:00 am</td><td>Lunch</td></tr>",
+    "<tr><th>Tuesday</th><td>9:00 am</td><td>Cod review</td></tr>",
+]
+
+
+def _scanned(path: Path, read_as: list[list[tuple[str, float]]] | None = None) -> Path:
+    """The schedule as a picture, with what was read from it as text behind it."""
+    import pikepdf
+    from PIL import Image, ImageDraw
+
+    paper = Image.new("RGB", (612, 792), "white")
+    for r, row in enumerate(SCHEDULE):
+        for text, x in row:
+            ImageDraw.Draw(paper).text((x, 82 + 20 * r), text, fill="black")
+    _draw(path, read_as or MISREAD)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        image = pdf.make_stream(paper.tobytes())
+        image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+        image.Width, image.Height, image.BitsPerComponent = 612, 792, 8
+        image.ColorSpace = pikepdf.Name.DeviceRGB
+        page = pdf.pages[0]
+        page.Resources.XObject = pikepdf.Dictionary(Im0=image)
+        read = page.Contents.read_bytes().replace(b"BT ", b"BT 3 Tr ")
+        page.Contents = pdf.make_stream(b"q 612 0 0 792 0 0 cm /Im0 Do Q\n" + read)
+        pdf.save(path)
+    return path
+
+
+def _read_grid() -> dict[str, Any]:
+    """The same as the layout step got it, with the words as they were read."""
+    grid = _joined_grid()
+    words = [
+        ["Oay", "Time", "Activity |"],
+        ["Monday Tuesday", "9:0O am 1O:00 am 9:00 arn", "Codreview Lunch Cod review"],
+    ]
+    for cell in grid["cells"]:
+        cell["text"] = words[cell["row"]][cell["col"]]
+    return grid
+
+
+async def test_a_table_read_from_a_scan_says_what_was_written_for_it_at_once(tmp_path: Path) -> None:
+    plan = await _compiled(_scanned(tmp_path / "scan.pdf"), _structure([_read_grid()]))
+    assert "9:0O am 1O:00 am" in plan.reading(0)
+
+    made = await plan.handle_write_table([0], WRITTEN)
+    assert made["ok"] and "not_said_yet" not in made and "not_in_the_file" not in made
+    # What is only spaced otherwise is no other word to look at again.
+    changed = {(cell["row"], cell["col"]): cell["changes"] for cell in made["changed_words"]["cells"]}
+    assert changed.keys() == {(0, 0), (0, 2), (1, 1), (2, 1), (3, 1)}
+    assert changed[2, 1] == ['"1O:00" is now "10:00"']
+    checked = await plan.handle_compile_and_verify()
+    assert [line for line in plan.reading(0).splitlines() if line.startswith("<tr>")] == AS_PRINTED
+    assert not plan.given_but_unheard(0)
+    assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
+
+
+async def test_a_word_read_from_a_scan_that_was_left_out_stays_until_its_cell_is_settled(tmp_path: Path) -> None:
+    plan = await _compiled(_scanned(tmp_path / "scan.pdf"), _structure([_read_grid()]))
+    made = await plan.handle_write_table([0], WRITTEN.replace("Lunch", ""))
+    [waiting] = made["not_said_yet"]["cells"]
+    assert made["ok"] and "Lunch" in waiting
+    await plan.read_back()
+    read = plan.reading(0)
+    assert "Lunch" in read and "<th>Day</th>" in read and "<td>Lunch</td>" not in read
+
+    [row, col] = map(int, re.findall(r"row (\d), column (\d)", waiting)[0])
+    words = {(1, 2): "Cod review", (2, 1): "10:00 am", (3, 2): "Cod review"}[row, col]
+    settled = await plan.handle_write_cells(
+        0, [{"row": row, "col": col, "html": words}, {"row": 2, "col": 2, "html": "Lunch"}]
+    )
+    assert settled["ok"], settled
+    await plan.read_back()
+    assert [line for line in plan.reading(0).splitlines() if line.startswith("<tr>")] == AS_PRINTED
+
+
+async def test_a_cell_read_from_a_scan_can_be_written_whatever_it_was_read_as(tmp_path: Path) -> None:
+    plan = await _compiled(_scanned(tmp_path / "scan.pdf"), _structure([_read_grid()]))
+    assert (await plan.handle_write_table([0], WRITTEN))["ok"]
+    written = await plan.handle_write_cells(
+        0, [{"row": 0, "col": 0, "html": "Weekday"}, {"row": 2, "col": 1, "html": "11:30 pm"}]
+    )
+    assert written["ok"], written
+    await plan.read_back()
+    assert "<th>Weekday</th>" in plan.reading(0) and "<td>11:30 pm</td><td>Lunch</td>" in plan.reading(0)
+
+
+# Barely read at all: most words as others, and nothing for one cell.
+GARBLED = [
+    [("Oav", 72), ("Tnne", 150), ("Aciiviiv", 250)],
+    [("M0nd4v", 72), ("9:OO arn", 150), ("Codreview", 250)],
+    [("lO:OO 4rn", 150)],
+    [("Tuesday", 72), ("9:OO arn", 150), ("C0d", 250), ("rev1evv", 280)],
+]
+
+
+def _garbled_grid() -> dict[str, Any]:
+    grid = _joined_grid()
+    words = [["Oav", "Tnne", "Aciiviiv"], ["M0nd4v Tuesday", "9:OO arn lO:OO 4rn 9:OO arn", "Codreview C0d rev1evv"]]
+    for cell in grid["cells"]:
+        cell["text"] = words[cell["row"]][cell["col"]]
+    return grid
+
+
+async def test_a_scanned_table_can_be_written_however_little_of_it_was_read(tmp_path: Path) -> None:
+    plan = await _compiled(_scanned(tmp_path / "scan.pdf", GARBLED), _structure([_garbled_grid()]))
+    made = await plan.handle_write_table([0], WRITTEN)
+    assert made["ok"] and "not_said_yet" not in made and "not_in_the_file" not in made
+    checked = await plan.handle_compile_and_verify()
+    # Lunch was not read, so it is heard for the picture where its row and column are.
+    assert [line for line in plan.reading(0).splitlines() if line.startswith("<tr>")] == AS_PRINTED
+    assert not plan.given_but_unheard(0)
+    assert checked["visual_fidelity"]["zero_diff"] and not checked["verapdf"]["failed_rules"]
+    # What can't be written there leaves it as it was.
+    assert not (await plan.handle_write_cells(0, [{"row": 2, "col": 2, "html": "<ul><li>Soup</li><li>Tea</li></ul>"}]))["ok"]
+    assert (await plan.handle_write_cells(0, [{"row": 0, "col": 0, "html": "Day"}]))["ok"]
+    await plan.read_back()
+    assert [line for line in plan.reading(0).splitlines() if line.startswith("<tr>")] == AS_PRINTED
+    # It can be changed again, by itself or with the whole table.
+    assert (await plan.handle_write_cells(0, [{"row": 2, "col": 2, "html": "Dinner"}]))["ok"]
+    await plan.read_back()
+    assert "<td>Dinner</td>" in plan.reading(0) and "Lunch" not in plan.reading(0)
+    assert (await plan.handle_write_table([0], WRITTEN))["ok"]
+    await plan.read_back()
+    assert [line for line in plan.reading(0).splitlines() if line.startswith("<tr>")] == AS_PRINTED
+    assert "Dinner" not in plan.reading(0)
+
+
+async def test_words_added_from_the_picture_do_not_empty_other_cells_nothing_was_read_in(tmp_path: Path) -> None:
+    """In a December 2026 trial a fixer gave two numbers that were not read an
+    element each, as it was told to, and wrote the table with them. Fifteen
+    other cells that had not been read either then said nothing."""
+    read = [row if at != 2 else [] for at, row in enumerate(MISREAD)]
+    plan = await _compiled(_scanned(tmp_path / "scan.pdf", read), _structure([_read_grid()]))
+    added = plan.handle_speak_drawn_words(0, [275, 150, 380, 172], "10:00 am", "paragraph", None, None)
+    assert added["ok"], added
+    html = f"<table>{''.join(AS_PRINTED)}</table>"
+    made = await plan.handle_write_table([0, added["id"]], html)
+    assert made["ok"] and "not_in_the_file" not in made
+    await plan.read_back()
+    assert [line for line in plan.reading(0).splitlines() if line.startswith("<tr>")] == AS_PRINTED
+
+
+async def test_a_cell_nothing_was_read_in_says_what_is_written_for_it(tmp_path: Path) -> None:
+    plan = await _compiled(_scanned(tmp_path / "scan.pdf", GARBLED), _structure([_garbled_grid()]))
+    assert (await plan.handle_write_table([0], WRITTEN.replace("Lunch", "")))["ok"]
+    # Words that the cell beside it says are asked about first.
+    asked = await plan.handle_write_cells(0, [{"row": 2, "col": 2, "html": "10:00 am"}])
+    assert not asked["ok"] and "column 1" in asked["error"]
+    assert (await plan.handle_write_cells(0, [{"row": 2, "col": 2, "html": "Lunch"}]))["ok"]
+    await plan.read_back()
+    assert [line for line in plan.reading(0).splitlines() if line.startswith("<tr>")] == AS_PRINTED
+    # Where the file has the letters, a blank cell is blank.
+    plan = await _compiled(_draw(tmp_path / "set.pdf", GARBLED), _structure([_garbled_grid()]))
+    assert (await plan.handle_write_table([0], WRITTEN.replace("Lunch", "")))["ok"] is False
+
+
+# Lines of a transcript, as text recognition can draw them: the time over the number after it.
+LINES = [("9:36:14", "11", "you know"), ("9:36:15", "12", "we did"), ("9:36:23", "13", "at once"), ("9:36:26", "3", "yes")]
+
+
+@pytest.mark.parametrize("missed", [None, 0, 1, 3])
+async def test_cells_whose_words_were_read_over_each_other_keep_their_own(tmp_path: Path, missed: int | None) -> None:
+    read = [
+        [(f"{time} ", 72), *([] if row == missed else [(f"{number} ", 101)]), (said, 172)]
+        for row, (time, number, said) in enumerate(LINES)
+    ]
+    table = _element("table", "", 640) | {
+        "bbox": {"l": 70.0, "b": 636.0, "r": 400.0, "t": 712.0}, "num_rows": 1, "num_cols": 1,
+    }
+    table["cells"] = [{"row": 0, "col": 0, "text": " ".join(map(" ".join, LINES)), "bbox": table["bbox"]}]
+    plan = await _compiled(_scanned(tmp_path / "scan.pdf", read), _structure([table]))
+    rows = ["<tr>" + "".join(f"<td>{words}</td>" for words in line) + "</tr>" for line in LINES]
+    assert (await plan.handle_write_table([0], f"<table>{''.join(rows)}</table>"))["ok"]
+    await plan.read_back()
+    assert [line for line in plan.reading(0).splitlines() if line.startswith("<tr>")] == rows
+    # They can be written again one by one.
+    assert (await plan.handle_write_cells(0, [{"row": 2, "col": 0, "html": "9:36:28"}, {"row": 2, "col": 1, "html": "18"}]))["ok"]
+    await plan.read_back()
+    assert "<tr><td>9:36:28</td><td>18</td><td>at once</td></tr>" in plan.reading(0)
+
+
+async def test_each_paragraph_or_item_of_a_scanned_cell_says_what_was_written_for_it(tmp_path: Path) -> None:
+    read = [
+        [("1:04 Tne owls", 72), ("- bring a coal", 250)],
+        [("4:05 hunt at night.", 72), ("- bring a hat", 250)],
+        [("1:06 Hcrons fish", 72)],
+        [("1:07 until dawn.", 72)],
+    ]
+    table = _element("table", "", 640) | {
+        "bbox": {"l": 70.0, "b": 636.0, "r": 420.0, "t": 712.0}, "num_rows": 1, "num_cols": 2,
+        "cells": [
+            {"row": 0, "col": 0, "text": "", "bbox": {"l": 70.0, "b": 636.0, "r": 240.0, "t": 712.0}},
+            {"row": 0, "col": 1, "text": "", "bbox": {"l": 245.0, "b": 636.0, "r": 420.0, "t": 712.0}},
+        ],
+    }
+    plan = await _compiled(_scanned(tmp_path / "scan.pdf", read), _structure([table]))
+    html = (
+        "<table><tr><td><p>1:04 The owls 1:05 hunt at night.</p><p>1:06 Herons fish 1:07 until dawn.</p></td>"
+        "<td><ul><li>bring a coat</li><li>bring a hat</li></ul></td></tr></table>"
+    )
+    done = await plan.handle_write_table([0], html)
+    assert done["ok"] and [cell["col"] for cell in done["changed_words"]["cells"]] == [0, 1]
+    await plan.read_back()
+    says = plan.reading(0)
+    assert "<p>1:04 The owls 1:05 hunt at night.</p> <p>1:06 Herons fish 1:07 until dawn.</p>" in says
+    assert "<ul><li>bring a coat</li> <li>bring a hat</li></ul>" in says
+    assert plan.given_but_unheard(0) == []
+    # One can be written again, and words that nothing stands for are asked about first.
+    again = "<p>1:04 The owls 1:05 hunt at night.</p><p>1:06 Herons fish</p>"
+    asked = await plan.handle_write_cells(0, [{"row": 0, "col": 0, "html": again}])
+    assert not asked["ok"] and "until dawn" in asked["error"]
+    again = again.replace("fish", "wade 1:07 until dawn.")
+    assert (await plan.handle_write_cells(0, [{"row": 0, "col": 0, "html": again}]))["ok"]
+    await plan.read_back()
+    assert "Herons wade 1:07 until dawn.</p>" in plan.reading(0) and "fish" not in plan.reading(0)
+
+
 async def test_cells_drawn_with_no_gap_between_them_are_told_apart(tmp_path: Path) -> None:
     # Helvetica's "Evidence" is 48.7 points wide at this size, so "Data" touches it.
     rows = [[("Goal", 72), ("Plan", 120)], [("Evidence", 72), ("Data collection", 120)]]
@@ -379,6 +607,43 @@ async def test_what_was_taken_for_one_table_can_be_written_as_two(tmp_path: Path
     spoken = plan.reading(0)
     assert spoken.count("<table>") == 2
     assert spoken.index("Lunch") < spoken.rindex("<table>") < spoken.index("Tuesday")
+
+
+def test_tables_side_by_side_take_no_words_from_each_other() -> None:
+    glyphs = _set_in_lines([
+        "1  A. Yes.             1  A. No.",
+        "2  Q. And the boat?    2  Q. And the dock?",
+        "3  A. Yes. The         3  A. The",
+        "4  boat was there.     4  dock was gone.",
+        "1  Q. The boat?        1  A. Yes.",
+        "2  A. Yes. The         2  Q. The dock?",
+        "3  boat.               3  A. No.",
+    ])
+    # The left side to its end, then the right.
+    sides = [
+        ["A. Yes.", "Q. And the boat?", "A. Yes. The", "boat was there."], ["Q. The boat?", "A. Yes. The", "boat."],
+        ["A. No.", "Q. And the dock?", "A. The", "dock was gone."], ["A. Yes.", "Q. The dock?", "A. No."],
+    ]
+    table = parse_table("".join(
+        "<table>" + "".join(f"<tr><td>{n}</td><td>{said}</td></tr>" for n, said in enumerate(side, 1)) + "</table>"
+        for side in sides
+    ))
+    found = place_words(table, glyphs)
+    assert found.share == 1.0 and not found.unwritten and not found.missing
+    assert [cell.spoken for cell in table.cells] == [cell.text for cell in table.cells]
+    boxes = cell_boxes(table.cells)
+    left, right = boxes[: len(boxes) // 2], boxes[len(boxes) // 2 :]
+    assert max(box["r"] for own in left for box in own) < min(box["l"] for own in right for box in own)
+
+
+def test_a_cell_that_shares_a_misread_word_with_the_next_says_all_that_was_written() -> None:
+    glyphs = _set_in_lines(["Logan Airport.10:53  Q. Yes."])
+    for glyph in glyphs:
+        glyph.recognized = True
+    table = parse_table("<table><tr><td>Logan Airport.</td><td>10:53</td><td>Q. Yes.</td></tr></table>")
+    place_words(table, glyphs)
+    says = [{item: made.written for item, made in cell.corrections.items()} for cell in table.cells]
+    assert says == [{None: "Logan Airport."}, {None: "10:53"}, {}]
 
 
 async def test_paragraphs_can_be_made_one_table_and_others_keep_their_words(tmp_path: Path) -> None:
@@ -889,12 +1154,11 @@ async def test_a_cell_is_found_by_its_words_when_one_has_them(tmp_path: Path) ->
     assert "row 2, column 1; row 3, column 1" in twice["error"]
 
 
-async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
+def _two_pages(path: Path, head: list[list[str]], tail: list[list[str]]) -> Path:
+    """A table that goes on over the page."""
     import pikepdf
 
-    head = [["Day", "Rules"], ["Monday", "Bring a card, and"]]
-    tail = [["", "sign in at the desk"], ["Tuesday", "Closed"]]
-    path = _draw_grid(tmp_path / "t.pdf", head)
+    _draw_grid(path, head)
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:
         pdf.pages.append(pdf.pages[0])
         pdf.pages[1].Contents = pdf.make_stream(
@@ -904,6 +1168,29 @@ async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
             )
         )
         pdf.save(path)
+    return path
+
+
+async def test_words_corrected_in_a_row_cut_by_a_page_break_are_known_to_be_heard(tmp_path: Path) -> None:
+    """In a December 2026 trial a fixer was told that none of these were heard,
+    though they all were, and spent 125 requests on putting that right."""
+    head, tail = [["29", "Swifts nest"], ["29", "Owls hunt"]], [["1", "after dark"], ["2", "Herons fish"]]
+    path = _two_pages(tmp_path / "t.pdf", head, tail)
+    plan = await _compiled(path, _structure([_grid(head), _grid(tail, page=1)], pages=2))
+    assert plan.handle_update_cells(0, [{"row": row, "col": 0, "actual_text": "25"} for row in (0, 1)])["ok"]
+    done = plan.handle_update_table(0, continues_on_next_page=True, row_continues_on_next_page=True)
+    assert done["joined_to_next_page"]["cells_heard_as_one"] == ["25 + 1", "Owls hunt + after dark"]
+    await plan.read_back()
+    assert f"<td>25 {CONTINUES}</td>" in plan.reading(0) and "29" not in plan.reading(0)
+    assert plan.given_but_unheard(0) == []
+
+
+async def test_a_row_cut_by_a_page_break_is_one_row(tmp_path: Path) -> None:
+    import pikepdf
+
+    head = [["Day", "Rules"], ["Monday", "Bring a card, and"]]
+    tail = [["", "sign in at the desk"], ["Tuesday", "Closed"]]
+    path = _two_pages(tmp_path / "t.pdf", head, tail)
     plan = await _compiled(path, _structure([_grid(head), _grid(tail, page=1)], pages=2))
     assert plan.handle_update_table(0, header_rows=1, header_cols=1)["ok"]
     assert plan.handle_update_table(1, header_rows=0, header_cols=1)["ok"]

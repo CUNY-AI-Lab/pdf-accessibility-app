@@ -125,17 +125,19 @@ PAGE_TOOLS = [
     ),
     _tool(
         "update_table",
-        "Set how many rows and columns of a table are headers, its caption, that it is only a "
+        "Set how many rows and columns of a table are headers, that it is only a "
         "layout grid, or whether it is one table with the last table on the page before "
         "(`continued_from_page_before`) or the first on the next (`continues_on_next_page`): the "
         "header row is then the one it began with, and `header_cols` counts for all its pages. The "
         "two `row_` fields say whether a row was cut in two at that page break. Its rows and columns "
-        "stay as they are: two rows run together, or a cell in the wrong place, take write_table.",
+        "stay as they are: two rows run together, or a cell in the wrong place, take write_table. "
+        "A layout grid is still heard row by row: words that run on down the page beside others take "
+        "write_table, with a table for each, or take_apart_table. "
+        "A title printed with the table is an element of its own, of type `caption`.",
         {
             "id": INTEGER,
             "header_rows": {"type": "integer", "minimum": 0, "maximum": 5},
             "header_cols": {"type": "integer", "minimum": 0, "maximum": 5},
-            "caption": TEXT,
             "is_layout_table": FLAG,
             "continued_from_page_before": FLAG,
             "row_continued_from_page_before": FLAG,
@@ -187,9 +189,11 @@ PAGE_TOOLS = [
         "text inside a figure. `ids` "
         "are all the elements that hold its words, those add_drawn_element made of words that are "
         "only drawn among them; words of theirs outside the table become elements of their own. `html` is the whole table as this page prints "
-        "it, or several <table>s if it is really more than one, with <table>, <tr>, <th>, <td>, colspan and rowspan; on a <th> that heads its row, put "
+        "it, or several <table>s if it is really more than one, in the order they are read, also where they are printed side by side, with <table>, <tr>, <th>, <td>, colspan and rowspan; on a <th> that heads its row, put "
         'scope="row". A cell can hold lists (<ul> or <ol>, with <li>, without their bullets), lists inside their items, headings (<h1> to <h6>), a <p> for each paragraph when it has several, and a <table> printed inside it. <table continued> is the rest of a table that began on the page before, and <tr continued> its first row, if the page break cut that row; in its cells, <p continued>, <li continued> or <table continued> is the rest of what each cell broke off, heard as one with it; what begins on this page is not continued. Copy every word into its cell and leave empty cells empty. A form field goes in its cell as [Field 0], with its index. What is spoken is '
-        "still the file's own text: your words only show which cell each belongs in.",
+        "still the file's own text: your words only show which cell each belongs in. Where text recognition read "
+        "the words from a picture, such as a scan, what you write is spoken in their place, also in a cell it read "
+        "nothing in, so write each cell as the picture shows it.",
         {"ids": {**_list(INTEGER), "minItems": 1}, "html": TEXT},
         "ids",
         "html",
@@ -311,6 +315,11 @@ PAGE_TOOLS = [
     ),
     _tool("inspect_pages", "See up to 4 pages again, with their elements as they are now.", {"pages": _list(PAGE)}, "pages"),
     _tool(
+        "undo",
+        "Take back all that your last changes did, when they did more than you meant or made things worse. "
+        "Call it by itself, and again to take back the changes before those.",
+    ),
+    _tool(
         "finish",
         "Your work is done. Call it in the same turn as your last changes. The file is then made "
         "and checked for you, and you hear about anything still wrong.",
@@ -357,7 +366,8 @@ DOCUMENT_TOOLS = [
     ),
     _tool(
         "bulk_update_elements",
-        "Change every element that matches a filter, such as a header repeated on each page.",
+        "Change every element that matches a filter, such as a header repeated on each page. Say which "
+        "elements by their `type`, their words, or both.",
         {
             "filter": _object(
                 {
@@ -566,7 +576,6 @@ def _run_plain(plan: RemediationPlan, name: str, args: dict[str, Any]) -> dict[s
                 int(args["id"]),
                 args.get("header_rows"),
                 args.get("header_cols"),
-                args.get("caption"),
                 args.get("is_layout_table"),
                 args.get("continued_from_page_before"),
                 args.get("row_continued_from_page_before"),

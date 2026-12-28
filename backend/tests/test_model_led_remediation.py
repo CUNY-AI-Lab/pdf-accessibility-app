@@ -4896,6 +4896,170 @@ async def test_pages_are_compared_once_each_of_them_is_done(tmp_path: Path) -> N
     assert not told[0] and told[-1]
 
 
+@pytest.mark.parametrize("kind", ["other", "list"])
+@pytest.mark.parametrize("goes_by_most", [False, True])
+async def test_a_page_put_right_is_not_made_like_the_rest_again(
+    tmp_path: Path, goes_by_most: bool, kind: str
+) -> None:
+    """In a December 2026 trial one page's reader had two columns taken apart.
+    The document's reader then had that page made like the others, which were
+    all still wrong, and the two went on undoing each other."""
+    names = [("Ada Alba", 12, 600), ("Ben Bose", 12, 580)]
+    path = _pdf(tmp_path / "names.pdf", [names] * 3)
+    together = [_element("paragraph", "Ada Alba Ben Bose", 600, page=page) for page in range(3)]
+    for element in together:
+        element["bbox"]["b"] = 576.0
+    asked = "Two names are heard as one"
+
+    def review(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            claim = text.rpartition("The reported problem")[2]
+            if "Join them" in claim:
+                return _say(json.dumps({"real": asked not in claim, "why": "They are two names."}))
+            return _say(json.dumps({"real": "Ada Alba Ben" in text, "why": "seen"}))
+        if not _is_document_review(text):
+            joined = "Page 2, as a screen reader speaks it:\nAda Alba Ben" in text
+            return _found(
+                *[{"page": 2, "kind": "list", "quote": "Ada Alba Ben Bose", "problem": asked, "fix": "Part them"}] * joined
+            )
+        if "page 2: 2 paragraphs" not in text or "page 1: 2 paragraphs" in text:
+            return _found()
+        if goes_by_most:
+            join = {"page": 2, "kind": kind, "quote": "2 paragraphs", "problem": "Unlike the rest", "fix": "Join them"}
+            return _found(*[join] * ("Join them" not in text))
+        told = f"page 2: {asked}" in text
+        return _found(
+            *(
+                {"page": page, "kind": kind, "quote": f"page {page}", "problem": asked, "fix": "Part them"}
+                for page in (1, 3)
+                if told
+            )
+        )
+
+    def fix(text: str) -> dict[str, Any]:
+        def part(eid: int) -> tuple[str, dict[str, Any]]:
+            parts = [{"starts_with": name, "type": "paragraph"} for name in ("Ada", "Ben")]
+            return "split_element", {"id": eid, "parts": parts}
+
+        assert "Unlike the rest" not in text
+        if asked not in text:
+            return _call(("finish", {"summary": "Looks right."}))
+        # How a page is put together is for whoever looks after that page.
+        pages = [page - 1 for page in (1, 2, 3) if f"Your job is page {page}" in text]
+        if not pages:
+            assert kind == "other"
+            pages = [0, 2]
+        return _call(*(part(page) for page in pages), ("finish", {"summary": "One each."}))
+
+    result = await _run(path, _structure(together, 3), Model("fixer", fix), [Model("a", review)])
+    assert result.audit["review"] == "passed", result.audit["unresolved"]
+    spoken = [e["text"] for e in result.structure_json["elements"] if e["page"] == 1]
+    assert spoken == ["Ada Alba", "Ben Bose"]
+    assert len(result.structure_json["elements"]) == (4 if goes_by_most else 6)
+
+
+async def test_what_was_decided_about_a_repeated_line_does_not_drop_reports_that_quote_it(tmp_path: Path) -> None:
+    """In a December 2026 trial it was decided that a line printed on every page
+    is no problem. The document's reader then said of 15 pages that two columns
+    were heard mixed, and quoted that line each time: all 15 were taken for
+    what had been decided, and nobody was told."""
+    names = [("Ada Alba", 12, 600), ("Ben Bose", 12, 580), (NOTICE, 12, 40)]
+    path = _pdf(tmp_path / "names.pdf", [names] * 3)
+    elements = []
+    for page in range(3):
+        together = _element("paragraph", "Ada Alba Ben Bose", 600, page=page)
+        together["bbox"]["b"] = 576.0
+        apart = [_element("paragraph", "Ada Alba", 600, page=page), _element("paragraph", "Ben Bose", 580, page=page)]
+        elements += [*([together] if page else apart), _element("paragraph", NOTICE, 40, page=page)]
+    uneven, mixed = "Not spoken alike on every page", "Two names are heard as one"
+    judged: list[str] = []
+
+    def review(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            claim = text.rpartition("The reported problem")[2]
+            judged.append(claim)
+            return _say(json.dumps({"real": mixed in claim and "\nAda Alba Ben" in text, "why": "seen"}))
+        if not _is_document_review(text):
+            return _found()
+        if "page 1: " not in text:
+            return _found({"page": 1, "kind": "other", "quote": NOTICE, "problem": uneven})
+        wrong = [page for page in (2, 3) if f"page {page}: 2 paragraphs" in text]
+        return _found(*({"page": page, "kind": "other", "quote": NOTICE, "problem": mixed} for page in wrong))
+
+    def fix(text: str) -> dict[str, Any]:
+        def part(eid: int) -> tuple[str, dict[str, Any]]:
+            parts = [{"starts_with": name, "type": "paragraph"} for name in ("Ada", "Ben")]
+            return "split_element", {"id": eid, "parts": parts}
+
+        if mixed in text:
+            named = [eid for page, eid in ((2, 3), (3, 5)) if f'"page": {page}, "kind"' in text]
+            return _call(*map(part, named), ("finish", {"summary": "One each."}))
+        if uneven in text:
+            return _call(("dispute_problem", {"problem_id": "P1", "reason": "It is."}), ("finish", {"summary": "Nothing to do."}))
+        return _call(("finish", {"summary": "Looks right."}))
+
+    result = await _run(path, _structure(elements, 3), Model("fixer", fix), [Model("a", review)])
+    assert result.audit["review"] == "passed", result.audit["unresolved"]
+    spoken = [e["text"] for e in result.structure_json["elements"] if e["text"] != NOTICE]
+    assert spoken == ["Ada Alba", "Ben Bose"] * 3
+    # Its words were decided on before, so a judge first saw that this is another matter.
+    assert sum(mixed in claim for claim in judged) == 2 and sum(uneven in claim for claim in judged) == 1
+
+
+async def test_a_change_to_every_page_can_be_taken_back(tmp_path: Path) -> None:
+    """In a December 2026 trial the document's fixer meant to silence a footer,
+    silenced 42 pages, saw it at once and had no way to put them back."""
+    bodies = ["Herons nest by the river.", "Owls hunt after dark.", "Swifts leave in August."]
+    path = _pdf(tmp_path / "pages.pdf", [[(body, 12, 600), (NOTICE, 12, 40)] for body in bodies])
+    structure = _structure(
+        [
+            element
+            for page, body in enumerate(bodies)
+            for element in (_element("paragraph", body, 600, page=page), _element("paragraph", NOTICE, 40, page=page))
+        ],
+        pages=3,
+    )
+
+    def silence(**which: str | int) -> dict[str, Any]:
+        return _call(("bulk_update_elements", {"filter": which, "set": {"type": "artifact"}}))
+
+    undo, finish = ("undo", {}), ("finish", {"summary": "Done."})
+    plan = await _compiled(path, structure)
+    fixer = Model(
+        "fixer",
+        _script(
+            silence(min_page=1, max_page=3), silence(type="paragraph"), _call(finish), _call(undo, finish), _call(undo),
+            _call(undo), _call(("set_title", {"title": "Minutes"}), ("get_document_map", {})), _call(undo), _call(finish),
+        ),
+    )
+    was = plan.plan_digest()
+    fixers = Fixers(plan, fixer, Reviewers(plan, [], "low"), "", "low")  # type: ignore[arg-type]
+    run = await fixers.fix((None,))
+
+    said = [now.removeprefix(before) for before, now in zip(fixer.sent, fixer.sent[1:], strict=False)]
+    assert "takes in everything" in said[0]
+    assert "What is different on page 3" in said[1]
+    assert "not finished" in said[2] and all(f"On page {page}: Still never spoken" in said[2] for page in (1, 2, 3))
+    assert "by itself" in said[3]
+    assert '"as_it_was":[1,2,3]' in said[4].replace(" ", "") and bodies[2] in said[4]
+    assert "nothing that is left" in said[5]
+    assert run.ended == "finished" and plan.plan_digest() == was
+    assert all(body in plan.reading(page) and NOTICE in plan.reading(page) for page, body in enumerate(bodies))
+
+
+async def test_taking_back_a_change_leaves_what_others_did_since(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "pages.pdf", [[(BODY, 12, 600), (NOTICE, 12, 40)] for _ in range(2)])
+    elements = [_element("paragraph", text, y, page=page) for page in range(2) for text, y in ((BODY, 600), (NOTICE, 40))]
+    plan = await _compiled(path, _structure(elements, pages=2))
+    before = {page: plan.page_snapshot(page) for page in range(2)}, plan.document_snapshot()
+    plan.handle_bulk_update({"type": "paragraph"}, {"type": "artifact"})
+    change = plan.change_since(*before)
+    plan.handle_update_elements([{"id": 1, "type": "heading", "level": 2}])
+
+    assert plan.take_back(change) == [0]
+    assert [e["type"] for e in plan.elements] == ["paragraph", "heading", "paragraph", "paragraph"]
+
+
 async def test_the_documents_fixer_is_shown_what_it_changed_and_no_more(tmp_path: Path) -> None:
     """One change can be to every page, and a long document has many."""
     path = _pdf(tmp_path / "pages.pdf", [[(BODY, 12, 600), (NOTICE, 12, 40)] for _ in range(3)])

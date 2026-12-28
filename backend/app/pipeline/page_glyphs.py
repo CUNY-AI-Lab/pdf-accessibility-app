@@ -167,7 +167,7 @@ def code_spans(font, string: bytes) -> list[tuple[int, int]]:
 
 
 def is_in_passage(passage: dict[str, Any], at: tuple[float, float] | None) -> bool:
-    """Whether a letter inside a passage's boxes is one of the passage's.
+    """Whether a letter inside a passage's boxes, or a table cell's, is its own.
     Where other words are drawn inside them too, over its own or between them,
     the passage has the points its own ``letters`` are drawn at and those of
     the ``other_letters``, and the letter is of the nearer. PDF readers
