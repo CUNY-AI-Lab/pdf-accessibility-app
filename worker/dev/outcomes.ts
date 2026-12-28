@@ -19,10 +19,11 @@
  *     [--price-in 0.53 --price-out 2.66] [--json]
  *
  * Needs CLOUDFLARE_API_TOKEN (Workers Observability read) and
- * CLOUDFLARE_ACCOUNT_ID. The Gateway does not report a cost per call, so the
- * events' cost is usually 0; --price-in and --price-out (USD per million
- * prompt and completion tokens, the model's catalog price) estimate it from
- * the tokens.
+ * CLOUDFLARE_ACCOUNT_ID. The Gateway does not report a cost per call. The
+ * runner works out each event's cost from its tokens (LLM_PRICES); an event
+ * from before it did has a cost of 0. --price-in and --price-out (USD per
+ * million prompt and completion tokens, the model's catalog price) estimate
+ * the cost of all the tokens, as if none were cached.
  */
 import { parseArgs } from "node:util";
 import { z } from "zod";

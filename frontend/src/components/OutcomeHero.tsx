@@ -1,6 +1,6 @@
 import { Link } from "react-router-dom";
 import { apiUrl } from "../api/client";
-import { complianceOutcome, type ReviewContext } from "../state/jobView";
+import { complianceOutcome, OUTCOME_TITLES, type ReviewContext } from "../state/jobView";
 import type { TerminalJobStatus } from "../types";
 import { pluralize } from "../utils/format";
 import DownloadButton from "./DownloadButton";
@@ -82,7 +82,7 @@ export default function OutcomeHero({
           </div>
           <div className="flex-1">
             <h2 className="font-display text-xl text-ink mb-1">
-              {outcome === "passed" ? "Your PDF is ready" : "Processing finished"}
+              {OUTCOME_TITLES[outcome]}
             </h2>
             <p className="text-sm text-ink-muted leading-relaxed">
               {reviewContextStatus !== "ready"
@@ -134,7 +134,7 @@ export default function OutcomeHero({
         </div>
         <div className="flex-1">
           <h2 className="font-display text-xl text-ink mb-1">
-            Needs manual fixes
+            {OUTCOME_TITLES.needs_fixes}
           </h2>
           <p className="text-sm text-ink-muted leading-relaxed">
             {blockingIssueCount && blockingIssueCount > 0

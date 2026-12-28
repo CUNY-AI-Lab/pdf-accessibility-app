@@ -252,7 +252,7 @@ def test_docling_transition_contract():
         ("resubmitting", "unknown_submission"), ("resubmitting", "polling"),
         ("resubmitting", "failed"), ("resubmitting", "timed_out"), ("resubmitting", "cancelled"),
         ("polling", "fetching"), ("polling", "failed"), ("polling", "timed_out"), ("polling", "cancelled"),
-        ("fetching", "succeeded"), ("fetching", "failed"), ("fetching", "timed_out"), ("fetching", "cancelled"),
+        ("polling", "resubmitting"), ("fetching", "succeeded"), ("fetching", "failed"), ("fetching", "timed_out"), ("fetching", "cancelled"),
     }
     _assert_transitions(DoclingPhase, allowed, lambda s: DoclingConversion(phase=s), lambda a, t: a.transition(t))
 
@@ -261,8 +261,7 @@ async def _no_delay(_):
     pass
 
 
-@pytest.mark.parametrize("failure", [httpx.ConnectError("connect"), httpx.ConnectTimeout("connect"),
-                                      httpx.PoolTimeout("pool"), httpx.ReadTimeout("lost"),
+@pytest.mark.parametrize("failure", [httpx.PoolTimeout("pool"), httpx.ReadTimeout("lost"),
                                       httpx.RemoteProtocolError("lost"), httpx.WriteTimeout("partial upload"),
                                       502, 503, 504, {}])
 @pytest.mark.asyncio
@@ -341,6 +340,62 @@ async def test_docling_one_deadline_includes_submission_and_polling():
     assert time.monotonic() - start < 0.5
     assert conversion.phase is DoclingPhase.TIMED_OUT
     assert calls == ["POST"]
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+@pytest.mark.asyncio
+async def test_docling_deadline_leaves_out_the_wait_behind_other_files(monkeypatch, stuck):
+    actual_sleep = asyncio.sleep
+    monkeypatch.setattr(docling_io.asyncio, "sleep", lambda _delay: actual_sleep(0.03))
+    line = [("pending", 3)] * 50 if stuck else [
+        ("pending", 3), ("pending", 3), ("pending", 2), ("pending", 1), ("started", None), ("started", None), ("success", None)]
+    async def handler(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"task_id": "task"})
+        if "poll" in request.url.path:
+            status, place = line.pop(0)
+            return httpx.Response(200, json={"task_status": status, "task_position": place})
+        return httpx.Response(200, json={"document": {"json_content": {"texts": []}}})
+    conversion = DoclingConversion()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        run = conversion.run(client, "https://docling.test", 0.12)
+        if stuck:
+            with pytest.raises(TimeoutError):
+                await run
+        else:
+            await run
+    assert conversion.phase is (DoclingPhase.TIMED_OUT if stuck else DoclingPhase.SUCCEEDED)
+
+
+@pytest.mark.parametrize("comes_back", [True, False])
+@pytest.mark.asyncio
+async def test_docling_restart_is_waited_out_and_the_lost_file_sent_again(monkeypatch, comes_back):
+    actual_sleep = asyncio.sleep
+    monkeypatch.setattr(docling_io.asyncio, "sleep", lambda _delay: actual_sleep(0.01))
+    calls = []
+    async def handler(request):
+        calls.append(request.method)
+        if len(calls) == 1:
+            return httpx.Response(200, json={"task_id": "lost"})
+        if len(calls) < 9 or not comes_back:
+            raise httpx.ConnectError("down")
+        if request.method == "POST":
+            return httpx.Response(200, json={"task_id": "again"})
+        if request.url.path.endswith("/lost"):
+            return httpx.Response(404)
+        if "poll" in request.url.path:
+            return httpx.Response(200, json={"task_status": "success"})
+        return httpx.Response(200, json={"document": {"json_content": {"texts": []}}})
+    conversion = DoclingConversion()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        run = conversion.run(client, "https://docling.test", 5 if comes_back else 0.1)
+        if comes_back:
+            await run
+        else:
+            with pytest.raises(TimeoutError):
+                await run
+    assert conversion.phase is (DoclingPhase.SUCCEEDED if comes_back else DoclingPhase.TIMED_OUT)
+    assert calls.count("POST") == (2 if comes_back else 1)
 
 
 @pytest.mark.asyncio
@@ -743,8 +798,7 @@ async def test_docling_deadline_expires_during_poll_retry_backoff(monkeypatch):
     assert calls == ["POST", "GET"]
 
 
-@pytest.mark.parametrize("failure", [httpx.ConnectError("connect"), httpx.ConnectTimeout("connect"),
-                                      httpx.PoolTimeout("pool"), httpx.ReadTimeout("lost"),
+@pytest.mark.parametrize("failure", [httpx.PoolTimeout("pool"), httpx.ReadTimeout("lost"),
                                       httpx.RemoteProtocolError("lost"), httpx.WriteTimeout("upload"),
                                       502, 503, 504, {}])
 @pytest.mark.asyncio

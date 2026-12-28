@@ -5,6 +5,7 @@ from pathlib import Path
 from app.config import Settings
 from app.models import Job
 from app.pipeline import ocr
+from app.pipeline.corrected_text import finish_corrections
 from app.pipeline.fonts.diagnostics import _inspect_font_diagnostics
 from app.pipeline.fonts.embedding import _embed_system_fonts, _rewrite_pdf_with_ghostscript_embed
 from app.pipeline.fonts.ocr_unicode import _recover_tounicode_by_ocr
@@ -72,8 +73,12 @@ def _font_remediation_lanes(
     pdf_features: dict[str, int | bool],
     settings: Settings,
     unicode_gate: dict[str, object] | None = None,
+    words_settled: bool = False,
 ) -> tuple[list[str], list[str]]:
-    """Choose remediation lanes based on rule family and document risk profile."""
+    """Choose remediation lanes based on rule family and document risk profile.
+
+    With ``words_settled``, the document's words have been checked against its
+    pages, and no lane may read them again."""
     error_rule_ids = [str(v.rule_id) for v in violations if v.severity == "error"]
     has_embed_rules = any(
         any(marker in rule_id for marker in FONT_EMBED_RULE_MARKERS) for rule_id in error_rule_ids
@@ -112,7 +117,11 @@ def _font_remediation_lanes(
 
     # OCR-based lanes are only used for Unicode/.notdef families and only when low-risk.
     if has_unicode_rules:
-        ocr_skip_reasons = _ocr_lane_skip_reasons(classification, pdf_features, settings)
+        ocr_skip_reasons = (
+            ["the words were checked against the pages"]
+            if words_settled
+            else _ocr_lane_skip_reasons(classification, pdf_features, settings)
+        )
         if ocr_skip_reasons:
             skipped.append("OCR lanes skipped: " + "; ".join(ocr_skip_reasons))
         else:
@@ -377,10 +386,11 @@ async def _attempt_font_lane(
                         preprocess_details["refreshed_figures"] = refreshed_figures
                     else:
                         # A rebuilt structure does not know which pages the
-                        # OCR step forced; keep their review advisory.
-                        forced_key = ocr.FORCED_OCR_PAGES_KEY
-                        if isinstance(structure_json, dict) and forced_key in structure_json:
-                            candidate_structure_json[forced_key] = structure_json[forced_key]
+                        # OCR step forced or read again; keep them for the
+                        # fidelity checks.
+                        for key in (ocr.FORCED_OCR_PAGES_KEY, ocr.REREAD_PAGES_KEY):
+                            if isinstance(structure_json, dict) and key in structure_json:
+                                candidate_structure_json[key] = structure_json[key]
                         effective_structure_json = candidate_structure_json
                         preprocess_details["structure_refreshed"] = True
                         preprocess_details["structure_elements"] = len(
@@ -408,6 +418,7 @@ async def _attempt_font_lane(
             alt_texts=reviewed_alts,
             original_filename=job.original_filename or "",
         )
+        await finish_corrections(tagging_result, effective_structure_json)
         validation_target = tagging_result.output_path
     else:
         remediation_output = remediation_input

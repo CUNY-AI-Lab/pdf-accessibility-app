@@ -1,9 +1,11 @@
+import { useEffect, useRef } from "react";
 import { useMachine } from "../hooks/useMachine";
+import { announce } from "../state/announcer";
 import { disclosureTransition, type DisclosureState } from "../state/modes";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useJob, useReviewContext } from "../api/jobs";
 import { useDeleteConfirmation } from "../hooks/useDeleteConfirmation";
-import { downloadCapabilities, projectJobView } from "../state/jobView";
+import { complianceOutcome, downloadCapabilities, OUTCOME_TITLES, placeInLine, projectJobView } from "../state/jobView";
 import ConfirmDialog from "../components/ConfirmDialog";
 import { ChevronLeftIcon, ChevronRightIcon } from "../components/Icons";
 import OutcomeHero from "../components/OutcomeHero";
@@ -11,7 +13,7 @@ import PipelineProgress from "../components/PipelineProgress";
 import RemediationSummary from "../components/RemediationSummary";
 import ValidationReport from "../components/ValidationReport";
 import { formatBytes, formatClassification } from "../utils/format";
-import { pipelineSteps } from "../utils/steps";
+import { modelCost, pipelineSteps } from "../utils/steps";
 import { asNumber } from "../utils/typeGuards";
 
 export default function JobDetailPage() {
@@ -22,8 +24,12 @@ export default function JobDetailPage() {
 function JobDetail({ id }: { id: string }) {
   const navigate = useNavigate();
   const { data: job, isLoading, error } = useJob(id!);
-  const deletion = useDeleteConfirmation(id!, () => navigate("/dashboard"));
+  const deletion = useDeleteConfirmation(id!, () => {
+    announce(`Deleted ${job?.original_filename ?? "the job"}.`);
+    navigate("/dashboard");
+  });
   const view = projectJobView(job, isLoading, error);
+  const place = job ? placeInLine(job) : null;
   const capabilities = downloadCapabilities(job);
   const hasFinalOutput = capabilities.pdf;
   const context = useReviewContext(job);
@@ -48,9 +54,25 @@ function JobDetail({ id }: { id: string }) {
   const displaySteps = pipelineSteps(job?.steps);
   const taggingResult = displaySteps.find((s) => s.step_name === "tagging")?.result;
 
+  const validationCompliant = job?.validation_compliant === true && validationReport?.compliant === true;
+  const result = view.status === "failed"
+    ? "Processing failed"
+    : view.status === "output_ready" && reviewContextStatus !== "loading"
+      ? OUTCOME_TITLES[complianceOutcome(view.job.status, validationCompliant, reviewContextStatus)]
+      : null;
+  // Say how a job ended only to someone who was here while it ran.
+  const wasActive = useRef(false);
+  useEffect(() => {
+    if (view.status === "active") wasActive.current = true;
+    if (!wasActive.current || result === null) return;
+    wasActive.current = false;
+    announce(`${result}.`);
+  }, [view.status, result]);
+
   if (view.status === "loading") {
     return (
       <div className="max-w-2xl mx-auto animate-pulse-soft">
+        <h1 className="sr-only">Loading document</h1>
         <div className="h-6 bg-paper-warm rounded w-48 mb-2" />
         <div className="h-4 bg-paper-warm rounded w-32 mb-8" />
         <div className="space-y-4">
@@ -71,7 +93,7 @@ function JobDetail({ id }: { id: string }) {
   if (view.status === "unavailable" || !job) {
     return (
       <div className="text-center py-20">
-        <h2 className="text-xl font-display text-ink mb-2">{view.status === "unavailable" && view.reason === "request" ? "Job temporarily unavailable" : "Job not found"}</h2>
+        <h1 className="text-xl font-display text-ink mb-2">{view.status === "unavailable" && view.reason === "request" ? "Job temporarily unavailable" : "Job not found"}</h1>
         <p className="text-sm text-ink-muted mb-6">
           This job may have been deleted or doesn't exist.
         </p>
@@ -101,7 +123,7 @@ function JobDetail({ id }: { id: string }) {
 
       {/* Header */}
       <div className="mb-8">
-        <h1 className="text-2xl md:text-3xl text-ink tracking-tight mb-1">
+        <h1 className="text-2xl md:text-3xl text-ink tracking-tight mb-1 wrap-anywhere">
           {job.original_filename}
         </h1>
         <div className="flex items-center gap-3 text-sm text-ink-muted">
@@ -112,6 +134,12 @@ function JobDetail({ id }: { id: string }) {
             <>
               <span className="opacity-30">&middot;</span>
               <span>{formatClassification(job.classification)}</span>
+            </>
+          )}
+          {job.pipeline === "model_led" && (
+            <>
+              <span className="opacity-30">&middot;</span>
+              <span>New version</span>
             </>
           )}
           {job.page_count && (
@@ -137,6 +165,11 @@ function JobDetail({ id }: { id: string }) {
         <h2 className="text-lg font-display text-ink mb-5">
           Pipeline Progress
         </h2>
+        {place && (
+          <p className="text-sm text-ink-muted mb-5">
+            {place}. You can close this page and come back; the file keeps its place.
+          </p>
+        )}
         <PipelineProgress steps={displaySteps} />
       </div>
 
@@ -147,7 +180,7 @@ function JobDetail({ id }: { id: string }) {
             jobId={job.id}
             filename={job.original_filename}
             hasHtml={capabilities.html}
-            validationCompliant={job.validation_compliant === true && validationReport?.compliant === true}
+            validationCompliant={validationCompliant}
             status={job.status === "complete" ? "complete" : "manual_remediation"}
             appliedChangeCount={appliedChangeCount}
             reviewTaskCount={followUpCount}
@@ -171,6 +204,7 @@ function JobDetail({ id }: { id: string }) {
             <RemediationSummary
               report={validationReport}
               classification={job.classification}
+              cost={modelCost(job.steps)}
             />
           )}
 
@@ -179,6 +213,7 @@ function JobDetail({ id }: { id: string }) {
             <div>
               <button
                 type="button"
+                aria-expanded={showDetails}
                 onClick={() => toggleDetails("toggle")}
                 className="
                   flex items-center gap-2 text-sm text-ink-muted

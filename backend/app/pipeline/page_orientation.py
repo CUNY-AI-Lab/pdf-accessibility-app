@@ -29,8 +29,11 @@ import ctypes
 import dataclasses
 import logging
 import math
+import re
+import subprocess
+import tempfile
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +42,8 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
 from app.pipeline.page_frame import Box, PageFrame
+from app.pipeline.subprocess_utils import run_bounded
+from app.services.runtime_paths import resolve_binary
 
 logger = logging.getLogger(__name__)
 
@@ -61,11 +66,11 @@ INVISIBLE_MODES = {
 }
 
 
-def text_turns(page: pdfium.PdfPage) -> Counter[int]:
-    """How many of the page's visible glyphs run each number of quarter
-    turns counterclockwise, from each glyph's matrix in user space (as
-    MeasuredGlyph.turn). Spaces, characters pdfium inferred and invisible
-    text do not count."""
+def text_turns(page: pdfium.PdfPage, *, invisible: bool = False) -> Counter[int]:
+    """How many of the page's visible glyphs (or, with ``invisible``, of its
+    invisible ones) run each number of quarter turns counterclockwise, from
+    each glyph's matrix in user space (as MeasuredGlyph.turn). Spaces and
+    characters pdfium inferred do not count."""
     text_page = page.get_textpage()
     try:
         turns: Counter[int] = Counter()
@@ -77,7 +82,8 @@ def text_turns(page: pdfium.PdfPage) -> Counter[int]:
                 chr(code).isspace()
                 or pdfium_c.FPDFText_IsGenerated(text_page, index) == 1
                 or not text_object
-                or pdfium_c.FPDFTextObj_GetTextRenderMode(text_object) in INVISIBLE_MODES
+                or (pdfium_c.FPDFTextObj_GetTextRenderMode(text_object) in INVISIBLE_MODES)
+                != invisible
                 or not pdfium_c.FPDFText_GetMatrix(text_page, index, ctypes.byref(matrix))
             ):
                 continue
@@ -85,6 +91,47 @@ def text_turns(page: pdfium.PdfPage) -> Counter[int]:
         return turns
     finally:
         text_page.close()
+
+
+def _printed_rotation(page: pdfium.PdfPage) -> int | None:
+    """The /Rotate that shows the page's print upright, from Tesseract's
+    orientation detection, or None if the page has too little print to tell.
+    OCRmyPDF turns a page only where that detection is very sure, but its best
+    guess is enough to say whether an OCR layer follows the print."""
+    tesseract = resolve_binary("tesseract")
+    if tesseract is None:
+        return None
+    with tempfile.TemporaryDirectory(prefix="orientation-") as directory:
+        image = Path(directory) / "page.png"
+        # Tesseract tells orientation from letters about as large as in a
+        # letter page scanned at 200 dpi.
+        page.render(scale=2200 / max(page.get_size()), grayscale=True).to_pil().save(image)
+        try:
+            found = run_bounded(
+                [tesseract, str(image), "-", "--psm", "0"],
+                timeout=60, capture_output=True, text=True,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            logger.warning("Could not detect a page's orientation", exc_info=True)
+            return None
+    clockwise = re.search(r"^Rotate: (\d+)", found.stdout, re.MULTILINE)
+    return (PageFrame.of(page).rotation + int(clockwise[1])) % 360 if clockwise else None
+
+
+def rotation_to_read_again(page: pdfium.PdfPage) -> int | None:
+    """The /Rotate to read the page again at, if its only text is an invisible
+    OCR layer that runs sideways to the page as shown (a strict majority of
+    it) and not the way the page is printed. An engine that read the page
+    sideways recognized symbols, not words. A table or chart printed sideways,
+    whose layer follows it, was read right."""
+    turns = text_turns(page, invisible=True)
+    if not turns:
+        return None
+    turn, count = turns.most_common(1)[0]
+    if count * 2 <= turns.total() or turn * 90 == PageFrame.of(page).rotation or text_turns(page):
+        return None
+    printed = _printed_rotation(page)
+    return None if printed == turn * 90 else printed
 
 
 def sideways_pages(pdf_path: Path, only: Collection[int] | None = None) -> dict[int, SidewaysPage]:
@@ -119,6 +166,23 @@ def sideways_pages(pdf_path: Path, only: Collection[int] | None = None) -> dict[
     return pages
 
 
+def turned_copy(pdf_path: Path, directory: Path, rotations: Mapping[int, int]) -> Path:
+    """A copy of ``pdf_path`` in ``directory``, under the same name, whose pages
+    (0-based) in ``rotations`` have that /Rotate, or the file itself if the
+    copy cannot be written."""
+    copy = directory / pdf_path.name
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with pikepdf.open(pdf_path) as pdf:
+            for index, rotation in rotations.items():
+                pdf.pages[index].Rotate = rotation
+            pdf.save(copy)
+    except (pikepdf.PdfError, OSError):
+        logger.warning("Could not turn %s's sideways pages upright", pdf_path.name, exc_info=True)
+        return pdf_path
+    return copy
+
+
 def upright_copy(
     pdf_path: Path, directory: Path, only: Collection[int] | None = None
 ) -> tuple[Path, dict[int, SidewaysPage]]:
@@ -129,15 +193,10 @@ def upright_copy(
     pages = sideways_pages(pdf_path, only)
     if not pages:
         return pdf_path, {}
-    copy = directory / pdf_path.name
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        with pikepdf.open(pdf_path) as pdf:
-            for index, page in pages.items():
-                pdf.pages[index].Rotate = page.upright.rotation
-            pdf.save(copy)
-    except (pikepdf.PdfError, OSError):
-        logger.warning("Could not turn %s's sideways pages upright", pdf_path.name, exc_info=True)
+    copy = turned_copy(
+        pdf_path, directory, {index: page.upright.rotation for index, page in pages.items()}
+    )
+    if copy == pdf_path:
         return pdf_path, {}
     logger.info(
         "Turned %d sideways page(s) of %s upright: %s",

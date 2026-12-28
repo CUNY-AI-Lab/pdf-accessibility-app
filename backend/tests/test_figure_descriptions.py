@@ -6,6 +6,7 @@ announced the placeholder and the document could be released.
 """
 
 import json
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +20,7 @@ from app.pipeline import alt_text, orchestrator
 from app.pipeline.fidelity import assess_fidelity
 from app.pipeline.structure import FigureInfo
 from app.pipeline.tagger import tag_pdf
+from tests.test_tagger_scan_figures import DRAWING, ocrmypdf_scan, scan_elements
 
 PLACEHOLDERS = ["[Could not determine figure semantics]", "[Generation failed: timeout]", ""]
 # What authoring tools leave as alt text when the author wrote none.
@@ -266,14 +268,16 @@ def _pdf_with_figure_alt(path: Path, alt: str | None) -> Path:
     return path
 
 
-def _assess(output: Path, alt_entries: list[dict]):
+def _assess(
+    output: Path, alt_entries: list[dict], *, structure: dict | None = None, **tagging_metrics,
+):
     return assess_fidelity(
         input_pdf=output,
         output_pdf=output,
-        structure_json=FIGURE_STRUCTURE,
+        structure_json=structure or FIGURE_STRUCTURE,
         alt_entries=alt_entries,
         validation_report={"compliant": True, "violations": [], "summary": {}, "remediation": {}},
-        tagging_metrics={"figures_tagged": 1},
+        tagging_metrics={"figures_tagged": 1, **tagging_metrics},
         classification="digital",
     )
 
@@ -308,11 +312,68 @@ def test_fidelity_passes_a_described_figure(tmp_path):
     assert check["status"] == "pass"
 
 
+def _entry(index: int, *, written: str | None = None, generated: str | None = None) -> dict:
+    return {
+        "figure_index": index, "generated_text": generated, "edited_text": written,
+        "status": "approved",
+    }
+
+
+@pytest.mark.parametrize("source", ["written", "generated"])
+def test_fidelity_holds_an_approved_description_no_figure_carries(tmp_path, source):
+    output = _pdf_with_figure_alt(tmp_path / "out.pdf", "A gray square")
+
+    report, tasks = _assess(
+        output, [_entry(0, written="A gray square"), _entry(1, **{source: "Handwritten letter"})]
+    )
+
+    assert report["passed"] is False
+    [task] = [t for t in tasks if t["blocking"]]
+    assert task["task_type"] == "alt_text"
+    assert task["status"] == "pending_review"
+    assert [f["figure_index"] for f in task["metadata"]["descriptions_without_figure"]] == [1]
+
+
+def test_one_figure_does_not_answer_for_two_equal_descriptions(tmp_path):
+    output = _pdf_with_figure_alt(tmp_path / "out.pdf", "Date stamp")
+
+    report, _tasks = _assess(
+        output, [_entry(0, written="Date stamp"), _entry(1, written="Date stamp")]
+    )
+
+    assert report["passed"] is False
+
+
+def test_a_figure_on_another_page_does_not_carry_the_description(tmp_path):
+    output = _pdf_with_figure_alt(tmp_path / "out.pdf", "Date stamp")
+    structure = {"elements": [{**FIGURE_STRUCTURE["elements"][0], "page": 4}]}
+
+    report, tasks = _assess(output, [_entry(0, written="Date stamp")], structure=structure)
+
+    assert report["passed"] is False
+    [task] = [t for t in tasks if t["blocking"]]
+    assert task["metadata"]["pages_to_check"] == [5]
+
+
+@pytest.mark.parametrize(("source", "held"), [("generated", False), ("written", True)])
+def test_a_figure_read_as_its_own_text_needs_only_a_persons_description(tmp_path, source, held):
+    output = _pdf_with_figure_alt(tmp_path / "out.pdf", "A gray square")
+
+    report, _tasks = _assess(
+        output,
+        [_entry(0, written="A gray square"), _entry(1, **{source: "Banner asking for donations"})],
+        figures_read_as_text=[1],
+    )
+
+    assert report["passed"] is not held
+
+
 # ── The release decision ─────────────────────────────────────────────────
 
 
 async def _tag_and_release(
     tmp_path: Path, monkeypatch, entry: dict, alt_text_result: dict | None = None,
+    *, build_pdf=_figure_pdf, structure: dict = FIGURE_STRUCTURE,
 ) -> tuple[Job, list, Path]:
     """Run tagging, fidelity and the release decision with the real tagger and
     fidelity; veraPDF and the model-backed pretag steps are stand-ins."""
@@ -321,7 +382,7 @@ async def _tag_and_release(
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     tmp_path.mkdir()
-    input_pdf = _figure_pdf(tmp_path / "input.pdf")
+    input_pdf = build_pdf(tmp_path / "input.pdf")
 
     async def compliant(**_kwargs):
         # veraPDF is not installed in CI; a pass here shows fidelity holds the
@@ -367,7 +428,7 @@ async def _tag_and_release(
                 input_path=str(input_pdf),
                 status="processing",
                 classification="digital",
-                structure_json=json.dumps(FIGURE_STRUCTURE),
+                structure_json=json.dumps(structure),
             )
         )
         db.add(AltTextEntry(job_id="job-1", figure_index=0, image_path="figure.png", **entry))
@@ -386,7 +447,7 @@ async def _tag_and_release(
             settings,
             SimpleNamespace(emit_progress=lambda *_args, **_kwargs: None),
             working_pdf=input_pdf,
-            structure_json=json.loads(json.dumps(FIGURE_STRUCTURE)),
+            structure_json=json.loads(json.dumps(structure)),
         )
         job = await db.get(Job, "job-1")
         rows = (await db.execute(select(ReviewTask).where(ReviewTask.job_id == "job-1"))).scalars().all()
@@ -447,3 +508,29 @@ async def test_hold_names_figures_the_model_service_could_not_describe(tmp_path,
     assert json.loads(judged.metadata_json)["figures_model_unavailable"] == 0
     # The person reads a different instruction for each cause.
     assert judged.detail != task.detail
+
+
+@pytest.mark.asyncio
+async def test_a_scan_is_released_only_with_its_approved_description(tmp_path, monkeypatch):
+    structure = {"title": "Scan", "elements": scan_elements((0, DRAWING))}
+    entry = {"generated_text": "A drawing", "edited_text": "Two garden beds", "status": "approved"}
+
+    job, rows, output = await _tag_and_release(
+        tmp_path / "placed", monkeypatch, entry, build_pdf=ocrmypdf_scan, structure=structure,
+    )
+    assert _figure_alts(output) == ["Two garden beds"]
+    assert job.status == "complete"
+    assert not [row for row in rows if row.blocking]
+
+    # The tagger has no way to tag part of a soft-masked scan.
+    job, rows, output = await _tag_and_release(
+        tmp_path / "lost", monkeypatch, entry,
+        build_pdf=partial(ocrmypdf_scan, soft_mask=True), structure=structure,
+    )
+    assert _figure_alts(output) == []
+    assert job.status == "manual_remediation"
+    [task] = [row for row in rows if row.blocking]
+    assert (task.task_type, task.status) == ("alt_text", "pending_review")
+    assert json.loads(task.metadata_json)["descriptions_without_figure"] == [
+        {"figure_index": 0, "page": 1}
+    ]

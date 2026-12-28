@@ -16,7 +16,7 @@ export default function Toast() {
         className="shrink-0 rounded p-0.5 text-white/70 hover:bg-white/15 hover:text-white"
         aria-label="Dismiss"
       >
-        <svg
+        <svg aria-hidden="true"
           className="h-4 w-4"
           fill="none"
           viewBox="0 0 24 24"

@@ -195,6 +195,18 @@ async def test_headings_lists_links_and_language_from_tagger(tmp_path):
     assert document.body.all("a")[0].attrs["href"] == 'https://example.test/?a=1&b="two"'
 
 
+async def test_a_list_inside_another_is_in_the_entry_it_follows(tmp_path):
+    outer, inner = {"list_group_ref": "outer"}, {"list_group_ref": "inner", "parent_list_group_ref": "outer"}
+    lines = [("* Boats", outer), ("* Sail", inner), ("* Motor", inner), ("* Docks", outer)]
+    path = await tag_lines(
+        tmp_path, [(text, {"type": "list_item", "marker": "*", **group}) for text, group in lines]
+    )
+    outer, inner = checked(path).body.all("ul")
+    assert [norm(entry.text) for entry in inner.all("li")] == ["* Sail", "* Motor"]
+    first = outer.all("li")[0]
+    assert norm(first.text).startswith("* Boats") and first.all("ul") == [inner]
+
+
 async def test_table_scope_spans_headers_caption_and_duplicate_pdf_ids(tmp_path):
     path = await tag_lines(tmp_path, [("Table heading", {"type": "heading", "level": 1})])
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:

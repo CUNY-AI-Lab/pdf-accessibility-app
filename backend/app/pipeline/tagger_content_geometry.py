@@ -2,7 +2,9 @@
 
 import dataclasses
 import logging
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 
 import pikepdf
@@ -10,11 +12,14 @@ import pikepdf
 from app.pipeline.page_glyphs import MeasuredGlyph, MeasuredTextOp, union_bbox
 from app.pipeline.tagger_geometry import (
     IDENTITY,
+    PATH_CONSTRUCTION_OPERATORS,
+    PATH_PAINTING_OPERATORS,
     TEXT_SHOW_OPERATORS,
     ContentTarget,
     _bbox_center,
     _bbox_from_center,
     _bbox_from_points,
+    _bbox_intersection_box,
     _coerce_int,
     _extract_text_from_operands,
     _glyph_key,
@@ -34,10 +39,22 @@ logger = logging.getLogger(__name__)
 # Content region extraction — positions from content streams
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _hides_nothing(mask: pikepdf.Object) -> bool:
+    """Whether a soft mask lets all of its image through, as one that is white
+    all over does."""
+    try:
+        if [float(end) for end in mask.get("/Decode") or (0, 1)] != [0, 1]:
+            return False
+        shown = mask.read_bytes()
+    except (pikepdf.PdfError, TypeError, ValueError):
+        return False
+    return bool(shown) and not shown.strip(b"\xff")
+
+
 @dataclass
 class ContentRegion:
     """A region in the content stream with its computed page position."""
-    kind: str  # "text", "image", or "passthrough"
+    kind: str  # "text", "image", "drawing", or "passthrough"
     start_idx: int  # index into instructions list
     end_idx: int  # exclusive end index
     instructions: list  # the actual instructions
@@ -49,6 +66,17 @@ class ContentRegion:
     bbox: dict[str, float] | None = None  # {l,b,r,t}
     text: str = ""
     ctm: tuple[float, float, float, float, float, float] = IDENTITY
+    image: pikepdf.Object | None = field(default=None, compare=False, repr=False)
+    see_through: bool = False  # for image regions: painted with transparency set
+
+    @cached_property
+    def opaque(self) -> bool:
+        """Whether an image hides all that is under it."""
+        image = self.image
+        if image is None or self.see_through or "/SMaskInData" in image or image.get("/ImageMask", False):
+            return False
+        # A soft mask takes the place of the image's /Mask (ISO 32000-1, table 89).
+        return _hides_nothing(image.SMask) if "/SMask" in image else "/Mask" not in image
 
 
 @dataclass
@@ -272,6 +300,106 @@ def _extract_content_regions(
 
         i += 1
 
+    return regions
+
+
+# What in a graphics state lets the content under an image show, and the values
+# that do not.
+_SEE_THROUGH_STATE = {
+    "/ca": (1,),
+    "/BM": (pikepdf.Name.Normal, pikepdf.Name.Compatible),
+    "/SMask": (pikepdf.Name("/None"),),
+}
+
+
+def _extract_painted_regions(
+    instructions: list,
+    content_owner,
+    *,
+    initial_ctm: tuple[float, float, float, float, float, float] = IDENTITY,
+) -> list[ContentRegion]:
+    """The images ("image") and the painted paths, shadings and inline images
+    ("drawing") of a content stream, each with the box of what shows of it: cut
+    to the clip in force, itself taken as a box, and at least a point wide and
+    high, so that a line has an area. What does not show is left out.
+    """
+
+    def box_of(points: list[tuple[float, float]]) -> dict[str, float]:
+        box = {}
+        for low, high, values in zip("lb", "rt", zip(*points)):
+            margin = max(0.0, 1.0 - (max(values) - min(values))) / 2
+            box[low], box[high] = min(values) - margin, max(values) + margin
+        return box
+
+    def corners(x: float, y: float, width: float, height: float) -> list[tuple[float, float]]:
+        return [
+            _transform_point(ctm, a, b) for a in (x, x + width) for b in (y, y + height)
+        ]
+
+    ctm = initial_ctm
+    bounds = _page_content_bbox(content_owner)
+    # None once nothing can show.
+    clip: dict[str, float] | None = {"l": -math.inf, "b": -math.inf, "r": math.inf, "t": math.inf}
+    if bounds is not None:
+        width, height = bounds["r"] - bounds["l"], bounds["t"] - bounds["b"]
+        clip = box_of(corners(bounds["l"], bounds["b"], width, height))
+    resources = content_owner.get("/Resources", {})
+    xobjects, states = resources.get("/XObject", {}), resources.get("/ExtGState", {})
+    see_through: frozenset[str] = frozenset()
+    stack: list[tuple] = []
+    regions: list[ContentRegion] = []
+    start: int | None = None
+    points: list[tuple[float, float]] = []
+    clips = False
+    for index, instr in enumerate(instructions):
+        op = str(instr.operator)
+        box = None
+        if op in PATH_CONSTRUCTION_OPERATORS:
+            start = index if start is None else start
+            values = [_safe_float(value) for value in instr.operands]
+            if op == "re" and len(values) == 4:
+                points.extend(corners(*values))
+            else:
+                points.extend(
+                    _transform_point(ctm, x, y) for x, y in zip(values[::2], values[1::2])
+                )
+            clips = clips or op in {"W", "W*"}
+            continue
+        if op == "q":
+            stack.append((ctm, clip, see_through))
+        elif op == "Q" and stack:
+            ctm, clip, see_through = stack.pop()
+        elif op == "cm" and len(instr.operands) == 6:
+            ctm = _mat_multiply(tuple(_safe_float(value) for value in instr.operands), ctm)
+        elif op == "gs" and instr.operands:
+            state = states.get(str(instr.operands[0]), {})
+            for key, plain in _SEE_THROUGH_STATE.items():
+                if key in state:
+                    see_through = see_through - {key} if state[key] in plain else see_through | {key}
+        elif op == "Do" and instr.operands:
+            name = str(instr.operands[0])
+            image = xobjects.get(name)
+            shown = _bbox_intersection_box(box_of(corners(0, 0, 1, 1)), clip)
+            if image is not None and image.get("/Subtype") == pikepdf.Name.Image and shown:
+                regions.append(ContentRegion(
+                    kind="image", start_idx=index, end_idx=index + 1, instructions=[instr],
+                    xobject_name=name, bbox=shown, ctm=ctm,
+                    image=image, see_through=bool(see_through),
+                ))
+        elif op == "sh":
+            start, box = index, clip
+        elif op == "INLINE IMAGE":
+            start, box = index, _bbox_intersection_box(box_of(corners(0, 0, 1, 1)), clip)
+        elif op in PATH_PAINTING_OPERATORS and points:
+            shown = _bbox_intersection_box(box_of(points), clip)
+            box = shown if op != "n" else None
+            clip = shown if clips else clip
+        if box is not None and start is not None:
+            regions.append(ContentRegion(
+                kind="drawing", start_idx=start, end_idx=index + 1,
+                instructions=instructions[start:index + 1], bbox=box, ctm=ctm,
+            ))
+        start, points, clips = None, [], False
     return regions
 
 

@@ -12,9 +12,9 @@ dependencies = [
     "pikepdf>=9.4.0",
     "certifi>=2026.10.19",
     "httpx>=0.28.0",
-    "Pillow>=11.0.0",
+    "Pillow>=13.0.0",
     "ocrmypdf>=17.4.0",
-    "docling-parse>=5.5.0",
+    "docling-parse>=7.22.4",
     "fonttools>=4.0.0",
     "ftfy>=6.3.1",
     "rapidfuzz>=3.14.0",
@@ -22,6 +22,8 @@ dependencies = [
     "lingua-language-detector>=2.2.0",
     "pypdfium2>=5.6.0",
     "jsonschema>=4.26.0",
+    "zxing-cpp>=3.2.0",
+    "scipy>=1.17.0",
 ]
 
 [project.optional-dependencies]

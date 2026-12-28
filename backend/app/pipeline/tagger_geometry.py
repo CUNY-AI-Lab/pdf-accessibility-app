@@ -2,6 +2,7 @@
 
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -382,6 +383,29 @@ def _expand_bbox(bbox: dict[str, float], margin: float) -> dict[str, float]:
     }
 
 
+def place_by_position(
+    box: dict[str, float], placed: Iterable[tuple[float, dict[str, float]]]
+) -> float | None:
+    """Where something new is read among boxes that already have a position:
+    just after the nearest one that starts above it or beside it, or just
+    before the nearest one below. Nearest counts both ways across the page, so
+    a sidebar's text stays with the sidebar."""
+    above: list[tuple[float, float]] = []
+    below: list[tuple[float, float]] = []
+    middle = (box["b"] + box["t"]) / 2
+    for order, other in placed:
+        distance = max(other["b"] - box["t"], box["b"] - other["t"], 0) + max(
+            other["l"] - box["r"], box["l"] - other["r"], 0
+        )
+        if other["t"] >= middle:
+            above.append((distance, -order))
+        else:
+            below.append((distance, order))
+    if above:
+        return -min(above)[1] + 0.5
+    return min(below)[1] - 0.5 if below else None
+
+
 def _element_boxes(item: dict[str, Any]) -> list[dict[str, float]]:
     """Every box an element occupies on the page. Docling gives a paragraph
     that continues in another column one box for each part."""
@@ -395,8 +419,9 @@ def _element_boxes(item: dict[str, Any]) -> list[dict[str, float]]:
 @dataclass(frozen=True)
 class ContentTarget:
     """A box content can belong to: one of a text or artifact element's
-    boxes, a table cell, or a link nested inside either. Targets of the
-    same element, cell, and link are the same owner."""
+    boxes, a table cell, or a link or a passage in another language nested
+    inside either, or a piece of a cell that has several. Targets of the same element,
+    cell, item, link and passage are the same owner."""
 
     elem_idx: int
     cell_key: tuple[int, int] | None = None
@@ -405,11 +430,26 @@ class ContentTarget:
     list_label: bool = False
     link_key: tuple[int, int] | None = None
     annotation: pikepdf.Object | None = field(default=None, compare=False, hash=False)
+    # Which of its owner's passages, the language it is in when that is not
+    # its owner's (or ""), and the words spoken for it ("" for its own, None
+    # for a passage that is silent).
+    passage: tuple[int, str, str | None] | None = None
+    # The passage in another language around those words, when they are spoken as others.
+    around: tuple[int, str, str | None] | None = field(default=None, compare=False, hash=False)
+    # That passage as the plan has it (see is_in_passage).
+    passage_drawn: dict = field(default_factory=dict, compare=False, hash=False)
+    # Which of its cell's pieces, and the elements around that piece in the
+    # cell, outermost first, each a structure type and its number there.
+    item: tuple[int, tuple[tuple[str, int], ...]] | None = None
+    # Where the box comes among its owner's, set where the file draws them in
+    # another order (see _number_parts) or a form field is among its words
+    # (see tagger_fields).
+    part: tuple[int, ...] | None = None
 
 
 def _glyph_key(glyph: MeasuredGlyph) -> tuple:
     box = glyph.bbox
-    return (glyph.text, *(round(box[side], 2) for side in "lbrt"))
+    return (glyph.text, glyph.again, *(round(box[side], 2) for side in "lbrt"))
 
 
 def _as_positive_int(value: Any, default: int = 1) -> int:

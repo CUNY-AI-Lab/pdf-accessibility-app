@@ -6,7 +6,7 @@ MCIDs cannot be invoked more than once (PDF/UA-1, 7.20). Reused forms need
 independent streams, including when reused through an enclosing form.
 """
 
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,12 +15,13 @@ import pikepdf
 
 
 @contextmanager
-def unique_form_instances(source: Path) -> Iterator[Path]:
+def unique_form_instances(source: Path, only_pages: Collection[int] | None = None) -> Iterator[Path]:
     """Copy called forms and resources, giving repeated calls distinct names.
 
     Measurements and tagging read the same normalized input, so even two
     placements of a shared form have their own glyphs in page coordinates.
     Images, fonts and other resources remain shared; rendering is unchanged.
+    With ``only_pages``, the other pages are left as they are.
     """
     with pikepdf.open(source) as pdf:
         changed = False
@@ -68,7 +69,9 @@ def unique_form_instances(source: Path) -> Iterator[Path]:
                 else:
                     owner.write(data)
 
-        for page in pdf.pages:
+        for index, page in enumerate(pdf.pages):
+            if only_pages is not None and index not in only_pages:
+                continue
             visit(page, page.get("/Resources"), set())
         if changed:
             with TemporaryDirectory() as directory:

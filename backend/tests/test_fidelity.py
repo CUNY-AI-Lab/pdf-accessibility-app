@@ -780,7 +780,9 @@ def test_fidelity_allows_advisory_machine_alt_without_blocking(monkeypatch, tmp_
 
     report, tasks = assess_fidelity(
         input_pdf=Path("in.pdf"),
-        output_pdf=_blank_output_pdf(tmp_path),
+        output_pdf=described_text(
+            tmp_path / "out.pdf", description="different generated description"
+        ),
         structure_json={
             "elements": [
                 {"type": "figure", "figure_index": 0, "caption": "caption"},
@@ -885,6 +887,34 @@ def test_fidelity_warns_on_single_grounded_spacing_issue(monkeypatch):
         and task["metadata"].get("grounded_target_count") == 1
     )
     assert task["blocking"] is False
+
+
+@pytest.mark.parametrize(
+    ("audit", "to_check"),
+    [({"review": "incomplete", "unreviewed_pages": [2]}, [2]), ({"review": "off"}, [1, 2])],
+    ids=["page-two-unreviewed", "not-reviewed"],
+)
+def test_words_and_tables_are_questioned_only_on_pages_the_reviewers_did_not_pass(monkeypatch, audit, to_check):
+    monkeypatch.setattr(fidelity, "_extract_pdf_text_sample", lambda path: "sample text " * 50)
+    monkeypatch.setattr("app.services.text_grounding.extract_ocr_text_from_bbox", lambda *_args, **_kwargs: "Data Book")
+    elements = []
+    for page in (0, 1):
+        elements += [
+            {"type": "heading", "page": page, "text": "D a t a  B o o k", "bbox": {"l": 72, "t": 700, "r": 240, "b": 660}},
+            {
+                "type": "table", "page": page, "num_rows": 2, "num_cols": 4, "bbox": {"l": 72, "t": 600, "r": 500, "b": 500},
+                "cells": [{"row": row, "col": col, "text": f"cell {row} {col}"} for row in (0, 1) for col in range(4)],
+            },
+        ]
+    _, tasks = assess_fidelity(
+        input_pdf=Path("in.pdf"), output_pdf=Path("out.pdf"),
+        structure_json={"elements": elements, "model_led_harness_audit": audit},
+        alt_entries=[], validation_report=_validation_report(compliant=True, violations=[]),
+        tagging_metrics={"tables_tagged": 2}, classification="digital",
+    )
+    (words,) = [task for task in tasks if task["metadata"].get("grounded_text_candidate")]
+    (tables,) = [task for task in tasks if "complex_tables" in task["metadata"]]
+    assert words["metadata"]["pages_to_check"] == tables["metadata"]["pages_to_check"] == to_check
 
 
 def test_grounded_text_risk_skips_leaky_ocr_candidate(monkeypatch):
@@ -1542,11 +1572,11 @@ def _text_pdf(path: Path, lines: list[str] = _BODY_LINES) -> Path:
     return path
 
 
-def _assess_real(input_pdf: Path, output_pdf: Path, classification: str = "digital"):
+def _assess_real(input_pdf: Path, output_pdf: Path, classification: str = "digital", **structure):
     return assess_fidelity(
         input_pdf=input_pdf,
         output_pdf=output_pdf,
-        structure_json={"elements": []},
+        structure_json={"elements": [], **structure},
         alt_entries=[],
         validation_report=_validation_report(compliant=True, violations=[]),
         tagging_metrics={"tables_tagged": 0},
@@ -1709,6 +1739,33 @@ def test_artifact_body_is_advisory_unless_catastrophic(tmp_path, invisible, word
     assert coverage_task["metadata"]["pages_to_check"] == [1]
 
 
+@pytest.mark.parametrize(
+    ("audit", "held"),
+    [
+        ({"review": "passed"}, []),
+        ({"review": "unresolved", "unresolved": [{"page": None}]}, []),
+        ({"review": "unresolved", "unresolved": [{"page": 1}]}, [1]),
+        ({"review": "incomplete", "unreviewed_pages": [2]}, [2]),
+        ({"review": "off"}, [1, 2]),
+        (None, [1, 2]),
+    ],
+    ids=["passed", "document-problem", "page-problem", "page-unreviewed", "off", "not-model-led"],
+)
+def test_missing_words_hold_only_pages_the_reviewers_did_not_pass(tmp_path, audit, held):
+    path = tagged_text_pages(
+        tmp_path / "scan.pdf", pages=2, tagged_words=20, hidden_words=100, invisible=True
+    )
+    report, tasks = _assess_real(path, path, "scanned", model_led_harness_audit=audit)
+    check = _check(report, "tagged_text_coverage")
+    assert check["metrics"]["blocking_pages"] == held
+    assert check["metrics"]["low_pages_passed_in_review"] == [page for page in (1, 2) if page not in held]
+    assert check["status"] == ("fail" if held else "warning")
+    task = next(task for task in tasks if task["metadata"].get("check") == "tagged_text_coverage")
+    assert task["blocking"] is bool(held)
+    # The person is still told of every page where words seem to be missing.
+    assert task["metadata"]["pages_to_check"] == [1, 2]
+
+
 def test_repeated_running_head_and_page_numbers_are_allowed_artifacts(tmp_path):
     path = tagged_text_pages(tmp_path / "heads.pdf", pages=4, running_head=True, tagged_words=3)
     report, tasks = _assess_real(path, path)
@@ -1781,6 +1838,48 @@ def test_three_by_three_table_requires_header_cells(tmp_path, headers):
         assert check["metrics"]["tables_without_headers"] == [
             {"page": 1, "table_index": 1, "rows": 3, "columns": 3},
         ]
+
+
+@pytest.mark.parametrize("review", ["passed", "off"])
+def test_a_table_reviewed_by_models_needs_no_header_it_is_not_printed_with(tmp_path, review):
+    path = tagged_table(tmp_path / "table.pdf", headers=False, summary=True)
+    report, tasks = _assess_real(path, path, model_led_harness_audit={"review": review})
+    assert report["passed"] is (review == "passed")
+    assert any(task["task_type"] == "table_semantics" for task in tasks) is (review == "off")
+
+
+@pytest.mark.parametrize(
+    ("unreviewed", "title"),
+    [([3], "Some pages were not reviewed"), ([], "The document as a whole was not reviewed")],
+)
+def test_an_unfinished_review_says_what_was_not_reviewed(tmp_path, unreviewed, title):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    audit = {"review": "incomplete", "unreviewed_pages": unreviewed}
+    report, tasks = _assess_real(path, path, model_led_harness_audit=audit)
+    assert report["passed"] is False
+    assert _check(report, "independent_review")["status"] == "fail"
+    task = next(task for task in tasks if task["metadata"].get("check") == "independent_review")
+    assert task["title"] == title
+    assert ("Uploading the PDF again" in task["detail"]) is bool(unreviewed)
+
+
+def test_a_review_the_budget_stopped_says_which_pages_are_not_finished(tmp_path):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    audit = {"review": "incomplete", "unreviewed_pages": [3], "stopped": "Your budget is used up."}
+    report, tasks = _assess_real(path, path, model_led_harness_audit=audit)
+    assert report["passed"] is False
+    task = next(task for task in tasks if task["metadata"].get("check") == "independent_review")
+    assert task["detail"].startswith("Your budget is used up. The other pages were finished")
+    assert task["metadata"]["pages_to_check"] == [3]
+
+
+@pytest.mark.parametrize("whole_unreviewed", [True, False])
+def test_pages_left_over_do_not_hide_that_the_headings_were_not_reviewed(tmp_path, whole_unreviewed):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    audit = {"review": "incomplete", "unreviewed_pages": [3], "whole_unreviewed": whole_unreviewed}
+    _, tasks = _assess_real(path, path, model_led_harness_audit=audit)
+    task = next(task for task in tasks if task["metadata"].get("check") == "independent_review")
+    assert ("headings" in task["detail"]) is whole_unreviewed
 
 
 def test_visual_gap_on_unreadable_pdf_records_error_and_holds_document(tmp_path):
@@ -2164,3 +2263,60 @@ def test_artifact_figure_exemption_requires_sixty_percent_word_overlap(tmp_path,
     check = _check(report, "tagged_text_coverage")
     assert check["status"] == status
     assert check["metrics"]["eligible_words"] == (50 if share >= .6 else 150)
+
+
+def test_words_corrected_in_the_text_are_not_taken_for_lost_ones(tmp_path):
+    source = _text_pdf(tmp_path / "in.pdf")
+    output = _blank_output_pdf(tmp_path)
+    report, _ = assess_fidelity(
+        input_pdf=source, output_pdf=output, text_as_tagged=fidelity._pdf_text_sample(source)[0],
+        structure_json={"elements": []}, alt_entries=[],
+        validation_report=_validation_report(compliant=True, violations=[]),
+        tagging_metrics={"tables_tagged": 0}, classification="ocr_scan",
+    )
+    assert _check(report, "text_drift")["status"] == "pass"
+
+
+def test_words_read_again_are_not_compared_with_the_misread_ones(tmp_path):
+    """The misread text of page 2 was replaced on purpose; page 1 is still compared."""
+    import pikepdf
+
+    def written(name, first, second):
+        words = [first, second]
+        paths = [_text_pdf(tmp_path / f"{index}-{name}", text) for index, text in enumerate(words)]
+        with pikepdf.open(paths[0]) as pdf, pikepdf.open(paths[1]) as other:
+            pdf.pages.append(other.pages[0])
+            pdf.save(tmp_path / name)
+        return tmp_path / name
+
+    kept, misread, right = (
+        [words] * 30 for words in ("the committee met", "zq xv wj kk pq vvx", "a budget was approved")
+    )
+    source = written("in.pdf", kept, misread)
+
+    def drift(output):
+        report, _ = assess_fidelity(
+            input_pdf=source, output_pdf=output,
+            structure_json={"elements": [], "reread_ocr_pages": [2]}, alt_entries=[],
+            validation_report=_validation_report(compliant=True, violations=[]),
+            tagging_metrics={"tables_tagged": 0}, classification="digital",
+        )
+        return _check(report, "text_drift")["status"]
+
+    assert drift(written("out.pdf", kept, right)) == "pass"
+    assert drift(written("lost.pdf", right, right)) != "pass"
+
+
+@pytest.mark.parametrize(
+    "changed,status", [({ord("A"): None}, "pass"), (str.maketrans("aeiou", "zqxjw"), "warning")]
+)
+def test_a_few_letters_changed_are_not_a_different_text(tmp_path, changed, status):
+    lines = ["A Two pencils, an eraser and a calculator without a text memory"] * 30
+    source = _text_pdf(tmp_path / "in.pdf", lines)
+    output = _text_pdf(tmp_path / "out.pdf", [line.translate(changed) for line in lines])
+    report, _ = assess_fidelity(
+        input_pdf=source, output_pdf=output, structure_json={"elements": []}, alt_entries=[],
+        validation_report=_validation_report(compliant=True, violations=[]),
+        tagging_metrics={"tables_tagged": 0}, classification="digital",
+    )
+    assert _check(report, "text_drift")["status"] == status

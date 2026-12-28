@@ -3,7 +3,8 @@
  * error details. Uploads stream to R2 one file per request.
  */
 import { makeZip } from "client-zip";
-import type { JobRecord } from "./board";
+import { z } from "zod";
+import { type JobRecord, LIMITS, type SignIn } from "./board";
 import { batchReport } from "./batch-report";
 import {
   type AppliedChange,
@@ -14,6 +15,7 @@ import {
   editRequestSchema,
   jsonValue,
   OUTPUT_READY_STATUSES,
+  pipelineSchema,
   type ReviewAction,
   reviseRequestSchema,
 } from "./contract";
@@ -26,6 +28,14 @@ export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 /** How often an upload in progress renews its reservation; well inside the reservation period. */
 const UPLOAD_RENEW_MS = 30_000;
 
+const QUOTA_READ_MS = 5_000;
+/** What this app uses of the Gateway's GET /v1/quota, in millionths of a dollar. */
+const quotaSchema = z.object({
+  unit: z.literal("microdollar"),
+  limit: z.number().nonnegative(),
+  estimated_remaining: z.number().nonnegative(),
+});
+
 const DETAILS = {
   notFound: "Job not found",
   inspection: "Current output is not available for inspection",
@@ -33,10 +43,11 @@ const DETAILS = {
     "In-app review is only available after the app reaches a complete or manual-remediation output.",
   stale: "This figure decision is no longer pending review. Refresh to see the latest job state.",
   perPerson:
-    "You already have too many queued or processing jobs. Wait for current jobs to finish before uploading more PDFs.",
-  global: "The server is already processing the maximum number of PDFs. Try again after current jobs finish.",
+    `You already have ${LIMITS.activePerPerson} PDFs waiting or being worked on. Upload more as those finish.`,
+  global: "The line is full right now. Try again after some PDFs finish.",
   signInEnding: "Your sign-in ends soon. Sign in again, then upload the PDF.",
   uploadExpired: "The upload did not finish in time. Try again.",
+  newVersionOff: "The new version is turned off right now. Upload the PDF without it.",
 };
 
 const ACTION_REPLIES = {
@@ -52,6 +63,7 @@ function outputReady(job: JobRecord): boolean {
 export async function handleApi(request: Request, env: Env, path: string, person: Person): Promise<Response> {
   const parts = path.split("/").filter((part) => part !== "");
   const method = request.method;
+  if (path === "/budget" && method === "GET") return budget(env, person);
   if (parts[0] !== "jobs") return detail(404, "Not Found");
   const now = Date.now();
 
@@ -86,7 +98,7 @@ export async function handleApi(request: Request, env: Env, path: string, person
 
   const jobId = parts[1] ?? "";
   const board = jobBoard(env);
-  const job = await board.getJob(person.subject, jobId);
+  const job = await board.getJob(person.subject, jobId, signIn(person));
   if (job === null) return detail(404, DETAILS.notFound);
   const rest = parts.slice(2);
 
@@ -211,10 +223,38 @@ async function file(env: Env, job: JobRecord, name: string, disposition: string 
   return new Response(object.body, { headers });
 }
 
+/** What a visit brings for the person's waiting PDFs. */
+function signIn({ gatewayJwt, gatewayExpiresAt }: Person): SignIn {
+  return { gatewayJwt, gatewayExpiresAt };
+}
+
 async function listJobs(request: Request, env: Env, person: Person): Promise<Response> {
   const status = new URL(request.url).searchParams.get("status");
-  const jobs = (await jobBoard(env).listJobs(person.subject)).filter((job) => status === null || job.status === status);
+  const jobs = (await jobBoard(env).listJobs(person.subject, signIn(person))).filter((job) => status === null || job.status === status);
   return json({ jobs: jobs.map((job) => jobResponse(job, false)), total: jobs.length });
+}
+
+/**
+ * What is left of the person's model budget, and the pages their PDFs still
+ * have to spend it on. For showing only: the Gateway decides what may run. Its
+ * figure can lag, and when there is none the page says nothing about money.
+ */
+async function budget(env: Env, person: Person): Promise<Response> {
+  const read = async () => {
+    const response = await env.GATEWAY.fetch(
+      new Request(`${env.CAIL_API_BASE}/v1/quota`, {
+        headers: { "x-cail-identity-jwt": person.gatewayJwt },
+        signal: AbortSignal.timeout(QUOTA_READ_MS),
+      }),
+    );
+    return response.ok ? quotaSchema.parse(await response.json()) : null;
+  };
+  const [quota, pages] = await Promise.all([read().catch(() => null), jobBoard(env).pagesUnderWay(person.subject)]);
+  return json({
+    limit_usd: quota === null ? null : quota.limit / 1e6,
+    remaining_usd: quota === null ? null : quota.estimated_remaining / 1e6,
+    pages_under_way: pages,
+  });
 }
 
 async function downloadBatchReport(env: Env, person: Person, now: number): Promise<Response> {
@@ -262,6 +302,12 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
   const length = Number(declared);
   if (!Number.isInteger(length) || length <= 0 || request.body === null) return detail(400, "File is empty");
   if (length > MAX_UPLOAD_BYTES) return detail(413, "File too large");
+  const pipeline = pipelineSchema.safeParse(new URL(request.url).searchParams.get("pipeline") ?? "standard");
+  if (!pipeline.success) return detail(422, "Unknown pipeline");
+  if (pipeline.data === "model_led" && env.MODEL_LED_JOBS !== "on") return detail(409, DETAILS.newVersionOff);
+
+  // A wrong or missing count only makes the budget warning less exact.
+  const pages = z.coerce.number().int().min(1).max(100_000).safeParse(new URL(request.url).searchParams.get("pages"));
 
   const board = jobBoard(env);
   const admitted = await board.admit(person.subject, person.gatewayExpiresAt, now);
@@ -330,6 +376,8 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
       owner: person.subject,
       originalFilename: filename,
       fileSizeBytes: length,
+      pipeline: pipeline.data,
+      pages: pages.success ? pages.data : null,
       gatewayJwt: person.gatewayJwt,
       gatewayExpiresAt: person.gatewayExpiresAt,
       now: Date.now(),

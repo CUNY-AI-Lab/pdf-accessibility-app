@@ -16,6 +16,7 @@ from pdfminer.layout import LTChar, LTContainer, LTImage
 
 from app.pipeline.fonts.ocr import unmapped_type3_pages
 from app.pipeline.language import detect_language
+from app.pipeline.page_orientation import rotation_to_read_again
 from app.pipeline.pdf_repair import pdfminer_readable
 from app.pipeline.subprocess_utils import communicate_with_timeout, subprocess_process_group_kwargs
 from app.services.pdf_preflight import (
@@ -89,6 +90,11 @@ class ClassificationResult:
     ocr_pages: list[int] = field(default_factory=list)
     # Vector-only pages need rasterization; skip/redo OCR ignores their ink.
     force_ocr_pages: list[int] = field(default_factory=list)
+    # 0-based scanned pages whose earlier OCR layer was read sideways, with the
+    # /Rotate that shows each one's print upright. They are read again on their
+    # own (see ocr.read_again): the document can go on with those layers if
+    # that fails.
+    misread_pages: dict[int, int] = field(default_factory=dict)
 
 
 def _vector_outline_pages(pdf_path: Path) -> list[int]:
@@ -145,13 +151,14 @@ def _page_has_text(page: pikepdf.Page) -> bool:
         return False
 
 
-def _detect_language_from_text(pdf_path: Path) -> str | None:
+def _detect_language_from_text(pdf_path: Path, *misread: int) -> str | None:
     """Extract existing text and detect language with lingua.
 
     Samples progressively more pages to handle mixed PDFs where the first few
     pages are covers/blanks with no extractable text. Returns as soon as lingua
     is confident enough to classify a sample; falls through to probe-OCR only
-    when every sample tier fails to produce a lingua-confident result.
+    when every sample tier fails to produce a lingua-confident result. The text
+    of ``misread`` pages (0-based) is no evidence of a language.
     """
     try:
         from pdfminer.high_level import extract_text as pdfminer_extract
@@ -160,11 +167,14 @@ def _detect_language_from_text(pdf_path: Path) -> str | None:
         return None
 
     for max_pages, max_chars in _TEXT_DETECT_SAMPLE_TIERS:
+        sample = [
+            index for index in range(max_pages + len(misread)) if index not in misread
+        ][:max_pages]
         try:
             text = pdfminer_extract(
                 str(pdf_path),
-                page_numbers=list(range(max_pages)),
-                maxpages=max_pages,
+                page_numbers=sample,
+                maxpages=sample[-1] + 1,
             )
         except Exception as exc:
             logger.debug(
@@ -185,10 +195,10 @@ def _detect_language_from_text(pdf_path: Path) -> str | None:
     return None
 
 
-async def _sample_pdf_language(path: Path) -> str | None:
+async def _sample_pdf_language(path: Path, *misread: int) -> str | None:
     # A process gives cancellation and the classification deadline ownership of pdfminer.
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "app.pipeline.classify", str(path),
+        sys.executable, "-m", "app.pipeline.classify", str(path), *map(str, misread),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         **subprocess_process_group_kwargs(),
     )
@@ -234,6 +244,16 @@ def _image_text_pages(pdf_path: Path, candidates: list[int]) -> list[int]:
     return found
 
 
+def _misread_ocr_layer_pages(pdf_path: Path, candidates: list[int]) -> dict[int, int]:
+    """Of ``candidates`` (0-based), the scanned pages whose earlier OCR layer
+    was read sideways, with the /Rotate that shows each one's print upright."""
+    if not candidates:
+        return {}
+    with pdfium.PdfDocument(pdf_path) as document:
+        rotations = {index: rotation_to_read_again(document[index]) for index in candidates}
+    return {index: rotation for index, rotation in rotations.items() if rotation is not None}
+
+
 def _has_invisible_text(page: pdfium.PdfPage) -> bool:
     return any(
         pdfium_c.FPDFPageObj_GetType(page_object.raw) == pdfium_c.FPDF_PAGEOBJ_TEXT
@@ -267,11 +287,15 @@ def _is_ocr_scan_with_text(
     )
 
 
-async def _probe_ocr_detect(pdf_path: Path) -> str | None:
-    """Probe-OCR page 1 with all languages, then detect from the OCR'd text.
+async def _probe_ocr_detect(
+    pdf_path: Path, page: int = 0, rotation: int | None = None
+) -> str | None:
+    """Probe-OCR a page with all languages, then detect from the OCR'd text.
 
-    Extracts page 1 into a temp single-page PDF, runs OCRmyPDF with all
-    installed language packs, then uses lingua to identify the dominant language.
+    Extracts ``page`` (0-based) into a temp single-page PDF, runs OCRmyPDF with
+    all installed language packs, then uses lingua to identify the dominant
+    language. A page whose own text was misread comes with the ``rotation`` to
+    read it at, and that text is not used.
     """
     try:
         from pdfminer.high_level import extract_text as pdfminer_extract
@@ -283,22 +307,25 @@ async def _probe_ocr_detect(pdf_path: Path) -> str | None:
             probe_input = tmpdir_path / "page1.pdf"
             probe_output = tmpdir_path / "page1_ocr.pdf"
 
-            def _extract_page1():
+            def _extract_page():
                 with pikepdf.open(str(pdf_path)) as pdf:
                     if not pdf.pages:
                         return False
                     probe_pdf = pikepdf.Pdf.new()
-                    probe_pdf.pages.append(pdf.pages[0])
+                    probe_pdf.pages.append(pdf.pages[page])
+                    if rotation is not None:
+                        probe_pdf.pages[0].Rotate = rotation
                     probe_pdf.save(str(probe_input))
                     return True
 
-            if not await to_thread(_extract_page1):
+            if not await to_thread(_extract_page):
                 return None
 
             ocr_result = await run_ocr(
                 probe_input,
                 probe_output,
                 language=_PROBE_OCR_LANGUAGES,
+                mode="skip" if rotation is None else "force",
                 timeout_seconds=30,
             )
             if not ocr_result.success:
@@ -340,14 +367,13 @@ async def classify_pdf(pdf_path: Path) -> ClassificationResult:
                 for index in no_text_pages
                 if page_image_pixels_of(pdf.pages[index]) >= _IMAGE_TEXT_PAGE_MIN_PIXELS
             ]
-            image_text_pages = _image_text_pages(
-                pdf_path,
-                [
-                    index
-                    for index in text_pages
-                    if page_image_pixels_of(pdf.pages[index]) >= _IMAGE_TEXT_PAGE_MIN_PIXELS
-                ],
-            )
+            text_pages_with_images = [
+                index
+                for index in text_pages
+                if page_image_pixels_of(pdf.pages[index]) >= _IMAGE_TEXT_PAGE_MIN_PIXELS
+            ]
+            image_text_pages = _image_text_pages(pdf_path, text_pages_with_images)
+            misread_pages = _misread_ocr_layer_pages(pdf_path, text_pages_with_images)
 
             if ratio < 0.1:
                 classification = "scanned"
@@ -383,6 +409,7 @@ async def classify_pdf(pdf_path: Path) -> ClassificationResult:
                     else []
                 ),
                 force_ocr_pages=force_pages,
+                misread_pages=misread_pages,
             )
 
     result = await to_thread(_classify_structure)
@@ -392,7 +419,7 @@ async def classify_pdf(pdf_path: Path) -> ClassificationResult:
     if result.pages_with_text > 0:
         try:
             detected = await asyncio.wait_for(
-                _sample_pdf_language(pdf_path),
+                _sample_pdf_language(pdf_path, *result.misread_pages),
                 timeout=_TEXT_DETECT_TIMEOUT_SECONDS,
             )
         except TimeoutError:
@@ -414,14 +441,15 @@ async def classify_pdf(pdf_path: Path) -> ClassificationResult:
         result.detected_language,
     )
 
-    # For scanned/mixed docs without detected language, probe-OCR page 1.
+    # For scanned/mixed docs without detected language, probe-OCR page 1, or the
+    # first page to be read again.
     # Bounded overall — the probe-OCR call has its own 30s OCR timeout, but
     # OCRmyPDF setup/teardown plus pdfminer extraction can legitimately exceed
     # that, so we cap the whole path here.
     if not result.detected_language and result.total_pages > 0:
         try:
             detected = await asyncio.wait_for(
-                _probe_ocr_detect(pdf_path),
+                _probe_ocr_detect(pdf_path, *next(iter(result.misread_pages.items()), ())),
                 timeout=_PROBE_OCR_TIMEOUT_SECONDS,
             )
         except TimeoutError:
@@ -439,4 +467,4 @@ async def classify_pdf(pdf_path: Path) -> ClassificationResult:
 
 
 if __name__ == "__main__":
-    print(_detect_language_from_text(Path(sys.argv[1])) or "")
+    print(_detect_language_from_text(Path(sys.argv[1]), *map(int, sys.argv[2:])) or "")

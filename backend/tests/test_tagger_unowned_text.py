@@ -11,17 +11,18 @@ from app.services.structure_text import screen_reader_text
 from tests.pdf_fixtures import helvetica, rendered
 
 
-def _page(path: Path, lines: list[tuple[int, int, str]], *, scan=False, form=False):
+def _page(path: Path, lines: list[tuple], *, scan=False, form=False):
+    """Each line is (x, y, text), or (x, y, text, font size) for a size other than 10."""
     pdf = pikepdf.new()
     page = pdf.add_blank_page(page_size=(400, 300))
     resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=helvetica(pdf)))
     text = b"\n".join(
-        f"BT /F1 10 Tf {'3 Tr ' if scan else ''}1 0 0 1 {x} {y} Tm ".encode()
+        f"BT /F1 {size[0] if size else 10} Tf {'3 Tr ' if scan else ''}1 0 0 1 {x} {y} Tm ".encode()
         + pikepdf.unparse_content_stream(
             [pikepdf.ContentStreamInstruction([pikepdf.String(line)], pikepdf.Operator("Tj"))]
         )
         + b" ET"
-        for x, y, line in lines
+        for x, y, line, *size in lines
     )
     content = b""
     if scan:
@@ -113,6 +114,85 @@ async def test_hanging_list_number_is_read_before_item_even_when_drawn_last(tmp_
     )
     assert _heard(output, markdown=True) == "- 1. First item"
     assert result.unowned_words_by_page == [{"page": 0, "before": 1, "after": 0}]
+
+
+def _roles(path):
+    with pikepdf.open(path) as pdf:
+        roles = []
+        stack = [pdf.Root.StructTreeRoot.K]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, pikepdf.Array):
+                stack.extend(reversed(list(node)))
+            elif isinstance(node, pikepdf.Dictionary) and "/S" in node:
+                roles.append(str(node.S)[1:])
+                if "/K" in node:
+                    stack.append(node.K)
+        return roles
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("number_first", [False, True])
+@pytest.mark.parametrize("number", ["1", "2.", "-"])
+async def test_list_marker_inside_item_box_is_its_label(tmp_path, number_first, number):
+    source, output = tmp_path / "list.pdf", tmp_path / "tagged.pdf"
+    lines = [(50, 240, "First item"), (34, 240, number)]
+    boxes = _page(source, lines[::-1] if number_first else lines)
+    box = {
+        "l": min(b["l"] for b in boxes), "b": min(b["b"] for b in boxes),
+        "r": max(b["r"] for b in boxes), "t": max(b["t"] for b in boxes),
+    }
+    item = _element(box, "list_item", marker="", enumerated=False, text=f"First item {number}")
+    await _tag(source, output, [item])
+    assert _heard(output, markdown=True) == f"- {number} First item"
+    assert _roles(output).count("Lbl") == 1
+
+
+@pytest.mark.asyncio
+async def test_large_bullet_below_an_item_first_line_is_not_its_label(tmp_path):
+    # Layout gave this item the end of the line above it and the bullet line
+    # below. The bullet, set large, reaches higher than that first line.
+    source, output = tmp_path / "list.pdf", tmp_path / "tagged.pdf"
+    boxes = _page(source, [(60, 252, "list ends here"), (34, 238, "-", 30), (60, 240, "Next item")])
+    box = {
+        "l": min(b["l"] for b in boxes), "b": min(b["b"] for b in boxes),
+        "r": max(b["r"] for b in boxes), "t": max(b["t"] for b in boxes),
+    }
+    assert boxes[1]["t"] > boxes[0]["t"]
+    item = _element(box, "list_item", marker="", enumerated=False, text="list ends here Next item")
+    await _tag(source, output, [item])
+    assert _heard(output, markdown=True) == "- list ends here - Next item"
+    assert "Lbl" not in _roles(output)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tail", [": feedback only", ": one value for each level"])
+async def test_marker_stays_put_when_the_item_holds_words_layout_gave_another_item(
+    tmp_path, tail
+):
+    # Glyphs measured off their boxes: this item holds the end of the item
+    # above it, drawn first, then its own bullet line. Similar wording must
+    # not pass for the item's own text.
+    source, output = tmp_path / "list.pdf", tmp_path / "tagged.pdf"
+    boxes = _page(source, [(60, 226, tail), (34, 240, "-"), (50, 240, "Points")])
+    box = {
+        "l": min(b["l"] for b in boxes), "b": min(b["b"] for b in boxes),
+        "r": max(b["r"] for b in boxes), "t": max(b["t"] for b in boxes),
+    }
+    item = _element(box, "list_item", marker="-", text="Points: one value for each level")
+    await _tag(source, output, [item])
+    assert "Lbl" not in _roles(output)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["1 cup of flour", "A garden of herbs"])
+async def test_first_word_after_an_ordinary_space_stays_in_the_item(tmp_path, text):
+    source, output = tmp_path / "list.pdf", tmp_path / "tagged.pdf"
+    boxes = _page(source, [(34, 240, text)])
+    item = _element(boxes[0], "list_item", marker="", enumerated=False, text=text)
+    await _tag(source, output, [item])
+    assert _heard(output, markdown=True) == f"- {text}"
+    assert "Lbl" not in _roles(output)
 
 
 @pytest.mark.asyncio
@@ -218,6 +298,19 @@ async def test_scan_picture_fallback_requires_eighty_percent_page_coverage(
         [_element({"l": 0, "b": 0, "r": 400 * share, "t": 300}, "figure", figure_index=0)],
     )
     assert _heard(output) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_table_that_begins_at_the_edge_of_the_page_keeps_its_first_line(tmp_path):
+    """The layout step's box for the cell stops short of its first line."""
+    source, output = tmp_path / "edge.pdf", tmp_path / "tagged.pdf"
+    boxes = _page(source, [(30, 280, "Week 2"), (30, 268, "Read a chapter"), (300, 280, "Page 7")])
+    table = _element(
+        {"l": 20, "b": 260, "r": 200, "t": 292}, "table", num_rows=1, num_cols=1,
+        cells=[{"row": 0, "col": 0, "bbox": boxes[1]}],
+    )
+    await _tag(source, output, [table])
+    assert _heard(output) == "Week 2 Read a chapter"
 
 
 @pytest.mark.asyncio

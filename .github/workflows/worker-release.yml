@@ -66,7 +66,8 @@ jobs:
         run: |
           set -euo pipefail
           # Bucket state, not Worker config: refuse to ship while the bucket
-          # would keep people's PDFs past the backstop.
+          # would keep people's PDFs past the backstop, or delete finished
+          # ones before the JobBoard's 48 hours are up.
           rules="$(bunx wrangler r2 bucket lifecycle list cail-pdf-accessibility-files --config wrangler.jsonc)"
           printf '%s\n' "$rules"
           awk '
@@ -74,11 +75,11 @@ jobs:
             /^enabled: +/ { sub(/^enabled: +/, ""); enabled = $0; next }
             /^action: +/  {
               sub(/^action: +/, "")
-              if (enabled == "Yes" && $0 ~ /^Expire objects after [12] days?$/) expire = 1
+              if (enabled == "Yes" && $0 ~ /^Expire objects after 4 days$/) expire = 1
               next
             }
             END { exit expire ? 0 : 1 }
-          ' <<<"$rules" || { printf 'cail-pdf-accessibility-files has no enabled rule expiring objects within 2 days\n' >&2; exit 1; }
+          ' <<<"$rules" || { printf 'cail-pdf-accessibility-files has no enabled rule expiring objects after 4 days\n' >&2; exit 1; }
 
       - name: Record the version serving now
         run: |

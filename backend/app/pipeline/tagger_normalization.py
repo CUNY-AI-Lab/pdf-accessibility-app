@@ -3,6 +3,7 @@
 import logging
 import mimetypes
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -33,13 +34,34 @@ def _resolve_document_language(structure_json: dict[str, Any], explicit_language
     return explicit or "en"
 
 
+def placed_headings(elements: Iterable[dict]) -> list[tuple[dict, dict, dict | None]]:
+    """The headings among these elements and in the cells of tables, in order,
+    each with the element it is, or is in, and its cell."""
+    headings: list[tuple[dict, dict, dict | None]] = []
+    for elem in elements:
+        if elem.get("type") == "heading":
+            headings.append((elem, elem, None))
+        elif elem.get("type") == "table":
+            cells = sorted(elem.get("cells") or [], key=lambda c: (int(c.get("row", 0)), int(c.get("col", 0))))
+            headings += [
+                (piece, elem, cell)
+                for cell in cells for piece in cell.get("items") or [] if piece.get("type") == "heading"
+            ]
+    return headings
+
+
+def headings_in(elements: Iterable[dict]) -> list[dict]:
+    """The same headings alone."""
+    return [heading for heading, _, _ in placed_headings(elements)]
+
+
 def _normalize_heading_hierarchy(elements: list[dict]) -> None:
     """Close skipped heading levels while keeping the nesting: each heading
     ends the open sections at its level or deeper and goes one below the
     section still open, so the outline starts at H1, an H4 right after an H2
     becomes an H3, and headings at one level stay siblings (H1, H2, H5, H5
     become H1, H2, H3, H3, not a staircase)."""
-    headings = [el for el in elements if el.get("type") == "heading"]
+    headings = headings_in(elements)
     if not headings:
         return
 
@@ -72,8 +94,12 @@ def _set_document_title(
     *, pdf_path: Path | None = None,
 ):
     """Write one evidence-based title to Info and XMP before enabling display."""
-    decision = select_document_title(pdf_path, structure_json, original_filename, source_pdf=pdf)
-    title = decision["title"]
+    title = author_text(structure_json.get("title_decided"))
+    if not title:
+        decision = select_document_title(
+            pdf_path, structure_json, original_filename, source_pdf=pdf
+        )
+        title = decision["title"]
     # Read XMP's title before dropping potentially malformed source metadata.
     _reset_xmp_metadata(pdf)
 
@@ -313,6 +339,11 @@ def _normalize_type1_font_charsets(pdf: pikepdf.Pdf) -> int:
     return changes
 
 
+# qpdf drops anything nested deeper than this when it opens a file, so only an
+# object that holds itself, built in memory, goes on past it.
+MAX_DIRECT_NESTING = 500
+
+
 def _normalize_media_clip_data_dicts(pdf: pikepdf.Pdf) -> int:
     """Backfill syntax-critical CT/Alt entries on media clip data dictionaries."""
     changes = 0
@@ -384,30 +415,11 @@ def _normalize_media_clip_data_dicts(pdf: pikepdf.Pdf) -> int:
 
         return "application/octet-stream"
 
-    active_direct_refs: list[tuple[int, object]] = []
-    stack: list[tuple[object | None, tuple[int, object] | None]] = [(pdf.Root, None)]
-
-    def _is_active_direct_ref(candidate: object, candidate_id: int) -> bool:
-        for active_id, active_obj in active_direct_refs:
-            if candidate_id == active_id:
-                return True
-            try:
-                if candidate == active_obj:
-                    return True
-            except Exception:
-                continue
-        return False
+    # An object and how deep it is nested in the numbered object that holds it.
+    stack: list[tuple[object | None, int]] = [(pdf.Root, 0)]
 
     while stack:
-        obj, exit_mode = stack.pop()
-        if exit_mode is not None:
-            direct_id, _direct_ref = exit_mode
-            active_direct_refs = [
-                (active_id, active_obj)
-                for active_id, active_obj in active_direct_refs
-                if active_id != direct_id
-            ]
-            continue
+        obj, depth = stack.pop()
         if obj is None:
             continue
 
@@ -416,16 +428,13 @@ def _normalize_media_clip_data_dicts(pdf: pikepdf.Pdf) -> int:
             if indirect_key in seen_indirect:
                 continue
             seen_indirect.add(indirect_key)
-        elif isinstance(obj, (pikepdf.Array, pikepdf.Dictionary, pikepdf.Stream)):
-            direct_id = id(obj)
-            if _is_active_direct_ref(obj, direct_id):
-                continue
-            active_direct_refs.append((direct_id, obj))
-            stack.append((None, (direct_id, obj)))
+            depth = 0
+        elif depth > MAX_DIRECT_NESTING:
+            continue
 
         if isinstance(obj, pikepdf.Array):
             for item in reversed(list(obj)):
-                stack.append((item, None))
+                stack.append((item, depth + 1))
             continue
         if not _is_mapping(obj):
             continue
@@ -449,14 +458,19 @@ def _normalize_media_clip_data_dicts(pdf: pikepdf.Pdf) -> int:
                 changes += 1
 
         for _, value in reversed(list(obj.items())):
-            stack.append((value, None))
+            stack.append((value, depth + 1))
 
     return changes
 
 
-def _save_pdf_for_viewer_compatibility(pdf: pikepdf.Pdf, output_path: Path) -> None:
+def _save_pdf_for_viewer_compatibility(
+    pdf: pikepdf.Pdf, output_path: Path, *, linearize: bool = True
+) -> None:
     """Save linearized output when possible; fall back to a normal save."""
     add_missing_icc_components(pdf)
+    if not linearize:
+        pdf.save(str(output_path))
+        return
     tmp_path = output_path.with_name(f"{output_path.name}.tmp")
     tmp_path.unlink(missing_ok=True)
     try:

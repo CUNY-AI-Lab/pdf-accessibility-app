@@ -41,6 +41,7 @@ export function batchReport(parts: BatchParts[], now: Date): string | null {
 </head>
 <body>
   ${first.header}
+  <main>
   <h1>Batch Accessibility Report</h1>
   <p class="subtitle">${parts.length} ${parts.length === 1 ? "document" : "documents"} &middot; ${date}</p>
 
@@ -48,6 +49,7 @@ export function batchReport(parts: BatchParts[], now: Date): string | null {
   ${summaryTable}
 
   ${parts.map((part) => part.section).join("")}
+  </main>
   ${first.footer}
 </body>
 </html>`;

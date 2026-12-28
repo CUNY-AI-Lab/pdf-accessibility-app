@@ -1,6 +1,9 @@
 import asyncio
 import io
 import json
+import os
+import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -9,7 +12,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app.config import Settings
+from app.config import Settings, get_settings
 from app.models import AltTextEntry, AppliedChange, Job, ReviewTask
 from app.runner import tasks as runner_tasks
 from app.runner import views as runner_views
@@ -30,7 +33,7 @@ from app.runner.state import (
     unpack_state,
 )
 from app.runner.views import preview_pages_for_task
-from app.services.llm_client import current_model_endpoint
+from app.services.llm_client import current_model_endpoint, job_model_access, make_llm_client
 from tests.pdf_fixtures import tagged_text_pages
 
 WORKER = "https://tools.test/pdf-accessibility/runner"
@@ -233,6 +236,49 @@ async def test_process_task_runs_through_the_relay_and_uploads_views(
     assert worker.completed["has_state"] is True
     assert not input_path(settings, JOB_ID).exists()
     assert not database_path(settings, JOB_ID).exists()
+
+
+async def test_the_worker_hears_which_conversation_a_request_belongs_to(tmp_path):
+    client = FakeWorker().client()
+    with job_model_access(client.model_endpoint(_task())):
+        model = make_llm_client(_settings(tmp_path))
+    arrived = []
+
+    def doorway(request: httpx.Request) -> httpx.Response:
+        arrived.append({k: v for k, v in request.headers.items() if not k.startswith("x-cail-")})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    model.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(doorway), base_url=model.base_url, headers=model.client.headers
+    )
+    await model.chat_completion([], conversation="page 3")
+    await model.close()
+    await client.close()
+    assert arrived[0]["x-pdf-conversation"] == "page 3"
+    assert arrived[0][JOB_TOKEN_HEADER] == "lease-token"
+
+
+@pytest.mark.parametrize("asked", [None, "standard", "model_led"])
+async def test_a_task_is_worked_on_the_way_its_upload_asked(tmp_path, monkeypatch, quiet_previews, asked):
+    worker = FakeWorker()
+    client = worker.client()
+    seen = []
+
+    async def fake_pipeline(job_id, session_maker, settings_arg, sink):
+        seen.append((settings_arg.use_model_led_harness, get_settings().use_model_led_harness))
+        await _finish_as_reviewed(session_maker, settings_arg, job_id)
+
+    monkeypatch.setattr(runner_tasks, "run_pipeline", fake_pipeline)
+    # A Worker from before there was a choice sends none.
+    task = _task(**({"pipeline": asked} if asked else {}))
+    await runner_tasks.run_task(client, task, _settings(tmp_path))
+    await client.close()
+    assert worker.failed is None and seen == [(asked == "model_led",) * 2]
+
+
+def test_a_task_that_asks_for_an_unknown_pipeline_is_refused():
+    with pytest.raises(ValueError, match="pipeline"):
+        _task(pipeline="other")
 
 
 @pytest.mark.asyncio
@@ -1265,6 +1311,7 @@ async def test_claim_loop_recovers_malformed_claim_and_does_not_dispatch_after_s
 
     class Client:
         base_url = WORKER
+        last_contact: float | None = None
         calls = 0
         closed = False
 
@@ -1740,3 +1787,339 @@ async def test_revision_relocation_handles_old_snapshot_roots_without_rewriting_
     with sqlite3.connect(database_path(second, JOB_ID)) as db:
         db.execute("DROP TABLE review_revisions")
     relocate_database(database_path(second, JOB_ID), JOB_ID, data_root(base))
+
+
+# --- Runner lifecycle: health, restart, drain, retries -------------------------
+
+
+async def _no_sleep(_seconds):
+    pass
+
+
+@pytest.mark.parametrize(
+    "status,counts",
+    [(200, True), (204, True), (409, True), (401, False), (403, False), (502, False)],
+)
+async def test_worker_client_records_contact_only_for_real_answers(status, counts):
+    def handler(_request):
+        return httpx.Response(status, json={"task": None} if status == 200 else None)
+
+    client = WorkerClient(WORKER, "host-token", transport=httpx.MockTransport(handler))
+    assert client.last_contact is None
+    try:
+        await client.claim("runner")
+    except (httpx.HTTPError, ValueError):
+        pass
+    assert (client.last_contact is not None) is counts
+    await client.close()
+
+
+async def test_worker_client_records_no_contact_when_unreachable():
+    def handler(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    client = WorkerClient(WORKER, "host-token", transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.ConnectError):
+        await client.claim("runner")
+    assert client.last_contact is None
+    await client.close()
+
+
+async def test_runner_gives_up_after_a_long_silence_from_the_worker(monkeypatch):
+    from app.runner import __main__ as runner_main
+
+    clock = [100.0]
+    control = runner_main.RunnerControl()
+
+    class Client:
+        last_contact: float | None = None
+
+    client = Client()
+    health = runner_main.RunnerHealth(
+        client, started=clock[0], give_up_after=600.0, clock=lambda: clock[0]
+    )
+    checks = []
+
+    async def sleep(_stopping):
+        checks.append(control.stopping.is_set())
+        if len(checks) == 1:
+            client.last_contact = clock[0]  # the Worker answers
+            clock[0] += 500.0  # quiet, but under the limit
+        elif len(checks) == 2:
+            clock[0] += 200.0  # 700 s since the last answer
+
+    monkeypatch.setattr(runner_main, "_watch_pause", sleep)
+    await asyncio.wait_for(runner_main._watch_contact(control, health), 1)
+    assert checks == [False, False]
+    assert control.stopping.is_set()
+    assert health.failure is not None and "no answer from the Worker" in health.failure
+
+
+def _lifecycle_main(monkeypatch, settings, client, signals=None):
+    from app.runner import __main__ as runner_main
+
+    signals = [] if signals is None else signals
+    monkeypatch.setattr(runner_main, "get_settings", lambda: settings)
+    monkeypatch.setattr(runner_main, "ensure_dirs", lambda: None)
+    monkeypatch.setattr(runner_main, "WorkerClient", lambda *_args: client)
+    monkeypatch.setattr(
+        asyncio.get_running_loop(),
+        "add_signal_handler",
+        lambda _signal, callback: signals.append(callback),
+    )
+    return runner_main, signals
+
+
+async def test_runner_exits_nonzero_after_repeated_token_refusals(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+
+    class Client:
+        base_url = WORKER
+        alive_file = None
+        last_contact: float | None = None
+        calls = 0
+        closed = False
+
+        async def claim(self, _runner):
+            self.calls += 1
+            request = httpx.Request("POST", f"{WORKER}/claim")
+            status = 503 if self.calls == 2 else 401
+            response = httpx.Response(status, request=request)
+            raise httpx.HTTPStatusError("refused", request=request, response=response)
+
+        async def release(self, _task):
+            pass
+
+        async def close(self):
+            self.closed = True
+
+    client = Client()
+    runner_main, _signals = _lifecycle_main(monkeypatch, settings, client)
+    monkeypatch.setattr(runner_main, "_sleep_unless", lambda *_args: _no_sleep(0))
+    with pytest.raises(SystemExit) as exited:
+        await asyncio.wait_for(runner_main.main(), 1)
+    assert exited.value.code != 0
+    assert "RUNNER_TOKEN" in str(exited.value.code)
+    # A 503 between refusals is not a refusal; three in a row are needed.
+    assert client.calls == 1 + 1 + runner_main.AUTH_REFUSAL_LIMIT
+    assert client.closed
+
+
+def _one_task_then_stop(signals, started):
+    class Client:
+        base_url = WORKER
+        alive_file = None
+        last_contact: float | None = None
+        calls = 0
+        closed = False
+
+        def __init__(self):
+            self.released: list[str] = []
+
+        async def claim(self, _runner):
+            self.calls += 1
+            if self.calls == 1:
+                return _task()
+            await started.wait()
+            signals[0]()
+            return None
+
+        async def release(self, task):
+            self.released.append(task.job_id)
+
+        async def close(self):
+            self.closed = True
+
+    return Client()
+
+
+async def test_shutdown_lets_a_finishing_task_publish_instead_of_releasing(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    settings.runner_drain_seconds = 2.0
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    signals: list = []
+    client = _one_task_then_stop(signals, started)
+    runner_main, _ = _lifecycle_main(monkeypatch, settings, client, signals)
+
+    async def run(_client, _task, _settings):
+        started.set()
+        await asyncio.sleep(0.05)
+        finished.set()
+
+    monkeypatch.setattr(runner_main, "run_task", run)
+    await asyncio.wait_for(runner_main.main(), 3)
+    assert finished.is_set()
+    assert client.released == []
+
+
+async def test_shutdown_releases_tasks_that_do_not_finish_in_time(tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    settings.runner_drain_seconds = 0.05
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    signals: list = []
+    client = _one_task_then_stop(signals, started)
+    runner_main, _ = _lifecycle_main(monkeypatch, settings, client, signals)
+
+    async def run(_client, _task, _settings):
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(runner_main, "run_task", run)
+    await asyncio.wait_for(runner_main.main(), 2)
+    assert cancelled.is_set()
+    assert client.released == [JOB_ID]
+    assert client.closed
+
+
+@pytest.mark.parametrize("call", ["progress", "fail"])
+@pytest.mark.parametrize("failure", [502, 503, "transport"])
+async def test_progress_and_failure_reports_retry_transient_errors(monkeypatch, call, failure):
+    from app.runner import client as runner_client
+
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 3:
+            if call == "fail":
+                return httpx.Response(204)
+            return httpx.Response(200, json={"ok": True})
+        if failure == "transport":
+            raise httpx.ReadError("connection reset")
+        return httpx.Response(failure)
+
+    monkeypatch.setattr(runner_client.asyncio, "sleep", _no_sleep)
+    client = WorkerClient(WORKER, "host-token", transport=httpx.MockTransport(handler))
+    if call == "progress":
+        await client.progress(_task(), {"step": "classify", "status": "running"})
+    else:
+        await client.fail(_task(), "broken")
+    await client.close()
+    assert len(requests) == 3
+
+
+async def test_failure_report_retries_after_the_deadline(monkeypatch):
+    # A task that ran out of time still has to say so; its report is not bound
+    # by the deadline that ended it.
+    from app.runner import client as runner_client
+
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(204) if len(requests) == 2 else httpx.Response(503)
+
+    monkeypatch.setattr(runner_client.asyncio, "sleep", _no_sleep)
+    client = WorkerClient(WORKER, "host-token", transport=httpx.MockTransport(handler))
+    await client.fail(_task(deadline=int((time.time() - 5) * 1000)), "too slow")
+    await client.close()
+    assert len(requests) == 2
+
+
+async def test_runner_stops_with_an_error_when_a_task_leaves_a_thread_running(
+    tmp_path, monkeypatch
+):
+    # Python can't stop a thread, so a slot whose thread won't finish is only
+    # recovered by restarting the process.
+    from app.services.thread_work import ThreadsOverran
+
+    settings = _settings(tmp_path)
+    settings.runner_drain_seconds = 0.05
+    started = asyncio.Event()
+    signals: list = []
+    client = _one_task_then_stop(signals, started)
+    runner_main, _ = _lifecycle_main(monkeypatch, settings, client, signals)
+
+    async def run(_client, _task, _settings):
+        started.set()
+        raise ThreadsOverran("1 thread(s) still running")
+
+    monkeypatch.setattr(runner_main, "run_task", run)
+    with pytest.raises(SystemExit) as exited:
+        await asyncio.wait_for(runner_main.main(), 2)
+    assert exited.value.code != 0
+    assert "thread" in str(exited.value.code)
+    assert client.closed
+
+
+def test_a_runner_frozen_by_one_call_ends_itself_and_says_where():
+    # The search holds Python's global lock, so nothing inside Python can stop it.
+    script = """
+import asyncio, re, sys
+from types import SimpleNamespace
+from app.runner import __main__ as runner_main
+
+class Client:
+    base_url = "http://worker"
+    alive_file = last_contact = None
+    task = SimpleNamespace(kind="process", job_id="job", attempt=1)
+    async def claim(self, runner):
+        task, self.task = self.task, None
+        return task
+    async def release(self, task): pass
+    async def close(self): pass
+
+def endless_search():
+    re.match("(a+)+$", "a" * 60 + "b")
+
+async def run_task(client, task, settings):
+    if sys.argv[1] == "frozen":
+        await asyncio.to_thread(endless_search)
+    await asyncio.sleep(6)
+    runner_main.os.kill(runner_main.os.getpid(), runner_main.signal.SIGTERM)
+
+runner_main.get_settings = lambda: SimpleNamespace(
+    runner_worker_url="http://worker", runner_token="token", runner_id="", runner_slots=1,
+    runner_alive_file="", runner_contact_timeout_seconds=60, runner_poll_seconds=0.1,
+    runner_drain_seconds=1,
+)
+runner_main.ensure_dirs = lambda: None
+runner_main.cleanup_abandoned_attempts = lambda settings: None
+runner_main.WorkerClient = lambda *args: Client()
+runner_main.run_task = run_task
+real = runner_main._end_if_frozen
+runner_main._end_if_frozen = lambda seconds: real(float(sys.argv[2]))
+asyncio.run(runner_main.main())
+print("stopped when asked")
+"""
+
+    def run(kind, limit):
+        return subprocess.run(
+            [sys.executable, "-c", script, kind, limit],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, "LLM_API_KEY": "none"},
+        )
+
+    frozen = run("frozen", "2")
+    assert frozen.returncode == 1
+    assert "endless_search" in frozen.stderr
+    # A runner that is only slow is left alone.
+    slow = run("slow", "4")
+    assert (slow.returncode, slow.stdout.strip()) == (0, "stopped when asked"), slow.stderr
+
+
+async def test_run_task_bounds_the_thread_join(tmp_path, monkeypatch):
+    seen = {}
+    real = runner_tasks.owned_thread_work
+
+    def owned(**kwargs):
+        seen.update(kwargs)
+        return real(**kwargs)
+
+    async def run(self):
+        return None
+
+    settings = _settings(tmp_path)
+    settings.runner_thread_join_seconds = 7.0
+    monkeypatch.setattr(runner_tasks, "owned_thread_work", owned)
+    monkeypatch.setattr(runner_tasks.ClaimedTaskExecution, "run", run)
+    await runner_tasks.run_task(FakeWorker().client(), _task(), settings)
+    assert seen == {"join_timeout": 7.0}

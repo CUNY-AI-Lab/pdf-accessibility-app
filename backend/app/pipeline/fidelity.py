@@ -7,10 +7,10 @@ import re
 import unicodedata
 from bisect import bisect_right
 from collections import Counter
+from collections.abc import Collection
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from difflib import SequenceMatcher
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -18,11 +18,11 @@ from typing import Any
 import pikepdf
 from pdfminer.high_level import extract_text
 from PIL import Image
-from rapidfuzz.distance import Levenshtein
+from rapidfuzz.distance import Indel, Levenshtein
 from rapidfuzz.fuzz import partial_ratio
 
 from app.pipeline.fonts.unembedded import describe_unembedded_font
-from app.pipeline.ocr import FORCED_OCR_PAGES_KEY
+from app.pipeline.ocr import FORCED_OCR_PAGES_KEY, REREAD_PAGES_KEY
 from app.pipeline.pdf_repair import pdfminer_readable
 from app.pipeline.pdfium_text import PdfiumText, pagination_artifact_indices
 from app.pipeline.tagger import is_placeholder_alt_text
@@ -34,7 +34,7 @@ from app.services.page_intelligence import (
 )
 from app.services.pdf_context import parse_verapdf_context_path
 from app.services.pdf_inspection import inspection_pdf, inspection_scope
-from app.services.pdf_objects import pdf_integer, pdf_text
+from app.services.pdf_objects import author_text, pdf_integer, pdf_text
 from app.services.pdf_operator_context import extract_operator_text_context
 from app.services.pdf_preview import render_page_png_bytes
 from app.services.release_policy import apply_release_policy
@@ -111,12 +111,11 @@ class FidelityThresholds:
 
     # --- Text sampling ----------------------------------------------------
     # 10 pages is the sweet spot: enough signal to catch OCR drift on any
-    # document region, few enough that SequenceMatcher stays cheap.
+    # document region, few enough that comparing them stays cheap.
     text_sample_max_pages: int = 10
-    # 20k chars caps SequenceMatcher at O(n²) ≈ 4×10⁸ ops worst-case — still
-    # sub-second. Larger samples add noise without improving drift signal.
+    # Larger samples add noise without improving drift signal.
     text_sample_max_chars: int = 20_000
-    # Below 300 chars, SequenceMatcher ratios are dominated by variance; we
+    # Below 300 chars, similarity ratios are dominated by variance; we
     # skip the drift check rather than report false signals.
     text_sample_min_chars: int = 300
     # Per-page minimum to count a page as "has a text layer" in scanned mode.
@@ -286,14 +285,15 @@ def _output_struct_type_counts(pdf_path: Path) -> dict[str, int] | None:
         return None
 
 
-def _output_figures_without_alt(pdf_path: Path) -> list[dict[str, Any]]:
-    """Figures a screen reader cannot describe: a Figure structure element with
-    no /Alt or /ActualText, or only a placeholder. Raises if the PDF cannot be read."""
-    missing: list[dict[str, Any]] = []
+def _output_figures(pdf_path: Path) -> list[dict[str, Any]]:
+    """Each Figure structure element's page and the descriptions a screen
+    reader can announce for it: its /Alt and /ActualText, leaving out
+    placeholders. Raises if the PDF cannot be read."""
+    figures: list[dict[str, Any]] = []
     with inspection_pdf(pdf_path) as pdf:
         struct_root = pdf.Root.get("/StructTreeRoot")
         if not isinstance(struct_root, pikepdf.Dictionary):
-            return missing
+            return figures
         page_numbers = {page.obj.objgen: number for number, page in enumerate(pdf.pages, start=1)}
         seen: set[tuple[int, int]] = set()
 
@@ -322,16 +322,15 @@ def _output_figures_without_alt(pdf_path: Path) -> list[dict[str, Any]]:
                     return
                 seen.add(node.objgen)
             if node.get("/S") == pikepdf.Name("/Figure"):
-                described = any(
-                    not is_placeholder_alt_text(str(node.get(key) or ""))
-                    for key in ("/Alt", "/ActualText")
-                )
-                if not described:
-                    missing.append({"page": page_of(node)})
+                texts = [author_text(node.get(key)) for key in ("/Alt", "/ActualText")]
+                figures.append({
+                    "page": page_of(node),
+                    "descriptions": {t for t in texts if not is_placeholder_alt_text(t)},
+                })
             walk(node.get("/K"))
 
         walk(struct_root.get("/K"))
-    return missing
+    return figures
 
 
 def _output_tables_without_headers(pdf_path: Path) -> list[dict[str, Any]]:
@@ -452,23 +451,28 @@ def _compute_preservation(source: str, output: str) -> float:
     return 1.0 - (damaged_chars / len(source))
 
 
-def _extract_pdf_text_sample(path: Path) -> str:
-    """Return the normalized text of a PDF's first pages; raises if it cannot be read."""
+def _extract_pdf_text_sample(path: Path, *left_out: int) -> str:
+    """Return the normalized text of a PDF's first pages but those ``left_out``
+    (1-based); raises if it cannot be read."""
     with _suppress_pdfminer_fontbbox_warning(), pdfminer_readable(path) as readable:
         text = extract_text(
             str(readable),
-            page_numbers=list(range(TEXT_SAMPLE_MAX_PAGES)),
+            page_numbers=[
+                index
+                for index in range(TEXT_SAMPLE_MAX_PAGES + len(left_out))
+                if index + 1 not in left_out
+            ][:TEXT_SAMPLE_MAX_PAGES],
         )
     return _normalize_text(text)[:TEXT_SAMPLE_MAX_CHARS]
 
 
-def _pdf_text_sample(path: Path) -> tuple[str, str | None]:
+def _pdf_text_sample(path: Path, *left_out: int) -> tuple[str, str | None]:
     """Return a PDF's text sample and, when it could not be read, the error.
 
     An unreadable PDF is reported as an error, never as a PDF with no text.
     """
     try:
-        return _extract_pdf_text_sample(path), None
+        return _extract_pdf_text_sample(path, *left_out), None
     except Exception as exc:
         logger.warning("Could not extract text from %s", Path(path).name, exc_info=True)
         return "", _check_error_text(exc)
@@ -600,10 +604,14 @@ def _table_review_targets(
 
 
 def _table_semantics_risk(
-    structure_json: dict[str, Any], *, continued: frozenset[str] = frozenset()
+    structure_json: dict[str, Any],
+    *,
+    continued: frozenset[str] = frozenset(),
+    checked_pages: Collection[int] = (),
 ) -> dict[str, Any]:
     """Tables whose review ids are in ``continued`` were tagged as rows of
-    the table they continue on the page before, and are judged with it."""
+    the table they continue on the page before, and are judged with it. Those
+    on ``checked_pages`` (1-based) were judged from their pictures already."""
     elements = structure_json.get("elements", [])
     if not isinstance(elements, list):
         return {
@@ -630,7 +638,7 @@ def _table_semantics_risk(
 
         page_raw = element.get("page")
         page = int(page_raw) + 1 if isinstance(page_raw, int) and page_raw >= 0 else None
-        if page is None:
+        if page is None or page in checked_pages:
             continue
 
         num_rows = int(element.get("num_rows", 0) or 0)
@@ -852,13 +860,17 @@ def _reading_order_metrics(fragments: list[str], output_text: str) -> dict[str, 
 
 
 def _grounded_text_risk(
-    output_pdf: Path, structure_json: dict[str, Any], ocr_language: str | None = None
+    output_pdf: Path,
+    structure_json: dict[str, Any],
+    ocr_language: str | None = None,
+    checked_pages: Collection[int] = (),
 ) -> dict[str, Any]:
     return collect_grounded_text_candidates(
         output_pdf,
         structure_json,
         target_limit=GROUNDED_TEXT_TARGET_LIMIT,
         ocr_language=ocr_language,
+        checked_pages=checked_pages,
     )
 
 
@@ -1278,6 +1290,9 @@ class _FidelityInputs:
     source_text_error: str | None
     output_text: str
     output_text_error: str | None
+    # Its text before any corrected words took the place of others in it, to
+    # tell what tagging kept of the source's.
+    kept_text: str
     original_source_text: str
     has_text_layer: bool
     meaningful_structure_elements: int
@@ -1288,6 +1303,8 @@ class _FidelityInputs:
     tagged_figure_count: int
     decorative_figure_count: int
     covered_figure_count: int
+    # Figures tagged as the text they show (see tagger_figure_text).
+    figures_read_as_text: frozenset[int]
     table_count: int
     tagged_table_count: int
     # Review ids of tables tagged as rows of the table before (see tagger_table_structure).
@@ -1392,6 +1409,7 @@ def _build_fidelity_inputs(
     input_pdf: Path,
     output_pdf: Path,
     comparison_source_pdf: Path | None = None,
+    text_as_tagged: str | None = None,
     structure_json: dict[str, Any],
     alt_entries: list[dict[str, Any]],
     validation_report: dict[str, Any],
@@ -1417,9 +1435,15 @@ def _build_fidelity_inputs(
 
     comparison_pdf = comparison_source_pdf or input_pdf
     using_alternate_source = comparison_pdf != input_pdf
-    source_text, source_text_error = _pdf_text_sample(comparison_pdf)
+    # Pages with their misread OCR text replaced have none to compare.
+    reread = structure_json.get(REREAD_PAGES_KEY) or []
+    source_text, source_text_error = _pdf_text_sample(comparison_pdf, *reread)
     output_text, output_text_error = _pdf_text_sample(output_pdf)
-    original_source_text = _pdf_text_sample(input_pdf)[0] if using_alternate_source else source_text
+    if text_as_tagged is None:
+        text_as_tagged = _pdf_text_sample(output_pdf, *reread)[0] if reread else output_text
+    original_source_text = (
+        _pdf_text_sample(input_pdf, *reread)[0] if using_alternate_source else source_text
+    )
     # Every class but a scan without a text layer keeps its source text.
     has_text_layer = classification != "scanned"
     meaningful_structure_elements = _meaningful_structure_element_count(structure_json)
@@ -1499,6 +1523,7 @@ def _build_fidelity_inputs(
         source_text_error=source_text_error,
         output_text=output_text,
         output_text_error=output_text_error,
+        kept_text=text_as_tagged,
         original_source_text=original_source_text,
         has_text_layer=has_text_layer,
         meaningful_structure_elements=meaningful_structure_elements,
@@ -1509,6 +1534,7 @@ def _build_fidelity_inputs(
         tagged_figure_count=tagged_figure_count,
         decorative_figure_count=decorative_figure_count,
         covered_figure_count=covered_figure_count,
+        figures_read_as_text=frozenset(tagging_metrics.get("figures_read_as_text") or []),
         table_count=table_count,
         tagged_table_count=tagged_table_count,
         continued_tables=continued_tables,
@@ -1686,10 +1712,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
         )
     elif (
         len(inputs.source_text) >= TEXT_SAMPLE_MIN_CHARS
-        and len(inputs.output_text) >= TEXT_SAMPLE_MIN_CHARS
+        and len(inputs.kept_text) >= TEXT_SAMPLE_MIN_CHARS
     ):
-        similarity = SequenceMatcher(None, inputs.source_text, inputs.output_text).ratio()
-        length_ratio = len(inputs.output_text) / max(len(inputs.source_text), 1)
+        similarity = Indel.normalized_similarity(inputs.source_text, inputs.kept_text)
+        length_ratio = len(inputs.kept_text) / max(len(inputs.source_text), 1)
         status = "pass"
         original_similarity = None
         original_length_ratio = None
@@ -1697,10 +1723,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             inputs.using_alternate_source
             and len(inputs.original_source_text) >= TEXT_SAMPLE_MIN_CHARS
         ):
-            original_similarity = SequenceMatcher(
-                None, inputs.original_source_text, inputs.output_text
-            ).ratio()
-            original_length_ratio = len(inputs.output_text) / max(
+            original_similarity = Indel.normalized_similarity(
+                inputs.original_source_text, inputs.kept_text
+            )
+            original_length_ratio = len(inputs.kept_text) / max(
                 len(inputs.original_source_text), 1
             )
             if (
@@ -1732,8 +1758,8 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             # adds text from images, so we measure whether the *original* text
             # is preserved (containment + preservation) rather than whether the
             # texts match symmetrically.
-            containment = partial_ratio(inputs.source_text, inputs.output_text)
-            preservation = _compute_preservation(inputs.source_text, inputs.output_text)
+            containment = partial_ratio(inputs.source_text, inputs.kept_text)
+            preservation = _compute_preservation(inputs.source_text, inputs.kept_text)
 
             if (
                 containment < FIDELITY_THRESHOLDS.ocr_containment_fail
@@ -1795,7 +1821,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                         "containment": round(containment, 1),
                         "preservation": round(preservation, 4),
                         "source_chars": len(inputs.source_text),
-                        "output_chars": len(inputs.output_text),
+                        "output_chars": len(inputs.kept_text),
                         "comparison_source": "retag_input"
                         if inputs.using_alternate_source
                         else "original_input",
@@ -1871,7 +1897,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                         "similarity": round(similarity, 4),
                         "length_ratio": round(length_ratio, 4),
                         "source_chars": len(inputs.source_text),
-                        "output_chars": len(inputs.output_text),
+                        "output_chars": len(inputs.kept_text),
                         "comparison_source": "retag_input"
                         if inputs.using_alternate_source
                         else "original_input",
@@ -1902,7 +1928,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             blocking=False,
             metadata={
                 "source_chars": len(inputs.source_text),
-                "output_chars": len(inputs.output_text),
+                "output_chars": len(inputs.kept_text),
             },
         )
         out.checks.append(
@@ -1912,7 +1938,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 "message": "The remediated PDF has little or no extractable text.",
                 "metrics": {
                     "source_chars": len(inputs.source_text),
-                    "output_chars": len(inputs.output_text),
+                    "output_chars": len(inputs.kept_text),
                     "classification": inputs.classification or "unknown",
                 },
             }
@@ -1925,7 +1951,7 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 "message": "Skipped text-drift comparison due to limited extractable text.",
                 "metrics": {
                     "source_chars": len(inputs.source_text),
-                    "output_chars": len(inputs.output_text),
+                    "output_chars": len(inputs.kept_text),
                     "classification": inputs.classification or "unknown",
                     **(
                         {"source_error": inputs.source_text_error}
@@ -1948,6 +1974,28 @@ def _coverage_margin_position(word: str, box, width: float, height: float):
     if y <= 0.10 or y >= 0.90 or x <= 0.10 or x >= 0.90:
         return re.sub(r"\d+", "#", word), round(x, 2), round(y, 2)
     return None
+
+
+def _passed_review(inputs: _FidelityInputs, page: int) -> bool:
+    """Whether the models that compared this page (1-based) with its picture,
+    and saw which of its lines are not spoken, left nothing wrong on it."""
+    if not _reviewed(inputs):
+        return False
+    audit = inputs.structure_json["model_led_harness_audit"]
+    return page not in (audit.get("unreviewed_pages") or []) and not any(
+        problem.get("page") == page for problem in audit.get("unresolved") or []
+    )
+
+
+def _passed_pages(inputs: _FidelityInputs) -> frozenset[int]:
+    """The pages (1-based) that passed the models' review."""
+    elements = inputs.structure_json.get("elements")
+    pages = {
+        element["page"] + 1
+        for element in (elements if isinstance(elements, list) else [])
+        if isinstance(element, dict) and isinstance(element.get("page"), int)
+    }
+    return frozenset(page for page in pages if _passed_review(inputs, page))
 
 
 def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
@@ -2018,6 +2066,8 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
 
         pages = []
         overall_raw: Counter = Counter()
+        # Words of pages no reviewer has passed. Only these can hold the file.
+        unpassed_raw: Counter = Counter()
         overall_heard = Counter(_coverage_words(heard_text))
         for number, (words, heard) in enumerate(zip(raw_pages, heard_pages, strict=True), start=1):
             eligible = Counter(word for word, pos in words if pos is None or repeated[pos] < 3)
@@ -2044,6 +2094,8 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
                 }
             )
             overall_raw.update(eligible)
+            if not _passed_review(inputs, number):
+                unpassed_raw.update(eligible)
         total = overall_raw.total()
         matched = (overall_raw & overall_heard).total()
         coverage = matched / total if total else 1.0
@@ -2055,9 +2107,17 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
             page for page in pages
             if page["eligible_words"] >= min_page and page["missing_words"] >= min_missing
         ]
-        failing_pages = [page["page"] for page in substantial_pages if page["coverage"] < fail]
+        low_pages = [page["page"] for page in substantial_pages if page["coverage"] < fail]
+        # A scan's text layer can be mostly noise. Whoever saw the picture knows
+        # better than a count of its words whether something is missing.
+        reviewed_pages = [page for page in low_pages if _passed_review(inputs, page)]
+        failing_pages = [page for page in low_pages if page not in reviewed_pages]
         warning_pages = [page["page"] for page in pages if page["coverage"] < warn]
-        blocking = (coverage < fail and total - matched >= min_missing) or bool(failing_pages)
+        unpassed_total = unpassed_raw.total()
+        unpassed_matched = (unpassed_raw & overall_heard).total()
+        blocking = (
+            unpassed_total - unpassed_matched >= min_missing and unpassed_matched < fail * unpassed_total
+        ) or bool(failing_pages)
         advisory = coverage < warn or bool(warning_pages)
         metrics = {
             "coverage": coverage,
@@ -2079,6 +2139,7 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
             "min_missing_words": min_missing,
             "blocking_pages": failing_pages,
             "advisory_pages": warning_pages,
+            "low_pages_passed_in_review": reviewed_pages,
             "pages": pages,
         }
     except Exception as exc:
@@ -2111,7 +2172,9 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
 
 
 def _check_grounded_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
-    grounded_text = _grounded_text_risk(inputs.output_pdf, inputs.structure_json, inputs.ocr_language)
+    grounded_text = _grounded_text_risk(
+        inputs.output_pdf, inputs.structure_json, inputs.ocr_language, _passed_pages(inputs)
+    )
     if grounded_text["target_count"] > 0:
         out.add_task(
             "review:content_fidelity:grounded_text",
@@ -2415,7 +2478,16 @@ def _check_table_readability(tagging_metrics: dict[str, Any], out: _FidelityColl
     )
 
 
+def _reviewed(inputs: _FidelityInputs) -> bool:
+    """Whether models compared every page with what is spoken for it."""
+    audit = inputs.structure_json.get("model_led_harness_audit")
+    return isinstance(audit, dict) and audit.get("review") not in {None, "off"}
+
+
 def _check_table_headers(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
+    if _reviewed(inputs):
+        # Whether a table is printed with headers was judged from its picture.
+        return
     try:
         missing = _output_tables_without_headers(inputs.output_pdf)
     except Exception as exc:
@@ -2449,7 +2521,9 @@ def _check_table_headers(inputs: _FidelityInputs, out: _FidelityCollector) -> No
 
 def _check_table_risk(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     if inputs.table_count > 0:
-        table_risk = _table_semantics_risk(inputs.structure_json, continued=inputs.continued_tables)
+        table_risk = _table_semantics_risk(
+            inputs.structure_json, continued=inputs.continued_tables, checked_pages=_passed_pages(inputs)
+        )
         if table_risk["complex_tables"] > 0:
             risk_targets = table_risk["targets"]
             severity = "medium"
@@ -2768,18 +2842,56 @@ def _check_alt_text_provenance(inputs: _FidelityInputs, out: _FidelityCollector)
     )
 
 
+def _descriptions_without_figure(
+    inputs: _FidelityInputs, output_figures: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Approved descriptions that no Figure in the output carries.
+
+    Read from the output itself, each Figure answering for one description on
+    its page. A figure the tagger read as the text it shows needs none,
+    unless a person wrote one for it."""
+    unclaimed = list(output_figures)
+    missing: list[dict[str, Any]] = []
+    for entry in inputs.alt_entries:
+        if not isinstance(entry, dict) or entry.get("status") != "approved":
+            continue
+        figure_index = entry.get("figure_index")
+        description = author_text(entry.get("edited_text") or entry.get("generated_text"))
+        if not isinstance(figure_index, int) or is_placeholder_alt_text(description):
+            continue
+        if figure_index in inputs.figures_read_as_text and not entry.get("edited_text"):
+            continue
+        page = inputs.figure_pages.get(figure_index)
+        carrier = next(
+            (
+                figure
+                for figure in unclaimed
+                if description in figure["descriptions"]
+                and (page is None or figure["page"] in {None, page})
+            ),
+            None,
+        )
+        if carrier is None:
+            missing.append({"figure_index": figure_index, "page": page})
+        else:
+            unclaimed.remove(carrier)
+    return missing
+
+
 def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     # A figure the app could not describe ships with no alt text, never a
-    # placeholder, and is a named release failure.
+    # placeholder, and is a named release failure. So is an approved
+    # description that did not reach the output.
     try:
-        undescribed_figures = _output_figures_without_alt(inputs.output_pdf)
+        output_figures = _output_figures(inputs.output_pdf)
     except Exception as exc:
         logger.warning("Figure description check failed", exc_info=True)
-        undescribed_figures = None
+        output_figures = None
         out.add_check_error(
             "figure_descriptions", "Check figure descriptions by hand", _check_error_text(exc)
         )
-    if undescribed_figures is not None:
+    if output_figures is not None:
+        undescribed_figures = [f for f in output_figures if not f["descriptions"]]
         waiting_figures = [
             {
                 "figure_index": entry["figure_index"],
@@ -2835,13 +2947,38 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
                     "figures_awaiting_description": waiting_figures[:20],
                 },
             )
+        without_figure = _descriptions_without_figure(inputs, output_figures)
+        if without_figure:
+            out.add_task(
+                "review:alt_text:without_figure",
+                task_type="alt_text",
+                title="Approved image descriptions are missing from the PDF",
+                detail=(
+                    f"{len(without_figure)} approved image description(s) could not be added to "
+                    "the PDF, so a screen reader will not announce them. Add them to these pages "
+                    "in a PDF editor before distribution."
+                ),
+                severity="high",
+                blocking=True,
+                metadata={
+                    "check": "figure_descriptions",
+                    "descriptions_without_figure": without_figure[:20],
+                    "pages_to_check": sorted(
+                        {item["page"] for item in without_figure if item["page"] is not None}
+                    ),
+                },
+            )
         out.checks.append(
             {
                 "check": "figure_descriptions",
-                "status": "fail" if undescribed_figures else "pass",
-                "message": "Checked that every Figure in the output has a description.",
+                "status": "fail" if undescribed_figures or without_figure else "pass",
+                "message": (
+                    "Checked that every Figure in the output has a description, and that "
+                    "every approved description is on a Figure."
+                ),
                 "metrics": {
                     "undescribed_figures": len(undescribed_figures),
+                    "descriptions_without_figure": len(without_figure),
                     "figures_awaiting_description": len(waiting_figures),
                     "figures_model_unavailable": model_unavailable,
                 },
@@ -3066,12 +3203,84 @@ def _check_font_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollector) 
         )
 
 
+def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
+    """Hold a document whose model-led review (model_led_remediation) did not
+    end with every page passing."""
+    if not _reviewed(inputs):
+        return
+    audit = inputs.structure_json["model_led_harness_audit"]
+    unresolved = audit.get("unresolved") or []
+    unreviewed = audit.get("unreviewed_pages") or []
+    for number, problem in enumerate(unresolved):
+        page = problem.get("page")
+        out.add_task(
+            f"review:independent_review:{number}",
+            task_type="content_fidelity",
+            title=f"Check page {page}" if page else "Check the document's title and headings",
+            detail=" ".join(
+                part
+                for part in (
+                    problem.get("problem"),
+                    f"The words: \u201c{problem['quote']}\u201d." if problem.get("quote") else "",
+                    problem.get("fix"),
+                    f"Not fixed automatically: {problem['cannot_fix']}" if problem.get("cannot_fix") else "",
+                )
+                if part
+            ),
+            severity="high",
+            metadata={
+                "check": "independent_review",
+                "kind": problem.get("kind"),
+                "pages_to_check": [page] if page else [],
+            },
+        )
+    if audit["review"] == "incomplete":
+        out.add_task(
+            "review:independent_review:incomplete",
+            task_type="content_fidelity",
+            title="Some pages were not reviewed" if unreviewed else "The document as a whole was not reviewed",
+            detail=(
+                f"{audit['stopped']} The other pages were finished and checked, and are kept in this file. "
+                "You can also check these pages by hand."
+                if unreviewed and audit.get("stopped")
+                else
+                "The models that check each page did not give an answer for all of it. Uploading "
+                "the PDF again should finish the review, or check these pages by hand."
+                if unreviewed
+                else "Every page was reviewed. The last check, of the title, language, headings and "
+                "bookmarks together, got no answer. Check those by hand; the pages need no second review."
+            )
+            + (
+                " The document's title, language, headings and bookmarks still need checking too."
+                if unreviewed and audit.get("whole_unreviewed")
+                else ""
+            ),
+            severity="high",
+            metadata={"check": "independent_review", "pages_to_check": unreviewed},
+        )
+    passed = audit["review"] == "passed"
+    out.checks.append(
+        {
+            "check": "independent_review",
+            "status": "pass" if passed else "fail",
+            "message": "Models that had not worked on the document compared every page with what a "
+            "screen reader says for it.",
+            "metrics": {
+                "unresolved_problems": len(unresolved),
+                "unreviewed_pages": len(unreviewed),
+                "rounds": audit.get("rounds", 0),
+            },
+        }
+    )
+
+
 @inspection_scope()
 def assess_fidelity(
     *,
     input_pdf: Path,
     output_pdf: Path,
     comparison_source_pdf: Path | None = None,
+    text_as_tagged: str | None = None,
     structure_json: dict[str, Any],
     alt_entries: list[dict[str, Any]],
     validation_report: dict[str, Any],
@@ -3084,6 +3293,7 @@ def assess_fidelity(
         input_pdf=input_pdf,
         output_pdf=output_pdf,
         comparison_source_pdf=comparison_source_pdf,
+        text_as_tagged=text_as_tagged,
         structure_json=structure_json,
         alt_entries=alt_entries,
         validation_report=validation_report,
@@ -3113,6 +3323,7 @@ def assess_fidelity(
     _check_link_text(inputs, out)
     _check_internal_links(inputs, out)
     _check_font_text_fidelity(inputs, out)
+    _check_independent_review(inputs, out)
     report, tasks = out.result()
     apply_release_policy(report, tasks, compliant=bool(validation_report.get("compliant")))
     return report, tasks

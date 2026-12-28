@@ -4,13 +4,19 @@ Remote transitions (one instance per conversion)::
     ready -> submitting
     submitting/resubmitting -> polling | unknown_submission | failed | timed_out | cancelled
     unknown_submission -> resubmitting (budget left) | timed_out | cancelled
-    polling -> fetching | failed | timed_out | cancelled
+    polling -> fetching | resubmitting (the server lost the task) | failed | timed_out | cancelled
     fetching -> succeeded | failed | timed_out | cancelled
 
 Submission attempts, including the first POST, are capped at three. Uncertain
 acceptance is safe to retry: duplicate conversions only cost local GPU time.
 An exhausted attempt budget leaves unknown_submission terminal; deadline expiry
 is timed_out instead. One deadline spans POSTs, backoff, polling and fetching.
+The server converts a couple of files at a time and the rest wait their turn;
+the deadline starts again when this file moves up that line or its turn comes,
+so it measures the conversion, or a server that has stopped, and not the wait.
+Docker restarts a server that dies. Until the deadline, a request that can't
+reach it is sent again, and a file it no longer knows is submitted again: one
+restart must not fail every file in the line.
 Unknown remote statuses fail; a claimed instance cannot be reused concurrently.
 
 Local transitions::
@@ -56,7 +62,8 @@ _DOCLING_TRANSITIONS = {
         DoclingPhase.TIMED_OUT, DoclingPhase.CANCELLED,
     },
     DoclingPhase.POLLING: {
-        DoclingPhase.FETCHING, DoclingPhase.FAILED, DoclingPhase.TIMED_OUT, DoclingPhase.CANCELLED,
+        DoclingPhase.FETCHING, DoclingPhase.RESUBMITTING, DoclingPhase.FAILED,
+        DoclingPhase.TIMED_OUT, DoclingPhase.CANCELLED,
     },
     DoclingPhase.FETCHING: {
         DoclingPhase.SUCCEEDED, DoclingPhase.FAILED, DoclingPhase.TIMED_OUT, DoclingPhase.CANCELLED,
@@ -100,6 +107,17 @@ def _is_retryable_docling_serve_error(exc: Exception) -> bool:
 
 
 async def _request_once(client: Any, method: str, url: str, deadline: float | None, **kwargs: Any):
+    """Send one request. One that never reached the server is not a try."""
+    while True:
+        try:
+            return await _send(client, method, url, deadline, **kwargs)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            if deadline is None:
+                raise
+            await _retry_sleep(DOCLING_SERVE_RETRY_DELAY_SECONDS, deadline)
+
+
+async def _send(client: Any, method: str, url: str, deadline: float | None, **kwargs: Any):
     remaining = deadline - time.monotonic() if deadline is not None else 120.0
     if remaining <= 0:
         raise TimeoutError("Docling conversion deadline reached")
@@ -205,31 +223,47 @@ class DoclingConversion:
         self.transition(DoclingPhase.SUBMITTING)
         deadline = time.monotonic() + timeout
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout) as limit:
+
+                def start_again() -> float:
+                    limit.reschedule(asyncio.get_running_loop().time() + timeout)
+                    return time.monotonic() + timeout
+
+                convert = f"{base_url}/v1/convert/file/async"
                 await _docling_serve_request(
-                    client, "POST", f"{base_url}/v1/convert/file/async",
-                    deadline=deadline, conversion=self, **submission,
+                    client, "POST", convert, deadline=deadline, conversion=self, **submission,
                 )
-                task_id = self.task_id
                 headers = submission.get("headers", {})
+                turn = None
                 while True:
                     await asyncio.sleep(min(2.0, max(0, deadline - time.monotonic())))
                     poll = await _docling_serve_request(
-                        client, "GET", f"{base_url}/v1/status/poll/{task_id}",
+                        client, "GET", f"{base_url}/v1/status/poll/{self.task_id}",
                         headers=headers, deadline=deadline,
                     )
+                    if poll.status_code == 404:
+                        self.transition(DoclingPhase.RESUBMITTING)
+                        await _docling_serve_request(
+                            client, "POST", convert, deadline=deadline, conversion=self, **submission,
+                        )
+                        deadline, turn = start_again(), None
+                        continue
                     poll.raise_for_status()
                     data = poll.json()
                     status = RemoteTaskState.parse(data.get("task_status"))
                     if status is RemoteTaskState.SUCCESS:
                         break
                     if status is RemoteTaskState.FAILURE:
-                        raise RuntimeError(f"Docling task {task_id} failed: {data.get('error_message', 'unknown')}")
+                        raise RuntimeError(f"Docling task {self.task_id} failed: {data.get('error_message', 'unknown')}")
                     if status is RemoteTaskState.UNKNOWN:
-                        raise RuntimeError(f"Docling task {task_id} returned an unknown status: {data.get('task_status')!r}")
+                        raise RuntimeError(f"Docling task {self.task_id} returned an unknown status: {data.get('task_status')!r}")
+                    moved = turn is not None and turn != (status, data.get("task_position"))
+                    turn = (status, data.get("task_position"))
+                    if moved:
+                        deadline = start_again()
                 self.transition(DoclingPhase.FETCHING)
                 result = await _docling_serve_request(
-                    client, "GET", f"{base_url}/v1/result/{task_id}",
+                    client, "GET", f"{base_url}/v1/result/{self.task_id}",
                     headers=headers, deadline=deadline,
                 )
                 result.raise_for_status()

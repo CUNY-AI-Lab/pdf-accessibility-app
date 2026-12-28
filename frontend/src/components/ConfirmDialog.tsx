@@ -24,6 +24,7 @@ export default function ConfirmDialog({
   errorMessage = null,
 }: ConfirmDialogProps) {
   const titleId = useId();
+  const messageId = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
@@ -50,6 +51,7 @@ export default function ConfirmDialog({
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
+      aria-describedby={messageId}
       onClose={handleClose}
       onCancel={(event) => {
         event.preventDefault();
@@ -63,9 +65,9 @@ export default function ConfirmDialog({
     >
       <div className="p-6">
         <h2 id={titleId} className="font-display text-lg text-ink mb-2">{title}</h2>
-        <p className="text-sm text-ink-muted">{message}</p>
+        <p id={messageId} className="text-sm text-ink-muted wrap-anywhere">{message}</p>
         {errorMessage && (
-          <p className="mt-4 rounded-lg border border-error/20 bg-error-light px-3 py-2 text-sm text-error">
+          <p role="alert" className="mt-4 rounded-lg border border-error/20 bg-error-light px-3 py-2 text-sm text-error">
             {errorMessage}
           </p>
         )}

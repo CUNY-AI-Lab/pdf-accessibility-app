@@ -1,6 +1,8 @@
+import type { Ref } from "react";
 import { Link } from "react-router-dom";
 import { useDeleteConfirmation } from "../hooks/useDeleteConfirmation";
-import { jobProgress, knownJobStatus } from "../state/jobView";
+import { announce } from "../state/announcer";
+import { jobProgress, knownJobStatus, placeInLine } from "../state/jobView";
 import { formatBytes, formatClassification, formatDate } from "../utils/format";
 import ConfirmDialog from "./ConfirmDialog";
 import type { Job, JobStatus } from "../types";
@@ -44,14 +46,20 @@ const STATUS_CONFIG: Record<
 
 interface JobCardProps {
   job: Job;
+  linkRef?: Ref<HTMLAnchorElement>;
+  onDeleted?: () => void;
 }
 
-export default function JobCard({ job }: JobCardProps) {
+export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
   const status = knownJobStatus(job.status);
   const config = status === "unknown" ? { label: "Unknown status", color: "text-ink-muted", bg: "bg-paper-warm", dot: "bg-ink-muted" } : STATUS_CONFIG[status];
-  const deletion = useDeleteConfirmation(job.id);
+  const deletion = useDeleteConfirmation(job.id, () => {
+    announce(`Deleted ${job.original_filename}.`);
+    onDeleted?.();
+  });
   const { completed: completedSteps, total, percent: progress } = jobProgress(job);
 
+  const place = placeInLine(job);
   const isCompliant = job.validation_compliant ?? null;
   const linkTo = `/jobs/${job.id}`;
 
@@ -76,13 +84,19 @@ export default function JobCard({ job }: JobCardProps) {
         <div className="flex items-start justify-between gap-3 mb-3">
           <div className="min-w-0 flex-1">
             <h2 className="font-medium text-ink text-sm truncate">
-              <Link to={linkTo} className="after:absolute after:inset-0 after:rounded-xl focus-visible:after:outline">
+              <Link ref={linkRef} to={linkTo} className="after:absolute after:inset-0 after:rounded-xl focus-visible:after:outline">
                 {job.original_filename}
               </Link>
             </h2>
             <div className="flex items-center gap-2 mt-1 text-xs text-ink-muted">
               {job.file_size_bytes && (
                 <span>{formatBytes(job.file_size_bytes)}</span>
+              )}
+              {job.pipeline === "model_led" && (
+                <>
+                  <span className="opacity-30">&middot;</span>
+                  <span>New version</span>
+                </>
               )}
               {job.page_count && (
                 <>
@@ -110,8 +124,10 @@ export default function JobCard({ job }: JobCardProps) {
           </span>
         </div>
 
+        {place && <p className="text-xs text-ink-muted mb-3">{place}</p>}
+
         {/* Progress bar */}
-        {(job.status === "processing" || job.status === "queued") && (
+        {!place && (job.status === "processing" || job.status === "queued") && (
           <div className="mb-3">
             <div className="h-1.5 bg-paper-warm rounded-full overflow-hidden">
               <div
@@ -172,7 +188,7 @@ export default function JobCard({ job }: JobCardProps) {
               "
               aria-label={`Delete ${job.original_filename}`}
             >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <polyline points="3 6 5 6 21 6" />
                 <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
               </svg>

@@ -135,9 +135,9 @@ def test_only_used_undecodable_type3_text_requires_ocr(tmp_path, mapped, known, 
     assert unmapped_type3_pages(source) == ([0] if not (mapped or known or unused) else [])
 
 
-async def test_mixed_pipeline_sends_only_selected_pages_to_ocr_and_extracts_its_result(
-    tmp_path, monkeypatch
-):
+async def _run_to_extraction(tmp_path, monkeypatch, source, classification, recognize):
+    """Run a job up to the layout step; the file it was given, and the OCR step."""
+    from sqlalchemy import select
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from app.config import Settings
@@ -145,41 +145,18 @@ async def test_mixed_pipeline_sends_only_selected_pages_to_ocr_and_extracts_its_
     from app.pipeline import orchestrator
     from tests.test_orchestrator_release_decision import _RecordingJobManager
 
-    source = tmp_path / "source.pdf"
-    outline_document(source)
-    classification = classify.ClassificationResult(
-        type="mixed",
-        confidence=0.5,
-        pages_with_text=2,
-        total_pages=4,
-        detected_language="en",
-        ocr_pages=[1, 3],
-        force_ocr_pages=[1],
-    )
-    calls = []
+    extracted = []
 
     async def classify_source(path):
         return classification
 
-    async def recognize(input_path, output_path, language, **kwargs):
-        assert input_path == source
-        assert kwargs["pages"] == [1, 3]
-        assert kwargs["force_pages"] == [1]
-        shutil.copyfile(input_path, output_path)
-        calls.append(output_path)
-        return ocr.OcrResult(success=True, output_path=output_path)
-
-    class StopAfterExtraction(Exception):
-        pass
-
     async def extract(path, *args, **kwargs):
-        assert path == calls[0]
-        assert path != source
-        calls.append("extracted")
-        raise StopAfterExtraction()
+        extracted.append(path)
+        raise RuntimeError("far enough")
 
     monkeypatch.setattr(orchestrator, "classify_pdf", classify_source)
     monkeypatch.setattr(orchestrator, "run_ocr", recognize)
+    monkeypatch.setattr(ocr, "run_ocr", recognize)
     monkeypatch.setattr(orchestrator, "extract_structure", extract)
     monkeypatch.setattr(orchestrator, "create_job_dir", lambda _: tmp_path)
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -211,5 +188,88 @@ async def test_mixed_pipeline_sends_only_selected_pages_to_ocr_and_extracts_its_
     await orchestrator._run_pipeline(
         "job", maker, Settings(llm_api_key="check-only"), _RecordingJobManager()
     )
-    assert calls == [tmp_path / "ocred.pdf", "extracted"]
+    async with maker() as db:
+        step = (await db.execute(select(JobStep).where(JobStep.step_name == "ocr"))).scalar_one()
     await engine.dispose()
+    return extracted, step
+
+
+async def test_mixed_pipeline_sends_only_selected_pages_to_ocr_and_extracts_its_result(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "source.pdf"
+    outline_document(source)
+    classification = classify.ClassificationResult(
+        type="mixed",
+        confidence=0.5,
+        pages_with_text=2,
+        total_pages=4,
+        detected_language="en",
+        ocr_pages=[1, 3],
+        force_ocr_pages=[1],
+    )
+
+    async def recognize(input_path, output_path, language, **kwargs):
+        assert input_path == source
+        assert kwargs["pages"] == [1, 3]
+        assert kwargs["force_pages"] == [1]
+        shutil.copyfile(input_path, output_path)
+        return ocr.OcrResult(success=True, output_path=output_path)
+
+    extracted, _ = await _run_to_extraction(
+        tmp_path, monkeypatch, source, classification, recognize
+    )
+    assert extracted == [tmp_path / "ocred.pdf"]
+
+
+@pytest.mark.parametrize("kind", ["digital", "ocr_scan", "scanned"])
+@pytest.mark.parametrize("readable", [True, False])
+async def test_misread_pages_are_read_again_on_their_own(tmp_path, monkeypatch, kind, readable):
+    """They are turned the way they are printed, the rest of the document is
+    read as it would be without them, and it goes on if they cannot be read."""
+    source = tmp_path / "source.pdf"
+    outline_document(source)
+    classification = classify.ClassificationResult(
+        type=kind,
+        confidence=0.9,
+        pages_with_text=4,
+        total_pages=4,
+        detected_language="en",
+        misread_pages={2: 270},
+    )
+    passes = []
+
+    async def recognize(input_path, output_path, language, **kwargs):
+        with pikepdf.open(input_path) as pdf:
+            turned = [int(page.get("/Rotate", 0)) for page in pdf.pages]
+        passes.append((kwargs["mode"], kwargs["pages"], kwargs.get("deskew"), turned))
+        if kwargs["mode"] == "redo" and not readable:
+            return ocr.OcrResult(success=False, output_path=input_path, message="It has a form.")
+        shutil.copyfile(input_path, output_path)
+        return ocr.OcrResult(success=True, output_path=output_path)
+
+    extracted, step = await _run_to_extraction(
+        tmp_path, monkeypatch, source, classification, recognize
+    )
+
+    again = [0, 0, 270, 0]
+    whole = [("skip", None, True, again if readable else [0] * 4)] if kind == "scanned" else []
+    assert passes == [("redo", [2], None, again), *whole]
+    assert extracted == [tmp_path / "ocred.pdf" if readable or whole else source]
+    assert step.status == "complete"
+
+
+@pytest.mark.parametrize("native,forced", [(400, []), (20, [0])])
+def test_one_undecodable_symbol_does_not_discard_a_page_of_readable_text(tmp_path, native, forced):
+    """Forced OCR replaces every native character on the page, so an ornament
+    drawn with a Type 3 font is no reason to use it on a page of text."""
+    source = tmp_path / "input.pdf"
+    type3_document(source)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[0]
+        page.Resources.Font.F2 = helvetica(pdf)
+        page.contents_add(
+            f"BT /F2 8 Tf 20 700 Td ({'a' * native}) Tj ET".encode(), prepend=False
+        )
+        pdf.save(source)
+    assert unmapped_type3_pages(source) == forced

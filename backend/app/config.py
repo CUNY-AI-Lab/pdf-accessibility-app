@@ -7,7 +7,9 @@ from urllib.parse import urlparse
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-DEFAULT_LLM_MAX_REQUEST_BYTES = 2 * 1024 * 1024
+# Pictures in a larger request are shrunk until it fits. The Gateway takes 16 MiB,
+# and Inkling 2 Small answered requests of 14 when tested in December 2026.
+DEFAULT_LLM_MAX_REQUEST_BYTES = 15 * 1024 * 1024
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent  # pdf-accessibility-app/
 PLACEHOLDER_LLM_KEYS = {
@@ -32,10 +34,15 @@ class Settings(BaseSettings):
     # rendered page images.
     llm_base_url: str = "https://tools.ailab.gc.cuny.edu/v1"
     llm_api_key: str = ""
-    llm_model: str = "qwen3-vl-235b-a22b-instruct"
+    llm_model: str = "inkling-2-small"
+    # What each model charges, in dollars a million tokens: to read, to read
+    # again what it has cached, and to write. The Gateway reports no cost per
+    # call, so a document's cost is worked out from its tokens at these.
+    # Workers AI's published prices, December 2026.
+    llm_prices: dict[str, tuple[float, float, float]] = {"inkling-2-small": (0.30, 0.10, 1.00)}
     # Ask for a strict JSON schema only for a model the Gateway lists with
-    # structured output (GET /v1/models). It lists this model with vision and
-    # tools only, so requests ask for json_object and state the schema instead.
+    # structured output (GET /v1/models). It refuses json_schema for this
+    # model, so requests ask for json_object and state the schema instead.
     llm_json_schema: bool = False
     llm_cache_breakpoints: bool = False
     # Requests ask about a page's form fields in batches and show bookmarks a
@@ -44,15 +51,16 @@ class Settings(BaseSettings):
     llm_bookmark_preview_pages: int = 4
     # Includes base64 images, all prompt text, history and the response schema.
     llm_max_request_bytes: int = Field(default=DEFAULT_LLM_MAX_REQUEST_BYTES, ge=64 * 1024)
-    llm_timeout: int = 120
-    llm_pretag_timeout: int = 45
-    # One table or field at a time, after its page's batch call. Through the
-    # Gateway a call takes about 1 s, plus 15 ms per output token and 0.07 s
-    # per 1,000 prompt tokens; the longest table answer seen (807 tokens, on
-    # a 28,500-token prompt) needs about 18 s. This leaves it room and stops
-    # an answer that runs away (thousands of repeated tokens) well before
-    # the page-batch bound.
-    llm_pretag_fallback_timeout: int = 30
+    # The model thinks before it answers, and the thinking counts as output.
+    # Over 415 Gateway requests on the gold set (December 2026) it wrote
+    # 200-260 tokens a second: the longest answer, 16,088 tokens about an
+    # 84-page report's headings, took 62 s, and the longest about a table
+    # (7,269 tokens) took 35 s.
+    llm_timeout: int = 180
+    llm_pretag_timeout: int = 90
+    # One table or field at a time, after its page's batch call. The longest
+    # such answer, 5,548 tokens, needs about 27 s.
+    llm_pretag_fallback_timeout: int = 60
     llm_strict_validation: bool = True
     auto_approve_generated_alt_text: bool = True
     skip_alt_text_generation: bool = False
@@ -67,6 +75,22 @@ class Settings(BaseSettings):
     assist_toc_with_llm: bool = True
     assist_title_with_llm: bool = True
     assist_bookmarks_with_llm: bool = True
+    # Model-led remediation: models fix every page with tools, others check it.
+    use_model_led_harness: bool = False
+    # Requests each model may have open at once for one document.
+    llm_harness_workers: int = 24
+    # Models that read every page in turn, separated by commas. One named twice
+    # reads twice. Empty turns review off.
+    llm_harness_review_models: str = "inkling-2-small,inkling-2-small"
+    # Model that decides whether a reported problem is real. Empty: a reader
+    # that did not report it.
+    llm_harness_judge_model: str = ""
+    # How long models think before answering: none, low, medium or high.
+    llm_harness_fixer_effort: str = "low"
+    llm_harness_review_effort: str = "low"
+    # Requests a minute to each model, over all jobs together (0 = no set pace).
+    # Either way, when a model refuses a request, every request to it waits.
+    llm_model_rpm_limit: int = 0
 
     # veraPDF
     verapdf_path: str = "verapdf"
@@ -119,6 +143,11 @@ class Settings(BaseSettings):
     max_upload_ocr_scan_total_image_pixels: int = 1_000_000_000
     max_upload_ocr_scan_image_heavy_pages: int = 75
     upload_image_heavy_page_min_pixels: int = 4_000_000
+    # Decompression bombs: non-image Flate streams (content, fonts, forms)
+    # may not decode past these, and a PDF may not hold more objects.
+    max_upload_decoded_stream_bytes: int = 256 * 1024 * 1024
+    max_upload_decoded_total_bytes: int = 2 * 1024 * 1024 * 1024
+    max_upload_objects: int = 1_000_000
     ocrmypdf_jobs: int = 1
     ocrmypdf_max_image_mpixels: int = 75
 
@@ -161,6 +190,16 @@ class Settings(BaseSettings):
     runner_heartbeat_seconds: float = 30.0
     # Touched every 30 seconds while the runner is running, for its health check.
     runner_alive_file: str = ""
+    # No answer from the Worker, or no Python code able to run, for this long:
+    # exit with an error so Docker restarts the runner. Any task's lease
+    # (3 minutes) has lapsed by then.
+    runner_contact_timeout_seconds: float = 600.0
+    # On SIGTERM, how long running tasks get to finish before they are handed
+    # back to the queue. Keep it under the container's stop grace period.
+    runner_drain_seconds: float = 40.0
+    # How long a finished task waits for its threads (pikepdf, pdfium, tool
+    # calls) before the runner gives up on them and restarts.
+    runner_thread_join_seconds: float = 120.0
 
     @model_validator(mode="after")
     def validate_llm_settings(self):

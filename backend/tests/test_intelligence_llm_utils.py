@@ -556,6 +556,53 @@ class _AnsweringLlm:
         return {"choices": [{"message": {"content": content}, "finish_reason": finish}]}
 
 
+_FIGURE_REPLY = {
+    "task_type": "figure_batch_intelligence",
+    "decisions": [{
+        "figure_index": 3, "summary": "A photo.", "confidence": "high",
+        "suggested_action": "set_alt_text", "reason": "Content.", "alt_text": "Two cyclists.",
+    }],
+}
+
+
+def _ask_about_figures(*answers):
+    from app.services.intelligence_figures import FIGURE_BATCH_SCHEMA
+
+    llm = _AnsweringLlm(*((json.dumps(answer), "stop") for answer in answers))
+    parsed = asyncio.run(request_llm_json(
+        llm_client=llm, content=[{"type": "text", "text": "hi"}],
+        schema_name="figure_batch_intelligence", response_schema=FIGURE_BATCH_SCHEMA,
+    ))
+    return parsed, len(llm.calls)
+
+
+def test_values_written_into_a_copy_of_the_schema_are_read_without_asking_again():
+    from app.services.intelligence_figures import FIGURE_BATCH_SCHEMA
+
+    wrapper = {"type": "object", "additionalProperties": False}
+    definition = FIGURE_BATCH_SCHEMA["properties"]["task_type"]
+    values = {key: value for key, value in _FIGURE_REPLY.items() if key != "task_type"}
+    for answer in (
+        {**wrapper, "properties": _FIGURE_REPLY},
+        {**wrapper, "properties": {**_FIGURE_REPLY, "task_type": definition}},
+        {"type": "figure_batch_intelligence", **values},
+        {"type": "object", **values},
+    ):
+        assert _ask_about_figures(answer) == (_FIGURE_REPLY, 1)
+
+
+def test_a_copy_of_the_schema_without_values_is_asked_again():
+    from app.services.intelligence_figures import FIGURE_BATCH_SCHEMA
+
+    assert _ask_about_figures(FIGURE_BATCH_SCHEMA, _FIGURE_REPLY) == (_FIGURE_REPLY, 2)
+
+
+def test_a_wrapped_reply_still_has_to_match_the_schema():
+    with pytest.raises(ValueError, match="Invalid model response"):
+        bad = {"type": "object", "properties": {**_FIGURE_REPLY, "decisions": [{"figure_index": 3}]}}
+        _ask_about_figures(bad, bad)
+
+
 @pytest.mark.parametrize("cap", [None, 900])
 def test_every_structured_request_caps_its_output(cap):
     from app.services.intelligence_llm_utils import DEFAULT_MAX_OUTPUT_TOKENS

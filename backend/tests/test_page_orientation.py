@@ -1,15 +1,22 @@
 """Docling reads sideways pages upright, and its boxes return to the page as shown."""
 
+import shutil
 from types import SimpleNamespace
 
 import pikepdf
 import pypdfium2 as pdfium
 import pytest
+from PIL import Image, ImageDraw, ImageFont
 
 from app.pipeline import structure
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import PdfGlyphReader, union_bbox
-from app.pipeline.page_orientation import elements_to_shown, sideways_pages, upright_copy
+from app.pipeline.page_orientation import (
+    elements_to_shown,
+    rotation_to_read_again,
+    sideways_pages,
+    upright_copy,
+)
 from app.pipeline.structure import FigureInfo
 from tests.pdf_fixtures import helvetica
 
@@ -190,3 +197,31 @@ async def test_extract_structure_converts_the_upright_copy_and_moves_its_boxes_b
     assert table["bbox"] == expected
     assert table["cells"][0]["bbox"] == expected
     assert result.figures[0].bbox == expected
+
+
+@pytest.mark.skipif(shutil.which("tesseract") is None, reason="needs Tesseract")
+@pytest.mark.parametrize("printed", [0, 90, 270])
+@pytest.mark.parametrize("layer", [0, 1, 3])
+def test_a_sideways_layer_that_follows_the_print_was_read_right(tmp_path, printed, layer):
+    """A page image whose print is upright at /Rotate ``printed``, shown at
+    /Rotate 0 under an OCR layer running ``layer`` quarter turns."""
+    words = "The committee met on Tuesday to discuss the library and its funding."
+    scan = Image.new("L", (1700, 2200) if printed == 0 else (2200, 1700), 255)
+    draw = ImageDraw.Draw(scan)
+    for line in range(18):
+        draw.text((120, 120 + 80 * line), words, font=ImageFont.load_default(44), fill=0)
+    scan = scan.rotate(printed, expand=True)
+    pdf = pikepdf.new()
+    page(pdf, [(layer, LINE)], mode=3)
+    image = pdf.make_stream(scan.tobytes())
+    image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    image.Width, image.Height = scan.size
+    image.ColorSpace, image.BitsPerComponent = pikepdf.Name.DeviceGray, 8
+    pdf.pages[0].Resources.XObject = pikepdf.Dictionary(Im0=image)
+    pdf.pages[0].contents_add(b"q 612 0 0 792 0 0 cm /Im0 Do Q", prepend=True)
+    pdf.save(tmp_path / "scan.pdf")
+
+    with pdfium.PdfDocument(tmp_path / "scan.pdf") as document:
+        found = rotation_to_read_again(document[0])
+
+    assert found == (None if layer * 90 in (0, printed) else printed)

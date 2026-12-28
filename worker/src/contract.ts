@@ -12,6 +12,15 @@ export const jsonValue: z.ZodType<JsonValue> = z.lazy(() =>
 );
 const jsonRecord = z.record(z.string(), jsonValue);
 
+/**
+ * The two ways the runner can work on a PDF. In `model_led` a vision model
+ * fixes each page with tools and checks how it reads. Counterpart:
+ * backend/app/runner/client.py.
+ */
+export const PIPELINES = ["standard", "model_led"] as const;
+export const pipelineSchema = z.enum(PIPELINES);
+export type Pipeline = z.infer<typeof pipelineSchema>;
+
 export const PIPELINE_STEPS = ["classify", "ocr", "structure", "alt_text", "tagging", "validation", "fidelity"];
 export const RERUN_STEPS = ["tagging", "validation", "fidelity"];
 export const OUTPUT_READY_STATUSES = ["complete", "manual_remediation"];

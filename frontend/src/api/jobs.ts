@@ -6,9 +6,11 @@ import {
 import type {
   AppliedChange,
   Job,
+  Pipeline,
   ReviewTask,
   ValidationReport,
 } from "../types";
+import type { Budget } from "../state/budget";
 import { jobPollInterval, jobRevision, loadReviewSnapshot, outputReady, projectReviewContext } from "../state/jobView";
 import { ApiError, apiFetch } from "./client";
 
@@ -116,12 +118,20 @@ export function useEditAppliedChange(jobId: string) {
 export function useCreateJobs() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (file: File) => apiFetch<{ jobs: Job[] }>(
-      `/jobs?filename=${encodeURIComponent(file.name)}`,
+    mutationFn: ({ file, pipeline, pages }: { file: File; pipeline: Pipeline; pages?: number | null }) => apiFetch<{ jobs: Job[] }>(
+      `/jobs?filename=${encodeURIComponent(file.name)}${pipeline === "standard" ? "" : `&pipeline=${pipeline}`}${pages ? `&pages=${pages}` : ""}`,
       { method: "POST", headers: { "Content-Type": "application/pdf" }, body: file },
     ),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["jobs"] }),
+    onSettled: () => Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["jobs"] }),
+      queryClient.invalidateQueries({ queryKey: ["budget"] }),
+    ]),
   });
+}
+
+/** Read once files are chosen. Without an answer the page just doesn't mention the budget. */
+export function useBudget(enabled: boolean) {
+  return useQuery({ queryKey: ["budget"], queryFn: () => apiFetch<Budget>("/budget"), enabled, retry: false, staleTime: 60_000 }).data;
 }
 
 export function useDeleteJob() {

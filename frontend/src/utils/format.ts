@@ -19,6 +19,11 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/** Formats an estimated cost in dollars, to the cent. */
+export function formatCost(dollars: number): string {
+  return dollars < 0.01 ? "less than $0.01" : `about $${dollars.toFixed(2)}`;
+}
+
 export function formatClassification(classification: string): string {
   if (classification === "ocr_scan") return "OCR scan";
   return classification.charAt(0).toUpperCase() + classification.slice(1);

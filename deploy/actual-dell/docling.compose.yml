@@ -23,7 +23,7 @@ services:
       # This version exposes management routes independently of the conversion API key.
       DOCLING_SERVE_ENABLE_MANAGEMENT_ENDPOINTS: "false"
     # A cap, so growth cannot starve the runner or the host; if the server
-    # passes it, Docker restarts it and the conversion in flight fails.
+    # passes it, Docker restarts it and the runner sends its files again.
     mem_limit: 24g
     # No cache volume: the image carries the models its own version expects
     # under /opt/app-root/src/.cache/docling/models. A volume there hid them

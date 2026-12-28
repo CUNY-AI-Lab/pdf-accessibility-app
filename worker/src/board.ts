@@ -21,6 +21,7 @@ import {
   type Overrides,
   OUTPUT_READY_STATUSES,
   overridesSchema,
+  type Pipeline,
   PIPELINE_STEPS,
   type ProgressEvent,
   progressEventSchema,
@@ -40,32 +41,68 @@ import { type FailureReason, jobFinished, parseReportChecks, parseReviewTasks } 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 export const LIMITS = {
-  activePerPerson: 3,
-  activeGlobal: 12,
+  /** Files one person, and everyone together, may have waiting or being worked on. */
+  activePerPerson: 50,
+  activeGlobal: 500,
+  /** The runners hold six files. An hour-long model-led one never takes the last places. */
+  modelLedAtOnce: 3,
   attempts: 2,
   leaseMs: 3 * MINUTE,
-  jobMaxMs: 3 * HOUR,
+  /** How long models may work on one PDF. After that the runner keeps what is finished. */
+  modelsMaxMs: 3 * HOUR,
+  /**
+   * How long it then has to write, check and send the file. That took just over
+   * two minutes at most in 243 jobs, so this only ends a job that is stuck.
+   */
+  finishMaxMs: HOUR,
   syncMaxMs: 15 * MINUTE,
   ...CREDENTIAL_LIMITS,
-  retentionMs: 12 * HOUR,
+  /**
+   * How long after its upload a waiting PDF may still start. The bucket deletes
+   * every object after four days, and a PDF can take four hours once it starts.
+   */
+  waitMaxMs: 92 * HOUR,
+  /** Kept inside the bucket's own four-day rule (wrangler.jsonc). */
+  retentionMs: 48 * HOUR,
   sweepMs: MINUTE,
-  // Queued work fails once no runner has asked for work this long: the
-  // runner is down, not busy (a busy runner still polls).
-  runnerAbsentMs: 30 * MINUTE,
 };
 
 export const MESSAGES = {
   signInEnding:
     "Your sign-in ends before this PDF could finish. Sign in again and upload the PDF again.",
+  waitedTooLong:
+    "Your sign-in ended before this PDF's turn came, and it could not be kept any longer. Upload the PDF again.",
   interrupted: "Processing was interrupted twice. Upload the PDF again.",
-  runnerUnavailable:
-    "PDF processing was unavailable for too long, so this PDF was not processed. Upload it again later.",
   deadline: "Processing took longer than the time limit, so it was stopped.",
   inconsistent: "This PDF's processing record was inconsistent, so it was stopped. Upload the PDF again.",
   reviewNotApplied: "This change could not be applied, so the earlier result was kept. Try the change again.",
   reviewSignInEnding:
     "Your sign-in ended before this change could be applied, so the earlier result was kept. Sign in again and make the change again.",
 };
+
+/**
+ * The line: every waiting task and its place, 1 being next. Reviews go before
+ * whole PDFs. After that people take turns: a person's first waiting task
+ * counts as their first turn, or a later one if the runners already hold some
+ * of their files, and equal turns go to whoever asked first. So one person's
+ * batch never makes someone else wait for all of it. Claims and the places
+ * people see both read this.
+ *
+ * A PDF whose owner's sign-in has run out steps out of the line, so it holds
+ * nobody up, and gets its place back when they return (see `renewSignIn`).
+ * The one binding is the earliest a sign-in may end for its PDF to start.
+ */
+const LINE = `line AS (
+  SELECT id, owner, ROW_NUMBER() OVER (ORDER BY whole, turn, task_queued_at, id) AS place FROM (
+    SELECT id, owner, task_queued_at, task_kind = 'process' AS whole,
+      ROW_NUMBER() OVER (PARTITION BY owner ORDER BY task_kind = 'process', task_queued_at, id)
+        + (SELECT COUNT(*) FROM jobs AS held WHERE held.task_state = 'claimed' AND held.owner = jobs.owner) AS turn
+    FROM jobs WHERE task_state = 'queued' AND (task_kind != 'process' OR gateway_exp >= ?)))`;
+
+/** A signed-in person's Gateway leg, as their latest request brought it. */
+export type SignIn = { gatewayJwt: string; gatewayExpiresAt: number };
+/** How much longer a new leg must last before it replaces a waiting task's. */
+const SIGN_IN_STEP_MS = HOUR;
 
 const jobRowSchema = z.object({
   id: z.string(),
@@ -99,6 +136,7 @@ const jobRowSchema = z.object({
   next_rev: z.number().nullable(),
   gateway_jwt: z.string().nullable(),
   gateway_exp: z.number().nullable(),
+  pipeline: z.string(),
 });
 type JobRow = z.infer<typeof jobRowSchema>;
 /** The columns a job record is made from. */
@@ -119,6 +157,7 @@ const recordRowSchema = jobRowSchema.pick({
   overrides_json: true,
   task_kind: true,
   pending_review_json: true,
+  pipeline: true,
 });
 type RecordRow = z.infer<typeof recordRowSchema>;
 
@@ -169,8 +208,12 @@ export interface JobRecord {
   rev: number;
   files: string[];
   overrides: Overrides;
+  /** Which way of working the upload asked for. */
+  pipeline: string;
   /** A task is queued or running for the job. */
   busy: boolean;
+  /** How many tasks go before this waiting PDF; null once its turn has come. */
+  ahead: number | null;
 }
 
 export interface NewJob {
@@ -178,6 +221,9 @@ export interface NewJob {
   owner: string;
   originalFilename: string;
   fileSizeBytes: number;
+  pipeline?: Pipeline;
+  /** The browser's own count, for the budget warning only. */
+  pages?: number | null;
   gatewayJwt: string;
   gatewayExpiresAt: number;
   now: number;
@@ -198,6 +244,8 @@ export type ClaimedTask = {
   overrides: Overrides;
   overrides_version: number;
   attempt_id?: string;
+  /** Older runners ignore it and work the standard way. */
+  pipeline: string;
 };
 
 export interface Lease {
@@ -293,7 +341,7 @@ function iso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-function toRecord(row: RecordRow): JobRecord {
+function toRecord(row: RecordRow, ahead = new Map<string, number>()): JobRecord {
   const view = row.job_json === null ? null : jobViewJsonSchema.parse(row.job_json);
   const text = (key: string): string | null => {
     const value = view?.[key];
@@ -317,7 +365,9 @@ function toRecord(row: RecordRow): JobRecord {
     rev: row.rev,
     files: filesSchema.parse(JSON.parse(row.files_json)),
     overrides: parseOverrides(row.overrides_json),
+    pipeline: row.pipeline,
     busy: row.task_kind !== null || row.pending_review_json !== null,
+    ahead: row.status === "queued" ? (ahead.get(row.id) ?? null) : null,
   };
 }
 
@@ -336,10 +386,6 @@ function failSteps(steps: Step[], error: string, now: number): Step[] {
 
 export class JobBoard extends DurableObject<Env> {
   private readonly sql: SqlStorage;
-  // When a runner last asked for work. Kept in memory, not storage, since
-  // runners poll every few seconds; after an eviction it starts at "now",
-  // which can only delay failing queued work, never fail it early.
-  private lastRunnerPoll = Date.now();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -399,10 +445,11 @@ export class JobBoard extends DurableObject<Env> {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS uploads (id TEXT PRIMARY KEY, expires INTEGER NOT NULL, state TEXT NOT NULL)`);
     if (!this.sql.exec("PRAGMA table_info(upload_writes)").toArray().some(column => column["name"] === "expires")) {
       this.sql.exec("ALTER TABLE upload_writes ADD COLUMN expires INTEGER");
-      this.sql.exec("UPDATE upload_writes SET expires = ? WHERE id NOT IN (SELECT id FROM uploads)", Date.now() + LIMITS.jobMaxMs);
+      this.sql.exec("UPDATE upload_writes SET expires = ? WHERE id NOT IN (SELECT id FROM uploads)", Date.now() + LIMITS.modelsMaxMs + LIMITS.finishMaxMs);
     }
     if (!this.sql.exec("PRAGMA table_info(uploads)").toArray().some(column => column["name"] === "owner")) this.sql.exec("ALTER TABLE uploads ADD COLUMN owner TEXT");
-    if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "relay_calls")) this.sql.exec("ALTER TABLE jobs ADD COLUMN relay_calls INTEGER NOT NULL DEFAULT 0");
+    if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "pipeline")) this.sql.exec("ALTER TABLE jobs ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'standard'");
+    if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "pages_expected")) this.sql.exec("ALTER TABLE jobs ADD COLUMN pages_expected INTEGER");
     this.sql.exec("CREATE INDEX IF NOT EXISTS jobs_owner ON jobs (owner, created_at)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS jobs_queue ON jobs (task_state, task_queued_at)");
   }
@@ -428,21 +475,23 @@ export class JobBoard extends DurableObject<Env> {
     if (current === null || current > now + LIMITS.sweepMs) await this.ctx.storage.setAlarm(now + LIMITS.sweepMs);
   }
 
-  private activeCount(owner: string | null): number {
+  /** One person's files, or everyone's. Files out of the line until their owner returns take no one else's room. */
+  private activeCount(owner: string | null, now: number): number {
     const placeholders = ACTIVE_STATUSES.map(() => "?").join(", ");
     const query =
       owner === null
-        ? `SELECT COUNT(*) AS n FROM jobs WHERE status IN (${placeholders})`
+        ? `SELECT COUNT(*) AS n FROM jobs WHERE status IN (${placeholders})
+             AND NOT (COALESCE(task_state, '') = 'queued' AND task_kind = 'process' AND COALESCE(gateway_exp, 0) < ?)`
         : `SELECT COUNT(*) AS n FROM jobs WHERE status IN (${placeholders}) AND owner = ?`;
-    const bindings = owner === null ? ACTIVE_STATUSES : [...ACTIVE_STATUSES, owner];
+    const bindings = [...ACTIVE_STATUSES, owner ?? now + LIMITS.claimMinimumMs];
     return z.object({ n: z.number() }).parse(this.sql.exec(query, ...bindings).one()).n;
   }
 
   /** Whether a new upload may start: checked before the file is stored and again on create. */
   admit(owner: string, gatewayExpiresAt: number, now: number): Admission {
     if (credentialEligibility("process", "admission", gatewayExpiresAt, now) !== "queue_eligible") return { ok: false, reason: "sign_in_ending" };
-    if (this.activeCount(owner) >= LIMITS.activePerPerson) return { ok: false, reason: "per_person" };
-    if (this.activeCount(null) >= LIMITS.activeGlobal) return { ok: false, reason: "global" };
+    if (this.activeCount(owner, now) >= LIMITS.activePerPerson) return { ok: false, reason: "per_person" };
+    if (this.activeCount(null, now) >= LIMITS.activeGlobal) return { ok: false, reason: "global" };
     return { ok: true };
   }
 
@@ -462,8 +511,8 @@ export class JobBoard extends DurableObject<Env> {
     if (!admission.ok) return { admission, record: null };
     this.sql.exec(
       `INSERT INTO jobs (id, owner, original_filename, file_size_bytes, status, created_at, updated_at,
-        steps_json, task_kind, task_state, task_queued_at, gateway_jwt, gateway_exp)
-       VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, 'process', 'queued', ?, ?, ?)`,
+        steps_json, task_kind, task_state, task_queued_at, gateway_jwt, gateway_exp, pipeline, pages_expected)
+       VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, 'process', 'queued', ?, ?, ?, ?, ?)`,
       job.id,
       job.owner,
       job.originalFilename,
@@ -474,12 +523,14 @@ export class JobBoard extends DurableObject<Env> {
       now,
       job.gatewayJwt,
       job.gatewayExpiresAt,
+      job.pipeline ?? "standard",
+      job.pages ?? null,
     );
     this.sql.exec("UPDATE uploads SET state = 'admitted' WHERE id = ?", job.id);
     this.sql.exec("DELETE FROM uploads WHERE id = ?", job.id);
     this.sql.exec("DELETE FROM upload_writes WHERE id = ?", job.id);
     const row = this.row(job.id);
-    return { admission, record: row === null ? null : toRecord(row) };
+    return { admission, record: row === null ? null : toRecord(row, this.ahead(job.owner)) };
   }
 
   /**
@@ -487,23 +538,56 @@ export class JobBoard extends DurableObject<Env> {
    * results, which grow with the document, so SQLite leaves them out: a day of
    * uploads with whole results would not fit in one RPC reply (32 MiB).
    */
-  listJobs(owner: string): JobRecord[] {
+  listJobs(owner: string, signIn?: SignIn): JobRecord[] {
+    if (signIn !== undefined) this.renewSignIn(owner, signIn);
+    const ahead = this.ahead(owner);
     return this.sql
       .exec(
         `SELECT id, owner, original_filename, file_size_bytes, status, error, notice, created_at, updated_at,
-                job_json, rev, files_json, overrides_json, task_kind, pending_review_json,
+                job_json, rev, files_json, overrides_json, task_kind, pending_review_json, pipeline,
                 (SELECT json_group_array(json_set(value, '$.result', NULL) ORDER BY key)
                    FROM json_each(jobs.steps_json)) AS steps_json
            FROM jobs WHERE owner = ? ORDER BY created_at DESC`,
         owner,
       )
       .toArray()
-      .map((row) => toRecord(recordRowSchema.parse(row)));
+      .map((row) => toRecord(recordRowSchema.parse(row), ahead));
   }
 
-  getJob(owner: string, id: string): JobRecord | null {
+  getJob(owner: string, id: string, signIn?: SignIn): JobRecord | null {
+    if (signIn !== undefined) this.renewSignIn(owner, signIn);
     const row = this.owned(owner, id);
-    return row === null ? null : toRecord(row);
+    return row === null ? null : toRecord(row, this.ahead(owner));
+  }
+
+  /** Pages in a person's model-led PDFs that are waiting or being worked on, and so not yet all in their spending. */
+  pagesUnderWay(owner: string): number {
+    return this.sql.exec<{ pages: number }>(
+      `SELECT COALESCE(SUM(pages_expected), 0) AS pages FROM jobs
+         WHERE owner = ? AND task_kind = 'process' AND task_state IN ('queued', 'claimed') AND pipeline = 'model_led'`,
+      owner,
+    ).one().pages;
+  }
+
+  /** For each of a person's waiting tasks, how many go before it. */
+  private ahead(owner: string): Map<string, number> {
+    const places = this.sql.exec<{ id: string; place: number }>(`WITH ${LINE} SELECT id, place FROM line WHERE owner = ?`, Date.now() + LIMITS.claimMinimumMs, owner).toArray();
+    return new Map(places.map(({ id, place }) => [id, place - 1]));
+  }
+
+  /**
+   * A waiting task runs on the sign-in it was asked for with, which lasts a
+   * day at most. Whenever the person comes back, their waiting tasks take the
+   * newer one, so a long line does not outlast it. One that ran out is
+   * replaced by any that has not, which puts its PDF back in the line.
+   */
+  private renewSignIn(owner: string, { gatewayJwt, gatewayExpiresAt }: SignIn): void {
+    this.sql.exec(
+      `UPDATE jobs SET gateway_jwt = ?, gateway_exp = ?
+         WHERE task_state = 'queued' AND owner = ? AND task_kind != 'sync' AND gateway_exp < ?
+           AND (gateway_exp < ? OR gateway_exp < ?)`,
+      gatewayJwt, gatewayExpiresAt, owner, gatewayExpiresAt, gatewayExpiresAt - SIGN_IN_STEP_MS, Date.now() + LIMITS.claimMinimumMs,
+    );
   }
 
   async deleteJob(owner: string, id: string): Promise<boolean> {
@@ -646,25 +730,22 @@ export class JobBoard extends DurableObject<Env> {
   }
 
   /**
-   * Give a queued task to a runner: reviews first, then the person with the
-   * fewest tasks running, oldest first. One person's batch cannot hold every
-   * slot while someone else's upload waits behind it.
+   * Give a runner the first task in the line that it can take. A model-led
+   * file waits, and lets others by, while as many as may run are running.
    */
   async claim(now: number, reviewActions: string[] = []): Promise<ClaimedTask | null> {
-    this.lastRunnerPoll = now;
     const lease = randomToken();
     const leaseHash = await sha256Hex(lease);
     for (;;) {
       const row = this.rows(
-        `SELECT * FROM jobs AS queued WHERE queued.task_state = 'queued'
-           AND (COALESCE(json_extract(queued.task_action_json, '$.type'), '') NOT IN ('batch_edit', 'check_repair')
+        `WITH ${LINE} SELECT queued.* FROM line JOIN jobs AS queued ON queued.id = line.id
+         WHERE (COALESCE(json_extract(queued.task_action_json, '$.type'), '') NOT IN ('batch_edit', 'check_repair')
              OR json_extract(queued.task_action_json, '$.type') IN (SELECT value FROM json_each(?)))
            AND (? OR NOT EXISTS (SELECT 1 FROM json_each(queued.files_json) WHERE value = 'repair.pdf'))
-           ORDER BY queued.task_kind = 'process',
-             (SELECT COUNT(*) FROM jobs AS running WHERE running.owner = queued.owner AND running.task_state = 'claimed'),
-             queued.task_queued_at
-           LIMIT 1`,
-        JSON.stringify(reviewActions), Number(reviewActions.includes("check_repair")),
+           AND NOT (queued.task_kind = 'process' AND queued.pipeline = 'model_led' AND ? <= (
+             SELECT COUNT(*) FROM jobs AS running WHERE running.task_state = 'claimed' AND running.task_kind = 'process' AND running.pipeline = 'model_led'))
+         ORDER BY line.place LIMIT 1`,
+        now + LIMITS.claimMinimumMs, JSON.stringify(reviewActions), Number(reviewActions.includes("check_repair")), LIMITS.modelLedAtOnce,
       )[0];
       if (row === undefined) return null;
       const kind = row.task_kind ?? "process";
@@ -675,7 +756,7 @@ export class JobBoard extends DurableObject<Env> {
         continue;
       }
       const deadline = needsGateway
-        ? Math.min(now + LIMITS.jobMaxMs, gatewayExp - LIMITS.gatewayMarginMs)
+        ? Math.min(now + LIMITS.modelsMaxMs, gatewayExp - LIMITS.gatewayMarginMs) + LIMITS.finishMaxMs
         : now + LIMITS.syncMaxMs;
       const status = kind === "process" ? "processing" : row.status;
       // One bad row must not stall the queue: retire it and claim the next.
@@ -717,6 +798,7 @@ export class JobBoard extends DurableObject<Env> {
         overrides: parseOverrides(row.overrides_json),
         overrides_version: row.overrides_version,
         attempt_id: leaseHash,
+        pipeline: row.pipeline,
       };
     }
   }
@@ -746,28 +828,21 @@ export class JobBoard extends DurableObject<Env> {
     };
   }
 
-  /** The person's Gateway leg, for a model call the job's runner makes. */
-  private gatewayToken(id: string, leaseHash: string, now: number): string | null {
-    const row = this.sql.exec<{ task_kind: string; gateway_jwt: string; gateway_exp: number | null }>(
-      `SELECT task_kind, gateway_jwt, gateway_exp FROM jobs WHERE id = ? AND task_state = 'claimed'
+  /**
+   * The person's Gateway leg, for a model call the job's runner makes. There is
+   * none once the runner has lost the task or the time for models is over.
+   */
+  async authorizeRelay(id: string, lease: string, now: number): Promise<{ jwt: string } | { refused: "lease_lost" | "out_of_time" }> {
+    const row = this.sql.exec<{ task_kind: string; gateway_jwt: string; gateway_exp: number | null; deadline: number }>(
+      `SELECT task_kind, gateway_jwt, gateway_exp, deadline FROM jobs WHERE id = ? AND task_state = 'claimed'
         AND lease_hash = ? AND lease_expires > ? AND deadline > ? AND task_kind != 'sync' AND gateway_jwt IS NOT NULL`,
-      id, leaseHash, now, now,
+      id, await sha256Hex(lease), now, now,
     ).toArray()[0];
-    if (!row) return null;
-    const eligibility = credentialEligibility(row.task_kind ?? "process", row.gateway_jwt, row.gateway_exp, now);
-    if (eligibility === "queue_eligible" || eligibility === "claim_eligible" || eligibility === "relay_only") return row.gateway_jwt;
-    return null;
-  }
-
-  async canRelay(id: string, lease: string, now: number): Promise<boolean> {
-    return this.gatewayToken(id, await sha256Hex(lease), now) !== null;
-  }
-
-  async authorizeRelay(id: string, lease: string, now: number): Promise<{ jwt: string } | { status: 409 | 429 }> {
-    const jwt = this.gatewayToken(id, await sha256Hex(lease), now);
-    if (jwt === null) return { status: 409 };
-    const result = this.sql.exec("UPDATE jobs SET relay_calls = relay_calls + 1 WHERE id = ? AND relay_calls < 4096", id);
-    return result.rowsWritten > 0 ? { jwt } : { status: 429 };
+    if (!row) return { refused: "lease_lost" };
+    if (row.deadline - LIMITS.finishMaxMs <= now) return { refused: "out_of_time" };
+    const eligibility = credentialEligibility(row.task_kind, row.gateway_jwt, row.gateway_exp, now);
+    if (eligibility === "queue_eligible" || eligibility === "claim_eligible" || eligibility === "relay_only") return { jwt: row.gateway_jwt };
+    return { refused: "lease_lost" };
   }
 
   async release(id: string, lease: string, now: number): Promise<boolean> {
@@ -951,8 +1026,8 @@ export class JobBoard extends DurableObject<Env> {
       const admission = this.admit(owner, gatewayExpiresAt ?? 0, now);
       if (!admission.ok) return admission;
       const reservations = this.sql.exec("SELECT COUNT(*) AS total, COUNT(CASE WHEN owner = ? THEN 1 END) AS personal FROM uploads WHERE expires > ?", owner, now).one();
-      if (Number(reservations["personal"]) + this.activeCount(owner) >= LIMITS.activePerPerson) return { ok: false, reason: "per_person" };
-      if (Number(reservations["total"]) + this.activeCount(null) >= LIMITS.activeGlobal) return { ok: false, reason: "global" };
+      if (Number(reservations["personal"]) + this.activeCount(owner, now) >= LIMITS.activePerPerson) return { ok: false, reason: "per_person" };
+      if (Number(reservations["total"]) + this.activeCount(null, now) >= LIMITS.activeGlobal) return { ok: false, reason: "global" };
     }
     this.sql.exec("INSERT INTO uploads (id, expires, state, owner) VALUES (?, ?, 'receiving', ?)", id, now + LIMITS.leaseMs, owner ?? null);
     this.sql.exec("INSERT INTO upload_writes (id, prefix) VALUES (?, ?)", id, repairJob ? `jobs/${repairJob}/repairs/${id}/` : `jobs/${id}/`);
@@ -1157,7 +1232,12 @@ export class JobBoard extends DurableObject<Env> {
   async sweep(now: number): Promise<void> {
     this.sql.exec("DELETE FROM upload_writes WHERE expires <= ?", now);
     for (const row of this.rows("SELECT * FROM jobs WHERE task_state = 'queued' AND task_kind != 'sync' AND (gateway_exp IS NULL OR gateway_exp < ?)", now + LIMITS.claimMinimumMs)) {
-      this.sweepJob(row, now, () => this.failRow(row, MESSAGES.signInEnding, "sign_in_ending", now));
+      this.sweepJob(row, now, () => {
+        // A waiting PDF is kept for its owner's return, for as long as its file is.
+        // A change to a finished one is not: the result goes back to how it was.
+        if (row.task_kind !== "process") this.failRow(row, MESSAGES.signInEnding, "sign_in_ending", now);
+        else if (row.gateway_exp === null || row.created_at + LIMITS.waitMaxMs <= now) this.failRow(row, MESSAGES.waitedTooLong, "sign_in_ending", now);
+      });
     }
     for (const row of this.rows("SELECT * FROM jobs WHERE task_state = 'claimed' AND (deadline IS NULL OR deadline <= ? OR lease_expires IS NULL OR lease_expires <= ?)", now, now)) {
       this.sweepJob(row, now, () => {
@@ -1189,7 +1269,10 @@ export class JobBoard extends DurableObject<Env> {
         console.error(`Sweep could not abandon upload ${id}: ${String(error)}`);
       }
     }
-    for (const row of this.sql.exec<{ id: string }>("SELECT id FROM jobs WHERE updated_at <= ?", now - LIMITS.retentionMs).toArray()) {
+    // A waiting PDF has no result yet to have kept long enough: its turn comes, or the sweep above ends it.
+    for (const row of this.sql.exec<{ id: string }>(
+      "SELECT id FROM jobs WHERE updated_at <= ? AND NOT (COALESCE(task_state, '') = 'queued' AND task_kind != 'sync')", now - LIMITS.retentionMs,
+    ).toArray()) {
       try {
         this.ctx.storage.transactionSync(() => {
           this.requestCleanup(`jobs/${row.id}/`, now);
@@ -1199,15 +1282,6 @@ export class JobBoard extends DurableObject<Env> {
         });
       } catch (error) {
         console.error(`Sweep could not delete expired job ${row.id}: ${String(error)}`);
-      }
-    }
-    // After retention, so work that is due for deletion is not failed first.
-    if (now - this.lastRunnerPoll >= LIMITS.runnerAbsentMs) {
-      for (const row of this.rows("SELECT * FROM jobs WHERE task_state = 'queued' AND task_queued_at <= ?", now - LIMITS.runnerAbsentMs)) {
-        this.sweepJob(row, now, () => {
-          if (row.task_kind === "sync") this.stopSync(row, now);
-          else this.failRow(row, MESSAGES.runnerUnavailable, "runner_unavailable", now);
-        });
       }
     }
     await this.cleanFiles(now);
@@ -1230,6 +1304,7 @@ export class JobBoard extends DurableObject<Env> {
     }
   }
 
+  /** Back to the line, in the place it had: an interruption costs nobody their turn. */
   private requeue(row: JobRow, now: number): void {
     guardTaskTransition(row, "retry");
     this.artifactTransition(row.id, row.next_rev, "abandoned");
@@ -1237,9 +1312,9 @@ export class JobBoard extends DurableObject<Env> {
     const status = row.task_kind === "process" ? "queued" : row.status;
     guardJobTransition(row, status);
     this.sql.exec(
-      `UPDATE jobs SET task_state = 'queued', task_queued_at = ?, lease_hash = NULL, lease_expires = NULL,
+      `UPDATE jobs SET task_state = 'queued', lease_hash = NULL, lease_expires = NULL,
          deadline = NULL, next_rev = NULL, status = ?, steps_json = ? WHERE id = ?`,
-      now, status, JSON.stringify(row.task_kind === "sync" ? parseSteps(row.steps_json) : resetSteps(parseSteps(row.steps_json), row.task_kind === "review")), row.id,
+      status, JSON.stringify(row.task_kind === "sync" ? parseSteps(row.steps_json) : resetSteps(parseSteps(row.steps_json), row.task_kind === "review")), row.id,
     );
   }
 

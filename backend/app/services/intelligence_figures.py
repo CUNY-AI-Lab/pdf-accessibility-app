@@ -17,6 +17,7 @@ from PIL import Image
 
 from app.config import get_settings
 from app.models import Job
+from app.pipeline.qr_codes import qr_destinations
 from app.pipeline.structure import FigureInfo
 from app.services.alt_text_cache import AltTextCache, request_input_hash, usable_description
 from app.services.figure_decisions import normalize_figure_decision
@@ -50,7 +51,16 @@ A captioned or explicitly referenced image must not be marked decorative.
 """
 
 
-def figure_description_guidance(classification: str | None) -> str:
+def figure_description_guidance(
+    classification: str | None, qr_destinations: tuple[str, ...] = (),
+) -> str:
+    if qr_destinations:
+        return (
+            "QR code: the app decoded the code in this crop, which leads to "
+            + ", ".join(qr_destinations)
+            + ". Say that it is a QR code and where it leads, and give each address exactly. "
+            "A QR code is not decorative."
+        )
     kind = str(classification or "").lower().replace("_", " ").replace("-", " ")
     if "flow" in kind or "diagram" in kind or "drawing" in kind or "structure" in kind:
         return "Diagram: identify the components and their relationships, flow or sequence."
@@ -464,6 +474,7 @@ async def generate_figure_intelligence(
     figure_context: dict[str, Any] | None = None,
     description_only: bool = False,
 ) -> dict[str, object]:
+    destinations = await to_thread(qr_destinations, figure.path)
     unit = SemanticUnit(
         unit_id=f"figure-{figure.index}",
         unit_type="figure",
@@ -484,7 +495,7 @@ async def generate_figure_intelligence(
             "extra_image_data_urls": [_image_data_url(figure.path)] if figure.path.exists() else [],
             "figure_index": figure.index,
             "classification": figure.classification,
-            "description_guidance": figure_description_guidance(figure.classification),
+            "description_guidance": figure_description_guidance(figure.classification, destinations),
             "reviewer_feedback": reviewer_feedback or "",
             "previous_intelligence": previous_intelligence or {},
         },
@@ -584,6 +595,9 @@ async def generate_figures_intelligence(
             page_context = _figure_page_context(page_figures)
             for start in range(0, len(page_figures), MAX_FIGURES_PER_BATCH):
                 chunk = page_figures[start : start + MAX_FIGURES_PER_BATCH]
+                destinations = await to_thread(
+                    lambda chunk=chunk: {figure.index: qr_destinations(figure.path) for figure in chunk}
+                )
                 context_payload = {
                     "job_filename": job_filename,
                     "description_language": language or "Use the language of the document.",
@@ -595,7 +609,9 @@ async def generate_figures_intelligence(
                             "page": page,
                             "bbox": figure.bbox,
                             "classification": figure.classification,
-                            "description_guidance": figure_description_guidance(figure.classification),
+                            "description_guidance": figure_description_guidance(
+                                figure.classification, destinations[figure.index],
+                            ),
                             **page_context.get(figure.index, {}),
                         }
                         for figure in chunk

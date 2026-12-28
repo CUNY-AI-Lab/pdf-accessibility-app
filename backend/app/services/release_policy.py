@@ -18,7 +18,8 @@ FIDELITY_HOLD_CHECKS = {
     "figure_descriptions": (
         "alt_text",
         "Figures have no usable description",
-        "A Figure has no usable Alt or ActualText for a screen reader to announce.",
+        "A Figure has no usable Alt or ActualText for a screen reader to announce, "
+        "or an approved description is on no Figure.",
     ),
     "table_readability": (
         "table_semantics",
@@ -29,6 +30,11 @@ FIDELITY_HOLD_CHECKS = {
         "table_semantics",
         "Data tables have no headers",
         "A data table has no TH header cells to identify its rows or columns.",
+    ),
+    "independent_review": (
+        "content_fidelity",
+        "Review found problems that could not be fixed",
+        "The models that check each page still see something a listener would get wrong.",
     ),
 }
 

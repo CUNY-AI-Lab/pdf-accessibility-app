@@ -72,3 +72,14 @@ it("shows a failed resolve as an error and releases its busy state for retry", a
   expect(host.querySelector("[role=alert]")?.textContent).toContain("resolve refused");
   expect(buttons("Mark as Resolved")[0].disabled).toBe(false);
 });
+it("shows a figure task that holds the output beside the image cards", () => {
+  api.job = { ...api.job, status: "manual_remediation" };
+  const context = ready();
+  if (context.status !== "ready") throw new Error("context is not ready");
+  context.data.tasks = [{ id: 11, task_type: "alt_text", title: "Description missing from the PDF", detail: "", severity: "high", blocking: true, status: "pending_review", source: "fidelity", metadata: {} }];
+  api.context = context;
+  render();
+  expect(buttons("Keep")).toHaveLength(2);
+  expect(host.textContent).toContain("Description missing from the PDF");
+  expect(host.textContent).not.toContain("Optional Check");
+});

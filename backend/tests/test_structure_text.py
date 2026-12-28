@@ -125,6 +125,18 @@ def test_page_reading_keeps_paragraph_breaks_with_pages_only_on_content_referenc
     assert pages == [text]
 
 
+def test_a_paragraph_with_replacement_text_is_set_apart_from_the_next(tmp_path):
+    path = tmp_path / "replaced.pdf"
+    _tagged_pdf(path, figure_alt=None)
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        first, second = pdf.Root.StructTreeRoot.K.K
+        first.ActualText = pikepdf.String("Said instead")
+        second.S = pikepdf.Name.P
+        pdf.save(path)
+
+    assert screen_reader_text(path, markdown=True).split("\n\n") == ["Said instead", "Text in figure"]
+
+
 def test_nested_mcids_are_read_from_inner_structure_references(tmp_path):
     path = tmp_path / "nested.pdf"
     _tagged_pdf(path, figure_alt=None)

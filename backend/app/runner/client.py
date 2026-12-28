@@ -2,7 +2,8 @@
 
 Every request carries the host credential in ``x-pdf-runner-token``; calls
 about one task also carry that task's lease in ``x-pdf-job-token``. Doorway
-strips ``Authorization`` on the way in, so neither travels there.
+strips ``Authorization`` and every ``x-cail-`` header on the way in, so nothing
+travels there.
 """
 
 import asyncio
@@ -15,6 +16,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import httpx
@@ -26,7 +28,11 @@ logger = logging.getLogger(__name__)
 
 RUNNER_TOKEN_HEADER = "x-pdf-runner-token"
 JOB_TOKEN_HEADER = "x-pdf-job-token"
+CONVERSATION_HEADER = "x-pdf-conversation"
 TASK_KINDS = frozenset({"process", "review", "sync"})
+# Counterpart: worker/src/contract.ts.
+MODEL_LED = "model_led"
+PIPELINES = frozenset({"standard", MODEL_LED})
 # R2 errors and dropped connections can last 15 s (issue #90). Five tries,
 # 2, 4, 8 and 16 s apart, ride out half a minute; the task deadline still wins.
 TRANSFER_ATTEMPTS = 5
@@ -88,6 +94,7 @@ class Task:
     overrides: dict[str, dict[str, str]] = field(default_factory=dict)
     overrides_version: int = 0
     attempt_id: str | None = None
+    pipeline: str = "standard"
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "Task":
@@ -100,6 +107,9 @@ class Task:
         kind = str(data["kind"])
         if kind not in TASK_KINDS:
             raise ValueError(f"unknown task kind {kind!r}")
+        pipeline = str(data.get("pipeline") or "standard")
+        if pipeline not in PIPELINES:
+            raise ValueError(f"unknown pipeline {pipeline!r}")
         action = data.get("action")
         if kind == "review" and not isinstance(action, dict):
             raise ValueError("a review task needs an action")
@@ -121,6 +131,7 @@ class Task:
             },
             overrides_version=int(data.get("overrides_version") or 0),
             attempt_id=data.get("attempt_id"),
+            pipeline=pipeline,
         )
 
 
@@ -130,13 +141,22 @@ class WorkerClient:
     ):
         self.base_url = base_url.rstrip("/")
         self.alive_file: Path | None = None
+        # Monotonic time of the Worker's last real answer, for the runner's watchdog.
+        self.last_contact: float | None = None
         self._token = token
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             headers={RUNNER_TOKEN_HEADER: token},
             timeout=httpx.Timeout(120.0, connect=15.0),
             transport=transport,
+            event_hooks={"response": [self._note_contact]},
         )
+
+    async def _note_contact(self, response: httpx.Response) -> None:
+        # A refused credential or a failing Worker is not contact: the runner
+        # can't take work through either. A 404/409/410 about one lease is.
+        if response.status_code < 500 and response.status_code not in {401, 403}:
+            self.last_contact = monotonic()
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -148,6 +168,7 @@ class WorkerClient:
             headers={RUNNER_TOKEN_HEADER: self._token, JOB_TOKEN_HEADER: task.lease},
             # Every task's relay reaches the same Gateway.
             capability_scope=f"{self.base_url}/v1",
+            conversation_header=CONVERSATION_HEADER,
         )
 
     async def claim(self, runner_id: str) -> Task | None:
@@ -186,10 +207,16 @@ class WorkerClient:
 
     async def progress(self, task: Task, event: dict[str, Any]) -> None:
         """Report a step event; an empty event only renews the lease."""
-        response = await self._client.post(
-            f"/tasks/{task.job_id}/progress", json=event, headers=self._task_headers(task), timeout=15.0
-        )
-        _raise_for_task(response)
+        async def send() -> None:
+            response = await self._client.post(
+                f"/tasks/{task.job_id}/progress",
+                json=event,
+                headers=self._task_headers(task),
+                timeout=15.0,
+            )
+            _raise_for_task(response)
+
+        await self._transfer(task, "Progress", send)
 
     async def upload(self, task: Task, name: str, body: bytes | Path, content_type: str) -> None:
         with ExitStack() as stack:
@@ -224,16 +251,23 @@ class WorkerClient:
                 await self._transfer(task, f"Upload of {name}", send)
 
     async def _transfer(
-        self, task: Task, label: str, attempt_once: Callable[[], Awaitable[None]]
+        self,
+        task: Task,
+        label: str,
+        attempt_once: Callable[[], Awaitable[None]],
+        *,
+        deadline: bool = True,
     ) -> None:
         """Retry transient storage and network failures within the task's deadline.
 
-        A lost lease or a refused request ends the transfer at once.
+        A lost lease or a refused request ends the transfer at once. Without
+        ``deadline``, the attempts and backoff still bound it, but not the
+        task's deadline: a failure report may be what reports that deadline.
         """
         phase = TransferPhase.SENDING
         for attempt in range(1, TRANSFER_ATTEMPTS + 1):
-            remaining = task.deadline_ms / 1000 - time.time()
-            if remaining <= 0:
+            remaining = task.deadline_ms / 1000 - time.time() if deadline else None
+            if remaining is not None and remaining <= 0:
                 transfer_transition(phase, TransferPhase.FAILED)
                 raise TimeoutError(f"{label} deadline passed")
             try:
@@ -253,8 +287,8 @@ class WorkerClient:
                     raise
                 phase = transfer_transition(phase, TransferPhase.BACKOFF)
                 delay = 2**attempt
-                remaining = task.deadline_ms / 1000 - time.time()
-                if delay >= remaining:
+                remaining = task.deadline_ms / 1000 - time.time() if deadline else None
+                if remaining is not None and delay >= remaining:
                     transfer_transition(phase, TransferPhase.FAILED)
                     raise TimeoutError(f"{label} retry would exceed deadline") from exc
                 logger.warning(
@@ -275,10 +309,13 @@ class WorkerClient:
         await self._transfer(task, "Completion", send)
 
     async def fail(self, task: Task, error: str) -> None:
-        response = await self._client.post(
-            f"/tasks/{task.job_id}/fail", json={"error": error}, headers=self._task_headers(task)
-        )
-        _raise_for_task(response)
+        async def send() -> None:
+            response = await self._client.post(
+                f"/tasks/{task.job_id}/fail", json={"error": error}, headers=self._task_headers(task)
+            )
+            _raise_for_task(response)
+
+        await self._transfer(task, "Failure report", send, deadline=False)
 
     def _task_headers(self, task: Task) -> dict[str, str]:
         return {JOB_TOKEN_HEADER: task.lease}

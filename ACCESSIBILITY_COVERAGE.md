@@ -121,6 +121,7 @@ What is strong:
 - figure vs non-figure reclassification
 - decorative vs meaningful decisions
 - caption-backed alt text
+- QR codes described by where they lead: the app decodes each code and gives its web address
 - optional visible checks for generated descriptions when extra confidence is useful
 
 What is still partial:

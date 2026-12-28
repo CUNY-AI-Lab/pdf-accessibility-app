@@ -54,3 +54,18 @@ def pdf_page_key(value: object) -> tuple[int, int] | None:
     """Read the object identity of a /Pg dictionary reference."""
     page = pdf_dictionary(value)
     return page.objgen if page is not None else None
+
+
+def link_destination(annotation: pikepdf.Dictionary) -> tuple[str, ...] | None:
+    """Where a link goes, to compare with another's: its address, or its place
+    in a document. None when it does something else, or nothing."""
+    action = pdf_dictionary(annotation.get("/A"))
+    if action is not None and action.get("/S") == "/URI":
+        address = pdf_text(action.get("/URI")).strip()
+        return ("address", address) if address else None
+    if action is not None and action.get("/S") != "/GoTo":
+        return None
+    place = action.get("/D") if action is not None else annotation.get("/Dest")
+    if isinstance(place, pikepdf.Array):
+        return ("place", *(str(pdf_page_key(item) or item) for item in place))
+    return ("place", str(place)) if place is not None else None

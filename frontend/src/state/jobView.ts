@@ -1,10 +1,16 @@
 import { JOB_STATUSES, type Job, type JobStatus } from "../types";
 export { JOB_STATUSES, TERMINAL_JOB_STATUSES } from "../types";
 import { pipelineSteps } from "../utils/steps";
+import { pluralize } from "../utils/format";
 
 // Projection vocabulary; the Worker owns job transitions, never the browser.
 export function knownJobStatus(status: string): JobStatus | "unknown" {
   return JOB_STATUSES.find((value) => value === status) ?? "unknown";
+}
+/** Where a waiting file is in the line, or null once its turn has come. */
+export function placeInLine({ status, ahead }: Job): string | null {
+  if (status !== "queued" || ahead == null) return null;
+  return ahead === 0 ? "Next in line" : `${ahead} ${pluralize(ahead, "file")} ahead in line`;
 }
 export function outputReady(job?: Job): boolean {
   return job?.status === "complete" || job?.status === "manual_remediation";
@@ -65,7 +71,13 @@ export async function loadReviewSnapshot<T>(job: Job, readJob: () => Promise<Job
   return { revision, data };
 }
 
-export function complianceOutcome(status: string, validated: boolean, context: ReviewContext<unknown>["status"]): "passed" | "needs_fixes" | "unverified" {
+export type ComplianceOutcome = "passed" | "needs_fixes" | "unverified";
+export const OUTCOME_TITLES: Record<ComplianceOutcome, string> = {
+  passed: "Your PDF is ready",
+  needs_fixes: "Needs manual fixes",
+  unverified: "Processing finished",
+};
+export function complianceOutcome(status: string, validated: boolean, context: ReviewContext<unknown>["status"]): ComplianceOutcome {
   if (status === "manual_remediation") return "needs_fixes";
   return status === "complete" && validated && context === "ready" ? "passed" : "unverified";
 }

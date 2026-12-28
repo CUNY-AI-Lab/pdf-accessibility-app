@@ -17,6 +17,12 @@ def table_action(item: dict) -> str:
     ).strip()
 
 
+def is_decided(table: dict) -> bool:
+    """Whether someone who saw the table said what it is: written out cell by
+    cell, or given headers, none, or the name of a layout."""
+    return bool(table.get("cells_written") or table.get("table_decided"))
+
+
 def has_headers(table: dict) -> bool:
     return any(
         c.get(f) for c in table.get("cells", []) if isinstance(c, dict) for f in HEADER_FLAGS

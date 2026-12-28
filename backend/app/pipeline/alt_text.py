@@ -8,6 +8,7 @@ from typing import Any
 
 from app.config import Settings, get_settings
 from app.pipeline.figure_rules import decorative_reasons, model_decoration_allowed
+from app.pipeline.qr_codes import qr_destinations, with_destinations
 from app.pipeline.structure import FigureInfo
 from app.pipeline.tagger_semantics import is_placeholder_alt_text
 from app.services.alt_text_cache import AltTextCache, usable_description
@@ -40,6 +41,22 @@ def _caption_fallback(caption: str | None) -> str:
 def _service_failure(decision: dict[str, Any]) -> dict[str, Any] | None:
     failure = decision.get("service_failure")
     return dict(failure) if isinstance(failure, dict) else None
+
+
+def _give_qr_destinations(result: "AltTextResult", destinations: tuple[str, ...]) -> None:
+    """A QR code's description gives where it leads: the model's description
+    with any address it left out, or the addresses alone when the figure has
+    no description."""
+    if not destinations or result.status not in (FigureStatus.DESCRIPTION, NEEDS_DESCRIPTION):
+        return
+    text = result.generated_text if usable_description(result.generated_text) else ""
+    result.generated_text = with_destinations(text, destinations)
+    if result.status == NEEDS_DESCRIPTION:
+        set_figure_status(result, FigureStatus.DESCRIPTION, persistent=False)
+        result.used_caption_fallback = False
+        result.used_placeholder_fallback = False
+        result.reviewable = True
+        result.summary = "Described by the address its QR code leads to."
 
 
 @dataclass
@@ -198,6 +215,7 @@ async def generate_alt_text(
     rules = await to_thread(
         decorative_reasons, figures, structure=structure, pdf_path=pdf_path,
     )
+    destinations = await to_thread(lambda: {fig.index: qr_destinations(fig.path) for fig in figures})
     model = getattr(llm_client, "model", None)
     cache = None
     if isinstance(model, str) and model.strip():
@@ -221,7 +239,7 @@ async def generate_alt_text(
                 reason="Matched author description", remediation_intelligence={"source": "author"},
             )
             continue
-        if fig.index in rules:
+        if fig.index in rules and not destinations[fig.index]:
             reason = rules[fig.index]
             existing[fig.index] = AltTextResult(
                 figure_index=fig.index,
@@ -283,14 +301,25 @@ async def generate_alt_text(
             suggested_action = str(adjudication.get("suggested_action") or "").strip()
             confidence = confidence_label(adjudication.get("confidence"))
             resolved_kind = str(adjudication.get("resolved_kind") or "").strip() or None
-            if not model_decoration_allowed(fig, structure, adjudication) and (
+            hidden = suggested_action in ("mark_decorative", "reclassify_region") or bool(
+                adjudication.get("is_decorative")
+            )
+            # A QR code carries information: it stays a figure, and its
+            # description says where it leads.
+            if hidden and destinations[fig.index] or not model_decoration_allowed(
+                fig, structure, adjudication
+            ) and (
                 suggested_action == "mark_decorative" or adjudication.get("is_decorative")
                 or suggested_action == "reclassify_region" and resolved_kind == "artifact"
             ):
                 adjudication = {
                     **adjudication, "suggested_action": "manual_only", "is_decorative": False,
                     "alt_text": "", "confidence": "low",
-                    "reason": "Captioned or referenced content cannot be marked decorative; overriding a classification needs an explanation.",
+                    "reason": (
+                        "A QR code leads somewhere, so it stays a figure."
+                        if destinations[fig.index]
+                        else "Captioned or referenced content cannot be marked decorative; overriding a classification needs an explanation."
+                    ),
                 }
                 suggested_action = "manual_only"
                 confidence = "low"
@@ -409,6 +438,8 @@ async def generate_alt_text(
                     "reason": "No figure semantic decision was returned.",
                 },
             )
+        if result.status == FigureStatus.DESCRIPTION:
+            _give_qr_destinations(result, destinations.get(fig.index, ()))
         results.append(result)
 
     return results
@@ -478,7 +509,10 @@ async def describe_unresolved_figures(
             result.suggested_action = "set_alt_text"
             result.used_placeholder_fallback = False
             result.used_caption_fallback = False
-        elif action == "mark_decorative" and model_decoration_allowed(figure, structure, decision):
+        elif (
+            action == "mark_decorative" and model_decoration_allowed(figure, structure, decision)
+            and not qr_destinations(figure.path)
+        ):
             result.generated_text = "decorative"
             set_figure_status(result, "rejected", persistent=False)
             result.suggested_action = "mark_decorative"
@@ -494,3 +528,7 @@ async def describe_unresolved_figures(
     concurrency = max(1, get_settings().alt_text_max_concurrency)
     for start in range(0, len(alt_texts), concurrency):
         await asyncio.gather(*(recover(result) for result in alt_texts[start:start + concurrency]))
+    for result in alt_texts:
+        figure = by_index.get(result.figure_index)
+        if figure is not None and result.figure_index in live_indexes:
+            _give_qr_destinations(result, await to_thread(qr_destinations, figure.path))

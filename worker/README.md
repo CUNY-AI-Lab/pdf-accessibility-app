@@ -25,7 +25,7 @@ own key:
 
 ```bash
 DEV_GATEWAY_KEY="$(security find-generic-password -s cail-gateway -w)" \
-DOCLING_SERVE_URL=https://actual-dell.taila37893.ts.net:8444 \
+DOCLING_SERVE_URL=https://actual-dell-1.taila37893.ts.net:8444 \
 node dev/e2e.mjs path/to/file.pdf
 ```
 
@@ -51,8 +51,10 @@ bun dev/outcomes.ts --days 7 --price-in 0.53 --price-out 2.66
 ```
 
 It needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. The Gateway
-reports no cost per call, so the cost comes from the tokens at the prices
-given (the model's catalog price per million tokens).
+reports no cost per call. The runner works one out for each document from its
+tokens, cached ones at their own price (`LLM_PRICES`), and the script prints
+the sum. The prices given (the model's catalog price per million tokens) add
+an estimate for all the tokens, as if none were cached.
 
 Workers Logs stores each event without its null fields and empty arrays and
 objects, and Cloudflare samples the events of a long query window. The script
@@ -70,7 +72,7 @@ a window stays sampled, it says so and exits with status 1.
   `RUNNER_TOKEN` (shared with the runner). `CAIL_IDENTITY_JWKS_NEXT`, a
   second key set, is set only during a key rotation; leave it unset
   otherwise.
-- The R2 bucket needs a lifecycle rule expiring objects after two days; the
+- The R2 bucket needs a lifecycle rule expiring objects after four days; the
   release refuses to ship without it.
 
 ## Release

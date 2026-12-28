@@ -256,7 +256,7 @@ export default function ValidationReport({ report }: ValidationReportProps) {
                     {statusLabel(c.remediation_status)}
                   </span>
                 </div>
-                <div className="flex items-center gap-3 mt-1">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1">
                   <span className="text-xs font-mono text-ink-muted">
                     {c.rule_id}
                   </span>
@@ -306,7 +306,7 @@ export default function ValidationReport({ report }: ValidationReportProps) {
                       Suggested fix: {v.fix_hint}
                     </p>
                   )}
-                  <div className="flex items-center gap-3 mt-1">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1">
                     <span className="text-xs font-mono text-ink-muted">
                       {v.rule_id}
                     </span>

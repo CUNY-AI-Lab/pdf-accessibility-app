@@ -60,8 +60,8 @@ export default function ReviewTaskCard({ jobId, task }: ReviewTaskCardProps) {
 
   return (
     <div className="rounded-xl border border-ink/6 bg-cream p-5">
-      <div className="flex items-start justify-between gap-3">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1 basis-48 wrap-anywhere">
           <h3 className="font-display text-lg text-ink">{task.title}</h3>
           <p className="mt-1 text-sm text-ink-light">{task.detail}</p>
         </div>

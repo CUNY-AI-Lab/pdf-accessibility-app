@@ -2,7 +2,8 @@
 
 Run by dev/e2e.mjs with E2E_BROWSER=1. The identity headers stand in for
 Doorway. It uploads a PDF through the upload page, follows the job page until
-the result appears, and fetches the accessible PDF its link points to.
+the result appears, and fetches the accessible PDF its link points to. With
+E2E_PIPELINE=model_led it uploads from the link that offers the new version.
 
     E2E_IDENTITY_HEADERS='{...}' uv run python ../worker/dev/ui_check.py BASE_URL file.pdf
 """
@@ -31,8 +32,8 @@ def main(base: str, pdf: str) -> str:
             else None,
         )
 
-        page.goto(f"{base}/")
-        expect(page.get_by_role("heading", name="Upload PDF documents")).to_be_visible()
+        new_version = os.environ.get("E2E_PIPELINE") == "model_led"
+        page.goto(f"{base}/?version=new" if new_version else f"{base}/")
         with page.expect_file_chooser() as chooser:
             page.get_by_role("button", name=re.compile("Upload PDF documents")).click()
         chooser.value.set_files(pdf)
@@ -41,6 +42,8 @@ def main(base: str, pdf: str) -> str:
         page.wait_for_url(re.compile(r"/pdf-accessibility/jobs/[0-9a-f-]{36}$"), timeout=60_000)
         job_id = page.url.rsplit("/", 1)[-1]
         expect(page.get_by_role("heading", name="Pipeline Progress")).to_be_visible()
+        if new_version:
+            expect(page.get_by_text("New version")).to_be_visible()
         download = page.get_by_role("link", name="Download Accessible PDF")
         expect(download.first).to_be_visible(timeout=20 * 60_000)
 

@@ -11,7 +11,7 @@ import base64
 import html
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -341,7 +341,19 @@ class _Export:
                 mapped = [self.ids[str(header)] for header in headers if str(header) in self.ids]
                 if mapped:
                     attrs["headers"] = " ".join(mapped)
-        return _tag(tag, attrs, self.render(elem.children, elem.lang, role))
+        children = elem.children
+        if role == "L":
+            # A list inside another comes after its entry in a PDF, and in it in HTML.
+            children, last = [], None
+            for child in elem.children:
+                if isinstance(child, _Element):
+                    if child.role == "L" and last is not None:
+                        entry = children[last]
+                        children[last] = replace(entry, children=[*entry.children, child])
+                        continue
+                    last = len(children) if child.role == "LI" else None
+                children.append(child)
+        return _tag(tag, attrs, self.render(children, elem.lang, role))
 
 
 def _attrs(attributes: dict[str, str]) -> str:
