@@ -231,6 +231,25 @@ with a close-up and the file's own letters, because a model reads past an author
   runs over a line. So is a link with no words beside one that has them. A link in a footer that
   stays silent is still announced, once, by its label: every link has to stay in reach.
 
+## After the reviewers finish
+
+The finished plan is tagged, checked by veraPDF and compared with the upload. What a listener hears
+stays as the reviewers left it (`app/services/settled_plan.py`):
+
+- No model is asked about the plan's words, tables or reading order again. The advisory notes on
+  suspicious words and complex tables cover only pages that didn't pass the review.
+  A model can still be asked which character a font fails to name, and its answer is treated as a
+  font repair.
+- A font repair is kept only when every page still sounds the same: words, order, headings, lists,
+  table headers, links and descriptions. Text recognition isn't run again, since it would replace the
+  words that were checked. In 171 files from earlier tests, 48 needed a font repair, and all 49
+  repairs that were kept left the reading as it was (December 2026).
+- Problems the reviewers left open stay with the plan, so the file is held for a person.
+- When a person changes a description, tagging starts from the same copy of the file the models
+  worked on, which may have characters repaired that the upload lacks.
+
+A file that would need a different repair to meet PDF/UA is held.
+
 ## Settings
 
 | Setting | Default | What it does |
@@ -295,6 +314,7 @@ and cost the same (December 2026).
 - `app/services/table_writing.py`: finding the words of a written-out table on the page
 - `app/services/page_letters.py`: the file's own letters where some words are quoted
 - `app/services/model_led_review.py`: the accessibility rules both sides share, and the review prompts
+- `app/services/settled_plan.py`: what may still change once they are done
 - `tests/test_model_led_remediation.py`: what must stay true, tested without a model
 
 ## Testing it

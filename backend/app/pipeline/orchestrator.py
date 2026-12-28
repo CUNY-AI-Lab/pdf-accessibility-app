@@ -279,6 +279,7 @@ from app.services.semantic_pretag_policy import (
 from app.services.semantic_pretag_policy import (
     widget_targets_for_rationalization as _widget_targets_for_rationalization,
 )
+from app.services.settled_plan import is_settled, sounds_the_same
 from app.services.structure_text import screen_reader_text
 from app.services.table_decisions import (
     queue_table_decision,
@@ -2849,6 +2850,11 @@ async def run_tagging_and_validation(
         )
 
 
+# In a saved structure: which file in the job's folder it was made from, when
+# that is not the upload.
+WORKING_PDF_KEY = "working_pdf"
+
+
 @dataclass
 class Candidate:
     """A PDF and the evaluations and changes belonging to those exact bytes."""
@@ -2900,7 +2906,7 @@ async def _assess_candidate_fidelity(
         ocr_language=job.ocr_language,
     )
     candidate.fidelity_report["adjudication_state"] = AdjudicationState.NOT_REQUESTED
-    if adjudicate:
+    if adjudicate and not is_settled(candidate.structure_json):
         (
             candidate.review_tasks,
             candidate.fidelity_report,
@@ -3271,13 +3277,20 @@ async def _retry_font_map_candidate(
             validation=validation,
             adjudicate=False,
         )
-        if _candidate_is_acceptable(retry, candidate):
+        acceptable = _candidate_is_acceptable(retry, candidate)
+        if acceptable and (
+            not is_settled(candidate.structure_json)
+            or await to_thread(sounds_the_same, retry.output_path, candidate.output_path)
+        ):
             return retry, metadata_overrides
         if output_pdf != candidate.output_path and output_pdf != candidate.working_pdf:
             Path(output_pdf).unlink(missing_ok=True)
-        rejection_reason = (
-            "fidelity_regression" if retry.validation.compliant else "noncompliant_candidate"
-        )
+        if acceptable:
+            rejection_reason = "reviewed_reading_changed"
+        else:
+            rejection_reason = (
+                "fidelity_regression" if retry.validation.compliant else "noncompliant_candidate"
+            )
         llm_font_map_auto["applied"] = False
         llm_font_map_auto["reason"] = rejection_reason
         for metadata in metadata_overrides.values():
@@ -3313,8 +3326,7 @@ async def _prepare_tagging_inputs(
     evidence = {}
     # A decided plan has been reviewed as it stands. The steps below would
     # change its tables, words and labels after the fact.
-    decided = bool(structure_json.get("plan_decided"))
-    if decided:
+    if is_settled(structure_json):
         settings = settings.model_copy(
             update={
                 "auto_apply_grounded_text": False,
@@ -3553,6 +3565,7 @@ async def _select_font_lanes(
             pdf_features=remediation_pdf_features,
             settings=settings,
             unicode_gate=unicode_gate,
+            words_settled=is_settled(structure_json),
         )
         font_remediation.lanes_planned = planned_lanes
         font_remediation.lanes_skipped = skipped_lanes
@@ -3614,6 +3627,10 @@ async def _select_font_lanes(
                         lane_result["errors"] = candidate_errors
                         lane_result["warnings"] = candidate_warnings
                         lane_result["improved"] = improved
+                        if improved and is_settled(structure_json) and not await to_thread(
+                            sounds_the_same, Path(attempt["output_path"]), best_tagged_pdf
+                        ):
+                            regressions.append("the document no longer sounds as reviewed")
                         if regressions:
                             lane_result["regressions"] = regressions
 
@@ -3845,10 +3862,6 @@ async def _run_tagging_and_validation(
     if not job:
         return
 
-    if working_pdf is None:
-        # Check if an OCR'd version exists in the processing directory
-        ocred_path = settings.processing_dir / job_id / "ocred.pdf"
-        working_pdf = ocred_path if ocred_path.exists() else Path(job.input_path)
     if structure_json is None:
         if job.structure_json:
             structure_json = json.loads(
@@ -3856,6 +3869,13 @@ async def _run_tagging_and_validation(
             )  # let JSONDecodeError propagate — fail the job
         else:
             structure_json = {}
+    if working_pdf is None:
+        # After a person's change: the file this structure was made from, or
+        # the one text recognition made.
+        saved = settings.processing_dir / job_id / (structure_json.get(WORKING_PDF_KEY) or "ocred.pdf")
+        working_pdf = saved if saved.exists() else Path(job.input_path)
+    elif working_pdf != Path(job.input_path):
+        structure_json = {**structure_json, WORKING_PDF_KEY: working_pdf.name}
 
     current_step = "validation"
     try:
@@ -3948,12 +3968,13 @@ async def _run_tagging_and_validation(
             on_tagged=on_tagged,
             on_validated=on_validated,
         )
-        candidate = await _retry_grounded_candidate(
-            candidate, job=job, settings=settings, evaluate=evaluate
-        )
-        candidate = await _retry_structure_candidate(
-            candidate, job=job, settings=settings, evaluate=evaluate
-        )
+        if not is_settled(structure_json):
+            candidate = await _retry_grounded_candidate(
+                candidate, job=job, settings=settings, evaluate=evaluate
+            )
+            candidate = await _retry_structure_candidate(
+                candidate, job=job, settings=settings, evaluate=evaluate
+            )
         # The font-map patch must inherit the selected structure retry's bytes.
         candidate, metadata_overrides = await _retry_font_map_candidate(
             candidate,
