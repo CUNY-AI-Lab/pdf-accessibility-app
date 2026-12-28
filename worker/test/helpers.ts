@@ -106,6 +106,7 @@ export const jobSchema = z.object({
   id: z.string(),
   status: z.string(),
   ahead: z.number().nullable(),
+  stalled: z.boolean(),
   error: z.string().nullable(),
   notice: z.string().nullable(),
   original_filename: z.string(),

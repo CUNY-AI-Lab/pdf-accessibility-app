@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import type { Job, PipelineStep } from "../types";
-import { complianceOutcome, downloadCapabilities, JOB_STATUSES, TERMINAL_JOB_STATUSES, jobPollInterval, jobProgress, jobRevision, knownJobStatus, loadReviewSnapshot, outputReady, placeInLine, projectJobView, projectReviewContext } from "./jobView";
+import { complianceOutcome, downloadCapabilities, JOB_STATUSES, TERMINAL_JOB_STATUSES, jobPollInterval, jobProgress, jobRevision, knownJobStatus, loadReviewSnapshot, outputReady, waitingNote, projectJobView, projectReviewContext } from "./jobView";
 export const job = (status = "complete", updated_at = "1"): Job => ({ id: "job", filename: "a.pdf", original_filename: "a.pdf", status, created_at: "0", updated_at, steps: [] });
 
 describe("remote job projections", () => {
@@ -20,12 +20,17 @@ describe("remote job projections", () => {
     expect(downloadCapabilities({ ...job(status), has_html: true })).toEqual({ pdf: ready, report: ready, html: ready });
     expect(knownJobStatus(status)).toBe(status === "future" ? "unknown" : status);
   });
-  it("gives a place in line only to a file that waits", () => {
-    expect(placeInLine({ ...job("queued"), ahead: 0 })).toBe("Next in line");
-    expect(placeInLine({ ...job("queued"), ahead: 12 })).toContain("12 files ahead");
-    expect(placeInLine({ ...job("processing"), ahead: null })).toBeNull();
+  it("says what a file waits for, only while it waits", () => {
+    expect(waitingNote({ ...job("queued"), ahead: 0 })).toBe("Next in line");
+    expect(waitingNote({ ...job("queued"), ahead: 12 })).toContain("12 files ahead");
+    expect(waitingNote({ ...job("processing"), ahead: null })).toBeNull();
+    // Nothing is running that could take it, whether it is a new file or a change to a finished one.
+    const stalled = waitingNote({ ...job("queued"), ahead: 0, stalled: true });
+    expect(stalled).not.toBeNull();
+    expect(stalled).not.toBe(waitingNote({ ...job("queued"), ahead: 0 }));
+    expect(waitingNote({ ...job("processing"), ahead: null, stalled: true })).toBe(stalled);
     // A board from before places were kept.
-    expect(placeInLine(job("queued"))).toBeNull();
+    expect(waitingNote(job("queued"))).toBeNull();
   });
   it("polls active and unknown states and stops after terminal results", () => {
     for (const status of TERMINAL_JOB_STATUSES) expect(jobPollInterval(job(status))).toBe(false);

@@ -7,8 +7,9 @@ import { pluralize } from "../utils/format";
 export function knownJobStatus(status: string): JobStatus | "unknown" {
   return JOB_STATUSES.find((value) => value === status) ?? "unknown";
 }
-/** Where a waiting file is in the line, or null once its turn has come. */
-export function placeInLine({ status, ahead }: Job): string | null {
+/** What a waiting file waits for: its turn in the line, or processing to come back. Null once it is being worked on. */
+export function waitingNote({ status, ahead, stalled }: Job): string | null {
+  if (stalled) return "Processing is down for now; this starts once it's back";
   if (status !== "queued" || ahead == null) return null;
   return ahead === 0 ? "Next in line" : `${ahead} ${pluralize(ahead, "file")} ahead in line`;
 }

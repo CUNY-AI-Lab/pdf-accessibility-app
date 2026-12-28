@@ -50,6 +50,7 @@ export function jobResponse(job: JobRecord, includeStepResults: boolean): JsonVa
     original_filename: job.originalFilename,
     status: job.status,
     ahead: job.ahead,
+    stalled: job.stalled,
     classification: job.classification,
     ocr_language: job.ocrLanguage,
     page_count: job.pageCount,

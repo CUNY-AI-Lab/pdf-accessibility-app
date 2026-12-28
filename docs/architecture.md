@@ -118,7 +118,11 @@ flowchart LR
   ten minutes before the leg expires, whichever is earlier; the relay then
   answers 429 `job_time_limit`. The runner has one more hour, the task's
   deadline, to write, check and send the file. A lease lasts three minutes
-  and is renewed by progress. A job whose runner goes quiet is retried once.
+  and is renewed by progress. A job whose runner goes quiet is retried once;
+  one that a stopping runner hands back keeps its retry. When no runner has
+  asked for work or renewed a lease for three minutes, waiting files stay in
+  the line, their owners' pages say processing is down, and the sweep logs
+  `no_runner` each minute.
   Jobs and files are deleted 48 hours after their last change, and never
   while they wait.
 
