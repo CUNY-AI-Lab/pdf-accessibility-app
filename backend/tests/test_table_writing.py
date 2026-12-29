@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 from pathlib import Path
 from typing import Any, cast
@@ -10,6 +11,7 @@ from typing import Any, cast
 import pytest
 
 from app.pipeline.tagger import tag_pdf
+from app.services.model_led_plan import _ByHeight, _is_in_cell
 from app.services.model_led_remediation import Reviewers
 from app.services.structure_text import CONTENTS_ENTRY, CONTINUED, CONTINUES
 from app.services.table_writing import Glyph, cell_boxes, divided_by_lines, parse_table, place_words
@@ -731,6 +733,30 @@ def test_the_words_a_line_is_drawn_between_are_told_apart(
     lines: list[dict[str, float]], parts: list[list[str]]
 ) -> None:
     assert divided_by_lines(_set_in_lines(["Year 5  Internship", "Fall    Spring"]), lines) == parts
+
+
+def test_the_letters_of_a_cell_are_found_by_their_height() -> None:
+    """In the order the text runs, on the edges of its boxes too, and none
+    that is another's: the same as from a look at every letter."""
+    rng = random.Random(1)
+    spots = [(rng.randrange(0, 100, 5), rng.randrange(0, 100, 5)) for _ in range(400)]
+    glyphs = [
+        Glyph("x", {"l": x - 1.0, "b": y - 1.0, "r": x + 1.0, "t": y + 1.0}, at=(float(x), float(y))) for x, y in spots
+    ]
+    letters = _ByHeight(glyphs)
+
+    def box() -> dict[str, float]:
+        (left, right), (low, high) = (sorted(rng.sample(range(0, 105, 5), 2)) for _ in range(2))
+        return {"l": float(left), "b": float(low), "r": float(right), "t": float(high)}
+
+    for _ in range(200):
+        cell: dict[str, Any] = {"bbox": box(), "extra_bboxes": [box() for _ in range(rng.randrange(3))]}
+        if rng.random() < 0.3:
+            cell |= {"letters": [{"l": 20.0, "b": 20.0}], "other_letters": [{"l": 60.0, "b": 60.0}]}
+        found = letters.in_cell(cell)
+        looked = [glyph for glyph in glyphs if _is_in_cell(cell, glyph)]
+        assert list(map(id, found)) == list(map(id, looked))
+    assert letters.in_cell({}) == [] and _ByHeight([]).in_cell({"bbox": box()}) == []
 
 
 async def test_a_line_drawn_through_a_cell_is_shown_to_the_fixer_and_the_readers(tmp_path: Path) -> None:

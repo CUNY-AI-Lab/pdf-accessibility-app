@@ -4140,6 +4140,62 @@ async def test_a_change_that_makes_a_page_worse_is_undone(tmp_path: Path) -> Non
     assert [p["kind"] for p in result.audit["unresolved"]] == ["order"]
 
 
+def _long_report(tmp_path: Path, pages: int) -> tuple[Path, dict[str, Any]]:
+    """Every page has a running header that is silent, and a notice nobody has accounted for."""
+    notices = [f"Ask at the {desk} desk for permission." for desk in ("north", "south", "east", "west", "upper", "lower")]
+    lines = [[("Harbor Survey", 9, 760), (f"{BODY} {n}", 12, 600), (notices[n], 12, 400)] for n in range(pages)]
+    path = _pdf(tmp_path / "long.pdf", lines)
+    elements = [
+        element
+        for n in range(pages)
+        for element in (
+            _element("artifact", "Harbor Survey", 760, size=9, page=n, artifact_type="page_header"),
+            _element("paragraph", f"{BODY} {n}", 600, page=n),
+            _element("artifact", notices[n], 400, page=n, artifact_type="page_footer"),
+        )
+    ]
+    return path, _structure(elements, pages)
+
+
+async def test_what_is_wrong_in_one_place_is_what_is_wrong_there_in_the_whole_document(tmp_path: Path) -> None:
+    plan = await _compiled(*_long_report(tmp_path, 3))
+    assert plan.last_verify is not None
+    plan.undescribed_on.add(1)
+    plan.last_verify["verapdf"]["failed_rules"] = [{"rule": "7.1-1", "description": "A rule.", "count": 1}]
+    plan.last_verify["visual_fidelity"] = {"zero_diff": False, "diff_pages": [2]}
+
+    everything = plan.found_by_checks()
+    assert {p.page for p in everything} == {0, 1, 2, None} and {"picture", "standard", "appearance"} <= {
+        p.kind for p in everything
+    }
+    for places in ([0], [1], [2], [None], (0, None), [2, 1]):
+        assert plan.found_by_checks(places) == [p for p in everything if p.page in places]
+
+
+async def test_a_page_is_scored_without_a_look_at_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each of a long document's pages is scored many times. When that took
+    every page each time, 300 pages stopped everything for minutes."""
+    plan = await _compiled(*_long_report(tmp_path, 6))
+    readers = Reviewers(plan, [cast(Any, _happy("a")), cast(Any, _happy("b"))], "low")
+    await readers.review(readers.places())
+    looked_at: list[int] = []
+    searched: list[int] = []
+    elements_of, find_printed = plan.page_elements, plan._find_printed
+    monkeypatch.setattr(plan, "page_elements", lambda page: looked_at.append(page) or elements_of(page))
+    monkeypatch.setattr(plan, "_find_printed", lambda: searched.append(1) or find_printed())
+
+    assert readers.score((4,)) == (2, 1)
+    assert set(looked_at) == {4}
+
+    # What takes the whole document is worked out once for all of its pages,
+    # and again when something in it has changed.
+    [_, body, _] = (eid for eid, _ in plan.page_elements(4))
+    assert plan.handle_update_elements([{"id": body, "type": "note"}])["ok"]
+    searched.clear()
+    assert [readers.score((page,)) for page in range(6)] == [(2, 1)] * 6
+    assert len(searched) == 1
+
+
 async def test_only_pages_that_changed_are_read_again(tmp_path: Path) -> None:
     path = _pdf(tmp_path / "two.pdf", [[(TITLE, 24, 700), (BODY, 12, 600)], [(NOTICE, 12, 600)]])
     structure = _structure(
