@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useUnsavedWork } from "../hooks/useUnsavedWork";
 import type { EditorController } from "../state/editor";
 import PreviewImage from "./PreviewImage";
 import { apiUrl } from "../api/client";
@@ -52,6 +53,7 @@ export default function AppliedChangeCard({
   actionError,
 }: AppliedChangeCardProps) {
   const [feedback, setFeedback] = useState("");
+  useUnsavedWork(feedback.trim() !== "");
   const isEditing = editor.state.status !== "viewing" && editor.state.target === change.id;
   const editText = isEditing && editor.state.status !== "viewing" ? editor.state.draft : "";
   const staleDraft = isEditing && editor.state.status !== "viewing" && editor.state.revision !== revision;

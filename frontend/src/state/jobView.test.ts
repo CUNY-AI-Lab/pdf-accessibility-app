@@ -41,6 +41,8 @@ describe("remote job projections", () => {
     expect(projectJobView(undefined, false, new Error("offline"))).toEqual({ status: "unavailable", reason: "request" });
     expect(projectJobView(job(), false, Object.assign(new Error("expired"), { status: 404 }))).toEqual({ status: "unavailable", reason: "missing" });
     expect(projectJobView(job("processing", "2"), false, null).status).toBe("active");
+    // A later read that fails leaves the page as it was.
+    expect(projectJobView(job(), false, new Error("offline")).status).toBe("output_ready");
   });
   it("uses seven canonical steps for partial and legacy step arrays", () => {
     const steps = [{ step_name: "classify", status: "complete" }, { step_name: "ocr", status: "skipped" }, { step_name: "tagging", status: "future" }] as PipelineStep[];
@@ -51,12 +53,17 @@ describe("remote job projections", () => {
 });
 
 describe("review context", () => {
-  it("never treats absent or failed validation, old revisions or disabled cached data as ready", () => {
+  it("never treats absent validation, old revisions or disabled cached data as ready", () => {
     const current = job();
     const cached = { revision: jobRevision(current), data: { validation: true } };
     expect(projectReviewContext(current, { error: null, isFetching: true }).status).toBe("loading");
-    expect(projectReviewContext(current, { data: cached, error: new Error("validation failed"), isFetching: false }).status).toBe("unavailable");
-    expect(projectReviewContext(job("complete", "2"), { data: cached, error: null, isFetching: false }).status).toBe("loading");
+    expect(projectReviewContext(current, { error: new Error("validation failed"), isFetching: false }).status).toBe("unavailable");
+    expect(projectReviewContext(job("complete", "2"), { data: cached, error: new Error("validation failed"), isFetching: false }).status).toBe("unavailable");
+    // What was loaded for this very output is still true when reading it again fails.
+    expect(projectReviewContext(current, { data: cached, error: new Error("offline"), isFetching: false }).status).toBe("ready");
+    // What the page showed before this output stays available to show, but never as this output's.
+    expect(projectReviewContext(job("complete", "2"), { data: cached, error: null, isFetching: false })).toMatchObject({ status: "loading", previous: cached.data });
+    expect(projectReviewContext({ ...current, id: "another" }, { data: cached, error: null, isFetching: false })).not.toHaveProperty("previous");
     expect(projectReviewContext(job("processing"), { data: cached, error: null, isFetching: false }).status).toBe("not_applicable");
     expect(projectReviewContext(current, { data: cached, error: null, isFetching: false })).toMatchObject({ status: "ready", data: cached.data });
   });
@@ -85,4 +92,5 @@ it("does not equate a complete job with a verified compliant output", () => {
   expect(complianceOutcome("complete", true, "unavailable")).toBe("unverified");
   expect(complianceOutcome("complete", true, "ready")).toBe("passed");
   expect(complianceOutcome("manual_remediation", true, "ready")).toBe("needs_fixes");
+  expect(complianceOutcome("manual_remediation", true, "ready", true)).toBe("resolved");
 });

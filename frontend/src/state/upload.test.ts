@@ -26,6 +26,15 @@ describe("per-file uploads", () => {
     expect(second.items.map((item) => item.outcome.status)).toEqual(["accepted", "accepted"]);
     expect(create.mock.calls.map(([input]) => input.name)).toEqual(["one.pdf", "two.pdf", "two.pdf"]);
   });
+  it("stops at a sign-in that has ended and leaves the rest chosen", async () => {
+    const m = machine([file("one.pdf"), file("two.pdf"), file("three.pdf")]);
+    const create = vi.fn().mockResolvedValueOnce({ jobs: [accepted] }).mockRejectedValueOnce(Object.assign(new Error("signed out"), { status: 401 })).mockResolvedValue({ jobs: [accepted] });
+    const stopped = await runUploadBatch(m.read, m.send, create, "first");
+    expect(stopped.items.map((item) => item.outcome.status)).toEqual(["accepted", "failed", "selected"]);
+    const done = await runUploadBatch(m.read, m.send, create, "second");
+    expect(done.items.map((item) => item.outcome.status)).toEqual(["accepted", "accepted", "accepted"]);
+    expect(create.mock.calls.map(([input]) => input.name)).toEqual(["one.pdf", "two.pdf", "two.pdf", "three.pdf"]);
+  });
   it("rejects double submit and removal while upload is pending", async () => {
     const m = machine();
     let finish!: (value: { jobs: Job[] }) => void;

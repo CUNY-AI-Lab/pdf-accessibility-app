@@ -1,6 +1,6 @@
 /**
  * The views a runner rendered for a job's current revision, with the review
- * statuses a person set since (keep, resolve) applied on top.
+ * statuses a person set since (keep, resolve, reopen) applied on top.
  */
 import type { z } from "zod";
 import type { JobRecord } from "./board";
@@ -42,13 +42,24 @@ export async function reviewTasks(env: Env, job: JobRecord): Promise<ReviewTask[
   return tasks.map((task) => ({ ...task, status: job.overrides.tasks[String(task.id)] ?? task.status }));
 }
 
+/**
+ * Whether a person has marked every issue holding a PDF as resolved. The PDF is
+ * as it was, so its status stays; it just has nothing left waiting for them.
+ */
+export async function issuesResolved(env: Env, job: JobRecord): Promise<boolean> {
+  if (job.status !== "manual_remediation" || !job.decided) return false;
+  const holding = (await reviewTasks(env, job)).filter((task) => task.blocking);
+  return holding.length > 0 && holding.every((task) => task.status === "resolved");
+}
+
 /** v1's JobResponse. */
-export function jobResponse(job: JobRecord, includeStepResults: boolean): JsonValue {
+export async function jobResponse(env: Env, job: JobRecord, includeStepResults: boolean): Promise<{ [key: string]: JsonValue }> {
   return {
     id: job.id,
     filename: `${job.id}.pdf`,
     original_filename: job.originalFilename,
     status: job.status,
+    issues_resolved: await issuesResolved(env, job),
     ahead: job.ahead,
     stalled: job.stalled,
     classification: job.classification,

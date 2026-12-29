@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
-import { expect, steps, test } from "./app";
+import { type App, expect, steps, test } from "./app";
 
 async function chooseFiles(page: Page, ...names: string[]) {
   const picker = page.waitForEvent("filechooser");
@@ -9,7 +9,9 @@ async function chooseFiles(page: Page, ...names: string[]) {
   await (await picker).setFiles(names.map((name) => ({ name, mimeType: "application/pdf", buffer })));
 }
 
-const PAGES: { name: string; path: string; prepare?: (page: Page) => Promise<void> }[] = [
+const resolve = (page: Page) => page.getByRole("button", { name: /^Mark as Resolved Check the table/ }).click();
+
+const PAGES: { name: string; path: string; prepare?: (page: Page, app: App) => Promise<void> }[] = [
   { name: "upload", path: "/" },
   { name: "upload with files chosen", path: "/", prepare: (page) => chooseFiles(page, "a.pdf", "b.pdf") },
   { name: "upload with the new version offered", path: "/?version=new" },
@@ -26,6 +28,27 @@ const PAGES: { name: string; path: string; prepare?: (page: Page) => Promise<voi
   { name: "held job with details", path: "/jobs/held", prepare: (page) => page.getByRole("button", { name: "Technical Details" }).click() },
   { name: "review", path: "/jobs/finished/review", prepare: (page) => page.getByText("Retry with AI feedback").first().click() },
   { name: "review of a held job", path: "/jobs/held/review" },
+  { name: "review with every issue resolved", path: "/jobs/judged/review", prepare: async (page) => {
+    await resolve(page);
+    await expect(page.getByRole("button", { name: /^Reopen/ })).toBeVisible();
+  } },
+  { name: "job with every issue resolved", path: "/jobs/judged/review", prepare: async (page) => {
+    await resolve(page);
+    await page.getByRole("link", { name: "Back to job" }).click();
+    await expect(page.getByRole("heading", { name: "Every issue marked as resolved" })).toBeVisible();
+  } },
+  { name: "dashboard with a reviewed document", path: "/dashboard", prepare: async (page, app) => {
+    app.update("judged", { issues_resolved: true });
+    await page.reload();
+    await expect(page.getByText("Reviewed")).toBeVisible();
+  } },
+  ...(["down", "signed_out", "sign_in_ending"] as const).map((trouble) => ({ name: `upload with the app ${trouble}`, path: "/", prepare: async (page: Page, app: App) => {
+    await chooseFiles(page, "a.pdf");
+    app.trouble = trouble;
+    await page.getByRole("button", { name: "Start Processing" }).click();
+    await expect(trouble === "down" ? page.getByText(/can't be reached/).first() : page.locator("[data-notice]")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Start Processing" })).toBeEnabled();
+  } })),
   { name: "review while editing", path: "/jobs/finished/review", prepare: (page) => page.getByRole("button", { name: /^Edit Figure 1/ }).click() },
   { name: "review preview tab", path: "/jobs/finished/review", prepare: (page) => page.getByRole("tab", { name: /preview/ }).click() },
   { name: "review that is not ready", path: "/jobs/running/review" },
@@ -35,7 +58,12 @@ const PAGES: { name: string; path: string; prepare?: (page: Page) => Promise<voi
 for (const { name, path, prepare } of PAGES) {
   test(`${name}: passes axe and fits a 320-pixel window`, async ({ app, page }) => {
     await app.open(path);
-    await prepare?.(page);
+    await prepare?.(page, app);
+    // Judge the page as it settles: text halfway through a fade has colors nobody reads.
+    await page.evaluate(async () => {
+      const ending = document.getAnimations().filter((animation) => animation.effect?.getComputedTiming().endTime !== Infinity);
+      await Promise.allSettled(ending.map((animation) => animation.finished));
+    });
     // The preview frame runs no scripts, so axe cannot look inside it.
     const { violations } = await new AxeBuilder({ page }).exclude("iframe").analyze();
     expect(violations.map(({ id, nodes }) => ({ id, nodes: nodes.map((node) => node.html) }))).toEqual([]);

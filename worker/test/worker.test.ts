@@ -24,6 +24,7 @@ import {
   runner,
   sign,
   signedIn,
+  TASKS,
   testKey,
   upload,
 } from "./helpers";
@@ -165,6 +166,9 @@ describe("uploads", () => {
   });
 
   it("refuses work when the Gateway leg is about to expire", async () => {
+    const ending = async (seconds: number) => z.object({ sign_in_ending: z.boolean() }).parse(await (await api("/jobs", { as: await signedIn(alice, seconds) })).json()).sign_in_ending;
+    expect(await ending(30 * 60)).toBe(true);
+    expect(await ending(2 * 3600)).toBe(false);
     const response = await upload(await signedIn(alice, 30 * 60));
     expect(response.status).toBe(401);
   });
@@ -175,7 +179,7 @@ describe("uploads", () => {
     expect((await api(`/jobs/${id}`, { as: asBob })).status).toBe(404);
     expect((await api(`/jobs/${id}`, { method: "DELETE", as: asBob, headers: { origin: ORIGIN } })).status).toBe(404);
     const listed = await (await api("/jobs", { as: asBob })).json();
-    expect(listed).toEqual({ jobs: [], total: 0 });
+    expect(listed).toMatchObject({ jobs: [], total: 0 });
   });
 });
 
@@ -731,13 +735,77 @@ describe("review", () => {
     expect(figures[0]?.review_status).toBe("undone");
   });
 
-  it("resolves a task once", async () => {
+  const mark = (id: string, task: number, verb: "resolve" | "reopen") =>
+    api(`/jobs/${id}/review-tasks/${task}/${verb}`, { method: "POST", headers: { origin: ORIGIN } });
+  async function taskStatuses(id: string): Promise<string[]> {
+    return z.array(z.object({ status: z.string() })).parse(await (await api(`/jobs/${id}/review-tasks`)).json()).map((task) => task.status);
+  }
+
+  it("resolves a task once, and reopens it", async () => {
     const id = await reviewable();
-    const resolve = () => api(`/jobs/${id}/review-tasks/7/resolve`, { method: "POST", headers: { origin: ORIGIN } });
-    expect((await resolve()).status).toBe(200);
-    expect((await resolve()).status).toBe(409);
-    const tasks = z.array(z.object({ status: z.string() })).parse(await (await api(`/jobs/${id}/review-tasks`)).json());
-    expect(tasks[0]?.status).toBe("resolved");
+    expect((await mark(id, 7, "reopen")).status).toBe(409);
+    expect((await mark(id, 7, "resolve")).status).toBe(200);
+    expect((await mark(id, 7, "resolve")).status).toBe(409);
+    expect(await taskStatuses(id)).toEqual(["resolved"]);
+    expect((await mark(id, 7, "reopen")).status).toBe(200);
+    expect(await taskStatuses(id)).toEqual(["pending_review"]);
+    // The runner is told which of the two came last.
+    expect((await claim())?.overrides.tasks).toEqual({ "7": "pending_review" });
+    expect((await mark(id, 7, "resolve")).status).toBe(200);
+    expect(await taskStatuses(id)).toEqual(["resolved"]);
+  });
+
+  it("says when every issue holding a PDF has been marked as resolved", async () => {
+    const issues = [7, 8].map((task) => ({ ...TASKS[0]!, id: task, blocking: true }));
+    const finish = async (tasks: typeof TASKS): Promise<string> => {
+      const id = await createdJobId(await upload());
+      const task = await claim();
+      if (task === null) throw new Error("no task");
+      await finishProcess(task, "manual_remediation", undefined, tasks);
+      return id;
+    };
+    const needsFixes = async (): Promise<string[]> =>
+      z.object({ jobs: z.array(z.object({ id: z.string() })) }).parse(await (await api("/jobs?status=manual_remediation")).json()).jobs.map((item) => item.id);
+
+    const id = await finish([...issues, { ...TASKS[0]!, id: 9 }]);
+    await mark(id, 7, "resolve");
+    expect(await job(id)).toMatchObject({ status: "manual_remediation", issues_resolved: false });
+    expect(await needsFixes()).toEqual([id]);
+    await mark(id, 8, "resolve");
+    // The PDF is as it was, so its status stays; it no longer asks for work.
+    expect(await job(id)).toMatchObject({ status: "manual_remediation", issues_resolved: true });
+    expect(await needsFixes()).toEqual([]);
+    await mark(id, 8, "reopen");
+    expect((await job(id)).issues_resolved).toBe(false);
+
+    // Settling the optional checks says nothing about a PDF whose hold has no issue to mark.
+    const unexplained = await finish(TASKS);
+    await mark(unexplained, 7, "resolve");
+    expect((await job(unexplained)).issues_resolved).toBe(false);
+  });
+
+  it("takes drafts begun before a re-render of the report finished", async () => {
+    const id = await reviewable();
+    await api(`/jobs/${id}/applied-changes/1/keep`, { method: "POST", headers: { origin: ORIGIN } });
+    const { updated_at } = await job(id);
+    const board = jobBoard(env);
+    const now = Date.now();
+    const sync = await board.claim(now + 1000);
+    if (sync === null) throw new Error("no sync task");
+    expect(sync.kind).toBe("sync");
+    await board.progress(id, sync.lease, "{}", now + 2000);
+    await board.checkLease(id, sync.lease, now + 3000, true);
+    const result = { job: finishedJob("manual_remediation"), figures: [], previews: [], files: ["views/figure-changes.json"], has_state: true, overrides_version: sync.overrides_version };
+    await putFile({ ...sync, action: null }, "state.tar.gz", "state-bytes", "application/gzip");
+    await putFile({ ...sync, action: null }, "views/figure-changes.json", JSON.stringify([{ ...CHANGES[0], review_status: "kept" }]), "application/json");
+    expect(await board.complete(id, sync.lease, JSON.stringify(result), now + 4000)).toEqual({ ok: true });
+    expect((await job(id)).updated_at).toBe(updated_at);
+    const applied = await api(`/jobs/${id}/figure-edits`, {
+      method: "POST",
+      headers: { origin: ORIGIN },
+      body: JSON.stringify({ type: "batch_edit", updated_at, edits: [{ change_id: 1, text: "Revised description" }] }),
+    });
+    expect(applied.status).toBe(200);
   });
 
   it("queues an edit as a re-run and returns to the result when the runner refuses it", async () => {

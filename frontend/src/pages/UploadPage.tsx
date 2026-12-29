@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useMachine } from "../hooks/useMachine";
+import { useUnsavedWork } from "../hooks/useUnsavedWork";
 import { newVersionOffered } from "../state/newVersion";
 import { emptyUpload, MAX_UPLOAD_BYTES, retryableUploads, runUploadBatch, uploadKey, uploadTransition } from "../state/upload";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -27,6 +28,7 @@ export default function UploadPage() {
   const createJobs = useCreateJobs();
   const { state, send, read } = useMachine(emptyUpload, uploadTransition);
   const busy = state.requestId !== null;
+  useUnsavedWork(busy || retryableUploads(state).length > 0);
   const sent = state.items.filter(({ outcome }) => outcome.status === "accepted").length;
   const toSend = state.items.filter(({ outcome }) => outcome.status !== "refused").length;
   const [params] = useSearchParams();
@@ -150,7 +152,6 @@ export default function UploadPage() {
                     </p>
                     <p className="text-xs text-ink-muted">
                       {formatBytes(file.size)} · {outcome.status}
-                      {outcome.status === "failed" && outcome.signIn && <a className="underline" href="/launch/pdf-accessibility"> Sign in again</a>}
                       {(outcome.status === "failed" || outcome.status === "refused") && <span role="alert">: {outcome.error}</span>}
                     </p>
                   </div>
@@ -189,7 +190,7 @@ export default function UploadPage() {
                 className="
                   w-full py-3.5 rounded-xl
                   bg-accent text-white font-semibold text-sm
-                  hover:bg-accent/90 active:bg-accent
+                  hover:bg-accent-deep active:bg-accent
                   shadow-sm hover:shadow-md
                   transition-all duration-200
                   disabled:opacity-50 disabled:cursor-not-allowed
