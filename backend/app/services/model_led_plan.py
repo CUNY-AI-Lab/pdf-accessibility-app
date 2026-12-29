@@ -19,7 +19,7 @@ import math
 import re
 import tempfile
 import unicodedata
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
@@ -94,6 +94,7 @@ from app.services.model_led_review import (
 )
 from app.services.page_letters import letters_at
 from app.services.pdf_inspection import inspection_pdf
+from app.services.plan_elements import PlanElements
 from app.services.structure_text import screen_reader_page_markdown
 from app.services.table_decisions import has_headers, header_selection, table_action
 from app.services.table_writing import (
@@ -1271,6 +1272,26 @@ def _is_in_cell(cell: dict[str, Any], glyph: Glyph) -> bool:
     return is_in_passage(cell, glyph.at) and any(_holds(box, glyph) for box in _boxes_of(cell))
 
 
+class _ByHeight:
+    """A page's letters, sorted by how high they are, so that those in a cell
+    are found without a look at each: a page of numbers has thousands of
+    letters and hundreds of cells."""
+
+    def __init__(self, glyphs: list[Glyph]):
+        self.glyphs = glyphs
+        self._sorted = sorted(range(len(glyphs)), key=lambda i: glyphs[i].y)
+        self._heights = [glyphs[i].y for i in self._sorted]
+
+    def in_cell(self, cell: dict[str, Any]) -> list[Glyph]:
+        """The letters that are the cell's (see _is_in_cell), in the order the text runs."""
+        level = {
+            i
+            for box in _boxes_of(cell)
+            for i in self._sorted[bisect_left(self._heights, box["b"]) : bisect_right(self._heights, box["t"])]
+        }
+        return [glyph for glyph in map(self.glyphs.__getitem__, sorted(level)) if _is_in_cell(cell, glyph)]
+
+
 def _replaced_words(owner: dict[str, Any]) -> list[dict[str, str]]:
     """The stretches of an element's or cell's text spoken as other words, or
     not at all, unless words given for all of it say them now."""
@@ -1557,6 +1578,8 @@ class WordPlace:
 
 def _around_unreadable(reading: str) -> list[str]:
     """Each character with no meaning in what is spoken, with the words around it."""
+    if NO_MEANING not in reading:
+        return []
     spoken = " ".join(without_marks(reading).split())
     return [spoken[max(at.start() - 20, 0) : at.end() + 20].strip() for at in re.finditer(NO_MEANING, spoken)]
 
@@ -1875,6 +1898,10 @@ def _but_for_reasons(snapshot: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# A place where a text or a picture is printed: the page, the element it is in
+# unless it is a line that stays silent, its words and its boxes.
+Printed = tuple[int, dict[str, Any] | None, str, list[dict[str, float]]]
+
 # What a fixer decides for the whole document.
 _DOCUMENT_KEYS = ("title", "title_decided", "language", "bookmark_plan", "page_label_ranges")
 _NOT_SET = ("not set",)
@@ -1906,7 +1933,7 @@ class RemediationPlan:
         self.input_pdf = input_pdf
         self.source = SourceReading()
         # The upright lines and the characters of pages with tables.
-        self._drawn_on: dict[int, tuple[list[dict[str, float]], list[Glyph]]] = {}
+        self._drawn_on: dict[int, tuple[list[dict[str, float]], _ByHeight]] = {}
         # The elements that a page prints a bullet before.
         self._bulleted: set[int] = set()
         # A picture printed in the same place on several pages -> the first of them.
@@ -1914,7 +1941,7 @@ class RemediationPlan:
         self.original_filename = original_filename
         self.settings = settings
         self.structure: dict[str, Any] = copy.deepcopy(structure_json)
-        self.elements: list[dict[str, Any]] = self.structure.setdefault("elements", [])
+        self._use_elements()
         # Never reused, so a page restored to an earlier version can't clash.
         self._next_id = 0
         around = {
@@ -1952,6 +1979,11 @@ class RemediationPlan:
         # Counts changes, to know which of them the file was last made with.
         self.revision = 0
         self._read_revision = self._checked_revision = -1
+        # Counts the times that what the file says was taken in.
+        self._makes = 0
+        # What is printed more than once, and the outline, and when each was so.
+        self._printed_then: tuple[tuple[int, int], list[list[Printed]]] | None = None
+        self._outline_then: tuple[list[str], list[dict[str, Any]]] | None = None
         # The headings each page was last made with.
         self._headings: dict[int, list[dict[str, Any]]] = {}
         # What decided each page the last time it was made.
@@ -1981,8 +2013,11 @@ class RemediationPlan:
         # apart, such as two columns, or two labels side by side.
         self.missed_lines: set[int] = set()
         self.joined_pieces: set[int] = set()
-        # The letters of every word the file has on each page (see _only_here).
+        # The letters of every word the file has on each page, and whether
+        # those of a line on a page are on no other (see _only_here).
         self._page_letters: list[str] = []
+        self._on_one_page: dict[tuple[int, str], bool] = {}
+        self._letters_of: dict[str, tuple[str, str]] = {}
         # Silent lines given an element since the last compile.
         self._claimed: set[str] = set()
         # Pictures that are real text in a plain box: the text is spoken, and
@@ -2020,6 +2055,10 @@ class RemediationPlan:
         self._compared: set[int] = set()
         self._as_printed: set[int] = set()
         self._together: dict[tuple[int, ...], str] = {}
+
+    def _use_elements(self) -> None:
+        self.elements = PlanElements(self.structure.get("elements") or [])
+        self.structure["elements"] = self.elements
 
     def _new_id(self) -> int:
         self._next_id += 1
@@ -2211,7 +2250,7 @@ class RemediationPlan:
         ids = {eid for eid, _ in self.page_elements(page)}
         return copy.deepcopy(
             {
-                "elements": [e for e in self.elements if int(e.get("page", 0)) == page],
+                "elements": self.elements.on(page),
                 "figures": {i: ov for i, ov in self.figure_overrides.items() if i in ids},
                 "silent": {k: why for k, why in self.kept_silent.items() if k[0] == page},
                 **{
@@ -2370,10 +2409,13 @@ class RemediationPlan:
     def _only_here(self, line: UnspokenLine) -> bool:
         """Whether the file has a line's words on no other page, so that it is
         no running header or footer, whatever a layout step or a model took it for."""
-        letters = _letters(line.text)
-        return bool(letters) and not any(
-            letters in there for page, there in enumerate(self._page_letters) if page != line.page
-        )
+        _, letters = self._words_and_letters(line.text)
+        at = line.page, letters
+        if at not in self._on_one_page:
+            self._on_one_page[at] = bool(letters) and not any(
+                letters in there for page, there in enumerate(self._page_letters) if page != line.page
+            )
+        return self._on_one_page[at]
 
     def _all_lines(self) -> dict[str, UnspokenLine]:
         """The lines of the document that have no element of their own."""
@@ -2481,15 +2523,29 @@ class RemediationPlan:
                 notes.append(f'- "{words}" (left silent on purpose{f": {reason}" if reason else ""})')
         return "\n".join(notes)
 
-    def _printed(self) -> dict[str, list[tuple[int, dict[str, Any] | None, str, list[dict[str, float]]]]]:
-        """Where each text is printed, by its letters, and each picture that
-        several pages have: the page, the element it is in unless it is a line
-        that stays silent, its words and its boxes. Its hyphens are left out,
-        because only what is spoken has them as the file does."""
-        printed = defaultdict(list)
+    def _words_and_letters(self, text: str) -> tuple[str, str]:
+        """A text on one line, and its letters. The same texts are asked about
+        for every page, and few of them change."""
+        if text not in self._letters_of:
+            words = " ".join(text.split())
+            self._letters_of[text] = words, _letters(words)
+        return self._letters_of[text]
+
+    def _printed(self) -> list[list[Printed]]:
+        """Each text and each picture that is printed more than once, by all
+        the places it is in. Its hyphens are left out, because only what is
+        spoken has them as the file does. It takes the whole document, and is
+        asked for every page, so it is kept until something changes."""
+        now = self.revision, self._makes
+        if self._printed_then is None or self._printed_then[0] != now:
+            self._printed_then = now, [places for places in self._find_printed().values() if len(places) > 1]
+        return self._printed_then[1]
+
+    def _find_printed(self) -> dict[str, list[Printed]]:
+        printed: dict[str, list[Printed]] = defaultdict(list)
         for elem in self.elements:
-            words = " ".join(str(elem.get("text") or "").split())
-            if elem.get("type") not in {"figure", "table"} and (letters := _letters(words)):
+            words, letters = self._words_and_letters(str(elem.get("text") or ""))
+            if elem.get("type") not in {"figure", "table"} and letters:
                 printed[letters].append((int(elem.get("page", 0)), elem, words, _boxes_of(elem)))
             elif elem.get("type") == "figure" and (first := self._same_picture.get(elem["_id"])) is not None:
                 described = str(self.figure_overrides.get(elem["_id"], {}).get("text") or "")
@@ -2497,7 +2553,7 @@ class RemediationPlan:
                     (int(elem["page"]), elem, f"[Picture: {described}]" if described else "[Picture]", _boxes_of(elem))
                 )
         for line in (line for lines in self.silent for line in lines):
-            if letters := _letters(line.text):
+            if letters := self._words_and_letters(line.text)[1]:
                 box = self.frames()[line.page].to_docling(line.bbox)
                 printed[letters].append((line.page, None, line.text, [box]))
         return printed
@@ -2507,7 +2563,7 @@ class RemediationPlan:
         some of them, by its words: the pages where it is spoken after it was first
         printed, and those where it is silent."""
         found = {}
-        for places in self._printed().values():
+        for places in self._printed():
             first = min(page for page, *_ in places)
             silent = [(page, boxes) for page, elem, _, boxes in places if elem is None or self._is_hidden(elem)]
             again = {
@@ -2523,7 +2579,7 @@ class RemediationPlan:
         """The other pages with the same words, or picture, in the same place, by element."""
         return {
             elem["_id"]: others
-            for places in self._printed().values()
+            for places in self._printed()
             for here, elem, _, boxes in places
             if elem is not None and here == page
             and (others := sorted({p for p, _, _, there in places if p != page and _same_place(boxes, there)}))
@@ -2624,7 +2680,7 @@ class RemediationPlan:
             )
 
         best = max(
-            (e for e in self.elements if int(e.get("page", -1)) == page),
+            self.elements.on(page),
             key=overlap,
             default=None,
         )
@@ -2735,15 +2791,17 @@ class RemediationPlan:
 
     def outline(self) -> list[dict[str, Any]]:
         """The compiled file's headings, in the order spoken (zero-based pages)."""
-        return [
-            {
-                "page": page,
-                "level": len(match[1]) if match[1] else int(match[3]),
-                "text": without_marks(match[2] or unescape(match[4])).strip(),
-            }
-            for page, reading in enumerate(self.readings)
-            for match in _HEADING.finditer(spoken_for_review(reading))
-        ]
+        if self._outline_then is None or self._outline_then[0] is not self.readings:
+            self._outline_then = self.readings, [
+                {
+                    "page": page,
+                    "level": len(match[1]) if match[1] else int(match[3]),
+                    "text": without_marks(match[2] or unescape(match[4])).strip(),
+                }
+                for page, reading in enumerate(self.readings)
+                for match in _HEADING.finditer(spoken_for_review(reading))
+            ]
+        return list(self._outline_then[1])
 
     def bookmarks_are_the_headings(self) -> bool:
         headings = _as_bookmarks([h | {"page_index": h["page"]} for h in self.outline()])
@@ -2813,7 +2871,7 @@ class RemediationPlan:
         if not evidence:
             return
         self.structure = apply_author_structure(self.structure, evidence)
-        self.elements = self.structure["elements"]
+        self._use_elements()
         for elem in self.elements:
             text = elem.get("author_alt") or elem.get("author_actual_text")
             if elem.get("type") == "figure" and text and not _is_weak_figure_alt_text(text):
@@ -2934,7 +2992,7 @@ class RemediationPlan:
         return {e["_id"]: e for e in self.elements}
 
     def page_elements(self, page: int) -> list[tuple[int, dict[str, Any]]]:
-        return [(e["_id"], e) for e in self.elements if int(e.get("page", 0)) == page]
+        return [(e["_id"], e) for e in self.elements.on(page)]
 
     def handle_get_document_map(self) -> dict[str, Any]:
         pc = self.page_count
@@ -3305,16 +3363,14 @@ class RemediationPlan:
         if page not in self._drawn_on:
             self._drawn_on[page] = (
                 await to_thread(_upright_lines_sync, self.input_pdf, page, frame),
-                await to_thread(_glyphs_sync, self.input_pdf, page, frame),
+                _ByHeight(await to_thread(_glyphs_sync, self.input_pdf, page, frame)),
             )
-        lines, glyphs = self._drawn_on[page]
+        lines, letters = self._drawn_on[page]
         divided = {
             table["_id"]: [
                 {"row": cell.get("row", 0), "col": cell.get("col", 0), "words": [part[:60] for part in parts]}
                 for cell in table.get("cells") or []
-                for parts in divided_by_lines(
-                    [glyph for glyph in glyphs if _is_in_cell(cell, glyph)], lines
-                )
+                for parts in divided_by_lines(letters.in_cell(cell), lines)
             ]
             for table in tables
         }
@@ -5079,11 +5135,11 @@ class RemediationPlan:
             and not str(self.figure_overrides.get(eid, {}).get("text") or "").strip()
         ]
 
-    def _unheard(self, page: int) -> list[int]:
+    def _unheard(self, page: int) -> list[tuple[int, dict[str, Any]]]:
         """Elements given words, or a description, that the file as last made
         never speaks."""
         return [
-            eid
+            (eid, elem)
             for eid, elem in self.page_elements(page)
             if eid in self._untagged
             and eid not in self.read_as_text
@@ -5175,7 +5231,7 @@ class RemediationPlan:
     def given_but_unheard(self, page: int) -> list[str]:
         """What a fixer gave this page to say that the file as last made never
         says, and what to do about it."""
-        return [f"Element {eid} is never heard: {UNHEARD}" for eid in self._unheard(page)] + [
+        return [f"Element {eid} is never heard: {UNHEARD}" for eid, _ in self._unheard(page)] + [
             f'{where} does not say "{replaced["spoken"]}" for "{replaced["words"]}": {replaced["fix"]}'
             for where, replaced in self._unsaid_on(page)
         ]
@@ -5941,6 +5997,7 @@ class RemediationPlan:
             if eid not in elsewhere and made_from.get(eid) == _held_by(elem):
                 self._out_of_order |= self._read_in_another_order(elem, read_back)
         self._read_revision = revision
+        self._makes += 1
         for page in made:
             self._headings[page] = [h for h in tagged.headings if h["page_index"] == page]
         self._settle_bookmarks()
@@ -6100,12 +6157,16 @@ class RemediationPlan:
             found.setdefault(group, (holder["_id"] if holder else None, {}))[1][key] = line
         return list(found.values())
 
-    def found_by_checks(self) -> list[Problem]:
-        """What the file itself shows to be wrong: what it says, as last read
-        back, and what the full check found if nothing has changed since."""
+    def found_by_checks(self, places: Collection[int | None] | None = None) -> list[Problem]:
+        """What the file itself shows to be wrong, in all of it or in these
+        ``places``, None for the document as a whole: what it says, as last
+        read back, and what the full check found if nothing has changed since."""
         verify = {} if self.unchecked else self.last_verify or {}
         standard = verify.get("verapdf") or {}
         pictures = verify.get("visual_fidelity") or {}
+        if places is None:
+            places = [*range(self.page_count), None]
+        pages = sorted(page for page in set(places) if page is not None)
         problems = [
             Problem(
                 page=next(iter(lines.values())).page,
@@ -6115,7 +6176,8 @@ class RemediationPlan:
                 fix=_what_to_do(holder),
                 models={CHECKS},
             )
-            for holder, lines in self._unaccounted()
+            for page in pages
+            for holder, lines in self._unaccounted(page)
         ]
         problems += [
             Problem(
@@ -6127,34 +6189,34 @@ class RemediationPlan:
                 models={CHECKS},
             )
             # A picture drawn as shapes is in the file only once it is described.
-            for page in range(self.page_count)
+            for page in pages
             if page in self.undescribed_on or self._undescribed(page)
         ]
         problems += [
             Problem(
                 page=page,
-                kind="picture" if self._by_id()[eid].get("type") == "figure" else "missing_text",
-                quote=self._given_words(self._by_id()[eid])[:200],
+                kind="picture" if elem.get("type") == "figure" else "missing_text",
+                quote=self._given_words(elem)[:200],
                 problem=f"The words given to element {eid} are never heard.",
                 fix=UNHEARD,
                 models={CHECKS},
             )
-            for page in range(self.page_count)
-            for eid in self._unheard(page)
+            for page in pages
+            for eid, elem in self._unheard(page)
         ]
         problems += [
             Problem(
                 page=page,
                 kind="wrong_words",
-                quote="; ".join(places[:10]),
-                problem=f"The file gives {len(places)} of the printed characters here no meaning, shown as "
+                quote="; ".join(unread[:10]),
+                problem=f"The file gives {len(unread)} of the printed characters here no meaning, shown as "
                 f"{NO_MEANING}, so nothing is heard for them.",
                 fix="Give each the words or the sign that the page prints there, with replace_words, or silence it "
                 "there if it only decorates.",
                 models={CHECKS},
             )
-            for page in range(self.page_count)
-            if (places := _around_unreadable(self.reading(page)))
+            for page in pages
+            if (unread := _around_unreadable(self.reading(page)))
         ]
         problems += [
             Problem(
@@ -6165,7 +6227,7 @@ class RemediationPlan:
                 fix=replaced["fix"],
                 models={CHECKS},
             )
-            for page in range(self.page_count)
+            for page in pages
             for where, replaced in self._unsaid_on(page)
         ]
         problems += [
@@ -6177,7 +6239,7 @@ class RemediationPlan:
                 fix="",
                 models={CHECKS},
             )
-            for rule in standard.get("failed_rules") or []
+            for rule in (standard.get("failed_rules") or [] if None in places else [])
         ]
         if pictures and not pictures.get("zero_diff", True):
             problems += [
@@ -6190,5 +6252,6 @@ class RemediationPlan:
                     models={CHECKS},
                 )
                 for page in pictures.get("diff_pages") or [None]
+                if page in places
             ]
         return problems
