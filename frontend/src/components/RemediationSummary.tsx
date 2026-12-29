@@ -1,20 +1,30 @@
 import type { ValidationReport } from "../types";
 import { formatCost, formatList, pluralize } from "../utils/format";
+import type { Protection } from "../utils/steps";
 import { asBool, asNumber } from "../utils/typeGuards";
 
-type IconName = "wrench" | "scan" | "layout" | "image" | "eye-off" | "bookmark" | "link" | "file-text" | "coins";
+type IconName = "wrench" | "scan" | "layout" | "image" | "eye-off" | "bookmark" | "link" | "file-text" | "coins" | "unlock";
 
 interface RemediationSummaryProps {
   report: ValidationReport;
   classification?: "scanned" | "digital" | "mixed" | "ocr_scan";
   /** What the models charged, in dollars. */
   cost?: number | null;
+  /** Protection the upload had and the result does not. */
+  removed?: Protection[];
 }
+
+const REMOVED: Record<Protection, string> = {
+  signature:
+    "Removed the digital signature, because it does not hold once a file is changed. Keep your original if you need a signed copy",
+  restrictions: "Removed the limits on printing, copying or editing the file",
+};
 
 export default function RemediationSummary({
   report,
   classification,
   cost = null,
+  removed = [],
 }: RemediationSummaryProps) {
   const remediation =
     report.remediation && typeof report.remediation === "object"
@@ -123,6 +133,10 @@ export default function RemediationSummary({
       icon: "file-text",
       text: `Set document ${formatList(parts)}`,
     });
+  }
+
+  for (const protection of removed) {
+    lines.push({ icon: "unlock", text: REMOVED[protection] });
   }
 
   if (cost !== null) {
@@ -317,6 +331,13 @@ function LineIcon({ name }: { name: IconName }) {
         <svg aria-hidden="true" {...props}>
           <circle cx="8" cy="8" r="6" />
           <path d="M18.09 10.37A6 6 0 1 1 10.34 18" />
+        </svg>
+      );
+    case "unlock":
+      return (
+        <svg aria-hidden="true" {...props}>
+          <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+          <path d="M7 11V7a5 5 0 0 1 9.9-1" />
         </svg>
       );
     default:

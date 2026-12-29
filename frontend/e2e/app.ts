@@ -5,6 +5,11 @@ import type { AppliedChange, Job, ReviewTask, ValidationReport } from "../src/ty
 const TIME = "2026-01-05T12:00:00Z";
 const STEPS = ["classify", "ocr", "structure", "alt_text", "tagging", "validation", "fidelity"];
 
+const RESULTS: Record<string, Record<string, unknown> | undefined> = {
+  classify: { removed_protection: ["signature", "restrictions"] },
+  alt_text: { llm_usage: { cost_usd: 1.416 } },
+};
+
 /** The first `done` steps are complete and the next one is running. */
 export function steps(done: number) {
   return STEPS.map((step_name, index) => ({
@@ -50,7 +55,7 @@ const PIXEL = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQ
 
 export class App {
   jobs = new Map<string, Job>([
-    job("finished", "complete", { original_filename: LONG_NAME, validation_compliant: true, has_html: true, steps: steps(STEPS.length).map((step) => step.step_name === "alt_text" ? { ...step, result: { llm_usage: { cost_usd: 1.416 } } } : step) }),
+    job("finished", "complete", { original_filename: LONG_NAME, validation_compliant: true, has_html: true, steps: steps(STEPS.length).map((step) => ({ ...step, result: RESULTS[step.step_name] })) }),
     job("held", "manual_remediation", { validation_compliant: false, has_html: true, classification: "scanned" }),
     job("running", "processing", { steps: steps(3) }),
     job("failed", "failed", { error: "The document could not be read.", steps: [...steps(2).slice(0, 2), { step_name: "structure", status: "failed", error: "The document could not be read." }] }),

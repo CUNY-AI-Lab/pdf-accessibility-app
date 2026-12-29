@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PipelineStep } from "../types";
 import { formatCost } from "./format";
-import { modelCost } from "./steps";
+import { modelCost, removedProtection } from "./steps";
 
 const step = (step_name: string, result?: Record<string, unknown>): PipelineStep =>
   ({ step_name, status: "complete", result }) as PipelineStep;
@@ -23,6 +23,16 @@ describe("modelCost", () => {
     expect(modelCost(undefined)).toBeNull();
     expect(modelCost([step("alt_text", { llm_usage: { cost_usd: 0, prompt_tokens: 900 } })])).toBeNull();
   });
+});
+
+it("names the protection the first step took off, and nothing from older or unknown results", () => {
+  expect(removedProtection([step("classify", { removed_protection: ["signature", "restrictions"] })])).toEqual([
+    "signature",
+    "restrictions",
+  ]);
+  expect(removedProtection([step("classify", { removed_protection: ["seal"] })])).toEqual([]);
+  expect(removedProtection([step("classify", { type: "digital" })])).toEqual([]);
+  expect(removedProtection(undefined)).toEqual([]);
 });
 
 it("says a cost to the cent", () => {

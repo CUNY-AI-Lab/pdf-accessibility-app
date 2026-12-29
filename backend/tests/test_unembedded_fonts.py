@@ -13,6 +13,7 @@ import pikepdf
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import selectinload
 
 from app.models import AltTextEntry, Base, Job, JobStep, ReviewTask
 from app.pipeline import orchestrator
@@ -173,7 +174,7 @@ async def _process(tmp_path: Path, monkeypatch) -> tuple[Job, list[ReviewTask], 
             "job-1", db, settings, SimpleNamespace(emit_progress=lambda *_a, **_k: None),
             working_pdf=source, structure_json=structure,
         )
-        job = await db.get(Job, "job-1")
+        job = await db.get(Job, "job-1", options=[selectinload(Job.steps)])
         tasks = list((await db.scalars(select(ReviewTask).where(ReviewTask.job_id == "job-1"))).all())
         step = await db.scalar(
             select(JobStep).where(JobStep.job_id == "job-1", JobStep.step_name == "validation")

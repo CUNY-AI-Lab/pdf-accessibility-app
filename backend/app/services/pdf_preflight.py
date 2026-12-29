@@ -1,4 +1,6 @@
 import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -82,32 +84,44 @@ def _image_pixels(image: Any) -> int:
     return max(0, width) * max(0, height)
 
 
-def _iter_resource_image_pixels(resources: Any, *, visited: set[tuple[int, int] | int], depth: int = 0):
+def _drawn_xobjects(owner: Any, resources: Any) -> list[Any]:
+    """The images and forms a page or form draws, by its content.
+
+    Resources can list more than that: LibreOffice gives every page one
+    dictionary of all the document's images. Content that cannot be read
+    counts as drawing everything it could.
+    """
+    xobjects = resources.get("/XObject") if hasattr(resources, "get") else None
+    if not isinstance(xobjects, pikepdf.Dictionary) or not len(xobjects):
+        return []
+    try:
+        names = {
+            str(instruction.operands[0])
+            for instruction in pikepdf.parse_content_stream(owner, "Do")
+            if len(instruction.operands)
+        }
+    except pikepdf.PdfError:
+        names = set(xobjects.keys())
+    return [xobjects[name] for name in sorted(names) if name in xobjects]
+
+
+def _drawn_images(
+    owner: Any, resources: Any, *, visited: set[tuple[int, int] | int], depth: int = 0
+) -> Iterator[pikepdf.Stream]:
+    """Every image a page or form draws, each once, with those in its forms."""
     if depth > 64:
         raise PdfUploadPreflightError("PDF form nesting exceeds the supported depth.")
-    if not hasattr(resources, "get"):
-        return
-
-    xobjects = resources.get("/XObject")
-    if not hasattr(xobjects, "values"):
-        return
-
-    for xobject in xobjects.values():
-        if not hasattr(xobject, "get"):
+    for xobject in _drawn_xobjects(owner, resources):
+        if not isinstance(xobject, pikepdf.Stream) or _object_key(xobject) in visited:
             continue
-
-        key = _object_key(xobject)
-        if key in visited:
-            continue
-        visited.add(key)
-
+        visited.add(_object_key(xobject))
         subtype = xobject.get("/Subtype")
         if subtype == pikepdf.Name("/Image"):
-            yield _image_pixels(xobject)
+            yield xobject
         elif subtype == pikepdf.Name("/Form"):
-            yield from _iter_resource_image_pixels(
-                xobject.get("/Resources"),
-                visited=visited, depth=depth + 1,
+            # A form without resources of its own uses its page's.
+            yield from _drawn_images(
+                xobject, xobject.get("/Resources", resources), visited=visited, depth=depth + 1
             )
 
 
@@ -126,41 +140,9 @@ def _page_render_pixels(page: pikepdf.Page, *, dpi: int) -> int:
     return int(width_pixels * height_pixels)
 
 
-def page_image_pixels_of(page: Any) -> int:
+def page_image_pixels_of(page: pikepdf.Page) -> int:
     """The pixels of every image a page draws, forms included."""
-    resources = page.get("/Resources", {}) if hasattr(page, "get") else page.obj.get("/Resources")
-    return sum(_iter_resource_image_pixels(resources, visited=set()))
-
-
-def _iter_workload_image_pixels(
-    resources: Any, *, visited: set[tuple[int, int] | int], depth: int = 0
-):
-    """Like the drawn images, plus each image's soft mask, which is decoded too."""
-    if depth > 64:
-        raise PdfUploadPreflightError("PDF form nesting exceeds the supported depth.")
-    if not hasattr(resources, "get"):
-        return
-    xobjects = resources.get("/XObject")
-    if not hasattr(xobjects, "values"):
-        return
-    for xobject in xobjects.values():
-        if not hasattr(xobject, "get"):
-            continue
-        key = _object_key(xobject)
-        if key in visited:
-            continue
-        visited.add(key)
-        subtype = xobject.get("/Subtype")
-        if subtype == pikepdf.Name("/Image"):
-            yield _image_pixels(xobject)
-            mask = xobject.get("/SMask")
-            if hasattr(mask, "get") and _object_key(mask) not in visited:
-                visited.add(_object_key(mask))
-                yield _image_pixels(mask)
-        elif subtype == pikepdf.Name("/Form"):
-            yield from _iter_workload_image_pixels(
-                xobject.get("/Resources"), visited=visited, depth=depth + 1
-            )
+    return _page_image_pixels(page)[0]
 
 
 def _annotation_appearances(page: Any):
@@ -180,14 +162,24 @@ def _annotation_appearances(page: Any):
                 yield from (state for state in entry.values() if isinstance(state, pikepdf.Stream))
 
 
-def page_workload_image_pixels_of(page: Any) -> int:
-    """Every image pixel rendering the page decodes: drawn, masked, and annotated."""
+def _page_image_pixels(page: pikepdf.Page) -> tuple[int, int]:
+    """The pixels of the images a page draws, and of all that rendering it
+    decodes: those, their soft masks, and the images in its annotations."""
     visited: set[tuple[int, int] | int] = set()
-    resources = page.get("/Resources", {}) if hasattr(page, "get") else page.obj.get("/Resources")
-    total = sum(_iter_workload_image_pixels(resources, visited=visited))
-    for form in _annotation_appearances(page):
-        total += sum(_iter_workload_image_pixels(form.get("/Resources"), visited=visited))
-    return total
+    drawn = list(_drawn_images(page, page.obj.get("/Resources"), visited=visited))
+    annotated = [
+        image
+        for form in _annotation_appearances(page)
+        for image in _drawn_images(form, form.get("/Resources"), visited=visited)
+    ]
+    masks = {
+        _object_key(mask): mask
+        for image in (*drawn, *annotated)
+        if isinstance(mask := image.get("/SMask"), pikepdf.Stream)
+        and _object_key(mask) not in visited
+    }
+    shown = sum(map(_image_pixels, drawn))
+    return shown, shown + sum(map(_image_pixels, (*annotated, *masks.values())))
 
 
 def _flate_only(stream: pikepdf.Stream) -> bool:
@@ -221,6 +213,21 @@ class StreamWorkload:
     total_decoded_bytes: int
 
 
+@contextmanager
+def _opened(path: Path) -> Iterator[pikepdf.Pdf]:
+    try:
+        with pikepdf.open(str(path)) as pdf:
+            yield pdf
+    except pikepdf.PasswordError as exc:
+        raise PdfUploadPreflightError(
+            "This PDF needs a password to open. Save a copy that has no password, "
+            "then upload the copy.",
+            status_code=400,
+        ) from exc
+    except pikepdf.PdfError as exc:
+        raise PdfUploadPreflightError("File is not a readable PDF", status_code=400) from exc
+
+
 def inspect_stream_workload(
     path: Path, *, stream_cap: int, total_cap: int
 ) -> StreamWorkload:
@@ -230,68 +237,58 @@ def inspect_stream_workload(
     forms are not, and a few kilobytes of Flate can expand to gigabytes, so
     each is decoded incrementally and counting stops at the caps.
     """
-    try:
-        with pikepdf.open(str(path)) as pdf:
-            objects = len(pdf.objects)
-            largest = 0
-            total = 0
-            for obj in pdf.objects:
-                if total > total_cap:
-                    break
-                if not isinstance(obj, pikepdf.Stream) or not _flate_only(obj):
-                    continue
-                if obj.get("/Subtype") == pikepdf.Name("/Image"):
-                    continue
-                size = _decoded_size(obj, stream_cap)
-                largest = max(largest, size)
-                total += size
-    except pikepdf.PdfError as exc:
-        raise PdfUploadPreflightError("File is not a readable PDF", status_code=400) from exc
+    with _opened(path) as pdf:
+        objects = len(pdf.objects)
+        largest = 0
+        total = 0
+        for obj in pdf.objects:
+            if total > total_cap:
+                break
+            if not isinstance(obj, pikepdf.Stream) or not _flate_only(obj):
+                continue
+            if obj.get("/Subtype") == pikepdf.Name("/Image"):
+                continue
+            size = _decoded_size(obj, stream_cap)
+            largest = max(largest, size)
+            total += size
     return StreamWorkload(objects, largest, total)
 
 
 def inspect_pdf_upload(path: Path, *, settings: Any) -> PdfUploadPreflightReport:
     dpi = _setting_int(settings, "upload_preflight_render_dpi", 300)
 
-    try:
-        with pikepdf.open(str(path)) as pdf:
-            if len(pdf.objects) > 500_000:
-                raise PdfUploadPreflightError("PDF has too many indirect objects to process.")
-            page_count = len(pdf.pages)
-            creator = _metadata_text(pdf.docinfo, "/Creator")
-            producer = _metadata_text(pdf.docinfo, "/Producer")
-            has_structure_tree = "/StructTreeRoot" in pdf.Root
-            has_acroform = "/AcroForm" in pdf.Root
-            max_page_render_pixels = 0
-            max_image_pixels = 0
-            total_image_pixels = 0
-            max_workload_image_pixels = 0
-            total_workload_image_pixels = 0
-            image_heavy_pages = 0
-            image_heavy_page_min_pixels = _setting_int(
-                settings,
-                "upload_image_heavy_page_min_pixels",
-                4_000_000,
-            )
+    with _opened(path) as pdf:
+        if len(pdf.objects) > 500_000:
+            raise PdfUploadPreflightError("PDF has too many indirect objects to process.")
+        page_count = len(pdf.pages)
+        creator = _metadata_text(pdf.docinfo, "/Creator")
+        producer = _metadata_text(pdf.docinfo, "/Producer")
+        has_structure_tree = "/StructTreeRoot" in pdf.Root
+        has_acroform = "/AcroForm" in pdf.Root
+        max_page_render_pixels = 0
+        max_image_pixels = 0
+        total_image_pixels = 0
+        max_workload_image_pixels = 0
+        total_workload_image_pixels = 0
+        image_heavy_pages = 0
+        image_heavy_page_min_pixels = _setting_int(
+            settings,
+            "upload_image_heavy_page_min_pixels",
+            4_000_000,
+        )
 
-            for page in pdf.pages:
-                max_page_render_pixels = max(
-                    max_page_render_pixels,
-                    _page_render_pixels(page, dpi=dpi),
-                )
-                page_image_pixels = page_image_pixels_of(page)
-                total_image_pixels += page_image_pixels
-                max_image_pixels = max(max_image_pixels, page_image_pixels)
-                if page_image_pixels >= image_heavy_page_min_pixels:
-                    image_heavy_pages += 1
-                workload_pixels = page_workload_image_pixels_of(page)
-                total_workload_image_pixels += workload_pixels
-                max_workload_image_pixels = max(max_workload_image_pixels, workload_pixels)
-    except pikepdf.PdfError as exc:
-        raise PdfUploadPreflightError(
-            "File is not a readable PDF",
-            status_code=400,
-        ) from exc
+        for page in pdf.pages:
+            max_page_render_pixels = max(
+                max_page_render_pixels,
+                _page_render_pixels(page, dpi=dpi),
+            )
+            page_image_pixels, workload_pixels = _page_image_pixels(page)
+            total_image_pixels += page_image_pixels
+            max_image_pixels = max(max_image_pixels, page_image_pixels)
+            if page_image_pixels >= image_heavy_page_min_pixels:
+                image_heavy_pages += 1
+            total_workload_image_pixels += workload_pixels
+            max_workload_image_pixels = max(max_workload_image_pixels, workload_pixels)
 
     return PdfUploadPreflightReport(
         page_count=page_count,
@@ -308,7 +305,37 @@ def inspect_pdf_upload(path: Path, *, settings: Any) -> PdfUploadPreflightReport
     )
 
 
+def _too_large(
+    reasons: list[str], report: PdfUploadPreflightReport | None = None
+) -> PdfUploadPreflightError:
+    return PdfUploadPreflightError(
+        "This PDF is too large or image-heavy for self-service processing: "
+        + "; ".join(reasons)
+        + ". Split it into smaller sections, downsample scan images, "
+        "or contact the CUNY AI Lab for assisted remediation.",
+        report=report,
+    )
+
+
 def preflight_pdf_upload(path: Path, *, settings: Any) -> PdfUploadPreflightReport:
+    max_objects = _setting_int(settings, "max_upload_objects", 1_000_000)
+    stream_cap = _setting_int(settings, "max_upload_decoded_stream_bytes", 256 * 1024 * 1024)
+    total_cap = _setting_int(settings, "max_upload_decoded_total_bytes", 2 * 1024 * 1024 * 1024)
+    streams = inspect_stream_workload(path, stream_cap=stream_cap, total_cap=total_cap)
+    reasons: list[str] = []
+    if streams.objects > max_objects:
+        reasons.append(f"{streams.objects:,} objects exceeds the {max_objects:,}-object limit")
+    if streams.largest_decoded_bytes > stream_cap:
+        reasons.append(
+            f"a compressed stream expands past the {stream_cap // (1024 * 1024)} MB limit"
+        )
+    elif streams.total_decoded_bytes > total_cap:
+        reasons.append(
+            f"its compressed streams expand past the {total_cap // (1024 * 1024)} MB limit"
+        )
+    # Before its pages are read, which expands their content.
+    if reasons:
+        raise _too_large(reasons)
     report = inspect_pdf_upload(path, settings=settings)
 
     max_pages = _setting_int(settings, "max_upload_pages", 300)
@@ -331,24 +358,9 @@ def preflight_pdf_upload(path: Path, *, settings: Any) -> PdfUploadPreflightRepo
         25,
     )
 
-    max_objects = _setting_int(settings, "max_upload_objects", 1_000_000)
-    stream_cap = _setting_int(settings, "max_upload_decoded_stream_bytes", 256 * 1024 * 1024)
-    total_cap = _setting_int(settings, "max_upload_decoded_total_bytes", 2 * 1024 * 1024 * 1024)
-    streams = inspect_stream_workload(path, stream_cap=stream_cap, total_cap=total_cap)
     max_workload = max(report.max_image_pixels, report.max_workload_image_pixels)
     total_workload = max(report.total_image_pixels, report.total_workload_image_pixels)
 
-    reasons: list[str] = []
-    if streams.objects > max_objects:
-        reasons.append(f"{streams.objects:,} objects exceeds the {max_objects:,}-object limit")
-    if streams.largest_decoded_bytes > stream_cap:
-        reasons.append(
-            f"a compressed stream expands past the {stream_cap // (1024 * 1024)} MB limit"
-        )
-    elif streams.total_decoded_bytes > total_cap:
-        reasons.append(
-            f"its compressed streams expand past the {total_cap // (1024 * 1024)} MB limit"
-        )
     if report.page_count > max_pages:
         reasons.append(f"{report.page_count} pages exceeds the {max_pages}-page limit")
     if report.max_page_render_pixels > max_page_render_pixels:
@@ -392,12 +404,6 @@ def preflight_pdf_upload(path: Path, *, settings: Any) -> PdfUploadPreflightRepo
         )
 
     if reasons:
-        raise PdfUploadPreflightError(
-            "This PDF is too large or image-heavy for self-service processing: "
-            + "; ".join(reasons)
-            + ". Split it into smaller sections, downsample scan images, "
-            "or contact the CUNY AI Lab for assisted remediation.",
-            report=report,
-        )
+        raise _too_large(reasons, report=report)
 
     return report

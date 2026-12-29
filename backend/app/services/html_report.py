@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.models import AltTextEntry, Job, ReviewTask
+from app.pipeline.editable_copy import RESTRICTIONS, SIGNATURE
 
 # ---------------------------------------------------------------------------
 # Palette (matches the frontend Tailwind theme)
@@ -209,6 +210,23 @@ def _parse_metadata(task: ReviewTask) -> dict[str, Any]:
     return {}
 
 
+REMOVED_PROTECTION = {
+    SIGNATURE: (
+        "The digital signature was removed, because it does not hold once a file is changed. "
+        "Keep your original if you need a signed copy."
+    ),
+    RESTRICTIONS: "The limits on printing, copying or editing the file were removed.",
+}
+
+
+def removed_protection(job: Job) -> list[str]:
+    """What the upload was protected with that the result is not, as its first step recorded it."""
+    for step in job.steps:
+        if step.step_name == "classify" and step.result_json:
+            return json.loads(step.result_json).get("removed_protection") or []
+    return []
+
+
 # ---------------------------------------------------------------------------
 # Per-job section renderer
 # ---------------------------------------------------------------------------
@@ -330,6 +348,11 @@ def _render_job_section(
         </div>
         """)
         parts.append("</div>")
+
+    # --- Protection the result does not have ---
+    if removed := [REMOVED_PROTECTION[one] for one in removed_protection(job) if one in REMOVED_PROTECTION]:
+        parts.append(f"<{h_sub}>Changes to the file's protection</{h_sub}>")
+        parts.append(f"<ul>{''.join(f'<li>{_e(line)}</li>' for line in removed)}</ul>")
 
     # --- Figure descriptions ---
     if alt_texts:

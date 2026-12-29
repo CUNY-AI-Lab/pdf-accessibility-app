@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pikepdf
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -744,6 +745,9 @@ async def test_failure_after_committed_skipped_step_does_not_mask_original_error
     monkeypatch.setattr(orchestrator, "classify_pdf", classify)
     monkeypatch.setattr(orchestrator, "create_job_dir", lambda _job_id: tmp_path)
     monkeypatch.setattr(orchestrator, "read_author_structure", lambda _path: {})
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    pdf.save(tmp_path / "input.pdf")
     async with sessions() as db:
         db.add(
             Job(
@@ -756,7 +760,7 @@ async def test_failure_after_committed_skipped_step_does_not_mask_original_error
         )
         await db.commit()
     await orchestrator.run_pipeline(
-        "j", sessions, SimpleNamespace(ocr_language="eng"), FailingProgress()
+        "j", sessions, SimpleNamespace(ocr_language="eng", upload_dir=tmp_path), FailingProgress()
     )
     async with sessions() as db:
         job = await db.get(Job, "j")

@@ -109,9 +109,7 @@ def _add_preview_highlights(tasks: list[dict], path: Path) -> None:
                 continue
             with closing(document[number - 1]) as page:
                 frame = PageFrame.of(page)
-            width, height = frame.right - frame.left, frame.top - frame.bottom
-            if frame.rotation in (90, 270):
-                width, height = height, width
+            width, height = frame.width, frame.height
             if min(width, height) <= 0:
                 continue
             for metadata, box, user_space in entries:

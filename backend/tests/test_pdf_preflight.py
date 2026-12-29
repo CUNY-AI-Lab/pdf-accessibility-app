@@ -48,6 +48,7 @@ def _write_image_pdf(
         page.obj["/Resources"] = pikepdf.Dictionary({
             "/XObject": pikepdf.Dictionary({"/Im0": image})
         })
+        page.obj["/Contents"] = pdf.make_stream(b"q 612 0 0 792 0 0 cm /Im0 Do Q")
     if creator is not None:
         pdf.docinfo["/Creator"] = creator
     if producer is not None:
@@ -162,6 +163,7 @@ def test_preflight_counts_soft_mask_pixels(tmp_path):
     shown = _image(pdf, 100, 100)
     shown["/SMask"] = _image(pdf, 5000, 5000)
     page.obj["/Resources"] = pikepdf.Dictionary({"/XObject": pikepdf.Dictionary({"/Im0": shown})})
+    page.obj["/Contents"] = pdf.make_stream(b"/Im0 Do")
     pdf.save(path)
     report = inspect_pdf_upload(path, settings=_settings())
     assert report.max_workload_image_pixels == 25_010_000
@@ -289,3 +291,49 @@ def test_preflight_refuses_deeply_nested_forms_in_annotation_appearances(tmp_pat
     pdf.save(path)
     with pytest.raises(PdfUploadPreflightError, match="nesting"):
         inspect_pdf_upload(path, settings=_settings())
+
+
+def test_preflight_counts_only_the_images_each_page_draws(tmp_path):
+    path = tmp_path / "shared.pdf"
+    pdf = pikepdf.Pdf.new()
+    # As LibreOffice writes it: one dictionary of all the images for all pages.
+    form = pdf.make_stream(b"/Photo2 Do")
+    form["/Type"] = pikepdf.Name("/XObject")
+    form["/Subtype"] = pikepdf.Name("/Form")
+    form["/BBox"] = [0, 0, 612, 792]
+    shared = pdf.make_indirect(
+        pikepdf.Dictionary(
+            {
+                "/XObject": pikepdf.Dictionary(
+                    {
+                        "/Photo1": _image(pdf, 3000, 2000),
+                        "/Photo2": _image(pdf, 1000, 1000),
+                        "/InForm": form,
+                    }
+                )
+            }
+        )
+    )
+    for content in (b"/Photo1 Do", b"/InForm Do", *[b""] * 88):
+        page = pdf.add_blank_page(page_size=(612, 792))
+        page.obj["/Resources"] = shared
+        page.obj["/Contents"] = pdf.make_stream(content)
+    pdf.save(path)
+
+    report = preflight_pdf_upload(path, settings=_settings())
+
+    assert report.image_heavy_pages == 1
+    assert report.total_image_pixels == report.total_workload_image_pixels == 7_000_000
+
+
+def test_preflight_says_a_locked_pdf_needs_its_password(tmp_path):
+    locked, broken = tmp_path / "locked.pdf", tmp_path / "broken.pdf"
+    pdf = pikepdf.Pdf.new()
+    pdf.add_blank_page(page_size=(612, 792))
+    pdf.save(locked, encryption=pikepdf.Encryption(user="secret", owner="secret"))
+    broken.write_bytes(b"not a PDF")
+
+    for path, said in ((locked, "password"), (broken, "not a readable PDF")):
+        with pytest.raises(PdfUploadPreflightError, match=said) as refused:
+            preflight_pdf_upload(path, settings=_settings())
+        assert refused.value.status_code == 400
