@@ -33,7 +33,7 @@ import logging
 import re
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from difflib import unified_diff
 from pathlib import Path
@@ -583,13 +583,10 @@ class Reviewers:
         if key in self._verdicts:
             self._verdicts[key], self._around[key] = left, now
 
-    def score(self, places: Iterable[Place]) -> tuple[int, int]:
+    def score(self, places: Collection[Place]) -> tuple[int, int]:
         found = self.problems(places)
         to_pass = sum(
-            1
-            for place in places
-            for reader in range(len(self.clients))
-            if found.get(place) or reader not in self.verdicts(place)
+            len(self.clients) - (0 if found.get(place) else len(self.verdicts(place))) for place in places
         )
         return to_pass, sum(map(len, found.values()))
 
@@ -844,12 +841,11 @@ class Reviewers:
         )
         return [p for p, opinion in zip(left, opinions, strict=True) if opinion.real]
 
-    def problems(self, places: Iterable[Place]) -> dict[Place, list[Problem]]:
+    def problems(self, places: Collection[Place]) -> dict[Place, list[Problem]]:
         """What is still wrong here, by place: the file's own checks, then reviewers."""
         found: dict[Place, list[Problem]] = {}
-        for problem in self.plan.found_by_checks():
-            if problem.page in places:
-                found.setdefault(problem.page, []).append(problem)
+        for problem in self.plan.found_by_checks(places):
+            found.setdefault(problem.page, []).append(problem)
         for place in places:
             raised = merge_problems(
                 # Copies: merging must not edit a stored verdict.
