@@ -60,8 +60,10 @@ Key checks: text drift, reading order, table coverage, form labels, font fidelit
 Blocking fidelity tasks surface on the review page via `FidelityIssueCard` with
 task-type-specific metadata (similarity scores, page numbers, table counts, etc.)
 and a "Mark as Resolved" button. Cards show the LLM's plain-language analysis
-("What we found") and suggested fix. Resolving all blocking tasks upgrades the
-job from `manual_remediation` → `complete`. Task types are registered in
+("What we found") and suggested fix. A resolved task can be reopened. Resolving
+every blocking task never changes the job's status or makes the PDF count as
+compliant: the job stays `manual_remediation`, and the Worker's
+`issues_resolved` says a person has been through them all. Task types are registered in
 `backend/app/services/review_surface.py`.
 
 ## OCR Language Detection

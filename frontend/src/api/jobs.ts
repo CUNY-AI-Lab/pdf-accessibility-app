@@ -1,7 +1,9 @@
 import {
+  keepPreviousData,
   useMutation,
   useQuery,
   useQueryClient,
+  type QueryClient,
 } from "@tanstack/react-query";
 import type {
   AppliedChange,
@@ -12,9 +14,26 @@ import type {
 } from "../types";
 import type { Budget } from "../state/budget";
 import { jobPollInterval, jobRevision, loadReviewSnapshot, outputReady, projectReviewContext } from "../state/jobView";
+import { signInRenewed } from "../state/signIn";
 import { ApiError, apiFetch } from "./client";
 
+/**
+ * Read the jobs again after an action. One that worked is over once the page
+ * shows it; one that failed says so at once, even while nothing can be read.
+ */
+async function refreshJobs(client: QueryClient, error: Error | null): Promise<void> {
+  const read = client.invalidateQueries({ queryKey: ["jobs"] });
+  if (error === null) await read;
+}
+
 // ── Queries ──
+
+/** Whether the person has signed in again. The read also carries a new sign-in to their files waiting in line. */
+export async function checkSignIn(): Promise<null> {
+  const { sign_in_ending } = await apiFetch<{ sign_in_ending?: boolean }>("/jobs?status=queued");
+  if (sign_in_ending === false) signInRenewed();
+  return null;
+}
 
 export function useJobs(status?: string) {
   return useQuery({
@@ -44,15 +63,16 @@ export function useJob(id: string) {
 }
 
 
-export function useResolveReviewTask(jobId: string) {
+/** Mark an issue as resolved, or put it back. */
+export function useMarkReviewTask(jobId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async ({ taskId }: { taskId: number }) =>
+    mutationFn: async ({ taskId, verb }: { taskId: number; verb: "resolve" | "reopen" }) =>
       apiFetch<{ status: string; message: string; job_status: string }>(
-        `/jobs/${jobId}/review-tasks/${taskId}/resolve`,
+        `/jobs/${jobId}/review-tasks/${taskId}/${verb}`,
         { method: "POST" },
       ),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["jobs"] }),
+    onSettled: (_data, error) => refreshJobs(queryClient, error),
   });
 }
 
@@ -66,7 +86,7 @@ export function useKeepAppliedChange(jobId: string) {
         `/jobs/${jobId}/applied-changes/${changeId}/keep`,
         { method: "POST" },
       ),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["jobs"] }),
+    onSettled: (_data, error) => refreshJobs(queryClient, error),
   });
 }
 
@@ -78,7 +98,7 @@ export function useUndoAppliedChange(jobId: string) {
         `/jobs/${jobId}/applied-changes/${changeId}/undo`,
         { method: "POST" },
       ),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["jobs"] }),
+    onSettled: (_data, error) => refreshJobs(queryClient, error),
   });
 }
 
@@ -93,7 +113,7 @@ export function useReviseAppliedChange(jobId: string) {
           body: JSON.stringify({ feedback }),
         },
       ),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["jobs"] }),
+    onSettled: (_data, error) => refreshJobs(queryClient, error),
   });
 }
 
@@ -108,7 +128,7 @@ export function useEditAppliedChange(jobId: string) {
           body: JSON.stringify({ text }),
         },
       ),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ["jobs"] }),
+    onSettled: (_data, error) => refreshJobs(queryClient, error),
   });
 }
 
@@ -169,6 +189,7 @@ export function useReviewContext(job?: Job) {
       });
     },
     refetchInterval: false,
+    placeholderData: keepPreviousData,
   });
   return projectReviewContext(job, query);
 }

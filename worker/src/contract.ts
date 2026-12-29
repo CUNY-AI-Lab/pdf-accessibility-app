@@ -84,7 +84,7 @@ export const failRequestSchema = z.object({ error: z.string().min(1).max(2000) }
 
 export const overridesSchema = z.object({
   changes: z.record(z.string(), z.literal("kept")),
-  tasks: z.record(z.string(), z.literal("resolved")),
+  tasks: z.record(z.string(), z.enum(["resolved", "pending_review"])),
 });
 export type Overrides = z.infer<typeof overridesSchema>;
 

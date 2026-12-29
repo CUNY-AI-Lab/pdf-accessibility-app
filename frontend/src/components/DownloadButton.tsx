@@ -37,7 +37,7 @@ export default function DownloadButton({
       className="
         inline-flex items-center gap-2.5 px-5 py-3 rounded-xl
         bg-accent text-white font-medium text-sm
-        hover:bg-accent/90 active:bg-accent
+        hover:bg-accent-deep active:bg-accent
         shadow-sm hover:shadow-md
         transition-all duration-200
         no-underline

@@ -70,6 +70,7 @@ export const LIMITS = {
 export const MESSAGES = {
   signInEnding:
     "Your sign-in ends before this PDF could finish. Sign in again and upload the PDF again.",
+  signInTooShort: "Your sign-in ends too soon for this change to finish. Sign out, sign in again, then make the change.",
   waitedTooLong:
     "Your sign-in ended before this PDF's turn came, and it could not be kept any longer. Upload the PDF again.",
   interrupted: "Processing was interrupted twice. Upload the PDF again.",
@@ -155,6 +156,7 @@ const recordRowSchema = jobRowSchema.pick({
   rev: true,
   files_json: true,
   overrides_json: true,
+  overrides_version: true,
   task_kind: true,
   task_state: true,
   pending_review_json: true,
@@ -164,7 +166,7 @@ type RecordRow = z.infer<typeof recordRowSchema>;
 
 const priorSchema = z.object({ status: z.string(), steps: stepsSchema });
 /**
- * Keep and resolve, stored as the overrides version each was recorded at. A
+ * Keep, resolve and reopen, stored as the overrides version each was recorded at. A
  * task's views include every override up to the version it was claimed with;
  * when it completes those give way to the views, and only newer ones stay
  * layered on top.
@@ -172,6 +174,8 @@ const priorSchema = z.object({ status: z.string(), steps: stepsSchema });
 const storedOverridesSchema = z.object({
   changes: z.record(z.string(), z.number()),
   tasks: z.record(z.string(), z.number()),
+  /** Apart from `tasks`, so that an earlier Worker still reads the row. */
+  reopened: z.record(z.string(), z.number()).default({}),
 });
 type StoredOverrides = z.infer<typeof storedOverridesSchema>;
 const pendingReviewSchema = z.object({
@@ -209,6 +213,8 @@ export interface JobRecord {
   rev: number;
   files: string[];
   overrides: Overrides;
+  /** Someone has kept, resolved or reopened something here. */
+  decided: boolean;
   /** Which way of working the upload asked for. */
   pipeline: string;
   /** A task is queued or running for the job. */
@@ -339,14 +345,25 @@ function parseOverrides(raw: string): Overrides {
   const stored = parseStoredOverrides(raw);
   return overridesSchema.parse({
     changes: Object.fromEntries(Object.keys(stored.changes).map((id) => [id, "kept"])),
-    tasks: Object.fromEntries(Object.keys(stored.tasks).map((id) => [id, "resolved"])),
+    tasks: Object.fromEntries([
+      ...Object.keys(stored.tasks).map((id) => [id, "resolved"]),
+      ...Object.keys(stored.reopened).map((id) => [id, "pending_review"]),
+    ]),
   });
 }
 
 function overridesAfter(stored: StoredOverrides, version: number): StoredOverrides {
   const newer = (entries: { [id: string]: number }) =>
     Object.fromEntries(Object.entries(entries).filter(([, recorded]) => recorded > version));
-  return { changes: newer(stored.changes), tasks: newer(stored.tasks) };
+  return { changes: newer(stored.changes), tasks: newer(stored.tasks), reopened: newer(stored.reopened) };
+}
+
+/**
+ * When the job last changed, once a task has touched it. A re-render only
+ * redraws what a person already decided, so nobody's open drafts go stale.
+ */
+function changedAt(row: JobRow, now: number): number {
+  return row.task_kind === "sync" ? row.updated_at : now;
 }
 
 function iso(ms: number): string {
@@ -377,6 +394,7 @@ function toRecord(row: RecordRow, ahead = new Map<string, number>(), runnerAtWor
     rev: row.rev,
     files: filesSchema.parse(JSON.parse(row.files_json)),
     overrides: parseOverrides(row.overrides_json),
+    decided: row.overrides_version > 0,
     pipeline: row.pipeline,
     busy: row.task_kind !== null || row.pending_review_json !== null,
     ahead: row.status === "queued" ? (ahead.get(row.id) ?? null) : null,
@@ -561,7 +579,7 @@ export class JobBoard extends DurableObject<Env> {
     return this.sql
       .exec(
         `SELECT id, owner, original_filename, file_size_bytes, status, error, notice, created_at, updated_at,
-                job_json, rev, files_json, overrides_json, task_kind, task_state, pending_review_json, pipeline,
+                job_json, rev, files_json, overrides_json, overrides_version, task_kind, task_state, pending_review_json, pipeline,
                 (SELECT json_group_array(json_set(value, '$.result', NULL) ORDER BY key)
                    FROM json_each(jobs.steps_json)) AS steps_json
            FROM jobs WHERE owner = ? ORDER BY created_at DESC`,
@@ -630,14 +648,15 @@ export class JobBoard extends DurableObject<Env> {
     return true;
   }
 
-  /** Record keep or resolve, and queue a re-render of the views and report. */
-  async setOverride(owner: string, id: string, kind: "changes" | "tasks", itemId: number, now: number): Promise<JobRecord | null> {
+  /** Record keep, resolve or reopen, and queue a re-render of the views and report. */
+  async setOverride(owner: string, id: string, kind: "changes" | "tasks" | "reopened", itemId: number, now: number): Promise<JobRecord | null> {
     const row = this.owned(owner, id);
     if (row === null) return null;
     const overrides = parseStoredOverrides(row.overrides_json);
     const version = row.overrides_version + 1;
-    if (kind === "changes") overrides.changes[String(itemId)] = version;
-    else overrides.tasks[String(itemId)] = version;
+    if (kind === "tasks") delete overrides.reopened[String(itemId)];
+    if (kind === "reopened") delete overrides.tasks[String(itemId)];
+    overrides[kind][String(itemId)] = version;
     this.sql.exec(
       "UPDATE jobs SET overrides_json = ?, overrides_version = ?, updated_at = ? WHERE id = ?",
       JSON.stringify(overrides),
@@ -663,7 +682,7 @@ export class JobBoard extends DurableObject<Env> {
         detail: "Accessibility processing is already running for this PDF. Refresh to see the latest status.",
       };
     }
-    if (credentialEligibility("review", gatewayJwt, gatewayExpiresAt, now) !== "queue_eligible") return { ok: false, status: 401, detail: MESSAGES.signInEnding };
+    if (credentialEligibility("review", gatewayJwt, gatewayExpiresAt, now) !== "queue_eligible") return { ok: false, status: 401, detail: MESSAGES.signInTooShort };
     if (row.has_state !== 1) {
       return { ok: false, status: 409, detail: "This PDF can no longer be changed in the app. Upload it again." };
     }
@@ -816,7 +835,7 @@ export class JobBoard extends DurableObject<Env> {
         deadline,
         nextRev,
         status,
-        now,
+        changedAt(row, now),
         row.id,
       );
       await this.keepSweeping(now);
@@ -850,7 +869,7 @@ export class JobBoard extends DurableObject<Env> {
     const row = this.heldRow(id, leaseHash, now);
     if (row === null) return null;
     guardTaskTransition(row, "renew");
-    if (renew) this.sql.exec("UPDATE jobs SET lease_expires = ?, updated_at = ? WHERE id = ?", now + LIMITS.leaseMs, now, id);
+    if (renew) this.sql.exec("UPDATE jobs SET lease_expires = ?, updated_at = ? WHERE id = ?", now + LIMITS.leaseMs, changedAt(row, now), id);
     const action = row.task_action_json && reviewActionSchema.parse(JSON.parse(row.task_action_json));
     return {
       repairUpload: action && action.type === "check_repair" ? action.upload_id : null,
@@ -908,7 +927,7 @@ export class JobBoard extends DurableObject<Env> {
       "UPDATE jobs SET steps_json = ?, lease_expires = ?, updated_at = ? WHERE id = ?",
       JSON.stringify(steps),
       now + LIMITS.leaseMs,
-      now,
+      changedAt(row, now),
       id,
     );
     return { ok: true };
@@ -990,7 +1009,7 @@ export class JobBoard extends DurableObject<Env> {
       result.has_state ? 1 : 0,
       result.overrides_version,
       JSON.stringify(overridesAfter(parseStoredOverrides(row.overrides_json), result.overrides_version)),
-      now,
+      changedAt(row, now),
       id,
     );
     if (OUTPUT_READY_STATUSES.includes(result.job.status) && !result.has_state) {

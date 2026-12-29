@@ -15,6 +15,7 @@ interface OutcomeHeroProps {
   appliedChangeCount?: number;
   reviewTaskCount?: number;
   blockingIssueCount?: number | null;
+  issuesResolved?: boolean;
   reviewContextStatus?: ReviewContext<unknown>["status"];
   error?: string;
 }
@@ -32,9 +33,10 @@ function reviewSummary(appliedChangeCount: number, reviewTaskCount: number): str
   return null;
 }
 
-function reviewButtonLabel(appliedChangeCount: number): string {
+function reviewButtonLabel(appliedChangeCount: number, reviewTaskCount: number): string {
   if (appliedChangeCount > 0) return "Review Image Descriptions";
-  return "Review Checks";
+  // With nothing left to settle, it is still where decisions are changed.
+  return reviewTaskCount > 0 ? "Review Checks" : "Review";
 }
 
 export default function OutcomeHero({
@@ -46,12 +48,13 @@ export default function OutcomeHero({
   appliedChangeCount = 0,
   reviewTaskCount = 0,
   blockingIssueCount = null,
+  issuesResolved = false,
   reviewContextStatus = "not_applicable",
   error,
 }: OutcomeHeroProps) {
-  const outcome = complianceOutcome(status, validationCompliant, reviewContextStatus);
+  const outcome = complianceOutcome(status, validationCompliant, reviewContextStatus, issuesResolved);
   const summary = reviewSummary(appliedChangeCount, reviewTaskCount);
-  const reviewLabel = reviewButtonLabel(appliedChangeCount);
+  const reviewLabel = reviewButtonLabel(appliedChangeCount, reviewTaskCount);
 
   if (status === "failed") {
     return (
@@ -96,21 +99,19 @@ export default function OutcomeHero({
             <div className="flex flex-wrap items-center gap-3 mt-4">
               <DownloadButton jobId={jobId} filename={filename} type="pdf" />
               {hasHtml && <DownloadButton jobId={jobId} filename={filename} type="html" />}
-              {(reviewContextStatus !== "ready" || summary) && (
-                <Link
-                  to={`/jobs/${jobId}/review`}
-                  className="
-                    inline-flex items-center gap-2 px-5 py-3 rounded-xl
-                    border border-ink/10 bg-white text-ink font-medium text-sm
-                    hover:border-ink/20 hover:bg-paper-warm
-                    shadow-sm hover:shadow-card
-                    transition-all duration-200 no-underline
-                  "
-                >
-                  {reviewLabel}
-                  <ArrowRightIcon size={14} />
-                </Link>
-              )}
+              <Link
+                to={`/jobs/${jobId}/review`}
+                className="
+                  inline-flex items-center gap-2 px-5 py-3 rounded-xl
+                  border border-ink/10 bg-white text-ink font-medium text-sm
+                  hover:border-ink/20 hover:bg-paper-warm
+                  shadow-sm hover:shadow-card
+                  transition-all duration-200 no-underline
+                "
+              >
+                {reviewLabel}
+                <ArrowRightIcon size={14} />
+              </Link>
               <a
                 href={apiUrl(`/jobs/${jobId}/download/report.html`)}
                 download={`report_${filename.replace(/\.pdf$/i, "")}.html`}
@@ -125,41 +126,39 @@ export default function OutcomeHero({
     );
   }
 
-  // Needs manual fixes
+  // Held for issues: some still open, or all of them marked as resolved.
+  const resolved = outcome === "resolved";
   return (
-    <div className="rounded-2xl border-2 border-warning/25 bg-warning-light/20 p-6 animate-slide-up">
+    <div className={`rounded-2xl border-2 p-6 animate-slide-up ${resolved ? "border-ink/10 bg-cream" : "border-warning/25 bg-warning-light/20"}`}>
       <div className="flex items-start gap-4">
-        <div className="w-12 h-12 rounded-2xl bg-warning text-white flex items-center justify-center shrink-0">
-          <WarningIcon size={22} />
+        <div className={`w-12 h-12 rounded-2xl text-white flex items-center justify-center shrink-0 ${resolved ? "bg-ink-muted" : "bg-warning"}`}>
+          {resolved ? <CheckIcon size={24} /> : <WarningIcon size={22} />}
         </div>
         <div className="flex-1">
           <h2 className="font-display text-xl text-ink mb-1">
-            {OUTCOME_TITLES.needs_fixes}
+            {OUTCOME_TITLES[outcome]}
           </h2>
           <p className="text-sm text-ink-muted leading-relaxed">
-            {blockingIssueCount && blockingIssueCount > 0
-              ? `${blockingIssueCount} ${pluralize(blockingIssueCount, "issue")} could not be fixed automatically.`
-              : "Some issues could not be fixed automatically."}
-            {" "}Download the current PDF and report to continue remediation in Acrobat or another tool.
+            {outcome === "resolved"
+              ? "You've been through everything the app could not fix. The PDF itself hasn't changed, so make any fixes you planned in Acrobat or another tool."
+              : `${blockingIssueCount ? `${blockingIssueCount} ${pluralize(blockingIssueCount, "issue")}` : "Some issues"} could not be fixed automatically. Download the current PDF and report to continue remediation in Acrobat or another tool.`}
           </p>
           <div className="flex flex-wrap items-center gap-3 mt-4">
             <DownloadButton jobId={jobId} filename={filename} type="pdf" />
             {hasHtml && <DownloadButton jobId={jobId} filename={filename} type="html" />}
-            {(reviewContextStatus !== "ready" || summary) && (
-              <Link
-                to={`/jobs/${jobId}/review`}
-                className="
-                  inline-flex items-center gap-2 px-5 py-3 rounded-xl
-                  border border-ink/10 bg-white text-ink font-medium text-sm
-                  hover:border-ink/20 hover:bg-paper-warm
-                  shadow-sm hover:shadow-card
-                  transition-all duration-200 no-underline
-                "
-              >
-                {reviewLabel}
-                <ArrowRightIcon size={14} />
-              </Link>
-            )}
+            <Link
+              to={`/jobs/${jobId}/review`}
+              className="
+                inline-flex items-center gap-2 px-5 py-3 rounded-xl
+                border border-ink/10 bg-white text-ink font-medium text-sm
+                hover:border-ink/20 hover:bg-paper-warm
+                shadow-sm hover:shadow-card
+                transition-all duration-200 no-underline
+              "
+            >
+              {reviewLabel}
+              <ArrowRightIcon size={14} />
+            </Link>
             <a
               href={apiUrl(`/jobs/${jobId}/download/report.html`)}
               download={`report_${filename.replace(/\.pdf$/i, "")}.html`}

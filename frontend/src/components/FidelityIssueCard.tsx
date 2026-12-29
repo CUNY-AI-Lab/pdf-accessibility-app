@@ -6,7 +6,8 @@ interface FidelityIssueCardProps {
   jobId: string;
   task: ReviewTask;
   onResolve?: (taskId: number) => void;
-  resolving?: boolean;
+  onReopen?: (taskId: number) => void;
+  marking?: "resolve" | "reopen";
   disabled?: boolean;
 }
 
@@ -143,6 +144,8 @@ const TASK_TYPE_LABELS: Record<string, string> = {
   form_semantics: "Forms",
   font_text_fidelity: "Fonts",
   alt_text: "Images",
+  figure_semantics: "Images",
+  annotation_description: "Links",
 };
 
 const SUGGESTED_ACTION_LABELS: Record<string, string> = {
@@ -200,10 +203,11 @@ function WhatWeFound({ task }: { task: ReviewTask }) {
   );
 }
 
-export default function FidelityIssueCard({ jobId, task, onResolve, resolving, disabled }: FidelityIssueCardProps) {
+export default function FidelityIssueCard({ jobId, task, onResolve, onReopen, marking, disabled }: FidelityIssueCardProps) {
   const previewPages = previewPagesForTask(task);
   const pagesToCheck = pages(task);
   const isResolved = task.status === "resolved";
+  const mark = isResolved ? onReopen : onResolve;
   const hasMetadata = (() => {
     switch (task.task_type) {
       case "content_fidelity":
@@ -237,12 +241,8 @@ export default function FidelityIssueCard({ jobId, task, onResolve, resolving, d
   );
 
   return (
-    <div className={`rounded-xl border p-5 transition-opacity ${
-      isResolved
-        ? "border-ink/6 bg-cream/50 opacity-60"
-        : task.blocking
-          ? "border-error/20 bg-error-light/5"
-          : "border-ink/6 bg-cream"
+    <div className={`rounded-xl border p-5 ${
+      task.blocking && !isResolved ? "border-error/20 bg-error-light/5" : "border-ink/6 bg-cream"
     }`}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1 basis-48 wrap-anywhere">
@@ -288,14 +288,14 @@ export default function FidelityIssueCard({ jobId, task, onResolve, resolving, d
         </div>
       )}
 
-      {!isResolved && onResolve && (
+      {mark && (
         <div className="mt-4 flex items-center gap-3">
           <button
             type="button"
-            id={`resolve-${task.id}`}
-            aria-labelledby={`resolve-${task.id} task-${task.id}`}
-            onClick={() => onResolve(task.id)}
-            disabled={resolving || disabled}
+            id={`mark-${task.id}`}
+            aria-labelledby={`mark-${task.id} task-${task.id}`}
+            onClick={() => mark(task.id)}
+            disabled={marking !== undefined || disabled}
             className="
               inline-flex items-center gap-1.5 rounded-lg
               border border-ink/15 bg-white px-3.5 py-2
@@ -305,20 +305,22 @@ export default function FidelityIssueCard({ jobId, task, onResolve, resolving, d
               transition-colors
             "
           >
-            {resolving ? (
+            {marking ? (
               <>
                 <svg aria-hidden="true" className="animate-spin w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                   <path d="M12 2a10 10 0 0 1 10 10" strokeLinecap="round" />
                 </svg>
-                Resolving...
+                {marking === "reopen" ? "Reopening..." : "Resolving..."}
               </>
             ) : (
-              "Mark as Resolved"
+              isResolved ? "Reopen" : "Mark as Resolved"
             )}
           </button>
-          <span className="text-xs text-ink-muted">
-            I've reviewed this and it's acceptable or I'll fix it externally.
-          </span>
+          {!isResolved && (
+            <span className="text-xs text-ink-muted">
+              I've reviewed this and it's acceptable or I'll fix it externally.
+            </span>
+          )}
         </div>
       )}
     </div>

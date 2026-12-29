@@ -1578,6 +1578,21 @@ async def test_sync_acknowledgements_are_versioned_and_replay_is_idempotent(tmp_
         assert json.loads(after)["review_tasks"][0]["status"] == "resolved"
 
 
+async def test_a_resolved_issue_can_be_reopened(tmp_path, quiet_previews):
+    settings = _settings(tmp_path)
+    state = await _saved_state(settings)
+    # An issue reopened before any runner saw it resolved is still just open.
+    for version, status in enumerate(["pending_review", "resolved", "pending_review"], start=1):
+        worker = FakeWorker(state=state)
+        client = worker.client()
+        task = _task("sync", overrides={"tasks": {"1": status}}, overrides_version=version)
+        await runner_tasks.run_task(client, task, settings)
+        await client.close()
+        assert worker.failed is None
+        assert json.loads(worker.uploads["views/review-tasks.json"][1])[0]["status"] == status
+        state = worker.uploads["state.tar.gz"][1]
+
+
 async def test_three_reviews_bound_archived_copies_and_failed_review_restores_latest_bytes(
     tmp_path, monkeypatch, quiet_previews,
 ):

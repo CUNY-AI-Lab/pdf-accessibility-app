@@ -55,11 +55,19 @@ export class App {
     job("running", "processing", { steps: steps(3) }),
     job("failed", "failed", { error: "The document could not be read.", steps: [...steps(2).slice(0, 2), { step_name: "structure", status: "failed", error: "The document could not be read." }] }),
     job("queued", "queued", { steps: [], ahead: 11 }),
+    job("judged", "manual_remediation", { validation_compliant: true, issues_resolved: false }),
   ].map((item) => [item.id, item]));
   figures = [figure(1, "pending_review"), figure(2, "pending_review"), figure(3, "kept")];
   budget = { limit_usd: 5, remaining_usd: 3.75, pages_under_way: 0 };
   /** Answers every write with this error while set. */
   refuse: string | null = null;
+  /** "down" drops every request; "signed_out" answers as Doorway does without a sign-in; "sign_in_ending" as the Worker does in its last hour. */
+  trouble: "down" | "signed_out" | "sign_in_ending" | null = null;
+  /** Files taken so far. */
+  uploads: string[] = [];
+  /** Runs once the next upload is taken. */
+  afterUpload: (() => void) | null = null;
+  private readonly resolved = new Set<number>();
 
   private readonly page: Page;
   constructor(page: Page) { this.page = page; }
@@ -78,14 +86,22 @@ export class App {
       const method = route.request().method();
       const [, , , id, view, target, action] = url.pathname.split("/");
       const json = (body: unknown, status = 200) => route.fulfill({ status, json: body });
+      if (this.trouble === "down") return route.abort();
+      if (this.trouble === "signed_out") return json({ error: { code: "session_invalid", message: "Your sign-in has expired or is no longer valid. Sign in again.", launch: "/launch/pdf-accessibility" } }, 401);
       if (url.pathname === "/health") return json({ status: "ok" });
       if (url.pathname.endsWith("/api/budget")) return json(this.budget);
       if (method !== "GET" && this.refuse) return json({ detail: this.refuse }, 409);
-      if (!id && method === "POST") return json({ jobs: [this.jobs.get("running")] }, 201);
+      if (method !== "GET" && this.trouble === "sign_in_ending") return json({ detail: "Your sign-in ends too soon for this PDF to finish." }, 401);
+      if (!id && method === "POST") {
+        this.uploads.push(url.searchParams.get("filename") ?? "");
+        this.afterUpload?.();
+        this.afterUpload = null;
+        return json({ jobs: [this.jobs.get("running")] }, 201);
+      }
       if (!id) {
         const status = url.searchParams.get("status");
         const jobs = [...this.jobs.values()].filter((item) => !status || item.status === status);
-        return json({ jobs, total: jobs.length });
+        return json({ jobs, total: jobs.length, sign_in_ending: this.trouble === "sign_in_ending" });
       }
       const found = this.jobs.get(id);
       if (!found) return json({ detail: "Job not found" }, 404);
@@ -98,20 +114,34 @@ export class App {
       if (view === "preview") return route.fulfill({ contentType: "text/html", body: '<!doctype html><html lang="en"><title>Preview</title><main><h1>Preview</h1></main></html>' });
       if (view === "review-context") {
         const compliant = found.validation_compliant === true;
+        const held = found.status === "manual_remediation";
+        const issue = task(21, held ? "table_semantics" : "annotation_description", held, { poor_links: [{ page: 4 }], detected_tables: 2, llm_summary: "The table has two header rows." });
+        const tasks = [issue, task(22, "reading_order", false, { hit_rate: 0.9 })].map((item) => this.resolved.has(item.id) ? { ...item, status: "resolved" } : item);
         return json({
           revision: `${found.id}:${found.updated_at}:${found.status}`,
           data: {
             repair: null, figures: this.figures, changes: this.figures.filter((item) => item.review_status === "pending_review"),
-            tasks: [task(21, compliant ? "annotation_description" : "table_semantics", !compliant, { poor_links: [{ page: 4 }], detected_tables: 2, llm_summary: "The table has two header rows." }), task(22, "reading_order", false, { hit_rate: 0.9 })],
+            tasks,
             validation: validation(compliant),
           },
         });
+      }
+      if (view === "applied-changes" && action === "edit") {
+        const { text } = route.request().postDataJSON() as { text: string };
+        this.figures = this.figures.map((item) => item.id === Number(target) ? { ...item, after: { edited_text: text } } : item);
+        return json({ status: "edited", message: "", job_status: found.status });
       }
       if (view === "applied-changes" && action === "keep") {
         this.figures = this.figures.map((item) => item.id === Number(target) ? { ...item, review_status: "kept", reviewable: false } : item);
         // The Worker gives the job a new revision, which reloads the page's content.
         this.update(id, { updated_at: new Date(Date.parse(found.updated_at) + 1000).toISOString() });
         return json({ status: "kept", message: "", job_status: found.status });
+      }
+      if (view === "review-tasks" && (action === "resolve" || action === "reopen")) {
+        if (action === "resolve") this.resolved.add(Number(target));
+        else this.resolved.delete(Number(target));
+        this.update(id, { issues_resolved: this.resolved.has(21), updated_at: new Date(Date.parse(found.updated_at) + 1000).toISOString() });
+        return json({ status: action === "resolve" ? "resolved" : "pending_review", message: "", job_status: found.status });
       }
       return json({ detail: "Not in the made-up API" }, 404);
     });
