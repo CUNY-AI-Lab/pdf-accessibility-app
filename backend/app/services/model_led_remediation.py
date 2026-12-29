@@ -457,6 +457,13 @@ class Reviewers:
         the same page again with every turn, and so do the readers after it."""
         return f"{self._session}-{'document' if place is None else place}"
 
+    def last_read(self) -> dict[str, int]:
+        """How many pages have been read, and the problems each had at its last reading."""
+        return {
+            "pages_read": len({place for place, _ in self._found if place is not None}),
+            "problems": sum(len(problems) for problems in self._found.values()),
+        }
+
     def closed(self, problem: Problem) -> bool:
         """Whether a problem has been decided, or left for a person."""
         return any(same_problem(problem, s) for s in [*self.settled, *(left.problem for left in self.left)])
@@ -1468,10 +1475,25 @@ async def remediate_with_harness(
     existing_alt_texts: list[dict[str, Any]] | None = None,
     user_instructions: str = "",
     on_progress: Callable[[dict[str, Any]], None] | None = None,
+    found: dict[str, int] | None = None,
 ) -> HarnessRemediationResult:
-    """Fix and review one document until every page passes or is a person's to finish."""
+    """Fix and review one document until every page passes or is a person's to finish.
+
+    ``found`` is kept up to date with how far this has come, for when it fails.
+    """
+    done = 0
+
+    def take_stock() -> None:
+        if found is not None:
+            found.update(
+                pages=plan.page_count,
+                pages_finished=done,
+                changes=plan.edits_count,
+                **reviewers.last_read(),
+            )
 
     def tell(phase: str, message: str) -> None:
+        take_stock()
         if on_progress is not None:
             on_progress({"phase": phase, "message": message})
 
@@ -1527,7 +1549,6 @@ async def remediate_with_harness(
         working.append(words)
         await plan.handle_compile_and_verify(adopt=True, whole_words=words)
 
-        done = 0
         read_once = {section: asyncio.Event() for section in sections}
 
         async def work_through(section: Section) -> None:
@@ -1575,6 +1596,7 @@ async def remediate_with_harness(
         for task in working:
             task.cancel()
         await asyncio.gather(*working, return_exceptions=True)
+        take_stock()
         for client in opened:
             await client.close()
 

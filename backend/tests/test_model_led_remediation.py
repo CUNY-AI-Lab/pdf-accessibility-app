@@ -5314,6 +5314,24 @@ async def test_a_budget_that_runs_out_before_any_page_has_passed_stops_the_job(t
         await _run(path, structure, Model("fixer", refuse), [_happy("a")])
 
 
+async def test_what_was_found_is_there_when_the_job_stops(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+
+    def refuse(text: str) -> dict[str, Any]:
+        raise BUDGET_USED_UP
+
+    found: dict[str, int] = {}
+    with pytest.raises(ModelAccessRefused):
+        await remediate_with_harness(
+            path, structure, path.name, _settings(), found=found,
+            llm_client=Model("fixer", _script()),  # type: ignore[arg-type]
+            review_clients=[Model("a", lambda text: _found({"page": 1, "kind": "other", "quote": NOTICE, "problem": "Read in the wrong place"})), Model("b", refuse)],  # type: ignore[arg-type]
+        )
+    assert (found["pages"], found["pages_finished"]) == (1, 0)
+    assert found["pages_read"] == 1
+    assert found["problems"] >= 1
+
+
 async def test_when_one_fails_the_others_have_ended() -> None:
     ended: list[str] = []
 

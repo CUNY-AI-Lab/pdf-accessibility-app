@@ -16,6 +16,7 @@ import {
   ACTIVE_STATUSES,
   type CompleteRequest,
   completeRequestSchema,
+  type FailureDetail,
   type JobView,
   jobStatusSchema,
   type Overrides,
@@ -1023,7 +1024,7 @@ export class JobBoard extends DurableObject<Env> {
     if (row.rev > 0) this.requestCleanup(`jobs/${id}/r${row.rev}/`, now + 5 * MINUTE);
     if (row.task_kind !== "sync") {
       try {
-        await this.logFinished(row, result.job, `jobs/${id}/r${row.next_rev ?? row.rev + 1}/`, files, now);
+        await this.logFinished(row, result, `jobs/${id}/r${row.next_rev ?? row.rev + 1}/`, files, now);
       } catch {
         console.error(JSON.stringify({ event: "outcome_log_failed", job: id }));
       }
@@ -1163,7 +1164,13 @@ export class JobBoard extends DurableObject<Env> {
    * uploaded with it. The event is a report: a view that cannot be read
    * leaves its part empty and does not change what the runner is told.
    */
-  private async logFinished(row: JobRow, job: JobView, prefix: string, files: string[], now: number): Promise<void> {
+  private async logFinished(
+    row: JobRow, result: Extract<CompleteRequest, { job: JobView }>, prefix: string, files: string[], now: number,
+  ): Promise<void> {
+    const job = result.job;
+    // A change that failed left the result before it in place. The event reports the change.
+    const steps = result.review_restored ? (result.failed_steps ?? []) : job.steps;
+    const failed = job.status === "failed" || result.review_restored === true;
     const read = async (name: string): Promise<string | null> => {
       if (!files.includes(name)) return null;
       try {
@@ -1172,20 +1179,22 @@ export class JobBoard extends DurableObject<Env> {
         return null;
       }
     };
-    const [tasks, report] = await Promise.all([read("views/review-tasks.json"), read("views/report.json")]);
+    const [tasks, report] = failed ? [null, null] : await Promise.all([read("views/review-tasks.json"), read("views/report.json")]);
     const event = jobFinished(
       {
         jobId: row.id,
         kind: row.task_kind ?? "process",
         attempt: row.attempt,
+        version: row.pipeline,
         since: taskStart(row),
-        status: job.status,
-        failure: job.status === "failed" ? "pipeline" : null,
+        status: failed ? "failed" : job.status,
+        failure: failed ? "pipeline" : null,
+        detail: result.failure ?? null,
         classification: job.classification,
         pages: job.page_count,
-        validationCompliant: job.validation_compliant,
-        steps: job.steps,
-        stepsBefore: job.steps,
+        validationCompliant: failed ? null : job.validation_compliant,
+        steps,
+        stepsBefore: steps,
         reviewTasks: tasks === null ? [] : parseReviewTasks(tasks),
         checks: report === null ? [] : parseReportChecks(report),
       },
@@ -1194,12 +1203,12 @@ export class JobBoard extends DurableObject<Env> {
     logOutcome(row, () => event);
   }
 
-  async fail(id: string, lease: string, error: string, now: number): Promise<boolean> {
+  async fail(id: string, lease: string, error: string, now: number, detail: FailureDetail | null = null): Promise<boolean> {
     const leaseHash = await sha256Hex(lease);
     const row = this.heldRow(id, leaseHash, now);
     if (row === null) return false;
     if (row.task_kind === "sync") this.retrySync(row, now);
-    else this.failRow(row, error, "runner", now);
+    else this.failRow(row, error, "runner", now, detail);
     return true;
   }
 
@@ -1214,7 +1223,7 @@ export class JobBoard extends DurableObject<Env> {
     return prior.success && OUTPUT_READY_STATUSES.includes(prior.data.status) ? prior.data : null;
   }
 
-  private failRow(row: JobRow, error: string, reason: FailureReason, now: number): void {
+  private failRow(row: JobRow, error: string, reason: FailureReason, now: number, detail: FailureDetail | null = null): void {
     guardTaskTransition(row, "end");
     const prior = this.priorResult(row);
     const before = stepsToEnd(row.steps_json);
@@ -1245,7 +1254,7 @@ export class JobBoard extends DurableObject<Env> {
     this.sql.exec("UPDATE jobs SET pending_review_json = NULL WHERE id = ?", row.id);
     this.endTask(row.id, now);
     // The error is the person's message and may name their document; the
-    // event keeps only the reason.
+    // event keeps only the reason and what the runner said led to it.
     logOutcome(row, () => {
       const record = toRecord(row);
       return jobFinished(
@@ -1253,9 +1262,11 @@ export class JobBoard extends DurableObject<Env> {
           jobId: row.id,
           kind: row.task_kind ?? "process",
           attempt: row.attempt,
+          version: row.pipeline,
           since: taskStart(row),
           status: "failed",
           failure: reason,
+          detail,
           classification: record.classification,
           pages: record.pageCount,
           validationCompliant: null,

@@ -308,10 +308,13 @@ class WorkerClient:
 
         await self._transfer(task, "Completion", send)
 
-    async def fail(self, task: Task, error: str) -> None:
+    async def fail(self, task: Task, error: str, failure: dict[str, str] | None = None) -> None:
+        """End the task: ``error`` is for the person, ``failure`` (describe_failure) for the log."""
+        payload = {"error": error, **({"failure": failure} if failure else {})}
+
         async def send() -> None:
             response = await self._client.post(
-                f"/tasks/{task.job_id}/fail", json={"error": error}, headers=self._task_headers(task)
+                f"/tasks/{task.job_id}/fail", json=payload, headers=self._task_headers(task)
             )
             _raise_for_task(response)
 

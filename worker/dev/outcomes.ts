@@ -179,7 +179,12 @@ const summary = {
   held_by: tally(held.flatMap((event) => (event.held_by.length > 0 ? event.held_by : ["(no failed check)"]))),
   held_with_hidden_tasks: held.filter((event) => (event.hidden_blocking_tasks ?? 0) > 0).length,
   review_tasks: tally(held.flatMap((event) => Object.keys(event.review_tasks))),
-  failures: tally(failed.map((event) => `${event.failure ?? "unknown"} at ${event.failed_step ?? "-"}`)),
+  failures: tally(
+    failed.map((event) => `${event.failure ?? "unknown"} at ${event.failed_step ?? "-"}: ${event.reason ?? "no reason given"}`),
+  ),
+  failed_cost_usd: failed.reduce((sum, event) => sum + (event.model_usage?.cost_usd ?? 0), 0),
+  failed_reviews: reviews.filter((event) => event.status === "failed").length,
+  versions: tally(uploads.map((event) => event.version ?? "unknown")),
   classification: tally(uploads.map((event) => event.classification ?? "unknown")),
   median_seconds: median(uploads.map((event) => event.seconds)),
   median_pages: median(pages),
@@ -198,7 +203,7 @@ if (options.json) {
 } else {
   const lines = [
     `${SERVICE}: job_finished ${summary.window.since} to ${summary.window.until}`,
-    `uploads ${summary.uploads} (reviews ${summary.reviews})`,
+    `uploads ${summary.uploads} (reviews ${summary.reviews}, ${summary.failed_reviews} failed)`,
     `  complete            ${summary.complete} (${share(summary.complete, summary.uploads)})`,
     `  manual remediation  ${summary.manual_remediation} (${share(summary.manual_remediation, summary.uploads)})`,
     `  failed              ${summary.failed} (${share(summary.failed, summary.uploads)})`,
@@ -207,8 +212,9 @@ if (options.json) {
     `  held with blocking tasks the review screen does not show: ${summary.held_with_hidden_tasks}`,
     `review tasks on held uploads (type: uploads)`,
     ...summary.review_tasks.map(([type, count]) => `  ${type.padEnd(28)}${count}`),
-    `failures (reason at step: uploads)`,
-    ...summary.failures.map(([reason, count]) => `  ${reason.padEnd(28)}${count}`),
+    `failures (who ended it at which step, and the error: uploads), cost reported $${summary.failed_cost_usd.toFixed(4)}`,
+    ...summary.failures.map(([reason, count]) => `  ${reason.padEnd(60)}${count}`),
+    `version ${summary.versions.map(([version, count]) => `${version} ${count}`).join(", ") || "-"}`,
     `classification ${summary.classification.map(([kind, count]) => `${kind} ${count}`).join(", ") || "-"}`,
     `median seconds ${summary.median_seconds ?? "-"}, median pages ${summary.median_pages ?? "-"}, pages ${summary.total_pages}`,
     `model requests ${summary.model_requests}, tokens ${promptTokens} in / ${completionTokens} out,` +
