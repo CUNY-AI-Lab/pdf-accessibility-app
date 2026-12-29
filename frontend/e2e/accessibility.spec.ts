@@ -74,12 +74,13 @@ for (const { name, path, prepare } of PAGES) {
   });
 }
 
-test("says what a document cost, when that is known", async ({ app, page }) => {
+test("says what a document cost and what protection it lost, when that is known", async ({ app, page }) => {
   await app.open("/jobs/finished");
   await expect(page.getByText("Used about $1.42 of your model budget")).toBeVisible();
+  await expect(page.getByText(/digital signature/)).toBeVisible();
   await app.open("/jobs/held");
   await expect(page.getByRole("heading", { name: "What we did" })).toBeVisible();
-  await expect(page.getByText(/model budget/)).toHaveCount(0);
+  await expect(page.getByText(/model budget|digital signature/)).toHaveCount(0);
 });
 
 test("warns about the budget before an upload, and still sends the files", async ({ app, page }) => {

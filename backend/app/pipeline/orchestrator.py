@@ -29,6 +29,7 @@ from app.pipeline.author_repairs import author_table_readability, repair_author_
 from app.pipeline.author_structure import apply_author_structure, read_author_structure
 from app.pipeline.classify import OCR_TEXT_CLASSIFICATIONS, classify_pdf
 from app.pipeline.corrected_text import finish_corrections
+from app.pipeline.editable_copy import is_signed, make_editable
 from app.pipeline.fidelity import _table_semantics_risk, assess_fidelity
 
 # Keep the former font entry points importable; dependency patches belong in fonts.*.
@@ -2085,6 +2086,17 @@ async def _update_step(
     await db.commit()
 
 
+async def _open_for_changes(job: Job, settings: Settings) -> list[str]:
+    """Go on with a copy of the upload that can be changed, if it is not one
+    itself. Returns the protections the copy does not have."""
+    copy = settings.upload_dir / f"{job.id}.pdf"
+    lost = await to_thread(make_editable, Path(job.input_path), copy)
+    if lost is None:
+        return []
+    job.input_path = str(copy)
+    return lost
+
+
 async def run_pipeline(
     job_id: str,
     db_session_maker,
@@ -2121,6 +2133,12 @@ async def _run_pipeline(
             await _update_step(db, job_id, "classify", "running")
             job_manager.emit_progress(job_id, step="classify", status="running")
 
+            # Any change breaks a signature, so a signed file is changed only if
+            # it does not pass as it is.
+            signed = await to_thread(is_signed, input_path)
+            removed_protection = [] if signed else await _open_for_changes(job, settings)
+            input_path = Path(job.input_path)
+
             classification = await classify_pdf(input_path)
 
             job.classification = classification.type
@@ -2132,23 +2150,19 @@ async def _run_pipeline(
                 )
             elif not job.ocr_language:
                 job.ocr_language = settings.ocr_language
-            await _update_step(
-                db,
-                job_id,
-                "classify",
-                "complete",
-                result={
-                    "type": classification.type,
-                    "confidence": classification.confidence,
-                    "pages_with_text": classification.pages_with_text,
-                    "total_pages": classification.total_pages,
-                    "image_heavy_pages": classification.image_heavy_pages,
-                    "total_image_pixels": classification.total_image_pixels,
-                    "ocr_scan_like": classification.ocr_scan_like,
-                    "detected_language": classification.detected_language,
-                    "ocr_language": job.ocr_language,
-                },
-            )
+            classified = {
+                "type": classification.type,
+                "confidence": classification.confidence,
+                "pages_with_text": classification.pages_with_text,
+                "total_pages": classification.total_pages,
+                "image_heavy_pages": classification.image_heavy_pages,
+                "total_image_pixels": classification.total_image_pixels,
+                "ocr_scan_like": classification.ocr_scan_like,
+                "detected_language": classification.detected_language,
+                "ocr_language": job.ocr_language,
+                "removed_protection": removed_protection,
+            }
+            await _update_step(db, job_id, "classify", "complete", result=classified)
             job_manager.emit_progress(
                 job_id,
                 step="classify",
@@ -2161,10 +2175,19 @@ async def _run_pipeline(
             except Exception as exc:
                 logger.warning("Could not recover author evidence", exc_info=True)
                 author_evidence = {"elements": [], "author_read_error": type(exc).__name__}
-            if author_evidence and not author_evidence.get("author_read_error"):
+            needs_ocr = classification.type in ("scanned", "mixed")
+            # What a page says in a picture is not in its tags, nor in the
+            # text they are checked against, until it has been read.
+            if (
+                author_evidence
+                and not author_evidence.get("author_read_error")
+                and not needs_ocr
+                and not classification.misread_pages
+            ):
                 preserved = await _preserve_author_candidate(
                     job=job, settings=settings, evidence=author_evidence,
                     output_path=get_output_path(job_id, f"accessible_{job.original_filename}"),
+                    repair=not signed,
                 )
                 if preserved is not None:
                     for step in ("ocr", "structure", "alt_text", "tagging"):
@@ -2177,6 +2200,10 @@ async def _run_pipeline(
                         alt_entries=[], review_task_metadata_overrides={},
                     )
                     return
+            if signed:
+                classified["removed_protection"] = await _open_for_changes(job, settings)
+                input_path = Path(job.input_path)
+                await _update_step(db, job_id, "classify", "complete", result=classified)
 
             # ── Step 2: OCR (conditional) ──
             current_step = "ocr"
@@ -2186,7 +2213,6 @@ async def _run_pipeline(
             # 1-based pages whose misread OCR layer was replaced.
             reread_ocr_pages: list[int] = []
             ocr_output = job_dir / "ocred.pdf"
-            needs_ocr = classification.type in ("scanned", "mixed")
 
             if needs_ocr or classification.misread_pages:
                 await _update_step(db, job_id, "ocr", "running")
@@ -3090,21 +3116,9 @@ def _prefer_author_candidate(original: Candidate | None, retagged: Candidate | N
     return retagged
 
 
-async def _preserve_author_candidate(
-    *, job: Job, settings: Settings, evidence: dict, output_path: Path,
+async def _repaired_author_candidate(
+    original: Candidate, *, job: Job, settings: Settings, evidence: dict, output_path: Path, selection: dict,
 ) -> Candidate | None:
-    if not evidence:
-        return None
-    original = await _evaluate_author_candidate(
-        job=job, settings=settings, path=Path(job.input_path), evidence=evidence,
-    )
-    selection = {
-        "original_passed": bool(original.fidelity_report.get("passed")),
-        "original_checks": original.fidelity_report.get("checks", []),
-    }
-    evidence["author_candidate_audit"] = selection
-    if _prefer_author_candidate(original, None) is None:
-        return None
     # Repair only a passing original. Re-evaluate the exact repaired file;
     # failure or an exception can never displace the passing source bytes.
     try:
@@ -3130,6 +3144,31 @@ async def _preserve_author_candidate(
     except Exception as exc:
         logger.warning("Author-only repairs failed; retaining passing original", exc_info=True)
         selection["repair_error"] = type(exc).__name__
+    return None
+
+
+async def _preserve_author_candidate(
+    *, job: Job, settings: Settings, evidence: dict, output_path: Path, repair: bool = True,
+) -> Candidate | None:
+    if not evidence:
+        return None
+    original = await _evaluate_author_candidate(
+        job=job, settings=settings, path=Path(job.input_path), evidence=evidence,
+    )
+    selection = {
+        "original_passed": bool(original.fidelity_report.get("passed")),
+        "original_checks": original.fidelity_report.get("checks", []),
+    }
+    evidence["author_candidate_audit"] = selection
+    if _prefer_author_candidate(original, None) is None:
+        return None
+    if repair:
+        repaired = await _repaired_author_candidate(
+            original, job=job, settings=settings, evidence=evidence,
+            output_path=output_path, selection=selection,
+        )
+        if repaired is not None:
+            return repaired
     # Copy without serialization: fallback is the unrepaired original, byte for byte.
     fallback = output_path.with_name("author-original.pdf")
     await to_thread(shutil.copyfile, original.output_path, fallback)

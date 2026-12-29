@@ -188,12 +188,6 @@ def _body_blocks(elements: list[dict]) -> list[dict]:
     ]
 
 
-def _page_height(frame: PageFrame) -> float:
-    if frame.rotation in (90, 270):
-        return frame.right - frame.left
-    return frame.top - frame.bottom
-
-
 def table_continued_in(table: dict, before: list[dict]) -> dict | None:
     """The table on the page before that this one, said to go on from there,
     is the rest of: the last in as many columns, as a key or another table
@@ -223,7 +217,7 @@ def tables_in_line(
     if not 2 <= first.get("num_cols", 0) == last.get("num_cols", 0):
         return None
     a, b = previous_frame.to_docling(last["bbox"]), frame.to_docling(first["bbox"])
-    if a["b"] > CONTINUATION_EDGE or _page_height(frame) - b["t"] > CONTINUATION_EDGE:
+    if a["b"] > CONTINUATION_EDGE or frame.height - b["t"] > CONTINUATION_EDGE:
         return None
     if any(abs(a[side] - b[side]) > CONTINUATION_SIDE_SLACK for side in ("l", "r")):
         return None

@@ -37,6 +37,15 @@ class PageFrame:
             top=min(media[3], crop[3]),
         )
 
+    @property
+    def width(self) -> float:
+        """The page's width as displayed."""
+        return self.top - self.bottom if self.rotation in (90, 270) else self.right - self.left
+
+    @property
+    def height(self) -> float:
+        return self.right - self.left if self.rotation in (90, 270) else self.top - self.bottom
+
     def to_user_space(self, box: Box) -> Box:
         """A box (``l``, ``b``, ``r``, ``t``) in Docling's frame, in user
         space; other keys are kept."""

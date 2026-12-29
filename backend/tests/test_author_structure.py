@@ -163,7 +163,7 @@ async def test_passing_original_bypasses_extraction_and_falls_back_if_repairs_fa
     original_bytes = source.read_bytes()
     async def classify(path):
         return SimpleNamespace(type='digital', total_pages=1, detected_language='en', confidence=1,
-                               pages_with_text=0, image_heavy_pages=0, total_image_pixels=1, ocr_scan_like=False)
+                               pages_with_text=0, image_heavy_pages=0, total_image_pixels=1, ocr_scan_like=False, misread_pages={})
     async def validate(*, pdf_path, **kwargs):
         return ValidationResult(compliant=Path(pdf_path) == source or repair_passes, raw_report={})
     def fidelity(**kwargs):
@@ -196,7 +196,9 @@ async def test_passing_original_bypasses_extraction_and_falls_back_if_repairs_fa
         for step in ('classify', 'ocr', 'structure', 'alt_text', 'tagging', 'validation', 'fidelity'):
             db.add(JobStep(job_id='job', step_name=step))
         await db.commit()
-    settings = SimpleNamespace(ocr_language='eng', verapdf_path='verapdf', verapdf_flavour='ua1', subprocess_timeout_validation=30)
+    settings = SimpleNamespace(
+        ocr_language='eng', verapdf_path='verapdf', verapdf_flavour='ua1', subprocess_timeout_validation=30, upload_dir=tmp_path,
+    )
     await orchestrator._run_pipeline('job', maker, settings, _RecordingJobManager())
     async with maker() as db:
         job = await db.get(Job, 'job')
