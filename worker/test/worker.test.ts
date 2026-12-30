@@ -357,6 +357,20 @@ describe("the runner", () => {
     });
     expect(refused.status).toBe(429);
     expect(refused.headers.get("x-should-retry")).toBe("false");
+    // The limit was not this person's: they have money left.
+    expect(refused.headers.get("x-pdf-budget-left-usd")).toBe("3.75");
+  });
+
+  it("passes on a refusal for money when nobody can say what is left", async () => {
+    await createdJobId(await upload(await signedIn(bob)));
+    const task = await claim();
+    const refused = await runner(`/tasks/${task?.job_id}/v1/chat/completions`, {
+      method: "POST",
+      lease: task?.lease ?? "",
+      body: JSON.stringify({ model: "budget-spent", messages: [] }),
+    });
+    expect(refused.status).toBe(429);
+    expect(refused.headers.has("x-pdf-budget-left-usd")).toBe(false);
   });
 
   it("stops model calls when their time is over, and still takes the finished file", async () => {

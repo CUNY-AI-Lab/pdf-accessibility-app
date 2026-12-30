@@ -15,10 +15,13 @@ import {
 } from "./contract";
 import { type Env, jobBoard } from "./env";
 import { detail, json, noContent, sameSecret } from "./http";
+import { readBudget } from "./quota";
 
 export const RUNNER_TOKEN_HEADER = "x-pdf-runner-token";
 export const JOB_TOKEN_HEADER = "x-pdf-job-token";
 export const CONVERSATION_HEADER = "x-pdf-conversation";
+/** On a refusal for money: what the person had left, for the runner to tell them which limit it was. */
+export const BUDGET_LEFT_HEADER = "x-pdf-budget-left-usd";
 const MAX_RUNNER_FILE_BYTES = 500 * 1024 * 1024;
 const RELAYED_HEADERS = ["content-type", "retry-after", "x-should-retry"];
 
@@ -104,6 +107,11 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
     for (const name of RELAYED_HEADERS) {
       const value = upstream.headers.get(name);
       if (value !== null) headers.set(name, value);
+    }
+    if (upstream.status === 429 && upstream.headers.get("x-should-retry") === "false") {
+      // The Gateway has one answer for the person's own limit and the Lab's.
+      const left = await readBudget(env, allowed.jwt);
+      if (left !== null) headers.set(BUDGET_LEFT_HEADER, String(left.remainingUsd));
     }
     return new Response(upstream.body, { status: upstream.status, headers });
   }
