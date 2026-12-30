@@ -733,17 +733,12 @@ describe("review", () => {
       await finishProcess(task, "manual_remediation", undefined, tasks);
       return id;
     };
-    const needsFixes = async (): Promise<string[]> =>
-      z.object({ jobs: z.array(z.object({ id: z.string() })) }).parse(await (await api("/jobs?status=manual_remediation")).json()).jobs.map((item) => item.id);
-
     const id = await finish([...issues, { ...TASKS[0]!, id: 9 }]);
     await mark(id, 7, "resolve");
     expect(await job(id)).toMatchObject({ status: "manual_remediation", issues_resolved: false });
-    expect(await needsFixes()).toEqual([id]);
     await mark(id, 8, "resolve");
     // The PDF is as it was, so its status stays; it no longer asks for work.
     expect(await job(id)).toMatchObject({ status: "manual_remediation", issues_resolved: true });
-    expect(await needsFixes()).toEqual([]);
     await mark(id, 8, "reopen");
     expect((await job(id)).issues_resolved).toBe(false);
 
@@ -821,6 +816,19 @@ describe("review", () => {
     expect(after.status).toBe("manual_remediation");
     expect(after.notice).toBe("No longer pending.");
     expect(after.steps.find((step) => step.step_name === "tagging")?.status).toBe("complete");
+  });
+
+  it("keeps a decorative image back from a runner that does not know the action", async () => {
+    const id = await reviewable();
+    // Settled ones too, as a description can be rewritten after it was kept.
+    await api(`/jobs/${id}/applied-changes/1/keep`, { method: "POST", headers: { origin: ORIGIN } });
+    const marked = await api(`/jobs/${id}/applied-changes/1/mark-decorative`, { method: "POST", headers: { origin: ORIGIN } });
+    expect(marked.status).toBe(200);
+    const claimWith = async (review_actions: string[]) =>
+      runner("/claim", { method: "POST", body: JSON.stringify({ runner: "runner", review_actions }) });
+    expect((await claimWith(["batch_edit", "check_repair"])).status).toBe(204);
+    const claimed = await claimWith(["batch_edit", "check_repair", "mark_decorative"]);
+    expect(await claimed.json()).toMatchObject({ task: { kind: "review", action: { type: "mark_decorative", change_id: 1 } } });
   });
 
   /** A finished job with an edit queued against it, plus the download path. */

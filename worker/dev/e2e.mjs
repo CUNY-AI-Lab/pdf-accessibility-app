@@ -247,15 +247,25 @@ try {
     const now = edited.filter((item) => item.metadata.figure_index === figure.metadata.figure_index);
     check(now.length === 1 && now[0].after.edited_text === text, "the figure's decision is the edited one");
 
-    await apiJson(`/jobs/${id}/applied-changes/${now[0].id}/revise`, {
+    await apiJson(`/jobs/${id}/applied-changes/${now[0].id}/mark-decorative`, { method: "POST" });
+    const marked = await finished(id);
+    check(marked.status !== "failed" && !marked.notice, `marking the image decorative finished as ${marked.status}${marked.notice ? ` (notice: ${marked.notice})` : ""}`);
+    const decorative = (await apiJson(`/jobs/${id}/figure-changes`)).find((item) => item.metadata.figure_index === figure.metadata.figure_index);
+    check(decorative?.after.status === "rejected", "the figure is decorative");
+  }
+
+  // Only a decision that waits for review can be asked about again.
+  const waiting = (await apiJson(`/jobs/${id}/applied-changes`))[0];
+  if (waiting) {
+    await apiJson(`/jobs/${id}/applied-changes/${waiting.id}/revise`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ feedback: "Describe this image again, in a few words." }),
     });
     const asked = await finished(id);
     check(asked.status !== "failed" && !asked.notice, `asking the model again finished as ${asked.status}${asked.notice ? ` (notice: ${asked.notice})` : ""}`);
-    const again = (await apiJson(`/jobs/${id}/figure-changes`)).find((item) => item.metadata.figure_index === figure.metadata.figure_index);
-    check(again && again.after.edited_text !== text, `the model wrote a new description: ${again?.after.edited_text ?? "none"}`);
+    const again = (await apiJson(`/jobs/${id}/figure-changes`)).find((item) => item.metadata.figure_index === waiting.metadata.figure_index);
+    check(again && again.id !== waiting.id, `the model decided again: ${again?.after.edited_text ?? "none"}`);
   }
 
   await apiJson(`/jobs/${id}`, { method: "DELETE" }).catch(() => null);

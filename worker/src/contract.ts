@@ -142,7 +142,7 @@ export const batchEditSchema = z.object({
   edits: z.array(z.object({ change_id: z.number().int().positive(), text: z.string().trim().min(1).max(4000) })).min(1).max(256),
 });
 export const reviewActionSchema = z.union([batchEditSchema, z.object({ type: z.literal("check_repair"), upload_id: z.string().uuid(), updated_at: z.string().datetime() }), z.object({
-  type: z.enum(["undo", "revise", "edit"]),
+  type: z.enum(["undo", "revise", "edit", "mark_decorative"]),
   change_id: z.number().int().min(1),
   feedback: z.string().optional(),
   text: z.string().optional(),
