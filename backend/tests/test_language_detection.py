@@ -40,6 +40,9 @@ def test_detects_the_language_of_a_sentence(text, tag):
 
 def test_too_little_text_is_not_guessed():
     assert detect_language("Budget review") is None
+    # What a font without a character map gives for English: glyph numbers taken for characters.
+    english = "The budget review committee will meet on Tuesday to approve the plans for the library."
+    assert detect_language("".join(chr(ord(letter) - 29) for letter in english)) is None
 
 
 @pytest.mark.parametrize(

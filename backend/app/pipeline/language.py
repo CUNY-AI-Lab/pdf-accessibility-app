@@ -10,6 +10,7 @@ import functools
 import logging
 import re
 import subprocess
+from unicodedata import category
 
 from lingua import Language, LanguageDetectorBuilder
 
@@ -134,7 +135,8 @@ def detect_language(text: str) -> str | None:
     or the text is too short to detect reliably: fewer than eight words, or
     than the forty letters eight words have where words are not spaced.
     """
-    if not text or (len(text.split()) < 8 and sum(map(str.isalpha, text)) < 40):
+    # Letters without a capital form: those of every script that does not space its words.
+    if not text or (len(text.split()) < 8 and sum(category(character) == "Lo" for character in text) < 40):
         return None
     try:
         result = LINGUA_DETECTOR.detect_language_of(text)
