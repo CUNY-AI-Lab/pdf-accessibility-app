@@ -711,6 +711,10 @@ _REVERSED_CHARS = pikepdf.ContentStreamInstruction([pikepdf.Name("/ReversedChars
 _END_MARK = pikepdf.ContentStreamInstruction([], pikepdf.Operator("EMC"))
 
 
+def _begins_layer(instr) -> bool:
+    return str(instr.operator) == "BDC" and bool(instr.operands) and instr.operands[0] == pikepdf.Name("/OC")
+
+
 def _strip_existing_markers(instructions: list, resources=None) -> list:
     """Discard old tagging IDs, retaining the source's text replacements.
 
@@ -719,7 +723,8 @@ def _strip_existing_markers(instructions: list, resources=None) -> list:
     along with the old MCIDs changes what the page says. So does removing
     /ReversedChars, which says that right-to-left strings are shown from their
     last letter: each such string gets one of its own, so that
-    strings of one sequence can go to different tags.
+    strings of one sequence can go to different tags. /OC puts content on a
+    layer, which a reader can show or hide.
     """
     stripped = []
     retained: list[bool] = []
@@ -734,8 +739,11 @@ def _strip_existing_markers(instructions: list, resources=None) -> list:
             keep = isinstance(props, pikepdf.Dictionary) and "/ActualText" in props
             if instr.operands and instr.operands[0] == pikepdf.Name("/ReversedChars"):
                 reversed_in.append(len(retained))
-            retained.append(keep)
-            if keep:
+            on_layer = _begins_layer(instr)
+            retained.append(keep or on_layer)
+            if on_layer:
+                stripped.append(instr)
+            elif keep:
                 stripped.append(pikepdf.ContentStreamInstruction(
                     [pikepdf.Name("/Span"), pikepdf.Dictionary(ActualText=props.ActualText)],
                     pikepdf.Operator("BDC"),

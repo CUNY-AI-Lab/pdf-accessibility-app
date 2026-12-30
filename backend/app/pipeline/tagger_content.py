@@ -15,6 +15,7 @@ from app.pipeline.tagger_content_geometry import (
     ContentRegion,
     TextShowRun,
     _apply_measured_geometry,
+    _begins_layer,
     _extract_content_regions,
     _extract_form_invocations,
     _extract_painted_regions,
@@ -794,7 +795,8 @@ def _prepare_content_stream(
     # Keep each source replacement, and each string shown in reverse, inside
     # one new MCID, with its closing EMC inside that same sequence. Otherwise a
     # new fragment boundary can close the source Span early or leave its
-    # replacement outside the tree.
+    # replacement outside the tree. A layer can hold any number of sequences,
+    # each wholly on it.
     replacements: list[int] = []
     for index, instr in enumerate(instructions):
         op = str(instr.operator)
@@ -802,6 +804,10 @@ def _prepare_content_stream(
             replacements.append(index)
         elif op == "EMC" and replacements:
             start = replacements.pop()
+            if _begins_layer(instructions[start]):
+                mark_by_idx.pop(start, None)
+                mark_by_idx.pop(index, None)
+                continue
             marks = Counter(
                 mark_by_idx[j] for j in range(start + 1, index)
                 if str(instructions[j].operator) in TEXT_SHOW_OPERATORS and j in mark_by_idx
