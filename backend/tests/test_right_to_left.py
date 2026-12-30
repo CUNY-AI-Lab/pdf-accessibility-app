@@ -5,6 +5,7 @@ import pikepdf
 import pytest
 
 from app.pipeline.tagger import tag_pdf
+from app.services.html_export import export_html
 from app.services.structure_text import screen_reader_text
 from tests.pdf_fixtures import helvetica, rendered
 
@@ -65,3 +66,13 @@ async def test_a_line_is_read_from_its_right_end(tmp_path, whole_lines, link):
             elif operator in {"Tj", "TJ"}:
                 assert within[-1] == "/ReversedChars" and len(within) == 2
     assert not within
+
+
+async def test_the_web_page_is_laid_out_from_the_right(tmp_path):
+    source, tagged = tmp_path / "source.pdf", tmp_path / "tagged.pdf"
+    await tag_pdf(source, tagged, _hebrew(source, whole_lines=False), language="he")
+
+    page = export_html(tagged)
+
+    assert page.startswith('<!doctype html>\n<html lang="he" dir="rtl">')
+    assert " ".join(LINES) in page

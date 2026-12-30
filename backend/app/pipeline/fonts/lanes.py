@@ -259,7 +259,7 @@ async def _attempt_font_lane(
         }
 
     if requires_retag:
-        remediation_output = get_output_path(job_id, f"accessible_{lane}_{job.original_filename}")
+        remediation_output = get_output_path(job_id, f"accessible_{lane}.pdf")
         tagging_result = await tag_pdf(
             input_path=remediation_input,
             output_path=remediation_output,

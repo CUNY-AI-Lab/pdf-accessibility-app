@@ -804,7 +804,7 @@ async def _run_pipeline(
             ):
                 preserved = await _preserve_author_candidate(
                     job=job, settings=settings, evidence=author_evidence,
-                    output_path=get_output_path(job_id, f"accessible_{job.original_filename}"),
+                    output_path=get_output_path(job_id, "accessible.pdf"),
                     repair=not signed,
                 )
                 if preserved is not None:
@@ -1972,7 +1972,7 @@ async def _run_tagging_and_validation(
         )
         candidate = await evaluate(
             input_path=working_pdf,
-            output_path=get_output_path(job_id, f"accessible_{job.original_filename}"),
+            output_path=get_output_path(job_id, "accessible.pdf"),
             structure_json=structure_json,
             fidelity_source_pdf=Path(job.input_path),
             applied_change_specs=pre_applied_change_specs or [],
