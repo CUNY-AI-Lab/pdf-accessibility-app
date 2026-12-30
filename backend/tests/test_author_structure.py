@@ -52,6 +52,41 @@ async def test_author_headers_survive_stripping_and_override_inferred_scope(tmp_
     assert not any(e['kind'] == 'TH' for e in apply_author_structure(partial, evidence)['author_structure_audit'])
 
 
+@pytest.mark.parametrize('layout', ['found', 'missed'])
+@pytest.mark.parametrize(('headers', 'expected'), [
+    # The top row names the columns, the first cell's included.
+    ({(0, 0), (0, 1)}, {(0, 0): 'Column', (0, 1): 'Column'}),
+    # Every row begins with its name, under a row of column names.
+    ({(0, 0), (0, 1), (1, 0), (2, 0)}, {(0, 0): 'Column', (0, 1): 'Column', (1, 0): 'Row', (2, 0): 'Row'}),
+    # A list of names and values has no column names.
+    ({(0, 0), (1, 0), (2, 0)}, {(0, 0): 'Row', (1, 0): 'Row', (2, 0): 'Row'}),
+])
+async def test_author_headers_that_do_not_say_what_they_head(tmp_path, layout, headers, expected):
+    source, author, output = [tmp_path / f'{n}.pdf' for n in ('source', 'author', 'output')]
+    rows = [['Code', 'Amount'], ['A17', '42'], ['B92', '67']]
+    structure = _fixture(source, rows, headers=expected)
+    await tagger.tag_pdf(source, author, structure)
+    with pikepdf.open(author, allow_overwriting_input=True) as pdf:
+        (table,) = _tables(pdf.Root.StructTreeRoot)
+        for row in table.K:
+            for cell in row.K:
+                if cell.S == '/TH':
+                    del cell.A['/Scope']
+        pdf.save(author)
+    evidence = read_author_structure(author)
+    docling = copy.deepcopy(structure)
+    if layout == 'missed':
+        for cell in docling['elements'][0]['cells']:
+            cell.update(is_header=False, column_header=False, row_header=False)
+    await tagger.tag_pdf(source, output, apply_author_structure(docling, evidence))
+    with pikepdf.open(output) as pdf:
+        (table,) = _tables(pdf.Root.StructTreeRoot)
+        said = {(r, c): str(cell.A.Scope)[1:] for r, row in enumerate(table.K)
+                for c, cell in enumerate(row.K) if cell.S == '/TH'}
+    assert set(said) == headers
+    assert said == expected
+
+
 def figure_author(path, *, alt='The author describes a gray square.', actual=''):
     _build_source_alt_figure_pdf(path)
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:
