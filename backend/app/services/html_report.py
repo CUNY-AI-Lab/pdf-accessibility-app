@@ -580,7 +580,7 @@ def render_batch_html_report(
   <main>
   <h1>Batch Accessibility Report</h1>
   <p class="subtitle">{len(job_reports)} {
-    "document" if len(job_reports) == 1 else "documents"
+    "PDF" if len(job_reports) == 1 else "PDFs"
   } &middot; {now}</p>
 
   <h2>Summary</h2>

@@ -43,7 +43,7 @@ export function batchReport(parts: BatchParts[], now: Date): string | null {
   ${first.header}
   <main>
   <h1>Batch Accessibility Report</h1>
-  <p class="subtitle">${parts.length} ${parts.length === 1 ? "document" : "documents"} &middot; ${date}</p>
+  <p class="subtitle">${parts.length} ${parts.length === 1 ? "PDF" : "PDFs"} &middot; ${date}</p>
 
   <h2>Summary</h2>
   ${summaryTable}
