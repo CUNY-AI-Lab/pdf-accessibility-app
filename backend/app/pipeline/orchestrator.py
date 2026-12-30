@@ -414,8 +414,8 @@ def _build_validation_payload(
             "left_silent": model_led_harness_audit.get("left_silent", []),
             "changed_numbers": model_led_harness_audit.get("changed_numbers", []),
             "total_edits": model_led_harness_audit.get("total_edits", 0),
-            "headings": sr.get("headings", [])[:30],
-            "figures": sr.get("figures", [])[:20],
+            "headings": sr.get("headings", []),
+            "figures": sr.get("figures", []),
         }
 
     claims_payload: dict[str, object] = {
