@@ -69,7 +69,7 @@ export default function AppliedChangeCard({
   const severityClasses = {
     high: "bg-error-light text-error",
     medium: "bg-warning-light text-warning",
-    low: "bg-info-light text-info",
+    low: "bg-accent-light text-accent-deep",
   } as const;
 
   const keepLabel = keeping ? "Keeping..." : "Keep";
@@ -110,13 +110,13 @@ export default function AppliedChangeCard({
   };
 
   return (
-    <div className="rounded-xl border border-ink/6 bg-cream p-5">
+    <div className="card p-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1 basis-48 wrap-anywhere">
-          <h3 id={titleId} tabIndex={-1} className="font-display text-lg text-ink">{change.title}</h3>
-          <p className="mt-1 text-sm text-ink-light">{change.detail}</p>
+          <h3 id={titleId} tabIndex={-1} className="text-lg">{change.title}</h3>
+          <p className="mt-1 text-sm text-ink">{change.detail}</p>
         </div>
-        <span className={`rounded-full px-2 py-1 text-[11px] font-medium ${severityClasses[change.importance]}`}>
+        <span className={`rounded-full px-2 py-1 text-xs font-medium ${severityClasses[change.importance]}`}>
           {isFigureDecision ? "Image QA" : "Review"}
         </span>
       </div>
@@ -128,15 +128,15 @@ export default function AppliedChangeCard({
             src={apiUrl(`/jobs/${jobId}/figures/${figureIndex}/image`)}
             alt={`Figure ${figureIndex + 1}`}
             title={`Figure ${figureIndex + 1}`}
-            imageClassName="max-h-48 rounded-lg border border-ink/8 bg-white object-contain"
+            imageClassName="max-h-48 rounded-lg border border-line bg-surface object-contain"
           />
         </div>
       )}
 
       {/* Current alt text */}
       {isFigureDecision && (
-        <div className="mt-4 rounded-lg border border-ink/8 bg-white/70 px-3 py-3">
-          <label htmlFor={isEditing ? `description-${change.id}` : undefined} className="block text-xs font-medium uppercase tracking-wide text-ink-muted mb-1.5">
+        <div className="mt-4 rounded-lg border border-line bg-page px-3 py-3">
+          <label htmlFor={isEditing ? `description-${change.id}` : undefined} className="block text-xs font-medium text-ink-muted mb-1.5">
             {decorative ? "Marked decorative" : "Alt text"}
           </label>
           {isEditing ? (
@@ -150,7 +150,7 @@ export default function AppliedChangeCard({
                 onChange={(e) => editor.send({ type: "type", text: e.target.value })}
                 disabled={saving || anyBusy}
                 rows={4}
-                className="w-full rounded-lg border border-accent bg-white px-3 py-2 text-sm text-ink"
+                className="w-full rounded-lg border border-accent bg-surface px-3 py-2 text-sm text-ink"
                 autoFocus
               />
               <div className="mt-2 flex gap-2 justify-end">
@@ -158,7 +158,7 @@ export default function AppliedChangeCard({
                   type="button"
                   onClick={handleCancelEdit}
                   disabled={saving}
-                  className="rounded-lg border border-ink/10 bg-white px-3 py-1.5 text-sm font-medium text-ink disabled:opacity-50"
+                  className="btn btn-secondary"
                 >
                   Cancel
                 </button>
@@ -166,7 +166,7 @@ export default function AppliedChangeCard({
                   type="button"
                   onClick={handleSaveEdit}
                   disabled={!editText.trim() || saving || anyBusy || staleDraft}
-                  className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-white disabled:opacity-50"
+                  className="btn btn-primary"
                 >
                   {editSaveLabel}
                 </button>
@@ -186,7 +186,7 @@ export default function AppliedChangeCard({
                   {...named("edit")}
                   onClick={handleStartEdit}
                   disabled={anyBusy || isEditing}
-                  className="shrink-0 rounded-lg border border-ink/10 bg-white px-2.5 py-1 text-xs font-medium text-ink-muted hover:text-ink disabled:opacity-50"
+                  className="btn btn-secondary btn-small shrink-0"
                 >
                   {decorative ? "Add description" : altText ? "Edit" : "Add"}
                 </button>
@@ -202,7 +202,7 @@ export default function AppliedChangeCard({
           <summary className="cursor-pointer text-xs font-medium text-ink-muted hover:text-ink">
             Model reasoning
           </summary>
-          <p className="mt-1.5 text-sm text-ink-light pl-1">{change.metadata.summary as string}</p>
+          <p className="mt-1.5 text-sm text-ink pl-1">{change.metadata.summary as string}</p>
         </details>
       )}
 
@@ -213,7 +213,7 @@ export default function AppliedChangeCard({
             {...named("keep")}
             onClick={() => onKeep(change)}
             disabled={anyBusy || isEditing}
-            className="rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white disabled:opacity-50"
+            className="btn btn-primary"
           >
             {keepLabel}
           </button>
@@ -222,7 +222,7 @@ export default function AppliedChangeCard({
             {...named("undo")}
             onClick={() => onUndo(change)}
             disabled={anyBusy || isEditing}
-            className="rounded-lg border border-ink/10 bg-white px-4 py-2 text-sm font-medium text-ink disabled:opacity-50"
+            className="btn btn-secondary"
           >
             {undoLabel}
           </button>
@@ -234,14 +234,14 @@ export default function AppliedChangeCard({
           <summary className="cursor-pointer text-xs font-medium text-ink-muted hover:text-ink">
             Retry with AI feedback
           </summary>
-          <div className="mt-2 rounded-lg border border-ink/8 bg-white/70 p-3">
+          <div className="mt-2 rounded-lg border border-line bg-page p-3">
             <textarea
               aria-label={`Feedback for the revised description of ${change.title}`}
               value={feedback}
               onChange={(event) => setFeedback(event.target.value)}
               disabled={anyBusy || isEditing}
               rows={3}
-              className="w-full rounded-lg border border-ink-muted/75 bg-white px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
+              className="w-full rounded-lg border border-field bg-surface px-3 py-2 text-sm text-ink placeholder:text-ink-muted"
               placeholder={
                 isFigureDecision
                   ? "Describe how this image should be handled. The app will regenerate the description and rerun tagging and validation."
@@ -254,7 +254,7 @@ export default function AppliedChangeCard({
                 {...named("retry")}
                 onClick={() => onRevise(change, feedback)}
                 disabled={!feedback.trim() || anyBusy || isEditing}
-                className="rounded-lg border border-accent/20 bg-accent/10 px-4 py-2 text-sm font-medium text-accent disabled:opacity-50"
+                className="btn btn-secondary"
               >
                 {retryLabel}
               </button>
@@ -264,7 +264,7 @@ export default function AppliedChangeCard({
       )}
 
       {actionError && (
-        <div role="alert" className="mt-3 rounded-lg border border-error/25 bg-error-light/40 px-3 py-2 text-sm text-error">
+        <div role="alert" className="mt-3 rounded-lg border border-error/40 bg-error-light px-3 py-2 text-sm text-error">
           {actionError.message || "Action failed"}
         </div>
       )}

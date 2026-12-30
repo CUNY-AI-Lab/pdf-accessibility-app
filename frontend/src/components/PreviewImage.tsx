@@ -33,15 +33,15 @@ function PreviewImageAsset({
 
   if (!src || loadState === "missing" || loadState === "failed") {
     return (
-      <div className="rounded-lg border border-ink/8 bg-white/70 p-3">
+      <div className="rounded-lg border border-line bg-page p-3">
         <p className="text-xs text-ink-muted">{fallbackText}</p>
-        {loadState === "failed" && <button type="button" onClick={() => imageState.send({ type: "retry" })} className="mr-3 text-xs text-accent">Retry preview</button>}
+        {loadState === "failed" && <button type="button" onClick={() => imageState.send({ type: "retry" })} className="link mr-3">Retry preview</button>}
         {directHref && (
           <a
             href={directHref}
             target="_blank"
             rel="noreferrer"
-            className="mt-2 inline-flex text-xs font-medium text-accent no-underline hover:underline"
+            className="link mt-2"
           >
             Open direct preview
           </a>
@@ -53,7 +53,7 @@ function PreviewImageAsset({
   const image = (
     <div className="relative">
       {loadState === "loading" && (
-        <div className="absolute inset-0 animate-pulse rounded-md border border-ink/6 bg-paper-warm/70" />
+        <div className="absolute inset-0 animate-pulse rounded-md border border-line bg-tint" />
       )}
       <img
         key={attempt}
@@ -94,13 +94,13 @@ export default function PreviewImage({
   href,
   highlights,
   fallbackText = "Preview unavailable right now. Open the direct preview link and try again.",
-  imageClassName = "w-full rounded-md border border-ink/6 bg-paper-warm object-cover",
+  imageClassName = "w-full rounded-md border border-line bg-tint object-cover",
 }: PreviewImageProps) {
   const directHref = href ?? src ?? null;
 
   const body = (
     <>
-      <p className="text-[11px] font-semibold uppercase tracking-wide text-ink-muted mb-2">
+      <p className="text-xs font-semibold text-ink-muted mb-2">
         {title}
       </p>
       <PreviewImageAsset
@@ -115,5 +115,5 @@ export default function PreviewImage({
     </>
   );
 
-  return <div className="rounded-lg border border-ink/8 bg-paper-warm/60 p-2">{body}</div>;
+  return <div className="rounded-lg border border-line bg-tint p-2">{body}</div>;
 }

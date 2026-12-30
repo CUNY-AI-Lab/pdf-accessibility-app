@@ -75,26 +75,12 @@ export default function FileDropzone({ onFiles, disabled, ref }: FileDropzonePro
       onDrop={handleDrop}
       disabled={disabled}
       className={`
-        w-full rounded-2xl border-2 border-dashed p-16
-        text-center cursor-pointer
-        transition-all duration-300 ease-out
-        focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2
-        ${
-          isDragging
-            ? "border-accent-bright bg-accent-glow scale-[1.01] shadow-lifted"
-            : "border-ink/12 bg-cream hover:border-accent/40 hover:bg-accent-glow/50 hover:shadow-soft"
-        }
+        w-full rounded-2xl border-2 border-dashed border-accent px-6 py-12 text-center transition-colors
+        ${isDragging ? "bg-accent-light" : "bg-surface enabled:hover:bg-accent-light/50"}
         ${disabled ? "opacity-50 cursor-not-allowed" : ""}
       `}
     >
-      {/* Upload icon */}
-      <div
-        className={`
-          mx-auto w-16 h-16 rounded-2xl flex items-center justify-center mb-6
-          transition-all duration-300
-          ${isDragging ? "bg-accent text-white scale-110" : "bg-paper-warm text-ink-muted"}
-        `}
-      >
+      <span className={`mx-auto mb-4 grid size-14 place-items-center rounded-full ${isDragging ? "bg-accent text-white" : "bg-accent-light text-accent"}`}>
         <svg aria-hidden="true"
           width="28"
           height="28"
@@ -109,19 +95,17 @@ export default function FileDropzone({ onFiles, disabled, ref }: FileDropzonePro
           <polyline points="17 8 12 3 7 8" />
           <line x1="12" y1="3" x2="12" y2="15" />
         </svg>
-      </div>
+      </span>
 
-      <span className="block font-display text-xl font-medium leading-[1.2] tracking-[-0.01em] text-ink mb-2">
+      <span className="block font-display text-xl font-semibold leading-tight text-heading mb-2">
         {isDragging ? "Drop your PDFs here" : "Upload PDF documents"}
       </span>
-      <span className="block text-sm text-ink-muted max-w-sm mx-auto leading-relaxed">
+      <span className="block text-sm text-ink-muted max-w-md mx-auto text-pretty">
         Drag and drop PDF files, or click to browse.
         <br />
         Up to {MAX_UPLOAD_LABEL} per PDF.
         <br />
-        <span className="text-xs">
-          Add as many as you need. Files wait in line and start on their own.
-        </span>
+        Add as many as you need. Files wait in line and start on their own.
       </span>
     </button>
   );

@@ -62,11 +62,11 @@ export default function DashboardPage() {
   );
 
   return (
-    <div className="animate-fade-in">
+    <div>
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 mb-8">
         <div>
-          <h1 ref={heading} tabIndex={-1} className="text-3xl text-ink tracking-tight">Dashboard</h1>
+          <h1 ref={heading} tabIndex={-1}>Dashboard</h1>
           <p role="status" className="text-sm text-ink-muted mt-1">
             {data ? `${data.total} ${pluralize(data.total, "document")}` : isLoading ? "Loading documents…" : ""}
           </p>
@@ -83,7 +83,7 @@ export default function DashboardPage() {
         <div className="flex flex-wrap items-center gap-3">
           {data?.jobs.some(job => job.status === "complete") && (
             <a href={apiUrl("/jobs/download/course-pack.zip")} download="course-pack.zip"
-              className="rounded-lg border border-ink/10 bg-white px-3 py-2 text-sm text-accent">
+              className="btn btn-secondary">
               Download completed course pack
             </a>
           )}
@@ -91,13 +91,7 @@ export default function DashboardPage() {
             <a
               href={apiUrl("/jobs/download/batch-report.html")}
               download="batch_accessibility_report.html"
-              className="
-                inline-flex items-center gap-2 px-4 py-2.5 rounded-xl
-                border border-ink/10 bg-white text-ink text-sm font-medium
-                hover:border-ink/20 hover:bg-paper-warm
-                shadow-sm hover:shadow-card
-                transition-all duration-200 no-underline
-              "
+              className="btn btn-secondary"
             >
               <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -109,12 +103,7 @@ export default function DashboardPage() {
           )}
           <Link
             to="/"
-            className="
-              inline-flex items-center gap-2 px-4 py-2.5 rounded-xl
-              bg-accent text-white text-sm font-medium
-              hover:bg-accent-deep shadow-sm hover:shadow-md
-              transition-all duration-200 no-underline
-            "
+            className="btn btn-primary"
           >
             <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <line x1="12" y1="5" x2="12" y2="19" />
@@ -135,11 +124,11 @@ export default function DashboardPage() {
             onClick={() => setFilter(f.value)}
             className={`
               px-3.5 py-1.5 rounded-lg text-sm font-medium whitespace-nowrap
-              transition-all duration-200
+              transition-colors
               ${
                 filter === f.value
-                  ? "bg-accent-light text-accent"
-                  : "text-ink-muted hover:text-ink hover:bg-paper-warm"
+                  ? "bg-accent-light text-accent-deep"
+                  : "text-ink-muted hover:text-ink hover:bg-tint"
               }
             `}
           >
@@ -154,53 +143,33 @@ export default function DashboardPage() {
           {[1, 2, 3].map((i) => (
             <div
               key={i}
-              className="rounded-xl bg-cream border border-ink/6 p-5 animate-pulse-soft"
+              className="card p-5 animate-pulse"
             >
-              <div className="h-4 bg-paper-warm rounded w-3/4 mb-3" />
-              <div className="h-3 bg-paper-warm rounded w-1/2 mb-4" />
-              <div className="h-6 bg-paper-warm rounded-full w-24" />
+              <div className="h-4 bg-tint rounded w-3/4 mb-3" />
+              <div className="h-3 bg-tint rounded w-1/2 mb-4" />
+              <div className="h-6 bg-tint rounded-full w-24" />
             </div>
           ))}
         </div>
       ) : error && !data ? (
         <div role="alert" className="text-center py-16">
-          <div className="w-12 h-12 rounded-2xl bg-error-light text-error mx-auto mb-4 flex items-center justify-center">
-            <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="12" r="10" />
-              <line x1="12" y1="8" x2="12" y2="12" />
-              <line x1="12" y1="16" x2="12.01" y2="16" />
-            </svg>
-          </div>
           <p className="text-sm text-error font-medium">Failed to load jobs</p>
           <p className="text-xs text-ink-muted mt-1">
             {error instanceof Error ? error.message : "Unknown error"}
           </p>
         </div>
       ) : data?.jobs.length === 0 ? (
-        <div className="text-center py-20">
-          <div className="w-16 h-16 rounded-2xl bg-paper-warm text-ink-muted mx-auto mb-5 flex items-center justify-center">
-            <svg aria-hidden="true" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-              <polyline points="14 2 14 8 20 8" />
-            </svg>
-          </div>
-          <h2 className="font-display text-lg text-ink mb-1">No documents yet</h2>
-          <p className="text-sm text-ink-muted mb-6">
-            Upload your first PDF to get started.
-          </p>
-          <Link
-            to="/"
-            className="
-              inline-flex items-center gap-2 px-5 py-2.5 rounded-xl
-              bg-accent text-white text-sm font-medium
-              hover:bg-accent-deep transition-colors no-underline
-            "
-          >
-            Upload a PDF
-          </Link>
+        <div className="py-16 text-center">
+          <h2 className="text-xl mb-2">{filter === undefined ? "No documents yet" : "No documents with this status"}</h2>
+          {filter === undefined && (
+            <>
+              <p className="text-sm text-ink-muted mb-6">PDFs you upload are listed here.</p>
+              <Link to="/" className="btn btn-primary">Upload a PDF</Link>
+            </>
+          )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 stagger">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {data?.jobs.map((job) => (
             <JobCard
               key={job.id}

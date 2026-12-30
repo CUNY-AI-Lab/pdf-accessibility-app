@@ -15,7 +15,7 @@ function statusLabel(status: ValidationChange["remediation_status"]): string {
 
 function statusTone(status: ValidationChange["remediation_status"]): string {
   if (status === "auto_remediated") return "bg-success-light text-success";
-  if (status === "manual_remediated") return "bg-info-light text-info";
+  if (status === "manual_remediated") return "bg-accent-light text-accent-deep";
   return "bg-warning-light text-warning";
 }
 
@@ -76,26 +76,26 @@ export default function ValidationReport({ report }: ValidationReportProps) {
       {/* Summary card */}
       <div
         className={`
-          rounded-xl border p-5
+          card p-5
           ${
             report.compliant
-              ? "border-success/30 bg-success-light/30"
-              : "border-warning/30 bg-warning-light/30"
+              ? "border-success/40 bg-success-light"
+              : "border-warning/40 bg-warning-light"
           }
         `}
       >
         <div className="flex items-center gap-3">
           {report.compliant ? (
-            <div className="w-10 h-10 rounded-xl bg-success text-white flex items-center justify-center">
+            <div className="size-9 rounded-full bg-success text-white flex items-center justify-center">
               <CheckIcon size={20} />
             </div>
           ) : (
-            <div className="w-10 h-10 rounded-xl bg-warning text-white flex items-center justify-center">
+            <div className="size-9 rounded-full bg-warning text-white flex items-center justify-center">
               <WarningIcon size={20} />
             </div>
           )}
           <div>
-            <h3 className="font-display text-lg font-semibold">
+            <h3 className="text-lg font-semibold">
               {report.compliant
                 ? "PDF/UA Compliant"
                 : "Issues Found"}
@@ -110,24 +110,24 @@ export default function ValidationReport({ report }: ValidationReportProps) {
       </div>
 
       {(baselineIssues !== null || postIssues !== null) && (
-        <div className="rounded-xl border border-ink/6 bg-cream p-4">
+        <div className="card p-4">
           <h4 className="text-sm font-semibold text-ink mb-3">
             Before/After Validation
           </h4>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
-            <div className="rounded-lg bg-paper-warm/60 px-3 py-2">
+            <div className="rounded-lg bg-tint px-3 py-2">
               <p className="text-ink-muted text-xs">Baseline</p>
               <p className="text-ink mt-0.5">
                 {baselineIssues ?? "n/a"} {pluralize(baselineIssues ?? 0, "issue")}
               </p>
             </div>
-            <div className="rounded-lg bg-paper-warm/60 px-3 py-2">
+            <div className="rounded-lg bg-tint px-3 py-2">
               <p className="text-ink-muted text-xs">Remediated Output</p>
               <p className="text-ink mt-0.5">
                 {postIssues ?? "n/a"} {pluralize(postIssues ?? 0, "issue")}
               </p>
             </div>
-            <div className="rounded-lg bg-paper-warm/60 px-3 py-2">
+            <div className="rounded-lg bg-tint px-3 py-2">
               <p className="text-ink-muted text-xs">Delta</p>
               <p className="text-ink mt-0.5">
                 {autoFixedIssues !== null
@@ -157,12 +157,12 @@ export default function ValidationReport({ report }: ValidationReportProps) {
       )}
 
       {(fidelityPassed !== null || fidelityChecks.length > 0) && (
-        <div className="rounded-xl border border-ink/6 bg-cream p-4">
+        <div className="card p-4">
           <h4 className="text-sm font-semibold text-ink mb-3">
             Quality Check
           </h4>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
-            <div className="rounded-lg bg-paper-warm/60 px-3 py-2">
+            <div className="rounded-lg bg-tint px-3 py-2">
               <p className="text-ink-muted text-xs">Status</p>
               <p className="text-ink mt-0.5">
                 {fidelityPassed === null
@@ -172,11 +172,11 @@ export default function ValidationReport({ report }: ValidationReportProps) {
                     : "Needs manual fixes"}
               </p>
             </div>
-            <div className="rounded-lg bg-paper-warm/60 px-3 py-2">
+            <div className="rounded-lg bg-tint px-3 py-2">
               <p className="text-ink-muted text-xs">Required Fixes</p>
               <p className="text-ink mt-0.5">{blockingTasks ?? "n/a"}</p>
             </div>
-            <div className="rounded-lg bg-paper-warm/60 px-3 py-2">
+            <div className="rounded-lg bg-tint px-3 py-2">
               <p className="text-ink-muted text-xs">Suggestions</p>
               <p className="text-ink mt-0.5">{advisoryTasks ?? "n/a"}</p>
             </div>
@@ -194,7 +194,7 @@ export default function ValidationReport({ report }: ValidationReportProps) {
                 return (
                   <div
                     key={`${label}-${index}`}
-                    className="rounded-lg bg-paper-warm/60 px-3 py-2"
+                    className="rounded-lg bg-tint px-3 py-2"
                   >
                     <div className="flex items-center gap-2 justify-between">
                       <p className="text-sm text-ink capitalize">
@@ -202,7 +202,7 @@ export default function ValidationReport({ report }: ValidationReportProps) {
                       </p>
                       <span
                         className={`
-                          text-[11px] px-2 py-1 rounded-full
+                          text-xs px-2 py-1 rounded-full
                           ${
                             status === "pass"
                               ? "bg-success-light text-success"
@@ -210,7 +210,7 @@ export default function ValidationReport({ report }: ValidationReportProps) {
                                 ? "bg-error-light text-error"
                                 : status === "warning"
                                   ? "bg-warning-light text-warning"
-                                  : "bg-paper-warm text-ink-muted"
+                                  : "bg-tint text-ink-muted"
                           }
                         `}
                       >
@@ -234,8 +234,8 @@ export default function ValidationReport({ report }: ValidationReportProps) {
       )}
 
       {changes.length > 0 && (
-        <div className="rounded-xl border border-ink/6 bg-cream overflow-hidden">
-          <div className="px-4 py-3 border-b border-ink/6 bg-paper-warm/50">
+        <div className="card overflow-hidden">
+          <div className="px-4 py-3 border-b border-line bg-tint">
             <h4 className="text-sm font-semibold text-ink">
               Issue History
             </h4>
@@ -252,7 +252,7 @@ export default function ValidationReport({ report }: ValidationReportProps) {
                       </p>
                     )}
                   </div>
-                  <span className={`shrink-0 text-[11px] px-2 py-1 rounded-full ${statusTone(c.remediation_status)}`}>
+                  <span className={`shrink-0 text-xs px-2 py-1 rounded-full ${statusTone(c.remediation_status)}`}>
                     {statusLabel(c.remediation_status)}
                   </span>
                 </div>
@@ -282,8 +282,8 @@ export default function ValidationReport({ report }: ValidationReportProps) {
 
       {/* Violations list */}
       {report.violations.length > 0 && (
-        <div className="rounded-xl border border-ink/6 bg-cream overflow-hidden">
-          <div className="px-4 py-3 border-b border-ink/6 bg-paper-warm/50">
+        <div className="card overflow-hidden">
+          <div className="px-4 py-3 border-b border-line bg-tint">
             <h4 className="text-sm font-semibold text-ink">
               Validation Issues
             </h4>

@@ -173,13 +173,13 @@ export default function RemediationSummary({
   if (lines.length === 0 && !everyPagePassed && leftSilent.length === 0 && numbers.length === 0) return null;
 
   return (
-    <div className="rounded-xl border border-ink/6 bg-cream p-5 animate-slide-up">
+    <div className="card p-5">
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <h3 className="font-display text-lg text-ink">
+        <h3 className="text-lg">
           What we did
         </h3>
         {everyPagePassed && (
-          <span className="text-xs font-medium text-success bg-success/10 px-2.5 py-0.5 rounded-full">
+          <span className="text-xs font-medium text-success bg-success-light px-2.5 py-0.5 rounded-full">
             Every page reviewed
           </span>
         )}
@@ -188,7 +188,7 @@ export default function RemediationSummary({
         <ul className="space-y-2.5">
           {lines.map((line) => (
             <li key={line.text} className="flex items-start gap-3">
-              <span className="w-7 h-7 rounded-lg bg-paper-warm text-ink-muted flex items-center justify-center shrink-0 mt-0.5">
+              <span className="w-7 h-7 rounded-lg bg-tint text-ink-muted flex items-center justify-center shrink-0 mt-0.5">
                 <LineIcon name={line.icon} />
               </span>
               <span className="text-sm text-ink leading-relaxed">{line.text}</span>
@@ -198,7 +198,7 @@ export default function RemediationSummary({
       )}
       {numbers.length > 0 && <ChangedNumbers items={numbers} />}
       {(harnessHeadings.length > 0 || harnessFigures.length > 0 || leftSilent.length > 0) && (
-        <details className="mt-4 pt-3 border-t border-ink/8">
+        <details className="mt-4 pt-3 border-t border-line">
           <summary className="text-xs font-semibold text-ink cursor-pointer select-none">
             What a screen reader hears ({harnessHeadings.length} {pluralize(harnessHeadings.length, "heading")}
             {harnessFigures.length > 0
@@ -209,7 +209,7 @@ export default function RemediationSummary({
           <div className="mt-3 space-y-3 text-xs text-ink">
             {harnessHeadings.length > 0 && (
               <div>
-                <p className="font-semibold text-ink-muted uppercase tracking-wide mb-1.5">
+                <p className="font-semibold text-ink-muted mb-1.5">
                   Heading outline
                 </p>
                 <ol className="space-y-1">
@@ -227,7 +227,7 @@ export default function RemediationSummary({
             )}
             {harnessFigures.length > 0 && (
               <div>
-                <p className="font-semibold text-ink-muted uppercase tracking-wide mb-1.5">
+                <p className="font-semibold text-ink-muted mb-1.5">
                   Image descriptions
                 </p>
                 <ul className="space-y-1 list-disc pl-4">
@@ -239,7 +239,7 @@ export default function RemediationSummary({
             )}
             {leftSilent.length > 0 && (
               <div>
-                <p className="font-semibold text-ink-muted uppercase tracking-wide mb-1.5">
+                <p className="font-semibold text-ink-muted mb-1.5">
                   Text it skips on purpose
                 </p>
                 <ul className="space-y-1 list-disc pl-4">

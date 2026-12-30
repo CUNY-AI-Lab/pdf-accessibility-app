@@ -71,12 +71,12 @@ function UnremediatedViolations({ violations }: { violations: ValidationViolatio
 
   return (
     <div className="mt-4 space-y-3">
-      <h3 className="text-sm font-semibold text-ink">
+      <h3 className="text-sm font-semibold">
         {totalCount} remaining {totalCount === 1 ? "error" : "errors"} found by the validator
       </h3>
       {[...byCategory.entries()].map(([cat, items]) => (
-        <div key={cat} className="rounded-lg border border-ink/8 bg-white/70 px-4 py-3">
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-ink-muted mb-1">
+        <div key={cat} className="rounded-lg border border-line bg-page px-4 py-3">
+          <h4 className="text-xs font-semibold text-ink-muted mb-1">
             {categoryLabel(cat)}
           </h4>
           <ul className="space-y-2">
@@ -248,12 +248,12 @@ function ReviewJob({ id }: { id: string }) {
 
   if (isLoading) {
     return (
-      <div className="max-w-3xl mx-auto animate-pulse-soft">
+      <div className="max-w-3xl mx-auto animate-pulse">
         <h1 className="sr-only">Loading review</h1>
-        <div className="h-6 bg-paper-warm rounded w-48 mb-8" />
+        <div className="h-6 bg-tint rounded w-48 mb-8" />
         <div className="space-y-4">
           {[1, 2].map((i) => (
-            <div key={i} className="h-48 bg-paper-warm rounded-xl" />
+            <div key={i} className="h-48 bg-tint rounded-2xl" />
           ))}
         </div>
       </div>
@@ -263,13 +263,13 @@ function ReviewJob({ id }: { id: string }) {
   if (view.status === "unavailable" || !job) {
     return (
       <div className="text-center py-20">
-        <h1 className="text-xl font-display text-ink mb-2">Review unavailable</h1>
+        <h1 className="mb-2">Review unavailable</h1>
         <p className="text-sm text-ink-muted mb-6">
           {view.status === "unavailable" && view.reason === "request" ? LOAD_FAILED : "This job may have expired, been deleted, or never existed."}
         </p>
         <Link
           to="/dashboard"
-          className="text-sm text-accent font-medium no-underline hover:underline"
+          className="link"
         >
           &larr; Back to dashboard
         </Link>
@@ -280,13 +280,13 @@ function ReviewJob({ id }: { id: string }) {
   if (!canInspectOutput) {
     return (
       <div className="text-center py-20">
-        <h1 className="text-xl font-display text-ink mb-2">Review not ready</h1>
+        <h1 className="mb-2">Review not ready</h1>
         <p className="text-sm text-ink-muted mb-6">
           Review is available once processing completes.
         </p>
         <Link
           to={`/jobs/${id}`}
-          className="text-sm text-accent font-medium no-underline hover:underline"
+          className="link"
         >
           &larr; Back to job
         </Link>
@@ -295,7 +295,7 @@ function ReviewJob({ id }: { id: string }) {
   }
 
   return (
-    <div className="max-w-3xl mx-auto animate-fade-in pb-12">
+    <div className="max-w-3xl mx-auto pb-12">
       <Link
         to={`/jobs/${id}`}
         className="inline-flex items-center gap-1.5 text-sm text-ink-muted hover:text-ink transition-colors no-underline mb-6"
@@ -306,7 +306,7 @@ function ReviewJob({ id }: { id: string }) {
 
       <div className="flex items-end justify-between mb-8">
         <div>
-          <h1 id="review-title" tabIndex={-1} className="text-2xl md:text-3xl text-ink tracking-tight mb-1">
+          <h1 id="review-title" tabIndex={-1} className="mb-1">
             Review
           </h1>
           <p className="text-sm text-ink-muted wrap-anywhere">
@@ -315,11 +315,11 @@ function ReviewJob({ id }: { id: string }) {
         </div>
       </div>
 
-      {capabilities.html && <div role="tablist" aria-label="Document review" className="flex gap-4 mb-4">
+      {capabilities.html && <div role="tablist" aria-label="Document review" className="flex gap-4 mb-6 border-b border-line">
         {(["pdf", "html"] as const).map(view => (
           <button type="button" key={view} id={`tab-${view}`} role="tab" aria-controls={`panel-${view}`}
             aria-selected={tab === view} tabIndex={tab === view ? 0 : -1}
-            className="px-2 py-2 text-accent aria-selected:border-b-2 aria-selected:font-semibold"
+            className="-mb-px border-b-2 border-transparent px-2 py-2 text-sm font-medium text-ink-muted hover:text-ink aria-selected:border-accent aria-selected:text-accent"
             onClick={() => setTab(view)}
             onKeyDown={event => {
               if (!["Home", "End", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
@@ -337,13 +337,13 @@ function ReviewJob({ id }: { id: string }) {
       </div>}
       <div role={capabilities.html ? "tabpanel" : undefined} id="panel-pdf"
         aria-labelledby={capabilities.html ? "tab-pdf" : undefined} hidden={capabilities.html && tab !== "pdf"}>
-      {isManualRemediation && job.has_review_state !== false && <section className="mb-6 rounded-xl border border-ink/10 p-5">
+      {isManualRemediation && job.has_review_state !== false && <section className="card mb-6 p-5">
         <h2 className="text-lg">Check an externally repaired PDF</h2>
         <p className="mb-3 text-sm">Run veraPDF on your edited file and keep its result alongside the original output.</p>
-        <label className="block" htmlFor="repair-file">Repaired PDF</label>
-        <input type="file" id="repair-file" className="max-w-full" accept=".pdf,application/pdf" disabled={busy}
+        <label className="block mb-1 text-sm font-medium" htmlFor="repair-file">Repaired PDF</label>
+        <input type="file" id="repair-file" className="block max-w-full text-sm file:mr-3 file:rounded-lg file:border file:border-solid file:border-line file:bg-tint file:px-3 file:py-1.5 file:font-medium file:text-ink" accept=".pdf,application/pdf" disabled={busy}
           onChange={event => setRepairFile(event.target.files?.[0] ?? null)} />
-        <button type="button" className="mt-2 block text-accent underline" disabled={!repairFile || busy || batch !== null || draftOwner !== null}
+        <button type="button" className="btn btn-secondary mt-4" disabled={!repairFile || busy || batch !== null || draftOwner !== null}
           onClick={async () => {
             if (!repairFile) return;
             const control = document.activeElement;
@@ -369,16 +369,16 @@ function ReviewJob({ id }: { id: string }) {
       {job.has_repair_check && context.status === "ready" && context.data.repair && <section className="mb-6">
         <h2 className="text-lg">External repair result</h2>
         <p>{context.data.repair.compliant ? "Passed PDF/UA validation" : "Needs fixes"} · {context.data.repair.page_count} pages</p>
-        <a className="mr-4 text-accent underline" href={apiUrl(`/jobs/${id}/download/repair.pdf`)}>Download checked PDF</a>
-        <a className="text-accent underline" href={apiUrl(`/jobs/${id}/download/repair-check.json`)}>Download veraPDF findings</a>
+        <a className="link mr-4" href={apiUrl(`/jobs/${id}/download/repair.pdf`)}>Download checked PDF</a>
+        <a className="link" href={apiUrl(`/jobs/${id}/download/repair-check.json`)}>Download veraPDF findings</a>
       </section>}
 
       {hasFigureCards && job.has_review_state !== false && <section className="mb-6">
-        {batch === null ? <button type="button" id="batch-start" className="underline" disabled={busy || draftOwner !== null} onClick={() => { focusNext.current = ["batch-drafts"]; setBatchError(""); setBatch({ updated: job.updated_at, edits: {} }); }}>Edit multiple figure descriptions</button> : <>
+        {batch === null ? <button type="button" id="batch-start" className="link" disabled={busy || draftOwner !== null} onClick={() => { focusNext.current = ["batch-drafts"]; setBatchError(""); setBatch({ updated: job.updated_at, edits: {} }); }}>Edit multiple figure descriptions</button> : <>
           <p role="status" id="batch-drafts" tabIndex={-1}>{Object.keys(batch.edits).length} draft descriptions. Apply them together to run validation once.</p>
           {batchFull && <p role="status">This batch has reached 256 descriptions. Apply it before editing more figures.</p>}
           <ul>{Object.entries(batch.edits).map(([key, value]) => <li key={key}>{figureChanges?.find(change => change.id === Number(key))?.title}: {value}</li>)}</ul>
-          <button type="button" className="underline mr-4" disabled={applying || !Object.keys(batch.edits).length || editor.state.status !== "viewing" || job.updated_at !== batch.updated} onClick={async () => {
+          <button type="button" className="link mr-4" disabled={applying || !Object.keys(batch.edits).length || editor.state.status !== "viewing" || job.updated_at !== batch.updated} onClick={async () => {
             const control = document.activeElement;
             setApplying(true);
             try {
@@ -400,13 +400,13 @@ function ReviewJob({ id }: { id: string }) {
           {batchError && <p role="alert">{batchError}</p>}
         </>}
       </section>}
-      {editor.state.status !== "viewing" && <div className="mb-4 rounded-lg border border-ink/10 p-3 text-sm">
+      {editor.state.status !== "viewing" && <div className="mb-4 rounded-lg border border-line p-3 text-sm">
         A description draft is open. Finish or cancel it before another review action.
-        <button type="button" className="ml-3 text-accent" disabled={editor.state.status === "saving"} onClick={() => editor.send({ type: "cancel" })}>Cancel draft</button>
+        <button type="button" className="link ml-3" disabled={editor.state.status === "saving"} onClick={() => editor.send({ type: "cancel" })}>Cancel draft</button>
       </div>}
       {markError && <p role="alert" className="mb-4 text-error">{markError.message}</p>}
       {reviewContextError && (
-        <div className="mb-8 rounded-xl border border-warning/30 bg-warning-light/20 p-5">
+        <div className="card mb-8 border-warning/40 bg-warning-light p-5">
           <p className="text-sm text-ink-muted">
             Could not load review details. Download links still reflect the current output.
           </p>
@@ -415,8 +415,8 @@ function ReviewJob({ id }: { id: string }) {
 
       {blockingTasks.length > 0 && (
         <section className="space-y-4 mb-8">
-          <div className="rounded-xl border border-error/20 bg-error-light/10 p-6">
-            <h2 className="text-lg text-ink mb-1">
+          <div className="card border-error/40 p-6">
+            <h2 className="text-lg mb-1">
               Issues to review
             </h2>
             <p className="text-sm text-ink-muted">
@@ -429,7 +429,7 @@ function ReviewJob({ id }: { id: string }) {
               <a
                 href={apiUrl(`/jobs/${id}/download`)}
                 download={job ? `accessible_${job.original_filename}` : undefined}
-                className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white no-underline hover:bg-accent-deep"
+                className="btn btn-primary"
               >
                 Download Accessible PDF
               </a>
@@ -437,7 +437,7 @@ function ReviewJob({ id }: { id: string }) {
               <a
                 href={apiUrl(`/jobs/${id}/download/report.html`)}
                 download={job ? `report_${job.original_filename.replace(/\.pdf$/i, "")}.html` : undefined}
-                className="text-sm text-accent font-medium no-underline hover:underline"
+                className="link"
               >
                 Download report
               </a>
@@ -458,8 +458,8 @@ function ReviewJob({ id }: { id: string }) {
       )}
 
       {isManualRemediation && blockingTasks.length === 0 && (
-        <div className={`mb-8 rounded-xl border p-6 ${everyIssueResolved ? "border-ink/10 bg-cream" : "border-warning/30 bg-warning-light/30"}`}>
-          <h2 className="text-lg text-ink mb-1">
+        <div className={`card mb-8 p-6 ${everyIssueResolved ? "" : "border-warning/40 bg-warning-light"}`}>
+          <h2 className="text-lg mb-1">
             {OUTCOME_TITLES[everyIssueResolved ? "resolved" : "needs_fixes"]}
           </h2>
           <p className="text-sm text-ink-muted">
@@ -473,7 +473,7 @@ function ReviewJob({ id }: { id: string }) {
             <a
               href={apiUrl(`/jobs/${id}/download`)}
               download={job ? `accessible_${job.original_filename}` : undefined}
-              className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white no-underline hover:bg-accent-deep"
+              className="btn btn-primary"
             >
               Download Accessible PDF
             </a>
@@ -481,7 +481,7 @@ function ReviewJob({ id }: { id: string }) {
             <a
               href={apiUrl(`/jobs/${id}/download/report.html`)}
               download={job ? `report_${job.original_filename.replace(/\.pdf$/i, "")}.html` : undefined}
-              className="text-sm text-accent font-medium no-underline hover:underline"
+              className="link"
             >
               Download report
             </a>
@@ -492,8 +492,8 @@ function ReviewJob({ id }: { id: string }) {
 
       {pendingAppliedChanges.length > 0 && (
         <section className="space-y-4 mb-8">
-          <div className="rounded-xl border border-accent/20 bg-accent-glow/20 p-5">
-            <h2 className="text-lg text-ink mb-1">
+          <div>
+            <h2 className="text-xl mb-1">
               Image descriptions
             </h2>
             <p className="text-sm text-ink-muted">
@@ -526,8 +526,8 @@ function ReviewJob({ id }: { id: string }) {
 
       {keptFigureChanges.length > 0 && (
         <section className="space-y-4 mb-8">
-          <div className="rounded-xl border border-ink/6 bg-cream p-5">
-            <h2 className="text-lg text-ink mb-1">
+          <div>
+            <h2 className="text-xl mb-1">
               Image descriptions
             </h2>
             <p className="text-sm text-ink-muted">
@@ -560,8 +560,8 @@ function ReviewJob({ id }: { id: string }) {
 
       {additionalCheckTasks.length > 0 && (
         <section className="space-y-4 mb-8">
-          <div className="rounded-xl border border-ink/6 bg-cream p-5">
-            <h2 className="text-lg text-ink mb-1">Additional checks</h2>
+          <div>
+            <h2 className="text-xl mb-1">Additional checks</h2>
             <p className="text-sm text-ink-muted">
               Optional checks for extra confidence in the output.
             </p>
@@ -587,8 +587,8 @@ function ReviewJob({ id }: { id: string }) {
 
       {resolvedTasks.length > 0 && (
         <section className="space-y-4 mb-8">
-          <div className="rounded-xl border border-ink/6 bg-cream p-5">
-            <h2 className="text-lg text-ink mb-1">Resolved</h2>
+          <div>
+            <h2 className="text-xl mb-1">Resolved</h2>
             <p className="text-sm text-ink-muted">Issues you marked as resolved. Reopen one to put it back on your list.</p>
           </div>
           {resolvedTasks.map((task) => (
@@ -605,8 +605,8 @@ function ReviewJob({ id }: { id: string }) {
       )}
 
       {!hasReviewItems && !isManualRemediation && context.status === "ready" && validationReport?.compliant === true && job.validation_compliant === true && (
-        <div className="rounded-xl border border-success/25 bg-success-light/20 p-6">
-          <h2 className="text-2xl text-ink tracking-tight mb-2">
+        <div className="card border-success/40 bg-success-light p-6">
+          <h2 className="text-xl mb-2">
             Nothing to review
           </h2>
           <p className="text-sm text-ink-muted">
@@ -615,7 +615,7 @@ function ReviewJob({ id }: { id: string }) {
           <a
             href={apiUrl(`/jobs/${id}/download/report.html`)}
             download={job ? `report_${job.original_filename.replace(/\.pdf$/i, "")}.html` : undefined}
-            className="inline-flex mt-4 text-sm text-accent font-medium no-underline hover:underline"
+            className="link mt-4"
           >
             Download report
           </a>

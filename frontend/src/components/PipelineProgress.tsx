@@ -62,7 +62,7 @@ export default function PipelineProgress({ steps }: PipelineProgressProps) {
   return (
     <>
       <p className="sr-only" role="status">{steps.filter(step => step.status === "running" || step.status === "failed").map(step => `${STEP_META[step.step_name].label}: ${step.status}`).join(", ")}</p>
-      <ol className="space-y-1">
+      <ol>
       {steps.map((step, i) => {
         const meta = STEP_META[step.step_name];
         const isLast = i === steps.length - 1;
@@ -70,21 +70,21 @@ export default function PipelineProgress({ steps }: PipelineProgressProps) {
         return (
           <li key={step.step_name} className="flex items-start gap-4">
             {/* Vertical connector + icon */}
-            <div className="flex flex-col items-center">
+            <div className="flex flex-col items-center self-stretch">
               <div
                 className={`
-                  w-10 h-10 rounded-xl flex items-center justify-center
-                  transition-all duration-300
+                  size-8 rounded-full flex items-center justify-center
+                  transition-colors
                   ${
                     step.status === "complete"
-                      ? "bg-success text-white shadow-sm"
+                      ? "bg-success text-white"
                       : step.status === "running"
-                        ? "bg-accent-bright text-white shadow-md animate-pulse-soft"
+                        ? "bg-accent text-white animate-pulse"
                         : step.status === "failed"
-                          ? "bg-error text-white shadow-sm"
+                          ? "bg-error text-white"
                           : step.status === "skipped"
-                            ? "bg-paper-warm text-ink-muted"
-                            : "bg-paper-warm text-ink-muted/50"
+                            ? "bg-tint text-ink-muted"
+                            : "bg-tint text-ink-muted/50"
                   }
                 `}
               >
@@ -106,15 +106,15 @@ export default function PipelineProgress({ steps }: PipelineProgressProps) {
               {!isLast && (
                 <div
                   className={`
-                    w-0.5 h-6 rounded-full mt-1
-                    ${step.status === "complete" ? "bg-success/30" : "bg-ink/8"}
+                    w-0.5 flex-1 min-h-3 my-1 rounded-full
+                    ${step.status === "complete" ? "bg-success/40" : "bg-line"}
                   `}
                 />
               )}
             </div>
 
             {/* Content */}
-            <div className="pt-2 pb-4 min-w-0 flex-1">
+            <div className="pt-1 pb-3 min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <p
                   className={`
@@ -133,15 +133,8 @@ export default function PipelineProgress({ steps }: PipelineProgressProps) {
                   {meta.label}
                 </p>
                 {STATUS_TEXT[step.status] && <span className="sr-only">{STATUS_TEXT[step.status]}</span>}
-                {step.status === "running" && (
-                  <div className="flex gap-0.5">
-                    <span className="w-1 h-1 rounded-full bg-accent-bright animate-pulse-soft" style={{ animationDelay: "0ms" }} />
-                    <span className="w-1 h-1 rounded-full bg-accent-bright animate-pulse-soft" style={{ animationDelay: "200ms" }} />
-                    <span className="w-1 h-1 rounded-full bg-accent-bright animate-pulse-soft" style={{ animationDelay: "400ms" }} />
-                  </div>
-                )}
                 {step.status === "skipped" && (
-                  <span className="text-xs text-ink-muted bg-paper-warm px-2 py-0.5 rounded-full">
+                  <span className="text-xs text-ink-muted bg-tint px-2 py-0.5 rounded-full">
                     Skipped
                   </span>
                 )}

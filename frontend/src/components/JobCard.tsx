@@ -15,14 +15,14 @@ const STATUS_CONFIG: Record<
   queued: {
     label: "Queued",
     color: "text-ink-muted",
-    bg: "bg-paper-warm",
+    bg: "bg-tint",
     dot: "bg-ink-muted",
   },
   processing: {
     label: "Processing",
-    color: "text-info",
-    bg: "bg-info-light",
-    dot: "bg-info animate-pulse-soft",
+    color: "text-accent-deep",
+    bg: "bg-accent-light",
+    dot: "bg-accent animate-pulse",
   },
   manual_remediation: {
     label: "Needs Fixes",
@@ -45,7 +45,7 @@ const STATUS_CONFIG: Record<
 };
 
 /** Still held, but a person has been through every issue. */
-const REVIEWED = { label: "Reviewed", color: "text-ink", bg: "bg-paper-warm", dot: "bg-ink-muted" };
+const REVIEWED = { label: "Reviewed", color: "text-ink", bg: "bg-tint", dot: "bg-ink-muted" };
 
 interface JobCardProps {
   job: Job;
@@ -55,7 +55,7 @@ interface JobCardProps {
 
 export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
   const status = knownJobStatus(job.status);
-  const config = job.issues_resolved ? REVIEWED : status === "unknown" ? { label: "Unknown status", color: "text-ink-muted", bg: "bg-paper-warm", dot: "bg-ink-muted" } : STATUS_CONFIG[status];
+  const config = job.issues_resolved ? REVIEWED : status === "unknown" ? { label: "Unknown status", color: "text-ink-muted", bg: "bg-tint", dot: "bg-ink-muted" } : STATUS_CONFIG[status];
   const deletion = useDeleteConfirmation(job.id, () => {
     announce(`Deleted ${job.original_filename}.`);
     onDeleted?.();
@@ -75,19 +75,13 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
   return (
     <>
       <article
-        className="
-          group relative block rounded-xl bg-cream border border-ink/6
-          p-5 no-underline
-          transition-all duration-200 ease-out
-          hover:shadow-card hover:border-ink/10 hover:-translate-y-0.5
-          active:translate-y-0
-        "
+        className="card group relative p-5 transition-colors hover:border-accent"
       >
         {/* Top row: filename + status */}
         <div className="flex items-start justify-between gap-3 mb-3">
           <div className="min-w-0 flex-1">
-            <h2 className="font-medium text-ink text-sm truncate">
-              <Link ref={linkRef} to={linkTo} className="after:absolute after:inset-0 after:rounded-xl focus-visible:after:outline">
+            <h2 className="font-body text-sm tracking-normal truncate">
+              <Link ref={linkRef} to={linkTo} className="text-ink no-underline group-hover:text-accent after:absolute after:inset-0 after:rounded-2xl focus-visible:outline-none focus-visible:after:outline-3 focus-visible:after:outline-offset-2 focus-visible:after:outline-accent">
                 {job.original_filename}
               </Link>
             </h2>
@@ -126,9 +120,9 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
         {/* Progress bar */}
         {!waiting && (job.status === "processing" || job.status === "queued") && (
           <div className="mb-3">
-            <div className="h-1.5 bg-paper-warm rounded-full overflow-hidden">
+            <div className="h-2 bg-tint rounded-full overflow-hidden">
               <div
-                className="h-full bg-accent-bright rounded-full transition-all duration-500 ease-out"
+                className="h-full bg-accent rounded-full transition-colors"
                 style={{ width: `${Math.max(progress, 8)}%` }}
               />
             </div>
@@ -179,18 +173,15 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
             <button
               type="button"
               onClick={handleDelete}
-              className="
-                relative text-xs text-ink-muted focus-visible:outline
-                hover:!text-error transition-all p-1 rounded
-              "
+              className="relative -my-1.5 grid size-8 place-items-center rounded-lg text-ink-muted transition-colors hover:bg-error-light hover:text-error"
               aria-label={`Delete ${job.original_filename}`}
             >
-              <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <polyline points="3 6 5 6 21 6" />
                 <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
               </svg>
             </button>
-            <span className="text-xs text-accent font-medium ">
+            <span className="text-sm text-accent font-medium">
               View &rarr;
             </span>
           </div>

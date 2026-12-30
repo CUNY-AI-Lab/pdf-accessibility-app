@@ -17,7 +17,7 @@ export default function DownloadButton({
       <a
         href={apiUrl(`/jobs/${jobId}/download/document.html`)}
         download={`accessible_${stem}.html`}
-        className="text-sm text-accent underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4"
+        className="link"
       >
         Accessible HTML
       </a>
@@ -34,14 +34,7 @@ export default function DownloadButton({
     <a
       href={href}
       download={type === "pdf" ? `accessible_${filename}` : `report_${stem}.html`}
-      className="
-        inline-flex items-center gap-2.5 px-5 py-3 rounded-xl
-        bg-accent text-white font-medium text-sm
-        hover:bg-accent-deep active:bg-accent
-        shadow-sm hover:shadow-md
-        transition-all duration-200
-        no-underline
-      "
+      className="btn btn-primary"
     >
       <svg aria-hidden="true"
         width="16"
