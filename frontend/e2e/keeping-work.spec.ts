@@ -156,6 +156,9 @@ test("leaving a page inside the app asks first when something would be lost", as
   await expect(box).toHaveValue("Half a descrip");
 
   await page.goBack();
+  await expect(dialog).toBeVisible();
+  // The browser can report the last closing only once the dialog is open again.
+  await dialog.dispatchEvent("close");
   await dialog.getByRole("button", { name: "Leave" }).click();
   await expect(page.getByRole("heading", { name: "Your PDF is ready" })).toBeVisible();
   // With nothing left to lose, nothing is asked.
