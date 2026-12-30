@@ -40,18 +40,3 @@ def qr_destinations(image_path: Path) -> tuple[str, ...]:
     except OSError:
         return ()
     return _decoded(str(image_path), stat.st_mtime_ns, stat.st_size)
-
-
-def _comparable(text: str) -> str:
-    text = re.sub(r"\s+", "", text.lower())
-    return re.sub(r"(?:https?://)?(?:www\.)?", "", text).rstrip("/")
-
-
-def with_destinations(description: str, destinations: tuple[str, ...]) -> str:
-    """The description, followed by each address it does not already give."""
-    missing = [d for d in destinations if _comparable(d) not in _comparable(description)]
-    if not missing:
-        return description
-    description = description.strip().rstrip(".").strip()
-    addresses = ", ".join(missing)
-    return f"{description}: {addresses}" if description else addresses

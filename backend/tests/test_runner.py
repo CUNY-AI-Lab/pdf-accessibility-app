@@ -259,29 +259,6 @@ async def test_the_worker_hears_which_conversation_a_request_belongs_to(tmp_path
     assert arrived[0][JOB_TOKEN_HEADER] == "lease-token"
 
 
-@pytest.mark.parametrize("asked", [None, "standard", "model_led"])
-async def test_a_task_is_worked_on_the_way_its_upload_asked(tmp_path, monkeypatch, quiet_previews, asked):
-    worker = FakeWorker()
-    client = worker.client()
-    seen = []
-
-    async def fake_pipeline(job_id, session_maker, settings_arg, sink):
-        seen.append((settings_arg.use_model_led_harness, get_settings().use_model_led_harness))
-        await _finish_as_reviewed(session_maker, settings_arg, job_id)
-
-    monkeypatch.setattr(runner_tasks, "run_pipeline", fake_pipeline)
-    # A Worker from before there was a choice sends none.
-    task = _task(**({"pipeline": asked} if asked else {}))
-    await runner_tasks.run_task(client, task, _settings(tmp_path))
-    await client.close()
-    assert worker.failed is None and seen == [(asked == "model_led",) * 2]
-
-
-def test_a_task_that_asks_for_an_unknown_pipeline_is_refused():
-    with pytest.raises(ValueError, match="pipeline"):
-        _task(pipeline="other")
-
-
 @pytest.mark.asyncio
 async def test_preflight_refusal_fails_the_task_with_its_reason(tmp_path, monkeypatch):
     from app.services.pdf_preflight import PdfUploadPreflightError
@@ -1377,7 +1354,7 @@ def test_claim_protocol_rejects_malformed_fields(field, value):
 async def test_attempt_paths_and_archives_work_in_both_runner_layouts(tmp_path):
     import sqlite3
 
-    from app.config import get_settings, task_settings
+    from app.config import task_settings
     from app.runner.state import attempt_settings, data_root
 
     base = _settings(tmp_path)

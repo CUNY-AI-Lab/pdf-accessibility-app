@@ -15,12 +15,6 @@ FONT_LANE_EMBED = "embed_fonts"
 FONT_LANE_OCR_TOUNICODE = "ocr_tounicode"
 
 
-FONT_LANE_OCR_REDO = "ocr_redo"
-
-
-FONT_LANE_OCR_FORCE = "ocr_force"
-
-
 FONT_EMBED_RULE_MARKERS = ("-7.21.3.2-", "-7.21.4.")
 
 

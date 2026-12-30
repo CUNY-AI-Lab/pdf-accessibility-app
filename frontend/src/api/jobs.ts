@@ -137,8 +137,8 @@ export function useEditAppliedChange(jobId: string) {
 export function useCreateJobs() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ file, quick, pages }: { file: File; quick: boolean; pages?: number | null }) => apiFetch<{ jobs: Job[] }>(
-      `/jobs?filename=${encodeURIComponent(file.name)}${quick ? "&pipeline=standard" : ""}${pages ? `&pages=${pages}` : ""}`,
+    mutationFn: ({ file, pages }: { file: File; pages?: number | null }) => apiFetch<{ jobs: Job[] }>(
+      `/jobs?filename=${encodeURIComponent(file.name)}${pages ? `&pages=${pages}` : ""}`,
       { method: "POST", headers: { "Content-Type": "application/pdf" }, body: file },
     ),
     onSettled: () => Promise.all([

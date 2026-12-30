@@ -1704,7 +1704,6 @@ class _Work:
             reviewers.worked_on += [p for p in problems if CHECKS not in p.models]
             run = await self.fixers.fix(section, problems, attempts)
 
-
     async def finish_left(self) -> None:
         """Give what a page's fixer couldn't fix, or didn't in all its tries,
         to one that can change the pages on either side too. Fixers keep to

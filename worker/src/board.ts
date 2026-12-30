@@ -22,7 +22,6 @@ import {
   type Overrides,
   OUTPUT_READY_STATUSES,
   overridesSchema,
-  type Pipeline,
   PIPELINE_STEPS,
   type ProgressEvent,
   progressEventSchema,
@@ -46,12 +45,12 @@ export const LIMITS = {
   activePerPerson: 50,
   activeGlobal: 500,
   /**
-   * The runners hold six files. A model-led one can take an hour or more, so
-   * they leave a place for quick uploads and review changes, and one person's
-   * leave places for everyone else's.
+   * The runners hold six files. A PDF can take an hour or more, so new ones
+   * leave a place for review changes, and one person's leave places for
+   * everyone else's.
    */
-  modelLedAtOnce: 5,
-  modelLedPerPerson: 3,
+  uploadsAtOnce: 5,
+  uploadsPerPerson: 3,
   attempts: 2,
   leaseMs: 3 * MINUTE,
   /** How long models may work on one PDF. After that the runner keeps what is finished. */
@@ -143,7 +142,6 @@ const jobRowSchema = z.object({
   next_rev: z.number().nullable(),
   gateway_jwt: z.string().nullable(),
   gateway_exp: z.number().nullable(),
-  pipeline: z.string(),
 });
 type JobRow = z.infer<typeof jobRowSchema>;
 /** The columns a job record is made from. */
@@ -166,7 +164,6 @@ const recordRowSchema = jobRowSchema.pick({
   task_kind: true,
   task_state: true,
   pending_review_json: true,
-  pipeline: true,
 });
 type RecordRow = z.infer<typeof recordRowSchema>;
 
@@ -221,8 +218,6 @@ export interface JobRecord {
   overrides: Overrides;
   /** Someone has kept, resolved or reopened something here. */
   decided: boolean;
-  /** Which way of working the upload asked for. */
-  pipeline: string;
   /** A task is queued or running for the job. */
   busy: boolean;
   /** How many tasks go before this waiting PDF; null once its turn has come. */
@@ -236,7 +231,6 @@ export interface NewJob {
   owner: string;
   originalFilename: string;
   fileSizeBytes: number;
-  pipeline?: Pipeline;
   /** The browser's own count, for the budget warning only. */
   pages?: number | null;
   gatewayJwt: string;
@@ -259,8 +253,6 @@ export type ClaimedTask = {
   overrides: Overrides;
   overrides_version: number;
   attempt_id?: string;
-  /** Older runners ignore it and work the standard way. */
-  pipeline: string;
 };
 
 export interface Lease {
@@ -401,7 +393,6 @@ function toRecord(row: RecordRow, ahead = new Map<string, number>(), runnerAtWor
     files: filesSchema.parse(JSON.parse(row.files_json)),
     overrides: parseOverrides(row.overrides_json),
     decided: row.overrides_version > 0,
-    pipeline: row.pipeline,
     busy: row.task_kind !== null || row.pending_review_json !== null,
     ahead: row.status === "queued" ? (ahead.get(row.id) ?? null) : null,
     stalled: !runnerAtWork && row.task_state === "queued" && ACTIVE_STATUSES.includes(row.status),
@@ -485,7 +476,6 @@ export class JobBoard extends DurableObject<Env> {
       this.sql.exec("UPDATE upload_writes SET expires = ? WHERE id NOT IN (SELECT id FROM uploads)", Date.now() + LIMITS.modelsMaxMs + LIMITS.finishMaxMs);
     }
     if (!this.sql.exec("PRAGMA table_info(uploads)").toArray().some(column => column["name"] === "owner")) this.sql.exec("ALTER TABLE uploads ADD COLUMN owner TEXT");
-    if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "pipeline")) this.sql.exec("ALTER TABLE jobs ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'standard'");
     if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "pages_expected")) this.sql.exec("ALTER TABLE jobs ADD COLUMN pages_expected INTEGER");
     // One row: when a runner last asked for work, to the minute.
     this.sql.exec("CREATE TABLE IF NOT EXISTS runner_contact (id INTEGER PRIMARY KEY CHECK (id = 1), asked_at INTEGER NOT NULL)");
@@ -551,8 +541,8 @@ export class JobBoard extends DurableObject<Env> {
     if (!admission.ok) return { admission, record: null };
     this.sql.exec(
       `INSERT INTO jobs (id, owner, original_filename, file_size_bytes, status, created_at, updated_at,
-        steps_json, task_kind, task_state, task_queued_at, gateway_jwt, gateway_exp, pipeline, pages_expected)
-       VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, 'process', 'queued', ?, ?, ?, ?, ?)`,
+        steps_json, task_kind, task_state, task_queued_at, gateway_jwt, gateway_exp, pages_expected)
+       VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, 'process', 'queued', ?, ?, ?, ?)`,
       job.id,
       job.owner,
       job.originalFilename,
@@ -563,7 +553,6 @@ export class JobBoard extends DurableObject<Env> {
       now,
       job.gatewayJwt,
       job.gatewayExpiresAt,
-      job.pipeline ?? "standard",
       job.pages ?? null,
     );
     this.sql.exec("UPDATE uploads SET state = 'admitted' WHERE id = ?", job.id);
@@ -585,7 +574,7 @@ export class JobBoard extends DurableObject<Env> {
     return this.sql
       .exec(
         `SELECT id, owner, original_filename, file_size_bytes, status, error, notice, created_at, updated_at,
-                job_json, rev, files_json, overrides_json, overrides_version, task_kind, task_state, pending_review_json, pipeline,
+                job_json, rev, files_json, overrides_json, overrides_version, task_kind, task_state, pending_review_json,
                 (SELECT json_group_array(json_set(value, '$.result', NULL) ORDER BY key)
                    FROM json_each(jobs.steps_json)) AS steps_json
            FROM jobs WHERE owner = ? ORDER BY created_at DESC`,
@@ -601,11 +590,11 @@ export class JobBoard extends DurableObject<Env> {
     return row === null ? null : toRecord(row, this.ahead(owner), this.runnerAtWork(Date.now()));
   }
 
-  /** Pages in a person's model-led PDFs that are waiting or being worked on, and so not yet all in their spending. */
+  /** Pages in a person's PDFs that are waiting or being worked on, and so not yet all in their spending. */
   pagesUnderWay(owner: string): number {
     return this.sql.exec<{ pages: number }>(
       `SELECT COALESCE(SUM(pages_expected), 0) AS pages FROM jobs
-         WHERE owner = ? AND task_kind = 'process' AND task_state IN ('queued', 'claimed') AND pipeline = 'model_led'`,
+         WHERE owner = ? AND task_kind = 'process' AND task_state IN ('queued', 'claimed')`,
       owner,
     ).one().pages;
   }
@@ -784,9 +773,9 @@ export class JobBoard extends DurableObject<Env> {
   }
 
   /**
-   * Give a runner the first task in the line that it can take. A model-led
-   * file waits, and lets others by, while as many as may run are running, in
-   * all or for its owner.
+   * Give a runner the first task in the line that it can take. An upload
+   * waits, and lets others by, while as many as may run are running, in all
+   * or for its owner.
    */
   async claim(now: number, reviewActions: string[] = []): Promise<ClaimedTask | null> {
     this.sql.exec("UPDATE runner_contact SET asked_at = ? WHERE asked_at <= ?", now, now - MINUTE);
@@ -798,12 +787,12 @@ export class JobBoard extends DurableObject<Env> {
          WHERE (COALESCE(json_extract(queued.task_action_json, '$.type'), '') NOT IN ('batch_edit', 'check_repair')
              OR json_extract(queued.task_action_json, '$.type') IN (SELECT value FROM json_each(?)))
            AND (? OR NOT EXISTS (SELECT 1 FROM json_each(queued.files_json) WHERE value = 'repair.pdf'))
-           AND NOT (queued.task_kind = 'process' AND queued.pipeline = 'model_led' AND (
+           AND NOT (queued.task_kind = 'process' AND (
              SELECT COUNT(*) >= ? OR COUNT(CASE WHEN running.owner = queued.owner THEN 1 END) >= ?
-             FROM jobs AS running WHERE running.task_state = 'claimed' AND running.task_kind = 'process' AND running.pipeline = 'model_led'))
+             FROM jobs AS running WHERE running.task_state = 'claimed' AND running.task_kind = 'process'))
          ORDER BY line.place LIMIT 1`,
         now + LIMITS.claimMinimumMs, JSON.stringify(reviewActions), Number(reviewActions.includes("check_repair")),
-        LIMITS.modelLedAtOnce, LIMITS.modelLedPerPerson,
+        LIMITS.uploadsAtOnce, LIMITS.uploadsPerPerson,
       )[0];
       if (row === undefined) return null;
       const kind = row.task_kind ?? "process";
@@ -860,8 +849,7 @@ export class JobBoard extends DurableObject<Env> {
         overrides,
         overrides_version: row.overrides_version,
         attempt_id: leaseHash,
-        pipeline: row.pipeline,
-      };
+          };
     }
   }
 
@@ -1193,7 +1181,6 @@ export class JobBoard extends DurableObject<Env> {
         jobId: row.id,
         kind: row.task_kind ?? "process",
         attempt: row.attempt,
-        version: row.pipeline,
         since: taskStart(row),
         status: failed ? "failed" : job.status,
         failure: failed ? "pipeline" : null,
@@ -1270,7 +1257,6 @@ export class JobBoard extends DurableObject<Env> {
           jobId: row.id,
           kind: row.task_kind ?? "process",
           attempt: row.attempt,
-          version: row.pipeline,
           since: taskStart(row),
           status: "failed",
           failure: reason,

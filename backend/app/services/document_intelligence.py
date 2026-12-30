@@ -12,8 +12,6 @@ from app.services.document_intelligence_models import (
     DocumentModel,
     FieldModel,
     PageModel,
-    TableCellModel,
-    TableModel,
 )
 from app.services.form_fields import extract_widget_fields
 
@@ -99,63 +97,10 @@ def build_document_model(
         review_id = str(raw_element.get("review_id") or f"review-{index}")
         role = str(raw_element.get("type") or "paragraph").strip() or "paragraph"
         text = _normalize_text(raw_element.get("text"))
-        resolved_text = _normalize_text(
-            raw_element.get("resolved_text")
-            or raw_element.get("actual_text")
-            or raw_element.get("semantic_text_hint")
-        )
+        resolved_text = _normalize_text(raw_element.get("actual_text"))
         bbox = _coerce_bbox(raw_element.get("bbox"))
 
         if role == "table":
-            raw_cells = raw_element.get("cells")
-            cells: list[TableCellModel] = []
-            header_rows: set[int] = set()
-            row_header_columns: set[int] = set()
-            if isinstance(raw_cells, list):
-                for raw_cell in raw_cells:
-                    if not isinstance(raw_cell, dict):
-                        continue
-                    row = int(raw_cell.get("row", 0)) if isinstance(raw_cell.get("row"), int) else 0
-                    col = int(raw_cell.get("col", 0)) if isinstance(raw_cell.get("col"), int) else 0
-                    row_span = int(raw_cell.get("row_span", 1)) if isinstance(raw_cell.get("row_span"), int) else 1
-                    col_span = int(raw_cell.get("col_span", 1)) if isinstance(raw_cell.get("col_span"), int) else 1
-                    column_header = bool(raw_cell.get("column_header", False))
-                    row_header = bool(raw_cell.get("row_header", False))
-                    is_header = bool(raw_cell.get("is_header", False) or column_header or row_header)
-                    if column_header:
-                        header_rows.add(row)
-                    if row_header:
-                        row_header_columns.add(col)
-                    cells.append(
-                        TableCellModel(
-                            row=row,
-                            col=col,
-                            text=_normalize_text(raw_cell.get("text"))[:120],
-                            row_span=row_span,
-                            col_span=col_span,
-                            is_header=is_header,
-                            column_header=column_header,
-                            row_header=row_header,
-                        )
-                    )
-
-            page.tables.append(
-                TableModel(
-                    table_review_id=review_id,
-                    page=page_number,
-                    order=order,
-                    bbox=bbox,
-                    num_rows=int(raw_element.get("num_rows", 0)) if isinstance(raw_element.get("num_rows"), int) else 0,
-                    num_cols=int(raw_element.get("num_cols", 0)) if isinstance(raw_element.get("num_cols"), int) else 0,
-                    text_excerpt=text[:240],
-                    header_rows=sorted(header_rows),
-                    row_header_columns=sorted(row_header_columns),
-                    cells=cells,
-                    provenance=LEGACY_PROVENANCE,
-                    confidence=0.5,
-                    source_ids=[review_id],
-                )
-            )
             continue
 
         level = raw_element.get("level") if isinstance(raw_element.get("level"), int) else None
@@ -168,19 +113,8 @@ def build_document_model(
                 text=text[:240],
                 native_text_candidate=text[:240],
                 resolved_text=resolved_text[:240] or None,
-                resolution_source=(
-                    str(raw_element.get("resolution_source") or "").strip() or None
-                ),
-                resolution_reason=(
-                    str(raw_element.get("resolution_reason") or "").strip() or None
-                ),
                 level=level,
                 bbox=bbox,
-                semantic_text_hint=resolved_text[:240] or None,
-                semantic_issue_type=(
-                    str(raw_element.get("semantic_issue_type") or "").strip() or None
-                ),
-                semantic_blocking=bool(raw_element.get("semantic_blocking", False)),
                 provenance=LEGACY_PROVENANCE,
                 confidence=0.5,
                 source_ids=[review_id],
@@ -222,7 +156,6 @@ def build_document_model(
     pages = [pages_by_number[page_number] for page_number in sorted(pages_by_number)]
     for page in pages:
         page.blocks.sort(key=lambda block: (block.order, block.review_id))
-        page.tables.sort(key=lambda table: (table.order, table.table_review_id))
         page.fields.sort(key=lambda field: (field.order, field.field_review_id))
 
     return DocumentModel(
@@ -306,65 +239,3 @@ def collect_nearby_blocks(
         }
         for _, block in ranked[:limit]
     ]
-
-
-def collect_enclosing_context_blocks(
-    document: DocumentModel,
-    *,
-    page_number: int,
-    bbox: dict[str, Any] | None,
-    limit: int = 4,
-) -> list[dict[str, Any]]:
-    page = document.page(page_number)
-    if page is None or not isinstance(bbox, dict):
-        return []
-    try:
-        field_left = float(bbox["l"])
-        field_top = float(bbox["t"])
-        field_right = float(bbox["r"])
-    except Exception:
-        return []
-
-    ranked: list[tuple[float, float, int, BlockModel]] = []
-    for block in page.blocks:
-        if not block.text or block.bbox is None:
-            continue
-        # Prefer blocks that visually span the field and sit above it; these
-        # are the strongest generic candidates for section/group context.
-        if block.bbox.b < field_top - 4.0:
-            continue
-        vertical_gap = max(0.0, block.bbox.b - field_top)
-        if vertical_gap > 180.0:
-            continue
-        block_width = max(0.0, block.bbox.r - block.bbox.l)
-        field_width = max(1.0, field_right - field_left)
-        broad_context = block_width >= max(field_width * 3.0, 120.0)
-        if not broad_context:
-            continue
-        ranked.append((
-            vertical_gap,
-            -block_width,
-            block.order,
-            block,
-        ))
-
-    ranked.sort(key=lambda item: (item[0], item[1], item[2], item[3].review_id))
-    results: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for _, _, _, block in ranked:
-        text = block.text[:240]
-        if not text or text in seen:
-            continue
-        results.append(
-            {
-                "review_id": block.review_id,
-                "type": block.role,
-                "text": text,
-                "bbox": block.bbox.to_dict() if block.bbox else None,
-                "context_role": "enclosing_or_group_context",
-            }
-        )
-        seen.add(text)
-        if len(results) >= limit:
-            break
-    return results

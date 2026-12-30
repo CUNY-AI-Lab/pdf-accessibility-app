@@ -381,18 +381,14 @@ def test_complete_table_grid_cells_adds_empty_placeholders_only():
     assert any(cell["text"] == "Value" for cell in completed)
 
 
-def test_table_summary_uses_confirmed_summary_then_dimension_fallback():
+def test_table_summary_uses_the_caption_then_the_dimensions():
     assert (
         _table_summary_text(
-            {
-                "caption": "Ignored caption",
-                "table_llm_confirmed": True,
-                "table_llm_summary": "Confirmed table purpose.",
-            },
+            {"caption": "Enrollment by year."},
             num_rows=2,
             num_cols=3,
         )
-        == "Table with 2 rows and 3 columns. Confirmed table purpose."
+        == "Table with 2 rows and 3 columns. Enrollment by year."
     )
     assert _table_summary_text({}, num_rows=1, num_cols=1) == "Table with 1 row and 1 column."
 

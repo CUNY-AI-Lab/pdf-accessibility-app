@@ -20,14 +20,14 @@ Status legend:
 | Document language | Partial | [backend/app/pipeline/tagger.py](../backend/app/pipeline/tagger.py), [backend/app/pipeline/fidelity.py](../backend/app/pipeline/fidelity.py) | Document-level language is strong. Element-level language is present. Inline span language remains limited. |
 | Document title + display title | Covered | [backend/app/pipeline/tagger.py](../backend/app/pipeline/tagger.py) | Title is written to Info/XMP and `DisplayDocTitle` is set. |
 | Headings and lists | Covered | [backend/app/pipeline/tagger.py](../backend/app/pipeline/tagger.py), [backend/app/pipeline/structure.py](../backend/app/pipeline/structure.py) | Heading/list tagging is strong on current corpora. |
-| Tables | Partial | [backend/app/pipeline/tagger.py](../backend/app/pipeline/tagger.py), [backend/app/pipeline/fidelity.py](../backend/app/pipeline/fidelity.py), [backend/app/services/intelligence_tables.py](../backend/app/services/intelligence_tables.py) | Table tagging is strong, but complex statistical tables still depend on harder semantic adjudication and can still force manual remediation. |
+| Tables | Partial | [backend/app/pipeline/tagger.py](../backend/app/pipeline/tagger.py), [backend/app/pipeline/fidelity.py](../backend/app/pipeline/fidelity.py), [backend/app/services/model_led_remediation.py](../backend/app/services/model_led_remediation.py) | Table tagging is strong, but complex statistical tables still depend on harder semantic adjudication and can still force manual remediation. |
 | Formulas / basic math | Partial | [backend/app/pipeline/structure.py](../backend/app/pipeline/structure.py), [backend/app/pipeline/tagger.py](../backend/app/pipeline/tagger.py) | Conservative formula detection, `/Formula` tagging, raw `ActualText`, and speakable alt text are in place. MathML and richer equation semantics are not. |
-| Image alternative text | Partial | [backend/app/pipeline/alt_text.py](../backend/app/pipeline/alt_text.py), [backend/app/services/intelligence_figures.py](../backend/app/services/intelligence_figures.py) | Figure handling is much stronger now, including figure/table/form reclassification, but substantive figures can still surface optional advanced checks or manual remediation on hard cases. |
+| Image alternative text | Partial | [backend/app/pipeline/alt_text.py](../backend/app/pipeline/alt_text.py), [backend/app/services/model_led_remediation.py](../backend/app/services/model_led_remediation.py) | Figure handling is much stronger now, including figure/table/form reclassification, but substantive figures can still surface optional advanced checks or manual remediation on hard cases. |
 | Links and annotations | Covered | [backend/app/pipeline/tagger.py](../backend/app/pipeline/tagger.py), [backend/app/pipeline/fidelity.py](../backend/app/pipeline/fidelity.py) | Link/annotation association is strong; link-quality issues are surfaced for review. |
-| Forms | Partial | [backend/app/services/form_fields.py](../backend/app/services/form_fields.py), [backend/app/services/intelligence_forms.py](../backend/app/services/intelligence_forms.py) | Official form set currently passes, but rich grouping/help semantics remain narrower than the best specialist tools. |
+| Forms | Partial | [backend/app/services/form_fields.py](../backend/app/services/form_fields.py), [backend/app/services/model_led_remediation.py](../backend/app/services/model_led_remediation.py) | Official form set currently passes, but rich grouping/help semantics remain narrower than the best specialist tools. |
 | OCR for scanned PDFs | Covered | [backend/app/pipeline/ocr.py](../backend/app/pipeline/ocr.py), [backend/app/pipeline/fidelity.py](../backend/app/pipeline/fidelity.py) | OCR and OCR-coverage gating are in place and proven on the scanned fixture set. |
-| Reading order | Partial | [backend/app/services/intelligence_reading_order.py](../backend/app/services/intelligence_reading_order.py), [backend/app/services/structure_intelligence_apply.py](../backend/app/services/structure_intelligence_apply.py) | Good on many documents, still partial on dense multi-column layouts and system-owned rather than user-facing. |
-| Decorative content as artifacts | Covered | [backend/app/pipeline/tagger.py](../backend/app/pipeline/tagger.py), [backend/app/services/intelligence_figures.py](../backend/app/services/intelligence_figures.py) | Decorative content is artifacted when confidence is high enough. |
+| Reading order | Partial | [backend/app/services/model_led_remediation.py](../backend/app/services/model_led_remediation.py), [backend/app/pipeline/reading_order.py](../backend/app/pipeline/reading_order.py) | Good on many documents, still partial on dense multi-column layouts and system-owned rather than user-facing. |
+| Decorative content as artifacts | Covered | [backend/app/pipeline/tagger.py](../backend/app/pipeline/tagger.py), [backend/app/services/model_led_remediation.py](../backend/app/services/model_led_remediation.py) | Decorative content is artifacted when confidence is high enough. |
 | Visual WCAG checks (contrast, color-only cues) | Missing | - | Not yet a first-class audit layer. |
 
 ## Accessibility Metadata Display
@@ -46,7 +46,7 @@ The app is strongest on:
 - PDF/UA structure and metadata
 - font and Unicode remediation
 - OCR and scanned-document handling
-- semantic adjudication for difficult local regions
+- a model's work on each page, checked against its picture
 - execution-first release gating with optional visible review
 
 The app is still partial on:

@@ -21,8 +21,6 @@ from app.pipeline.tagger_geometry import (
 def _element_accessible_text(elem: dict) -> str:
     return str(
         elem.get("actual_text")
-        or elem.get("resolved_text")
-        or elem.get("semantic_text_hint")
         or elem.get("glyph_text")
         or readable(str(elem.get("text") or ""))
     ).strip()
@@ -146,7 +144,7 @@ def _element_actual_text(elem: dict) -> str | None:
     structure or AI steps made deliberately (a letter-spaced heading read as
     a word). Otherwise the glyphs, tagged to the element, are what a screen
     reader reads, as the Tagged PDF Best Practice Guide asks."""
-    text = elem.get("actual_text") or elem.get("resolved_text") or elem.get("semantic_text_hint")
+    text = elem.get("actual_text")
     return str(text).strip() or None if text else None
 
 

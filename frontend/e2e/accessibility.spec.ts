@@ -14,7 +14,6 @@ const resolve = (page: Page) => page.getByRole("button", { name: /^Mark as Resol
 const PAGES: { name: string; path: string; prepare?: (page: Page, app: App) => Promise<void> }[] = [
   { name: "upload", path: "/" },
   { name: "upload with files chosen", path: "/", prepare: (page) => chooseFiles(page, "a.pdf", "b.pdf") },
-  { name: "upload with the quick version chosen", path: "/", prepare: (page) => page.getByRole("checkbox", { name: "Use the quick version" }).check() },
   { name: "upload that would go over the budget", path: "/", prepare: async (page) => {
     await chooseFiles(page, "a.pdf", "b.pdf");
     await expect(page.getByText("Check your budget.")).toBeVisible();

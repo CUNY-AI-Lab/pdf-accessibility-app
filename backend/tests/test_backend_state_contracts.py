@@ -96,14 +96,10 @@ def test_figure_approved_requires_usable_description():
         set_figure_status(row, "reclassified")
 
 
-@pytest.mark.parametrize(
-    "compliant,nonregressing,improvement", itertools.product((True, False), repeat=3)
-)
-def test_candidate_selection_contract(compliant, nonregressing, improvement):
-    result = candidate_decision(
-        compliant=compliant, nonregressing=nonregressing, improvement=improvement
-    )
-    assert (result == CandidateDecision.ACCEPTED) == (compliant and nonregressing and improvement)
+@pytest.mark.parametrize("compliant,nonregressing", itertools.product((True, False), repeat=2))
+def test_candidate_selection_contract(compliant, nonregressing):
+    result = candidate_decision(compliant=compliant, nonregressing=nonregressing)
+    assert (result == CandidateDecision.ACCEPTED) == (compliant and nonregressing)
 
 
 @pytest.mark.parametrize("current,target", itertools.product(CandidatePhase, repeat=2))
@@ -113,7 +109,7 @@ def test_candidate_phases(current, target):
         "tagged": {"validated"},
         "validated": {"assessing"},
         "assessing": {"assessed"},
-        "assessed": {"assessing", "published"},
+        "assessed": {"published"},
         "published": set(),
     }
     if current == target or target in allowed[current]:
@@ -416,34 +412,6 @@ def test_unknown_check_verdict_cannot_be_written():
         set_check_verdict({"status": "pass"}, "unknown")
 
 
-@pytest.mark.parametrize(
-    "result,expected",
-    [
-        (None, "not_requested"),
-        ({"blocks": []}, "cleared"),
-        ({"blocks": [{"should_block_accessibility": True}]}, "confirmed"),
-    ],
-)
-def test_absent_empty_and_confirmed_adjudication_are_distinct(result, expected):
-    from app.services.grounded_text_intelligence import apply_grounded_text_adjudication
-
-    tasks = [
-        {
-            "task_type": "content_fidelity",
-            "source": "fidelity",
-            "blocking": True,
-            "metadata": {
-                "grounded_text_candidate": True,
-                "flagged_blocks": [],
-                "grounded_text_llm_error": "old error",
-            },
-        }
-    ]
-    remaining, report = apply_grounded_text_adjudication(tasks, {"checks": []}, result)
-    assert report["adjudication_state"] == expected
-    assert all("grounded_text_llm_error" not in task["metadata"] for task in remaining)
-
-
 async def test_failed_command_can_be_retried_as_a_new_revision(sessions, tmp_path):
     async with sessions() as db:
         job, _ = await seed(db, tmp_path)
@@ -458,16 +426,6 @@ async def test_failed_command_can_be_retried_as_a_new_revision(sessions, tmp_pat
         assert retry.command_id != (await db.get(ReviewRevision, ("j", 1))).command_id
 
 
-@pytest.mark.parametrize("covered", [[], [7]])
-def test_reclassified_figure_is_omitted_only_with_verified_replacement(covered):
-    from app.services.figure_state import resolve_figure_for_storage
-
-    row = SimpleNamespace(status="reclassified", figure_index=7, generated_text="")
-    assert resolve_figure_for_storage(row, covered) == (not covered)
-    if not covered:
-        assert row.status == "pending_review"
-
-
 @pytest.mark.parametrize(
     "current,target", itertools.product(("pass", "fail", "warning", "skip", "error"), repeat=2)
 )
@@ -477,29 +435,6 @@ def test_check_verdict_edges(current, target):
     row = {"status": current}
     set_check_verdict(row, target)
     assert row["status"] == target
-
-
-@pytest.mark.parametrize(
-    "current,target",
-    itertools.product(("not_requested", "pending", "confirmed", "cleared", "error"), repeat=2),
-)
-def test_adjudication_edges(current, target):
-    from app.services.candidate_state import set_adjudication_state
-
-    allowed = {
-        "not_requested": {"pending"},
-        "pending": {"not_requested", "confirmed", "cleared", "error"},
-        "confirmed": {"pending"},
-        "cleared": {"pending"},
-        "error": {"pending"},
-    }
-    report = {"adjudication_state": current}
-    if current == target or target in allowed[current]:
-        set_adjudication_state(report, target)
-        assert report["adjudication_state"] == target
-    else:
-        with pytest.raises(ValueError):
-            set_adjudication_state(report, target)
 
 
 async def test_stale_rerun_reservation_cannot_reopen_processing_job(sessions, tmp_path):

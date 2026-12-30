@@ -112,13 +112,10 @@ class Service:
         except (OSError, ValueError, http.client.HTTPException) as error:
             raise Unreachable(str(error)) from None
 
-    def upload(self, file: Path, version: str) -> dict:
+    def upload(self, file: Path) -> dict:
         size = file.stat().st_size
-        query = f"?filename={quote(file.name, safe='')}"
-        if version == "quick":
-            query += "&pipeline=standard"
         try:
-            with file.open("rb") as body, self.open(f"/jobs{query}", body, size) as response:
+            with file.open("rb") as body, self.open(f"/jobs?filename={quote(file.name, safe='')}", body, size) as response:
                 return json.load(response)["jobs"][0]
         except (OSError, ValueError, KeyError, IndexError, http.client.HTTPException) as error:
             raise Unreachable(str(error)) from None
@@ -148,11 +145,10 @@ def digest(file: Path) -> str:
 
 
 class Batch:
-    def __init__(self, service: Service, folder: Path, out: Path, version: str, at_once: int) -> None:
+    def __init__(self, service: Service, folder: Path, out: Path, at_once: int) -> None:
         self.service = service
         self.folder = folder
         self.out = out
-        self.version = version
         self.at_once = at_once
         self.state_path = out / STATE_FILE
         self.stopped = ""  # Why no more PDFs are sent in this run.
@@ -253,7 +249,7 @@ class Batch:
             entry["sending"] = list(jobs)
             self.store()
             try:
-                job = self.service.upload(self.folder / name, self.version)
+                job = self.service.upload(self.folder / name)
             except Refused as error:
                 del entry["sending"]
                 self.store()
@@ -317,7 +313,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("folder", type=Path, help="folder of PDFs; folders inside it are included")
     parser.add_argument("--out", type=Path, required=True, help="where results go")
-    parser.add_argument("--version", choices=("new", "quick"), default="new", help="'quick' is faster and costs much less, but makes more mistakes")
     parser.add_argument("--at-once", type=at_once, default=20, help="PDFs in the app's line at a time (default 20)")
     parser.add_argument("--retry", action="store_true", help="send PDFs that failed before again")
     parser.add_argument("--service", default=SERVICE, help=argparse.SUPPRESS)
@@ -331,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
             raise Stop(f"There is no folder {folder}")
         if folder == out:
             raise Stop("Choose an --out folder other than the one with your PDFs, so they are not replaced.")
-        batch = Batch(Service(options.service, key), folder, out, options.version, options.at_once)
+        batch = Batch(Service(options.service, key), folder, out, options.at_once)
         batch.load(options.retry)
         batch.run()
         return batch.summary()

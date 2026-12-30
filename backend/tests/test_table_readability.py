@@ -13,10 +13,8 @@ from app.pipeline.page_glyphs import PdfGlyphReader
 from app.pipeline.tagger_table_readability import TABLE_READABILITY_REASON, _mark_unreadable_tables
 from app.services.release_policy import apply_release_policy, release_hold_reasons
 from app.services.structure_text import screen_reader_text
-from app.services.table_decisions import queue_table_decisions
 from tests.pdf_fixtures import rendered
-from tests.test_tagger_table_recovery import signature
-from tests.test_tagger_tables import _fixture, _tables
+from tests.test_tagger_tables import LAYOUT, _fixture, _tables, give_headers
 
 # Content turned a quarter turn counterclockwise (text runs up the page) or
 # clockwise (down), kept inside the page, and how each moves a box.
@@ -68,28 +66,22 @@ SIDEWAYS_ROWS = [["Name", "Kind", "Value"], ["Alpha", "One", "First"], ["Beta", 
 
 @pytest.mark.parametrize("form", [False, True])
 @pytest.mark.parametrize("turn", [1, 3])
-@pytest.mark.parametrize("decision", ["headers", "layout_grid"])
-async def test_sideways_table_read_in_its_text_frame_takes_decisions(
-    tmp_path, form, turn, decision
+@pytest.mark.parametrize("said", ["headers", "layout"])
+async def test_a_sideways_table_read_in_its_text_frame_is_what_it_is_said_to_be(
+    tmp_path, form, turn, said
 ):
     source, after = tmp_path / "input.pdf", tmp_path / "after.pdf"
     structure = _fixture(source, SIDEWAYS_ROWS, form=form)
     rotate(source, structure, turn)
-    structure["elements"][0]["review_id"] = "review-0"
-    item: dict = dict(table_review_id="review-0", page=1)
-    item.update(
-        dict(action="set_table_headers", header_rows=[0])
-        if decision == "headers"
-        else dict(action="reclassify_region", resolved_kind=decision)
-    )
-    proposed, _ = queue_table_decisions(structure, [item])
-    result = await tagger.tag_pdf(source, after, proposed, [], language="en")
+    if said == "headers":
+        give_headers(structure["elements"][0], rows=[0])
+    else:
+        structure["elements"][0]["table_llm_decisions"] = LAYOUT
+    result = await tagger.tag_pdf(source, after, structure, [], language="en")
     assert rendered(source) == rendered(after)
     assert result.table_readability == []
-    status = result.table_intelligence_audit[0]["status"]
-    assert status == ("applied_headers" if decision == "headers" else "applied_layout")
     heard = screen_reader_text(after, markdown=True)
-    if decision == "headers":
+    if said == "headers":
         assert "<tr><th>Name</th><th>Kind</th><th>Value</th></tr>" in heard
         assert "<tr><td>Alpha</td><td>One</td><td>First</td></tr>" in heard
     else:
@@ -98,32 +90,20 @@ async def test_sideways_table_read_in_its_text_frame_takes_decisions(
 
 @pytest.mark.parametrize("form", [False, True])
 @pytest.mark.parametrize("turn", [0, 1, 3])
-@pytest.mark.parametrize(
-    "decision", ["none", "headers", "layout_grid", "toc_group", "text_block", "form_region"]
-)
+@pytest.mark.parametrize("layout", [False, True])
 async def test_table_gridded_across_its_text_keeps_td_cells_and_visible_hold(
-    tmp_path, form, turn, decision
+    tmp_path, form, turn, layout
 ):
-    source, before, after = [tmp_path / f"{name}.pdf" for name in ("input", "before", "after")]
+    source, after = tmp_path / "input.pdf", tmp_path / "after.pdf"
     structure = _fixture(source, SIDEWAYS_ROWS, style="bold", form=form)
     if turn:
         rotate(source, structure, turn)
     read_across(structure, turn)
-    structure["elements"][0]["review_id"] = "review-0"
-    proposed = structure
-    if decision != "none":
-        item: dict = dict(table_review_id="review-0", page=1)
-        item.update(
-            dict(action="set_table_headers", header_rows=[0])
-            if decision == "headers"
-            else dict(action="reclassify_region", resolved_kind=decision)
-        )
-        proposed, _ = queue_table_decisions(structure, [item])
-    original = copy.deepcopy(proposed)
-    await tagger.tag_pdf(source, before, structure, [], language="en")
-    result = await tagger.tag_pdf(source, after, proposed, [], language="en")
-    assert original == proposed
-    assert signature(before) == signature(after)
+    if layout:
+        structure["elements"][0]["table_llm_decisions"] = LAYOUT
+    original = copy.deepcopy(structure)
+    result = await tagger.tag_pdf(source, after, structure, [], language="en")
+    assert original == structure
     assert rendered(source) == rendered(after)
     (diagnostic,) = result.table_readability
     assert diagnostic["cause"] == "grid_across_text"
@@ -132,15 +112,13 @@ async def test_table_gridded_across_its_text_keeps_td_cells_and_visible_hold(
     # Rows of the across grid are the table's columns: a third of each pair
     # of neighboring cells is in order, a third reversed, a third level.
     assert (diagnostic["grid_pairs"], diagnostic["inverted_grid_pairs"]) == (12, 6)
-    if decision != "none":
-        assert result.table_intelligence_audit[0]["status"] == "blocked_unreadable_table"
     with pikepdf.open(after) as pdf:
         (table,) = _tables(pdf.Root.StructTreeRoot)
         assert all(cell.S == "/TD" for row in table.K for cell in row.K)
     report, tasks = assess_fidelity(
         input_pdf=source,
         output_pdf=after,
-        structure_json=proposed,
+        structure_json=structure,
         alt_entries=[],
         validation_report={"compliant": True, "violations": []},
         tagging_metrics={"tables_tagged": 1, "table_readability": result.table_readability},
@@ -166,25 +144,20 @@ async def test_sideways_cell_text_order_is_measured_in_the_texts_frame(
     source, after = tmp_path / "input.pdf", tmp_path / "after.pdf"
     text = "alpha beta gamma delta\nepsilon zeta eta theta"
     structure = _fixture(
-        source, [[text, "Kind"], ["One", "Two"], ["Four", "Five"]], style="bold", row_height=90
+        source, [["Name", "Kind"], [text, "Two"], ["Four", "Five"]], style="bold", row_height=90, rule="60 690 m 580 690 l S"
     )
     rotate(source, structure, 1, page_rotate)
     table = structure["elements"][0]
-    table["review_id"] = "review-0"
     if scrambled:
-        table["cells"][0]["text"] = "theta eta zeta epsilon delta gamma beta alpha"
-    proposed, _ = queue_table_decisions(
-        structure,
-        [dict(table_review_id="review-0", page=1, action="set_table_headers", header_rows=[0])],
-    )
-    result = await tagger.tag_pdf(source, after, proposed, [], language="en")
+        table["cells"][2]["text"] = "theta eta zeta epsilon delta gamma beta alpha"
+    result = await tagger.tag_pdf(source, after, structure, [], language="en")
     assert bool(result.table_readability) is scrambled
     if scrambled:
         assert result.table_readability[0]["cause"] == "cell_text_order"
         drawn = result.table_readability[0]["glyphs"]
         assert result.table_readability[0]["rotated_glyphs"] == (0 if page_rotate else drawn)
         assert result.table_readability[0]["disordered_cells"] == [
-            dict(row=0, col=0, matched_words=8, matched_unique_words=8, inversion_fraction=1.0)
+            dict(row=1, col=0, matched_words=8, matched_unique_words=8, inversion_fraction=1.0)
         ]
     assert ("<th>" in screen_reader_text(after, markdown=True)) is not scrambled
 
@@ -205,31 +178,26 @@ async def test_sideways_extractor_headers_survive_without_a_hold(tmp_path):
 
 
 @pytest.mark.parametrize("scrambled", [False, True])
-async def test_cell_order_disagreement_blocks_deterministic_and_model_headers(tmp_path, scrambled):
+async def test_cell_order_disagreement_blocks_inferred_headers(tmp_path, scrambled):
     source, after = tmp_path / "input.pdf", tmp_path / "after.pdf"
     text = "alpha beta gamma delta\nepsilon zeta eta theta"
     structure = _fixture(
         source,
-        [[text, "Kind"], ["One", "Two"], ["Four", "Five"]],
+        [["Name", "Kind"], [text, "Two"], ["Four", "Five"]],
         style="bold",
         row_height=90,
+        rule="60 690 m 580 690 l S",
     )
     table = structure["elements"][0]
-    table["review_id"] = "review-0"
     if scrambled:
-        table["cells"][0]["text"] = "theta eta zeta epsilon delta gamma beta alpha"
-    proposed, _ = queue_table_decisions(
-        structure,
-        [dict(table_review_id="review-0", page=1, action="set_table_headers", header_rows=[0])],
-    )
-    result = await tagger.tag_pdf(source, after, proposed, [], language="en")
+        table["cells"][2]["text"] = "theta eta zeta epsilon delta gamma beta alpha"
+    result = await tagger.tag_pdf(source, after, structure, [], language="en")
     assert bool(result.table_readability) == scrambled
     if scrambled:
         assert result.table_readability[0]["cause"] == "cell_text_order"
         assert result.table_readability[0]["disordered_cells"] == [
-            dict(row=0, col=0, matched_words=8, matched_unique_words=8, inversion_fraction=1.0)
+            dict(row=1, col=0, matched_words=8, matched_unique_words=8, inversion_fraction=1.0)
         ]
-        assert result.table_intelligence_audit[0]["status"] == "blocked_unreadable_table"
     assert ("<th>" in screen_reader_text(after, markdown=True)) is not scrambled
 
 
@@ -254,6 +222,7 @@ async def test_scrambled_drawing_order_is_detected_even_with_correct_cell_text(t
         ],
         style="bold",
         row_height=90,
+        rule="60 690 m 580 690 l S",
     )
     with pikepdf.open(source, allow_overwriting_input=True) as pdf:
         stream = pdf.pages[0].Contents.read_bytes().split(b" ET")
@@ -320,19 +289,14 @@ def test_disorder_requires_at_least_half_the_tables_matched_words(
 async def test_only_severe_disorder_blocks_headers_and_release(tmp_path, order, held):
     source, after = tmp_path / "input.pdf", tmp_path / "after.pdf"
     text = "alpha beta gamma delta\nepsilon zeta eta theta"
-    structure = _fixture(source, [[text, "Kind"], ["One", "Two"]], style="bold", row_height=90)
+    structure = _fixture(source, [["Name", "Kind"], [text, "Two"]], style="bold", row_height=90, rule="60 690 m 580 690 l S")
     table = structure["elements"][0]
-    table["review_id"] = "review-0"
-    table["cells"][0]["text"] = order
-    proposed, _ = queue_table_decisions(
-        structure,
-        [dict(table_review_id="review-0", page=1, action="set_table_headers", header_rows=[0])],
-    )
-    result = await tagger.tag_pdf(source, after, proposed, [], language="en")
+    table["cells"][2]["text"] = order
+    result = await tagger.tag_pdf(source, after, structure, [], language="en")
     assert bool(result.table_readability) is held
     assert ("<th>" in screen_reader_text(after, markdown=True)) is not held
     report, _ = assess_fidelity(
-        input_pdf=source, output_pdf=after, structure_json=proposed, alt_entries=[],
+        input_pdf=source, output_pdf=after, structure_json=structure, alt_entries=[],
         validation_report={"compliant": True, "violations": []},
         tagging_metrics={"tables_tagged": 1, "table_readability": result.table_readability},
         classification="digital",
@@ -340,7 +304,7 @@ async def test_only_severe_disorder_blocks_headers_and_release(tmp_path, order, 
     assert ("table_readability" in release_hold_reasons(compliant=True, checks=report["checks"])) is held
 
 
-async def test_isolated_severe_disorder_does_not_block_model_or_deterministic_headers(tmp_path):
+async def test_isolated_severe_disorder_does_not_block_headers(tmp_path):
     source = tmp_path / "input.pdf"
     text = "alpha beta gamma delta\nepsilon zeta eta theta"
     structure = _fixture(
@@ -348,16 +312,11 @@ async def test_isolated_severe_disorder_does_not_block_model_or_deterministic_he
         style="bold", row_height=90, rule="60 690 m 580 690 l S",
     )
     table = structure["elements"][0]
-    table["review_id"] = "review-0"
     table["cells"][3]["text"] = "theta eta zeta epsilon delta gamma beta alpha"
-    for model in (False, True):
-        proposed = structure
-        if model:
-            proposed, _ = queue_table_decisions(
-                structure,
-                [dict(table_review_id="review-0", page=1, action="set_table_headers", header_rows=[0])],
-            )
-        after = tmp_path / f"after-{model}.pdf"
-        result = await tagger.tag_pdf(source, after, proposed, [], language="en")
+    for given in (False, True):
+        if given:
+            give_headers(table, rows=[0])
+        after = tmp_path / f"after-{given}.pdf"
+        result = await tagger.tag_pdf(source, after, structure, [], language="en")
         assert not result.table_readability
         assert "<th>" in screen_reader_text(after, markdown=True)

@@ -16,9 +16,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models import AltTextEntry, Base, Job, JobStep, ReviewTask
-from app.pipeline import alt_text, orchestrator
+from app.pipeline import orchestrator
+from app.pipeline.alt_text import AltTextResult
 from app.pipeline.fidelity import assess_fidelity
-from app.pipeline.structure import FigureInfo
 from app.pipeline.tagger import tag_pdf
 from tests.test_tagger_scan_figures import DRAWING, ocrmypdf_scan, scan_elements
 
@@ -134,63 +134,11 @@ def _figure_alts(pdf_path: Path) -> list[str | None]:
 # ── The alt-text step ────────────────────────────────────────────────────
 
 
-def _png(path: Path) -> Path:
-    from PIL import Image
-
-    Image.new("RGB", (4, 4), "white").save(path)
-    return path
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "case",
-    ["empty_model_text", "image_missing", "unreadable_decision", "no_decision"],
-)
-async def test_undescribed_figure_gets_no_text_and_waits_for_a_person(tmp_path, monkeypatch, case):
-    image = tmp_path / "figure.png"
-    if case != "image_missing":
-        _png(image)
-    figure = FigureInfo(index=0, path=image, caption=None, page=0, bbox=None)
-
-    async def fake_intelligence(*, figures, **_kwargs):
-        if case == "empty_model_text":
-            return [{"suggested_action": "set_alt_text", "alt_text": "", "confidence": "low"}]
-        if case == "unreadable_decision":
-            return [None]
-        return []
-
-    monkeypatch.setattr(alt_text, "generate_figures_intelligence", fake_intelligence)
-
-    [result] = await alt_text.generate_alt_text([figure], llm_client=None)
-
-    assert result.status == "pending_review"
-    assert result.generated_text == ""
-    [spec] = alt_text.figure_applied_change_specs(figures=[figure], alt_texts=[result])
-    assert spec["after"]["generated_text"] == ""
-    assert spec["reviewable"] is True
-
-
-@pytest.mark.asyncio
-async def test_undescribed_figure_with_a_caption_uses_the_caption(tmp_path, monkeypatch):
-    figure = FigureInfo(index=0, path=_png(tmp_path / "f.png"), caption="Figure 2. Enrollment by year")
-
-    async def no_text(*, figures, **_kwargs):
-        return [{"suggested_action": "set_alt_text", "alt_text": "", "confidence": "low"}]
-
-    monkeypatch.setattr(alt_text, "generate_figures_intelligence", no_text)
-
-    [result] = await alt_text.generate_alt_text([figure], llm_client=None)
-
-    assert result.status == "approved"
-    assert result.generated_text == "Figure 2. Enrollment by year"
-
-
-@pytest.mark.parametrize("auto_approve", [True, False])
 @pytest.mark.parametrize("placeholder", PLACEHOLDERS)
-def test_placeholder_alt_is_never_approved(placeholder, auto_approve):
+def test_placeholder_alt_is_never_approved(placeholder):
     alt = SimpleNamespace(generated_text=placeholder, status="approved")
 
-    status, text = orchestrator._alt_text_entry_state(alt, caption=None, auto_approve=auto_approve)
+    status, text = orchestrator._alt_text_entry_state(alt, caption=None)
 
     assert (status, text) == ("pending_review", "")
 
@@ -209,7 +157,30 @@ def test_described_and_decorative_figures_keep_their_decision(generated, caption
         status="rejected" if generated == "decorative" else "approved",
     )
 
-    assert orchestrator._alt_text_entry_state(alt, caption=caption, auto_approve=True) == expected
+    assert orchestrator._alt_text_entry_state(alt, caption=caption) == expected
+
+
+def test_step_result_accounts_for_every_figure():
+    alt_texts = [
+        AltTextResult(figure_index=0, generated_text="A bar chart of enrollment.", status="approved"),
+        AltTextResult(figure_index=1, generated_text="decorative", status="rejected"),
+        AltTextResult(figure_index=2, generated_text="", status="pending_review"),
+    ]
+    figures = [SimpleNamespace(index=i, path=f"{i}.png", caption=None) for i in range(3)]
+    rows = []
+
+    outcomes = orchestrator._record_figure_decisions(
+        SimpleNamespace(add=rows.append), "job-1", alt_texts, figures
+    )
+    result = orchestrator._alt_text_step_result(
+        count=len(alt_texts), outcomes=outcomes, reviewable_changes=0,
+        llm_usage=orchestrator._empty_llm_usage(),
+    )
+
+    assert [result[key] for key in ("count", "approved", "rejected", "needs_description")] == [3, 1, 1, 1]
+    assert sorted((row.figure_index, row.status) for row in rows) == [
+        (0, "approved"), (1, "rejected"), (2, "pending_review"),
+    ]
 
 
 # ── The tagger ───────────────────────────────────────────────────────────
@@ -372,11 +343,11 @@ def test_a_figure_read_as_its_own_text_needs_only_a_persons_description(tmp_path
 
 
 async def _tag_and_release(
-    tmp_path: Path, monkeypatch, entry: dict, alt_text_result: dict | None = None,
+    tmp_path: Path, monkeypatch, entry: dict,
     *, build_pdf=_figure_pdf, structure: dict = FIGURE_STRUCTURE,
 ) -> tuple[Job, list, Path]:
     """Run tagging, fidelity and the release decision with the real tagger and
-    fidelity; veraPDF and the model-backed pretag steps are stand-ins."""
+    fidelity; veraPDF is a stand-in."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     session_maker = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as conn:
@@ -389,28 +360,8 @@ async def _tag_and_release(
         # document on its own.
         return SimpleNamespace(compliant=True, violations=[], raw_report={"report": {"jobs": []}})
 
-    async def same_structure(**kwargs):
-        return kwargs["structure_json"], {"applied": False, "llm_usage": orchestrator._empty_llm_usage()}
-
-    async def same_pdf(**kwargs):
-        return kwargs["working_pdf"], {"applied": False, "llm_usage": orchestrator._empty_llm_usage()}
-
     monkeypatch.setattr(orchestrator, "validate_pdf", compliant)
     monkeypatch.setattr(orchestrator, "get_output_path", lambda _job_id, name: tmp_path / name)
-    monkeypatch.setattr(orchestrator, "_apply_pretag_grounded_text_resolutions", same_structure)
-    monkeypatch.setattr(orchestrator, "_apply_pretag_table_intelligence", same_structure)
-    monkeypatch.setattr(orchestrator, "_apply_pretag_widget_rationalization", same_pdf)
-    monkeypatch.setattr(orchestrator, "_apply_pretag_form_intelligence", same_pdf)
-    monkeypatch.setattr(
-        orchestrator,
-        "docling_pretag_ambiguity_router",
-        lambda **_kwargs: {"plan": {}, "table_targets": [], "widget_targets": [], "form_targets": []},
-    )
-
-    async def no_structure_changes(*, review_tasks, structure_json, **_kwargs):
-        return review_tasks, structure_json, []
-
-    monkeypatch.setattr(orchestrator, "auto_apply_structure_tasks", no_structure_changes)
     settings = SimpleNamespace(
         verapdf_path="verapdf",
         verapdf_flavour="ua1",
@@ -434,11 +385,6 @@ async def _tag_and_release(
         db.add(AltTextEntry(job_id="job-1", figure_index=0, image_path="figure.png", **entry))
         for step_name in ("tagging", "validation", "fidelity"):
             db.add(JobStep(job_id="job-1", step_name=step_name))
-        if alt_text_result is not None:
-            db.add(JobStep(
-                job_id="job-1", step_name="alt_text", status="complete",
-                result_json=json.dumps(alt_text_result),
-            ))
         await db.commit()
 
         await orchestrator.run_tagging_and_validation(
@@ -477,37 +423,6 @@ async def test_undescribed_figure_holds_the_document_until_a_person_describes_it
     assert job.status == "complete"
     assert _figure_alts(output) == ["A gray square"]
     assert not [row for row in rows if row.blocking]
-
-
-@pytest.mark.asyncio
-async def test_hold_names_figures_the_model_service_could_not_describe(tmp_path, monkeypatch):
-    failure = {"error": "HTTPStatusError", "status": 500}
-    job, rows, output = await _tag_and_release(
-        tmp_path / "outage",
-        monkeypatch,
-        {"generated_text": None, "status": "pending_review"},
-        alt_text_result={"count": 1, "service_failures": [{"figure_index": 0, **failure}]},
-    )
-
-    assert job.status == "manual_remediation"
-    assert _figure_alts(output) == [None]
-    [task] = [row for row in rows if row.task_type == "alt_text" and row.blocking]
-    metadata = json.loads(task.metadata_json)
-    assert metadata["figures_model_unavailable"] == 1
-    assert metadata["figures_awaiting_description"] == [
-        {"figure_index": 0, "page": 1, "model_service_failure": failure}
-    ]
-
-    _, rows, _ = await _tag_and_release(
-        tmp_path / "judged",
-        monkeypatch,
-        {"generated_text": None, "status": "pending_review"},
-        alt_text_result={"count": 1, "service_failures": []},
-    )
-    [judged] = [row for row in rows if row.task_type == "alt_text" and row.blocking]
-    assert json.loads(judged.metadata_json)["figures_model_unavailable"] == 0
-    # The person reads a different instruction for each cause.
-    assert judged.detail != task.detail
 
 
 @pytest.mark.asyncio

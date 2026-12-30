@@ -6,7 +6,6 @@ import { z } from "zod";
 import { JobBoard, LIMITS, MESSAGES } from "../src/board";
 import { jobBoard } from "../src/env";
 import { authenticate } from "../src/identity";
-import { handleApi } from "../src/user-api";
 import {
   alice,
   api,
@@ -188,10 +187,9 @@ describe("the budget", () => {
 
   it("shows what is left, and the pages still to be spent on", async () => {
     await createdJobId(await upload(undefined, "a.pdf", PDF, "&pages=12"));
-    await createdJobId(await upload(undefined, "b.pdf", PDF, "&pipeline=model_led&pages=30"));
-    await createdJobId(await upload(undefined, "quick.pdf", PDF, "&pipeline=standard&pages=500"));
-    await createdJobId(await upload(undefined, "uncounted.pdf", PDF, "&pipeline=model_led&pages=lots"));
-    await createdJobId(await upload(await signedIn(bob), "c.pdf", PDF, "&pipeline=model_led&pages=7"));
+    await createdJobId(await upload(undefined, "b.pdf", PDF, "&pages=30"));
+    await createdJobId(await upload(undefined, "uncounted.pdf", PDF, "&pages=lots"));
+    await createdJobId(await upload(await signedIn(bob), "c.pdf", PDF, "&pages=7"));
     expect(await read()).toEqual({ limit_usd: 5, remaining_usd: 3.75, pages_under_way: 42 });
     const task = await claim();
     await runner(`/tasks/${task?.job_id}/fail`, { method: "POST", lease: task?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
@@ -270,57 +268,15 @@ describe("the runner", () => {
     expect((await claim())?.job_id).toBe(first);
   });
 
-  it("works in the model-led way unless an upload asks for the quick one, and keeps to it", async () => {
-    const usual = await createdJobId(await upload());
-    const asked = await createdJobId(await upload(undefined, "quick.pdf", PDF, "&pipeline=standard"));
-    expect((await claim())?.pipeline).toBe("model_led");
-    const task = await claim();
-    expect([task?.job_id, task?.pipeline]).toEqual([asked, "standard"]);
-    expect([(await job(usual)).pipeline, (await job(asked)).pipeline]).toEqual(["model_led", "standard"]);
-    if (task === null) return;
-    // An interrupted job is tried again the same way.
-    expect((await runner(`/tasks/${asked}/release`, { method: "POST", lease: task.lease })).status).toBe(204);
-    expect((await claim())?.pipeline).toBe("standard");
-    expect((await upload(undefined, "x.pdf", PDF, "&pipeline=other")).status).toBe(422);
-  });
-
-  it("runs one person's model-led jobs a few at a time, and leaves places for other people", async () => {
+  it("works on one person's uploads a few at a time, and leaves places for other people", async () => {
     const mine: string[] = [];
-    for (let i = 0; i <= LIMITS.modelLedPerPerson; i += 1) mine.push(await createdJobId(await upload(undefined, `${i}.pdf`)));
+    for (let i = 0; i <= LIMITS.uploadsPerPerson; i += 1) mine.push(await createdJobId(await upload(undefined, `${i}.pdf`)));
     const taken = [];
-    for (let i = 0; i < LIMITS.modelLedPerPerson; i += 1) taken.push((await claim())?.job_id);
+    for (let i = 0; i < LIMITS.uploadsPerPerson; i += 1) taken.push((await claim())?.job_id);
     expect(mine).toEqual(expect.arrayContaining(taken));
     expect(await claim()).toBeNull();
     const theirs = await createdJobId(await upload(await signedIn(bob), "theirs.pdf"));
     expect((await claim())?.job_id).toBe(theirs);
-  });
-
-  it("keeps a place free of model-led jobs for quick ones", async () => {
-    const led: string[] = [];
-    // Two people take turns, and neither has more than one person may.
-    for (let i = 0; i <= LIMITS.modelLedAtOnce; i += 1) led.push(await createdJobId(await upload(await signedIn(i % 2 === 0 ? alice : bob), `${i}.pdf`)));
-    const plain = await createdJobId(await upload(undefined, "plain.pdf", PDF, "&pipeline=standard"));
-    await runInDurableObject(jobBoard(env), (_board, state) => {
-      for (const [order, id] of [...led, plain].entries()) {
-        state.storage.sql.exec("UPDATE jobs SET task_queued_at = ? WHERE id = ?", 1_000 + order, id);
-      }
-    });
-    const running = [];
-    for (let i = 0; i < LIMITS.modelLedAtOnce; i += 1) running.push(await claim());
-    expect(running.map((task) => task?.job_id)).toEqual(led.slice(0, -1));
-    expect((await claim())?.job_id).toBe(plain);
-    expect(await claim()).toBeNull();
-    await runner(`/tasks/${led[0]}/fail`, { method: "POST", lease: running[0]?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
-    expect((await claim())?.job_id).toBe(led.at(-1));
-  });
-
-  it("gives every upload the quick way of working while the model-led one is off", async () => {
-    const send = (options: string) => handleApi(
-      new Request(`${ORIGIN}/jobs?filename=a.pdf${options}`, { method: "POST", headers: { "content-length": "5" }, body: "%PDF-" }),
-      { ...env, MODEL_LED_JOBS: "off" }, "/jobs", { subject: alice, gatewayJwt: "token", gatewayExpiresAt: Date.now() + 24 * 3600_000 },
-    );
-    expect((await send("&pipeline=model_led")).status).toBe(409);
-    expect((await job(await createdJobId(await send("")))).pipeline).toBe("standard");
   });
 
   it("takes a job, relays its model calls as the person, and returns the result", async () => {
@@ -819,6 +775,25 @@ describe("review", () => {
       body: JSON.stringify({ type: "batch_edit", updated_at, edits: [{ change_id: 1, text: "Revised description" }] }),
     });
     expect(applied.status).toBe(200);
+  });
+
+  it("starts a change while as many uploads as may run are running, and no more uploads", async () => {
+    const id = await reviewable();
+    const uploads: string[] = [];
+    // Two people take turns, and neither has more than one person may.
+    for (let i = 0; i <= LIMITS.uploadsAtOnce; i += 1) uploads.push(await createdJobId(await upload(await signedIn(i % 2 === 0 ? alice : bob), `${i}.pdf`)));
+    await runInDurableObject(jobBoard(env), (_board, state) => {
+      for (const [order, upload] of uploads.entries()) state.storage.sql.exec("UPDATE jobs SET task_queued_at = ? WHERE id = ?", 1_000 + order, upload);
+    });
+    const running = [];
+    for (let i = 0; i < LIMITS.uploadsAtOnce; i += 1) running.push(await claim());
+    expect(running.map((task) => task?.job_id)).toEqual(uploads.slice(0, -1));
+    expect(await claim()).toBeNull();
+    await api(`/jobs/${id}/applied-changes/1/edit`, { method: "POST", headers: { origin: ORIGIN }, body: JSON.stringify({ text: "Enrollment by year" }) });
+    expect(await claim()).toMatchObject({ job_id: id, kind: "review" });
+    expect(await claim()).toBeNull();
+    await runner(`/tasks/${uploads[0]}/fail`, { method: "POST", lease: running[0]?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
+    expect((await claim())?.job_id).toBe(uploads.at(-1));
   });
 
   it("queues an edit as a re-run and returns to the result when the runner refuses it", async () => {

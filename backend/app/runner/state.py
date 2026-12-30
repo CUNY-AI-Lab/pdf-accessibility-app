@@ -5,17 +5,6 @@ database. Each lease has an isolated data root. Archives retain the deployed
 runner's relative layout and canonical file references; unpacking rebases
 file-reference columns and revision snapshot paths to the receiving attempt.
 Job files are removed after owned work, including cancelled threads, has joined.
-
-A shared cache keeps generated figure descriptions keyed by hashes of the
-image and exact model request, model ID, and prompt version. It stores no
-source document text, captions, images, or job identifiers. It lives at
-processing_dir.parent / "alt_text_cache.sqlite3" (/app/data in production),
-outside job archives. Entries expire 48 hours after storage; reads do not
-extend their lifetime. Expired rows are deleted on open, get, and put.
-The cache holds at most 2,000 descriptions of at most 4,096 UTF-8 bytes each;
-the SQLite file is capped at 16 MiB, with LRU eviction and full auto-vacuum.
-ALT_TEXT_CACHE_ENABLED=false disables all cache file creation, reads, and
-writes. It defaults to true. Disabling it leaves any existing file untouched.
 """
 
 import fcntl
@@ -131,7 +120,6 @@ def attempt_settings(settings: Settings, lease: str) -> Settings:
             "upload_dir": root / settings.upload_dir.name,
             "processing_dir": root / settings.processing_dir.name,
             "output_dir": root / settings.output_dir.name,
-            "alt_text_cache_dir": settings.alt_text_cache_dir or settings.processing_dir.parent,
         }
     )
 

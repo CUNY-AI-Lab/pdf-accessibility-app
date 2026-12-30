@@ -16,14 +16,11 @@ const PIPELINE_STEPS = [
   { icon: "M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2", label: "Classify", desc: "Detect document type" },
   { icon: "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z", label: "OCR", desc: "Extract text from scans" },
   { icon: "M3 3h18v18H3zM3 9h18M9 3v18", label: "Structure", desc: "Analyze layout" },
-  { icon: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z", label: "Alt Text", desc: "Describe images" },
+  { icon: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h5", label: "Pages", desc: "Fix and check each page" },
   { icon: "M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z", label: "Tag", desc: "Add PDF/UA tags" },
   { icon: "M9 12l2 2 4-4m6 2a9 9 0 1 1-18 0 9 9 0 0 1 18 0z", label: "Validate", desc: "Check compliance" },
   { icon: "M4 6h16M4 12h10M4 18h7", label: "Fidelity", desc: "Verify output quality" },
 ];
-
-/** Where the quick version describes images, the usual one works through every page. */
-const PAGES_STEP = { icon: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h5", label: "Pages", desc: "Fix and check each page" };
 
 export default function UploadPage() {
   const navigate = useNavigate();
@@ -33,13 +30,12 @@ export default function UploadPage() {
   useUnsavedWork(busy || retryableUploads(state).length > 0);
   const sent = state.items.filter(({ outcome }) => outcome.status === "accepted").length;
   const toSend = state.items.filter(({ outcome }) => outcome.status !== "refused").length;
-  const [quick, setQuick] = useState(false);
   // Pages in each chosen file, once counted; null when a file can't be counted.
   const [pageCounts, setPageCounts] = useState<ReadonlyMap<string, number | null>>(new Map());
   const budget = useBudget(state.items.length > 0);
   const unsent = retryableUploads(state);
   const counted = unsent.every(({ id }) => pageCounts.has(id));
-  const notice = busy || !counted ? null : budgetNotice(budget, unsent.map(({ id }) => pageCounts.get(id) ?? null), quick);
+  const notice = busy || !counted ? null : budgetNotice(budget, unsent.map(({ id }) => pageCounts.get(id) ?? null));
   const warning = notice?.level === "warning" ? notice.text : null;
   useEffect(() => { if (warning) announce(warning); }, [warning]);
   const dropzone = useRef<FileDropzoneHandle>(null);
@@ -62,7 +58,7 @@ export default function UploadPage() {
     if (read().requestId !== null || retryableUploads(read()).length === 0) return;
     const { length } = retryableUploads(read());
     announce(`Uploading ${length} ${pluralize(length, "file")}.`);
-    const result = await runUploadBatch(read, send, (file) => createJobs.mutateAsync({ file, quick, pages: pageCounts.get(uploadKey(file)) }), crypto.randomUUID());
+    const result = await runUploadBatch(read, send, (file) => createJobs.mutateAsync({ file, pages: pageCounts.get(uploadKey(file)) }), crypto.randomUUID());
     // A refused file was never sent; it does not hold the user on this page.
     if (result.items.every((item) => item.outcome.status === "accepted" || item.outcome.status === "refused")) {
       const jobs = result.items.flatMap((item) => item.outcome.status === "accepted" ? item.outcome.jobs : []);
@@ -100,27 +96,6 @@ export default function UploadPage() {
           onFiles={handleFiles}
           disabled={busy}
         />
-
-        <div className="mt-6 flex items-start gap-3 px-4 py-3 rounded-xl bg-cream border border-ink/6">
-          <input
-            id="quick-version"
-            type="checkbox"
-            checked={quick}
-            onChange={(event) => setQuick(event.target.checked)}
-            disabled={busy}
-            aria-describedby="quick-version-help"
-            className="mt-1 w-4 h-4 accent-accent"
-          />
-          <div>
-            <label htmlFor="quick-version" className="text-sm font-semibold text-ink">
-              Use the quick version
-            </label>
-            <p id="quick-version-help" className="text-sm text-ink-muted">
-              It's faster and uses much less of your model budget, but it makes more mistakes.
-              It doesn't check how each page would be read aloud.
-            </p>
-          </div>
-        </div>
 
         {/* Selected files list */}
         {state.items.length > 0 && (
@@ -223,9 +198,7 @@ export default function UploadPage() {
             What to expect
           </h2>
           <p className="text-sm text-ink-muted leading-relaxed max-w-md mx-auto">
-            {quick
-              ? <>Each PDF typically takes 1&ndash;3 minutes once it starts. </>
-              : "A short PDF takes a few minutes once it starts, and a long one can take an hour or more. "}
+            A short PDF takes a few minutes once it starts, and a long one can take an hour or more.
             You'll get an accessible PDF with proper structure tags, alt text for images, and a compliance report.
           </p>
         </div>
@@ -233,7 +206,7 @@ export default function UploadPage() {
         {/* Horizontal pipeline as connected steps */}
         <div className="rounded-xl border border-ink/6 bg-cream p-5">
           <div className="flex flex-wrap justify-center gap-3">
-            {PIPELINE_STEPS.map((step) => (step.label === "Alt Text" && !quick ? PAGES_STEP : step)).map((step, i) => (
+            {PIPELINE_STEPS.map((step, i) => (
               <div
                 key={step.label}
                 className="rounded-lg bg-paper-warm/50 px-4 py-4 text-center flex flex-col items-center gap-2 animate-fade-in min-w-[7rem] flex-1 max-w-[10rem]"

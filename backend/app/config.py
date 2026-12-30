@@ -45,10 +45,6 @@ class Settings(BaseSettings):
     # model, so requests ask for json_object and state the schema instead.
     llm_json_schema: bool = False
     llm_cache_breakpoints: bool = False
-    # Requests ask about a page's form fields in batches and show bookmarks a
-    # sample of page images.
-    llm_page_candidate_batch_size: int = 12
-    llm_bookmark_preview_pages: int = 4
     # Includes base64 images, all prompt text, history and the response schema.
     llm_max_request_bytes: int = Field(default=DEFAULT_LLM_MAX_REQUEST_BYTES, ge=64 * 1024)
     # The model thinks before it answers, and the thinking counts as output.
@@ -57,26 +53,10 @@ class Settings(BaseSettings):
     # 84-page report's headings, took 62 s, and the longest about a table
     # (7,269 tokens) took 35 s.
     llm_timeout: int = 180
-    llm_pretag_timeout: int = 90
-    # One table or field at a time, after its page's batch call. The longest
-    # such answer, 5,548 tokens, needs about 27 s.
-    llm_pretag_fallback_timeout: int = 60
     llm_strict_validation: bool = True
-    auto_approve_generated_alt_text: bool = True
-    skip_alt_text_generation: bool = False
-    alt_text_max_concurrency: int = 8
-    alt_text_global_max_concurrency: int = 12
-    alt_text_cache_enabled: bool = True
-    alt_text_cache_dir: Path | None = None
     auto_apply_llm_font_map: bool = True
-    auto_apply_grounded_text: bool = True
-    auto_apply_table_intelligence: bool = True
-    auto_apply_form_intelligence: bool = True
     assist_toc_with_llm: bool = True
-    assist_title_with_llm: bool = True
-    assist_bookmarks_with_llm: bool = True
     # Model-led remediation: models fix every page with tools, others check it.
-    use_model_led_harness: bool = False
     # Requests each model may have open at once for one document.
     llm_harness_workers: int = 24
     # Models that read every page in turn, separated by commas. One named twice
@@ -114,12 +94,8 @@ class Settings(BaseSettings):
     ocr_language: str = "eng"
     ocr_rotate_pages: bool = True
     ocr_deskew: bool = True
-    font_remediation_enable_force_ocr: bool = False
-    font_remediation_allow_ocr_on_digital: bool = False
-    font_remediation_ocr_max_pages: int = 40
     # Pages the OCR font mapping reads to recover Unicode no font data gives.
     font_remediation_ocr_tounicode_max_pages: int = 300
-    font_remediation_ocr_suspect_max_pages: int = 200
 
     # Subprocess timeouts (seconds)
     subprocess_timeout_ocr: int = 900  # 15 min — large scanned PDFs
@@ -153,7 +129,6 @@ class Settings(BaseSettings):
 
     # LLM retry
     llm_max_retries: int = 3
-    llm_pretag_max_retries: int = 0
     llm_retry_backoff_base: float = 2.0
     llm_retry_max_backoff_seconds: float = 60.0
     llm_max_concurrency: int = 4

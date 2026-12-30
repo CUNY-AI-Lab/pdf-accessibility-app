@@ -10,9 +10,8 @@ import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models import Base, Job, JobStep
-from app.pipeline import alt_text, orchestrator, tagger
+from app.pipeline import orchestrator, tagger
 from app.pipeline.author_structure import apply_author_structure, read_author_structure
-from app.pipeline.structure import FigureInfo
 from app.pipeline.validator import ValidationResult
 from app.services.structure_text import screen_reader_text
 from tests.test_orchestrator_release_decision import _RecordingJobManager
@@ -82,31 +81,6 @@ async def test_author_figure_geometry_description_and_placeholder(tmp_path, monk
     other = copy.deepcopy(structure)
     other['elements'][0]['bbox'] = dict(l=100, b=100, r=150, t=150)
     assert not apply_author_structure(other, evidence)['elements'][0].get('author_alt')
-    if not placeholder:
-        async def no_model(**kwargs):
-            pytest.fail('Author description should avoid the model')
-        monkeypatch.setattr(alt_text, 'generate_figures_intelligence', no_model)
-        results = await alt_text.generate_alt_text(
-            [FigureInfo(0, tmp_path / 'missing.png', page=0)], SimpleNamespace(model=None),
-            structure=enriched,
-        )
-        assert results[0].generated_text == description
-        assert results[0].status == 'approved'
-    if kind == 'file_name':
-        # A file name is no description: the figure is described as usual.
-        image = tmp_path / 'figure.png'
-        image.write_bytes(b'png')
-        asked = []
-        async def model(**kwargs):
-            asked.extend(figure.index for figure in kwargs['figures'])
-            return [{'suggested_action': 'set_alt_text', 'confidence': 'high',
-                     'alt_text': 'A gray square on a white page.'}]
-        monkeypatch.setattr(alt_text, 'generate_figures_intelligence', model)
-        results = await alt_text.generate_alt_text(
-            [FigureInfo(0, image, page=0)], SimpleNamespace(model=None), structure=enriched,
-        )
-        assert asked == [0]
-        assert results[0].generated_text == 'A gray square on a white page.'
     await tagger.tag_pdf(source, output, enriched)
     with pikepdf.open(output) as pdf:
         figure = _first_struct_elem(pdf.Root.StructTreeRoot, 'Figure')

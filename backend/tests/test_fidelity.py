@@ -1188,68 +1188,6 @@ def test_table_semantics_risk_ignores_simple_regular_table():
     assert risk["targets"] == []
 
 
-def test_table_semantics_risk_downgrades_llm_confirmed_header_patterns():
-    risk = _table_semantics_risk(
-        {
-            "elements": [
-                {
-                    "type": "table",
-                    "page": 0,
-                    "review_id": "review-1",
-                    "num_rows": 10,
-                    "num_cols": 8,
-                    "table_llm_confirmed": True,
-                    "table_llm_confidence": "high",
-                    "table_llm_action": "set_table_headers",
-                    "cells": [
-                        {"row": 0, "col": 0, "text": "Hdr", "column_header": True, "row_header": True},
-                        {"row": 0, "col": 1, "text": "Col1", "column_header": True},
-                        {"row": 1, "col": 0, "text": "Row1", "row_header": True},
-                        {"row": 1, "col": 1, "text": "Val"},
-                        {"row": 0, "col": 2, "text": "Col2", "column_header": True, "col_span": 2},
-                    ],
-                }
-            ]
-        }
-    )
-
-    assert risk["complex_tables"] == 0
-    assert risk["high_risk_tables"] == 0
-    assert risk["targets"] == []
-    assert risk["risk_score"] == 0.0
-    assert risk["table_count"] == 1
-
-
-def test_table_semantics_risk_keeps_sparse_text_risk_even_when_llm_confirmed():
-    risk = _table_semantics_risk(
-        {
-            "elements": [
-                {
-                    "type": "table",
-                    "page": 0,
-                    "review_id": "review-2",
-                    "num_rows": 10,
-                    "num_cols": 8,
-                    "table_llm_confirmed": True,
-                    "table_llm_confidence": "high",
-                    "table_llm_action": "confirm_current_headers",
-                    "cells": [
-                        {"row": 0, "col": 0, "text": "Hdr", "column_header": True, "row_header": True},
-                        {"row": 0, "col": 1, "text": "", "column_header": True},
-                        {"row": 1, "col": 0, "text": "", "row_header": True},
-                        {"row": 1, "col": 1, "text": ""},
-                    ],
-                }
-            ]
-        }
-    )
-
-    assert risk["complex_tables"] == 1
-    assert risk["high_risk_tables"] == 0
-    assert risk["targets"][0]["risk_reasons"] == ["sparse cell text"]
-    assert risk["targets"][0]["llm_confirmed"] is True
-
-
 def test_fidelity_flags_high_risk_complex_tables(monkeypatch, tmp_path):
     monkeypatch.setattr(fidelity, "_extract_pdf_text_sample", lambda path: "program students history 45")
     monkeypatch.setattr(fidelity, "_sample_visual_ink", lambda path: {

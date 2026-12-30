@@ -4,7 +4,7 @@ The backend is a Python pipeline imported in-process by the v2 runner and
 evaluation scripts. It owns:
 
 - the remediation pipeline
-- semantic adjudication and grounding
+- the model's work on each page
 - PDF writing
 - validation and fidelity checks
 - user-visible review surface selection
@@ -17,7 +17,7 @@ backend/
   app/
     runner/      Worker task claims, per-task databases, and view publication
     pipeline/    classify, ocr, structure, tag, validate, fidelity
-    services/    LLM client, semantic units, previews, form helpers, storage
+    services/    the model's loop and tools, LLM client, previews, storage
     models.py    SQLAlchemy models
     config.py    settings
   scripts/       corpus benchmarks and docs generators
@@ -31,21 +31,11 @@ backend/
 - [app/pipeline/validator.py](app/pipeline/validator.py)
 - [app/pipeline/fidelity.py](app/pipeline/fidelity.py)
 
-## Semantic layer
+## The model's work
 
-The semantic layer is generic-first, not element-type specific.
-
-Shared pieces:
-- [app/services/semantic_units.py](app/services/semantic_units.py)
-- [app/services/intelligence_semantics.py](app/services/intelligence_semantics.py)
-- [app/services/document_intelligence_models.py](app/services/document_intelligence_models.py)
-
-Wrappers over the shared engine:
-- [app/services/intelligence_pages.py](app/services/intelligence_pages.py)
-- [app/services/intelligence_tables.py](app/services/intelligence_tables.py)
-- [app/services/intelligence_forms.py](app/services/intelligence_forms.py)
-- [app/services/intelligence_figures.py](app/services/intelligence_figures.py)
-- [app/services/intelligence_toc.py](app/services/intelligence_toc.py)
+A model works on every page with tools, and each page is read back against its
+picture. [docs/model-led-harness.md](../docs/model-led-harness.md) describes it
+and lists the files.
 
 ## LLM transport
 
@@ -69,9 +59,6 @@ Main files:
 - [app/services/intelligence_llm_utils.py](app/services/intelligence_llm_utils.py)
 
 The same backend settings drive both the real app and the benchmark scripts. If `DOCLING_SERVE_URL` is set, the structure step uses that server; otherwise it falls back to local Docling.
-
-Alt-text concurrency is page-level and bounded per PDF by `ALT_TEXT_MAX_CONCURRENCY`.
-The global alt-text cap, `ALT_TEXT_GLOBAL_MAX_CONCURRENCY`, prevents batch uploads from multiplying per-PDF concurrency into unbounded provider work.
 
 On Apple Silicon, the recommended local setup is `docling-serve` with `DOCLING_DEVICE=mps`. That accelerates structure extraction, but the tagging/writer step in [app/pipeline/tagger.py](app/pipeline/tagger.py) remains CPU-bound.
 
@@ -160,13 +147,6 @@ cd backend
 PYTHONPATH=. uv run python scripts/corpus_benchmark.py --exclude-wac
 ```
 
-Use the `assistive-core` profile when you want the full workflow semantics while temporarily skipping only the figure alt-text branch:
-
-```bash
-cd backend
-PYTHONPATH=. uv run python scripts/corpus_benchmark.py --profile assistive-core --exclude-wac
-```
-
 Round-trip strip step for gold accessible PDFs:
 
 ```bash
@@ -191,13 +171,6 @@ Round-trip corpus benchmark:
 ```bash
 cd backend
 PYTHONPATH=. uv run python scripts/roundtrip_corpus_benchmark.py
-```
-
-The round-trip corpus runner defaults to the `assistive-core` profile. That profile runs the full workflow except for the figure alt-text branch, so validation, fidelity, review surfaces, grounded text, tables, widget cleanup, and form labeling all remain in the loop. Use the full workflow only when you specifically want to include figure/alt-text behavior:
-
-```bash
-cd backend
-PYTHONPATH=. uv run python scripts/roundtrip_corpus_benchmark.py --workflow-profile full
 ```
 
 Adobe Accessibility Checker is available as a local benchmark-only check. It uploads the candidate PDF to Adobe and consumes one Adobe PDF Services transaction, so it is intentionally not wired into the app runtime:

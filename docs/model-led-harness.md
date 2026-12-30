@@ -1,19 +1,13 @@
 # Model-led remediation
 
-In this version a model decides how each page should be read aloud and changes the tags with
-tools. Code still writes the PDF, and the result is read twice against the page's picture
-before a page passes.
+A model decides how each page should be read aloud and changes the tags with tools. Code still
+writes the PDF, and the result is read twice against the page's picture before a page passes.
 
-Uploads use it unless they ask for the quick version (`?pipeline=standard`), which the upload
-page has a checkbox for. That holds while the Worker's `MODEL_LED_JOBS` is `on`; with it off,
-every upload gets the quick version. The Worker hands out five model-led jobs at a time
-(`modelLedAtOnce`), so one of the six places stays free for quick uploads and review changes, and
-three at a time for one person (`modelLedPerPerson`). A runner used without the Worker needs
-`USE_MODEL_LED_HARNESS=true`.
+This covers figures, tables, reading order, headings, title and bookmarks. Text recognition,
+layout, tagging, the PDF/UA check and the fidelity checks are separate steps.
 
-It replaces the app's separate model steps for figures, tables, reading order, headings, title
-and bookmarks. Text recognition, layout, tagging, the PDF/UA check and the fidelity checks stay
-as they are.
+The Worker hands out five PDFs at a time (`uploadsAtOnce`), so one of the six places stays free
+for review changes, and three at a time for one person (`uploadsPerPerson`).
 
 ## How a document goes through
 
@@ -255,8 +249,6 @@ A file that would need a different repair to meet PDF/UA is held.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `MODEL_LED_JOBS` (Worker) | off when unset; `on` in production | `on` gives uploads this version unless they ask for the quick one |
-| `USE_MODEL_LED_HARNESS` | `false` | Turns this version on for every job |
 | `LLM_MODEL` | `inkling-2-small` | The fixer |
 | `LLM_HARNESS_REVIEW_MODELS` | `inkling-2-small,inkling-2-small` | Who reads each page, in turn. A model named twice reads twice |
 | `LLM_HARNESS_JUDGE_MODEL` | empty | Who decides whether a reported problem is real. Empty: a reader that did not report it |
@@ -321,5 +313,4 @@ and cost the same (December 2026).
 ## Testing it
 
 `scripts/eval_harness_corpus.py` runs this step alone on documents whose layout is already saved.
-`scripts/pipeline_bench.py` runs the whole pipeline and uses this version when
-`USE_MODEL_LED_HARNESS=true`.
+`scripts/pipeline_bench.py` runs the whole pipeline.

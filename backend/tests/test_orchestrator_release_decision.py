@@ -18,9 +18,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models import Base, Job, JobStep, ReviewTask
 from app.pipeline import orchestrator
+from app.pipeline.tagger import TaggingResult
 
 TAGGED = "accessible_sample.pdf"
-AUTO_REVIEW = "accessible_auto_review_sample.pdf"
 FONT_MAP = "font_map_candidate.pdf"
 
 
@@ -30,15 +30,6 @@ class _RecordingJobManager:
 
     def emit_progress(self, job_id: str, **event_data):
         self.events.append({"job_id": job_id, **event_data})
-
-
-def _audit(**overrides):
-    return {
-        "applied": False,
-        "applied_count": 0,
-        "llm_usage": orchestrator._empty_llm_usage(),
-        **overrides,
-    }
 
 
 def _blocking(task_type: str = "table_semantics") -> dict[str, object]:
@@ -87,7 +78,6 @@ async def _run_release(
     compliant: dict[str, bool],
     fidelity_tasks: dict[str, list[dict[str, object]]],
     structure_json: dict | None = None,
-    auto_structure_specs: list[dict[str, object]] | None = None,
     font_map_candidate: bool = False,
     fidelity_checks: list[dict[str, object]] | None = None,
 ):
@@ -128,21 +118,7 @@ async def _run_release(
     async def fake_tag_pdf(*, output_path, **_kwargs):
         _write_pdf(output_path)
         tagged_names.append(Path(output_path).name)
-        return SimpleNamespace(
-            output_path=output_path,
-            tags_added=1,
-            lang_set=True,
-            struct_elems_created=1,
-            headings_tagged=0,
-            figures_tagged=0,
-            decorative_figures_artifacted=0,
-            tables_tagged=0,
-            lists_tagged=0,
-            text_as_tagged=None,
-            links_tagged=0,
-            bookmarks_added=0,
-            title_set=True,
-        )
+        return TaggingResult(output_path=output_path, tags_added=1)
 
     def fake_assess_fidelity(*, output_pdf, **_kwargs):
         tasks = [dict(task) for task in fidelity_tasks.get(Path(output_pdf).name, [])]
@@ -150,24 +126,6 @@ async def _run_release(
         if fidelity_checks is not None:
             report["checks"] = fidelity_checks
         return report, tasks
-
-    async def fake_grounded_text(**kwargs):
-        return kwargs["structure_json"], _audit(applied_code_text_count=0)
-
-    async def fake_table_intelligence(**kwargs):
-        return kwargs["structure_json"], _audit(confirmed_count=0, set_headers_count=0)
-
-    async def fake_widget_rationalization(**kwargs):
-        return kwargs["working_pdf"], _audit()
-
-    async def fake_form_intelligence(**kwargs):
-        return kwargs["working_pdf"], _audit()
-
-    async def fake_auto_structure(*, review_tasks, structure_json, **_kwargs):
-        if not auto_structure_specs:
-            return review_tasks, structure_json, []
-        changed = {**structure_json, "auto_applied": True}
-        return review_tasks, changed, list(auto_structure_specs)
 
     async def fake_font_map(*, review_tasks, current_validation, **_kwargs):
         audit = {"enabled": True, "attempted": font_map_candidate, "applied": False, "reason": ""}
@@ -183,25 +141,6 @@ async def _run_release(
     monkeypatch.setattr(orchestrator, "tag_pdf", fake_tag_pdf)
     monkeypatch.setattr(orchestrator, "assess_fidelity", fake_assess_fidelity)
     monkeypatch.setattr(orchestrator, "get_output_path", lambda _job_id, name: tmp_path / name)
-    monkeypatch.setattr(
-        orchestrator, "_apply_pretag_grounded_text_resolutions", fake_grounded_text
-    )
-    monkeypatch.setattr(orchestrator, "_apply_pretag_table_intelligence", fake_table_intelligence)
-    monkeypatch.setattr(
-        orchestrator, "_apply_pretag_widget_rationalization", fake_widget_rationalization
-    )
-    monkeypatch.setattr(orchestrator, "_apply_pretag_form_intelligence", fake_form_intelligence)
-    monkeypatch.setattr(
-        orchestrator,
-        "docling_pretag_ambiguity_router",
-        lambda **_kwargs: {
-            "plan": {},
-            "table_targets": [],
-            "widget_targets": [],
-            "form_targets": [],
-        },
-    )
-    monkeypatch.setattr(orchestrator, "auto_apply_structure_tasks", fake_auto_structure)
     monkeypatch.setattr(orchestrator, "_attempt_auto_llm_font_map", fake_font_map)
 
     settings = SimpleNamespace(
@@ -310,44 +249,6 @@ async def test_noncompliant_output_is_held_even_when_fidelity_passes(tmp_path, m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("auto_compliant", "auto_tasks", "expected_output", "expected_status"),
-    [
-        # Compliant with fewer blockers: the auto-structure retry replaces the first output.
-        (True, [], AUTO_REVIEW, "complete"),
-        # Fewer blockers but not compliant: the first output stays and the job is held.
-        (False, [], TAGGED, "manual_remediation"),
-        # Compliant but no fewer blockers: the first output stays.
-        (True, [_blocking("table_semantics")], TAGGED, "manual_remediation"),
-    ],
-)
-async def test_auto_structure_retry_is_adopted_only_when_compliant_and_better(
-    tmp_path,
-    monkeypatch,
-    auto_compliant,
-    auto_tasks,
-    expected_output,
-    expected_status,
-):
-    job, review_rows, tagged = await _run_release(
-        tmp_path,
-        monkeypatch,
-        compliant={TAGGED: True, AUTO_REVIEW: auto_compliant},
-        fidelity_tasks={TAGGED: [_blocking("table_semantics")], AUTO_REVIEW: auto_tasks},
-        structure_json={"elements": [{"type": "paragraph", "text": "Body", "page": 0}]},
-        auto_structure_specs=[{"task_type": "table_semantics", "title": "Set table headers"}],
-    )
-
-    assert tagged == [TAGGED, AUTO_REVIEW]
-    assert Path(job.output_path).name == expected_output
-    assert job.status == expected_status
-    assert bool(json.loads(job.structure_json).get("auto_applied")) is (
-        expected_output == AUTO_REVIEW
-    )
-    assert len(review_rows) == (0 if expected_status == "complete" else 1)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
     ("candidate_tasks", "expected_output", "expected_status"),
     [
         ([], FONT_MAP, "complete"),
@@ -429,23 +330,3 @@ async def test_verapdf_failure_has_visible_validation_tasks(tmp_path, monkeypatc
     assert job.status == "manual_remediation"
     assert [(row.task_type, row.blocking) for row in rows] == [(task_type, True)]
     assert rows[0].title and rows[0].detail
-
-
-@pytest.mark.asyncio
-async def test_model_adjudication_cannot_turn_an_advisory_into_a_hold(tmp_path, monkeypatch):
-    async def adjudicate(*, review_tasks, fidelity_report, **_kwargs):
-        task = _blocking("content_fidelity")
-        task["metadata"] = {"grounded_text_llm_adjudicated": True}
-        review_tasks.append(task)
-        fidelity_report["checks"].append({"check": "grounded_text_fidelity", "status": "fail"})
-        return review_tasks, fidelity_report, {}
-
-    monkeypatch.setattr(orchestrator, "_adjudicate_grounded_text_candidates", adjudicate)
-    job, rows, _ = await _run_release(
-        tmp_path, monkeypatch, compliant={TAGGED: True}, fidelity_tasks={TAGGED: []},
-    )
-    assert job.status == "complete"
-    assert len(rows) == 1 and rows[0].blocking is False
-    assert json.loads(job.fidelity_json)["checks"] == [
-        {"check": "grounded_text_fidelity", "status": "warning"},
-    ]

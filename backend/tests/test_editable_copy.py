@@ -132,6 +132,11 @@ async def _run(tmp_path: Path, monkeypatch, source: Path, *, passes: bool, kind:
     monkeypatch.setattr(orchestrator, "validate_pdf", validate)
     monkeypatch.setattr(orchestrator, "assess_fidelity", lambda **kwargs: ({"checks": []}, []))
     monkeypatch.setattr(orchestrator, "run_ocr", recognize)
+    # Which file goes on, before its characters are repaired.
+    async def as_it_is(path: Path, _output: Path) -> Path:
+        return path
+
+    monkeypatch.setattr(orchestrator, "with_readable_characters", as_it_is)
     monkeypatch.setattr(orchestrator, "extract_structure", extract)
     monkeypatch.setattr(orchestrator, "create_job_dir", lambda _: tmp_path)
     monkeypatch.setattr(orchestrator, "get_output_path", lambda _, name: tmp_path / name)

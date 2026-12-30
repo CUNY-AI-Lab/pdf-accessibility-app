@@ -385,19 +385,11 @@ def _draw_grid(path: Path, words: list[list[str]]) -> Path:
 HOURS = [["Room", "Opens", ""], ["Library", "9:30", "daily"], ["Lab", "10:45", "weekdays"], ["Studio", "12:15", ""]]
 
 
-@pytest.mark.parametrize("before", ["guessed", "chosen"])
-async def test_a_table_has_the_headers_the_model_gave_it_or_none(tmp_path: Path, before: str) -> None:
-    """The draft guesses at headers, or an earlier step chose some. From there
-    on the model decides."""
+async def test_a_table_has_the_headers_the_model_gave_it_or_none(tmp_path: Path) -> None:
+    """The draft guesses at headers. From there on the model decides."""
     grades = [["MIDTERM", "FINAL"], ["98", "87"], ["76", "65"], ["54", "43"]]
-    more: dict[str, Any] = {}
-    if before == "chosen":
-        grades[0] = ["Midterm", "Final"]
-        more["table_llm_decisions"] = [
-            {"suggested_action": "set_table_headers", "header_rows": [0], "row_header_columns": []}
-        ]
     top = "".join(f"<th>{word}</th>" for word in grades[0])
-    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", grades), _structure([_grid(grades, **more)]))
+    plan = await _compiled(_draw_grid(tmp_path / "t.pdf", grades), _structure([_grid(grades)]))
     assert top in plan.reading(0)
 
     # The guess is part of the plan, so other changes leave it.

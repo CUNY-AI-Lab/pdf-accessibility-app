@@ -17,7 +17,6 @@ from app.pipeline.tagger_geometry import (
     _transform_point,
 )
 from app.pipeline.tagger_ownership import _content_targets, _owner_of, _upright
-from app.services.table_decisions import HEADER_FLAGS
 
 
 def _complete_table_grid_cells(
@@ -182,21 +181,6 @@ def _key_label(text: str) -> bool:
     p. 70"), as key-value extraction reads "Key: Value"."""
     text = " ".join(text.split())
     return text.endswith(":") and sum(ch.isalpha() for ch in text) >= 2 and len(text.split()) <= 6
-
-
-def _key_value_table(table: dict) -> bool:
-    """Two columns whose filled rows pair a key label with its value, nearly
-    all of them: a data table whose first column holds row headers (W3C
-    WAI tables tutorial, "Tables with one header")."""
-    cells = [c for c in table.get("cells", []) if isinstance(c, dict)]
-    if table.get("num_cols") != 2 or any(c.get(f) for c in cells for f in HEADER_FLAGS):
-        return False
-    rows: dict[int, dict[int, str]] = {}
-    for c in cells:
-        if text := str(c.get("text") or "").strip():
-            rows.setdefault(c.get("row", 0), {})[c.get("col", 0)] = text
-    pairs = [r for r in rows.values() if set(r) == {0, 1}]
-    return len(pairs) >= 2 and sum(_key_label(r[0]) for r in pairs) >= 0.8 * len(pairs)
 
 
 CODE = re.compile(r"(?=.*[A-Z0-9])[A-Z0-9][A-Z0-9.\-/]{0,9}")
@@ -569,10 +553,8 @@ def _table_summary_text(table_data: dict, *, num_rows: int, num_cols: int) -> st
     candidates = [
         table_data.get("table_summary"),
         table_data.get("summary"),
+        table_data.get("caption"),
     ]
-    if bool(table_data.get("table_llm_confirmed")):
-        candidates.append(table_data.get("table_llm_summary"))
-    candidates.append(table_data.get("caption"))
 
     content_summary = ""
     for candidate in candidates:

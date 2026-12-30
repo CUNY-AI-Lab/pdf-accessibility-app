@@ -270,7 +270,6 @@ Parallel corpus sweep:
 ```bash
 cd backend
 PYTHONPATH=. uv run python scripts/roundtrip_corpus_benchmark.py \
-  --workflow-profile assistive-core \
   --jobs 4
 ```
 
@@ -333,22 +332,6 @@ Run the round-trip corpus lane over every `*.roundtrip.json` manifest under
 ```bash
 cd backend
 PYTHONPATH=. uv run python scripts/roundtrip_corpus_benchmark.py
-```
-
-This runner defaults to the `assistive-core` remediation profile, which keeps the full downstream remediation and verification loop in place while skipping only figure alt-text generation:
-
-- TOC structure assistance
-- grounded text repair
-- table header intelligence
-- widget rationalization
-- form accessible-name intelligence
-- validation and fidelity/review surfaces
-
-Use the full workflow only when you specifically need figure/alt-text behavior:
-
-```bash
-cd backend
-PYTHONPATH=. uv run python scripts/roundtrip_corpus_benchmark.py --workflow-profile full
 ```
 
 The seeded corpus currently includes:

@@ -95,12 +95,6 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
               {job.file_size_bytes && (
                 <span>{formatBytes(job.file_size_bytes)}</span>
               )}
-              {job.pipeline === "standard" && (
-                <>
-                  <span className="opacity-30">&middot;</span>
-                  <span>Quick version</span>
-                </>
-              )}
               {job.page_count && (
                 <>
                   <span className="opacity-30">&middot;</span>

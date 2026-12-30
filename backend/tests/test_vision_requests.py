@@ -14,8 +14,6 @@ from PIL import Image
 from app.config import DEFAULT_LLM_MAX_REQUEST_BYTES, Settings
 from app.pipeline import ocr_vlm_plugin
 from app.pipeline.table_model import HttpReader
-from app.services.alt_text_cache import AltTextCache, request_input_hash
-from app.services.intelligence_figures import _CachedFigureRequest
 from app.services.llm_client import LlmClient
 from app.services.vision_requests import VisionRequestTooLarge, bound_vision_request
 
@@ -190,85 +188,6 @@ async def test_other_vision_transports_use_the_same_total_body_limit(
     assert len(request.content) < LIMIT
     with decoded(json.loads(request.content)["messages"][0]["content"][0]) as image:
         assert image.width < 1800
-
-
-@pytest.mark.asyncio
-async def test_description_cache_matches_the_resized_wire_input(
-    tmp_path, monkeypatch, oversized_crop
-):
-    from app.pipeline.structure import FigureInfo
-
-    path = tmp_path / "figure.png"
-    path.write_bytes(oversized_crop)
-    client = LlmClient("https://vision.test/v1", "", "vision", max_request_bytes=LIMIT)
-    adapter = _CachedFigureRequest(
-        client, AltTextCache(tmp_path / "cache.sqlite3"), FigureInfo(index=0, path=path), "test"
-    )
-    requests = []
-
-    async def post(url, *, json, headers):
-        requests.append(json)
-        return httpx.Response(
-            200,
-            json={"choices": [{"message": {"content": "{}"}}]},
-            request=httpx.Request("POST", url, json=json),
-        )
-
-    monkeypatch.setattr(client.client, "post", post)
-    try:
-        await adapter.chat_completion(
-            [{"role": "user", "content": [image_part(oversized_crop)]}], temperature=0
-        )
-    finally:
-        await client.close()
-    [body] = requests
-    assert adapter.input_hash == request_input_hash(
-        {key: value for key, value in body.items() if key != "model"}
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_cached_figure_request_keeps_the_clients_format_settings(
-    tmp_path, monkeypatch, oversized_crop
-):
-    from app.pipeline.structure import FigureInfo
-    from app.runner.client import Task, WorkerClient
-    from app.services.intelligence_llm_utils import request_llm_json
-    from app.services.llm_client import job_model_access, make_llm_client
-
-    path = tmp_path / "figure.png"
-    path.write_bytes(oversized_crop)
-    worker = WorkerClient("https://tools.test/pdf-accessibility/runner", "host-token")
-    task = Task.from_json({"job_id": "job-a", "kind": "process", "lease": "lease", "attempt": 1,
-                           "deadline": 4_102_444_800_000, "original_filename": "a.pdf"})
-    with job_model_access(worker.model_endpoint(task)):
-        client = make_llm_client(Settings(_env_file=None, llm_api_key="check-only"))
-    adapter = _CachedFigureRequest(
-        client, AltTextCache(tmp_path / "cache.sqlite3"), FigureInfo(index=0, path=path), "test"
-    )
-    formats = []
-
-    async def post(url, *, json, headers):
-        formats.append(json["response_format"]["type"])
-        return httpx.Response(
-            200,
-            json={"choices": [{"message": {"content": '{"decisions": []}'}}]},
-            request=httpx.Request("POST", url, json=json),
-        )
-
-    monkeypatch.setattr(client.client, "post", post)
-    try:
-        await request_llm_json(
-            llm_client=adapter, content=[{"type": "text", "text": "describe"}],
-            schema_name="decisions",
-            response_schema={"type": "object", "properties": {"decisions": {"type": "array"}},
-                             "required": ["decisions"]},
-        )
-    finally:
-        await client.close()
-        await worker.close()
-    assert formats == ["json_object"]
-    assert adapter.capability_scope == "https://tools.test/pdf-accessibility/runner/v1"
 
 
 def test_request_limit_setting_defaults_and_validation():

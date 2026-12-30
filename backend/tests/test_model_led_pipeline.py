@@ -101,7 +101,7 @@ async def test_a_person_can_rewrite_a_description_the_models_settled(
     monkeypatch.setattr(orchestrator, "assess_fidelity", lambda **kwargs: ({"checks": []}, []))
     monkeypatch.setattr(orchestrator, "create_job_dir", lambda _: tmp_path)
     monkeypatch.setattr(orchestrator, "get_output_path", lambda _, name: tmp_path / name)
-    settings = Settings(llm_api_key="check-only", use_model_led_harness=True)
+    settings = Settings(llm_api_key="check-only")
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

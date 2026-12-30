@@ -100,11 +100,11 @@ def test_what_a_step_had_already_saved_is_not_counted_twice() -> None:
         work.begin("structure")
         _answered(0.25)
         _answered(0.5)
-        saved = {"headings": 3, "structure_intelligence_llm_usage": {"request_count": 1, "cost_usd": 0.25}}
+        saved = {"headings": 3, "llm_usage": {"request_count": 1, "cost_usd": 0.25}}
         result = work.so_far(saved)
     assert result["headings"] == 3
-    assert result["llm_usage"]["request_count"] == 1
-    assert result["llm_usage"]["cost_usd"] == 0.5
+    assert result["llm_usage"]["request_count"] == 2
+    assert result["llm_usage"]["cost_usd"] == 0.75
 
 
 class _Run:
@@ -148,7 +148,7 @@ class _Run:
             for step in PIPELINE_STEPS:
                 db.add(JobStep(job_id="job", step_name=step))
             await db.commit()
-        settings = Settings(llm_api_key="check-only", use_model_led_harness=True)
+        settings = Settings(llm_api_key="check-only")
         await orchestrator.run_pipeline("job", maker, settings, self.progress)
         async with maker() as db:
             job = await db.get(Job, "job")

@@ -275,3 +275,34 @@ def test_generate_toc_group_intelligence_asks_the_model_about_the_toc_pages(monk
     assert result["entry_indexes"] == [1, 2]
     assert result["entry_types"] == {"1": "toc_item", "2": "toc_item_table"}
     assert result["caption_text_override"] == "TABLE OF CONTENTS"
+
+
+def test_toc_entries_without_a_kind_get_one_and_unlisted_rewordings_are_dropped(monkeypatch, tmp_path):
+    async def _fake_pages_request(**kwargs):
+        return {
+            "is_toc": True,
+            "confidence": "high",
+            "entry_indexes": [5, 6],
+            "entry_text_overrides": {"5": "Intro", "999": "Ignore me"},
+        }
+
+    monkeypatch.setattr("app.services.intelligence_toc.request_pdf_pages_json", _fake_pages_request)
+
+    result = asyncio.run(
+        generate_toc_group_intelligence(
+            pdf_path=tmp_path / "sample.pdf",
+            original_filename="doc.pdf",
+            candidate_group={
+                "caption_index": 4,
+                "pages": [1, 2],
+                "candidate_elements": [
+                    {"index": 5, "type": "paragraph", "text": "Intro .... 1"},
+                    {"index": 6, "type": "table", "text": "Appendix table"},
+                ],
+            },
+            llm_client=object(),
+        )
+    )
+
+    assert result["entry_types"] == {"5": "toc_item", "6": "toc_item_table"}
+    assert result["entry_text_overrides"] == {"5": "Intro"}

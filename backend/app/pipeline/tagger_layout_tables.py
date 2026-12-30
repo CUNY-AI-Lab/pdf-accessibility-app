@@ -7,12 +7,37 @@ tables, rubrics and continuation records can have all three.
 import re
 from collections import defaultdict
 
-from app.services.table_decisions import is_decided
+from app.services.table_decisions import has_headers, is_decided, is_layout
 
 BULLET = r"[•●◦▪■♦◆\-*+]"
 MARKER = re.compile(rf"^\s*({BULLET}|\d+[.)]|\d+(?:\.\d+)+\.?|[A-Za-z][.)])(?=\s|[A-Za-z])")
 LEADER = re.compile(r"(?:\.\s*){3,}\s*(?:\d+|[ivxlcdm]+)\s*$", re.I)
 CONTENTS = re.compile(r"^(?:table of contents|contents|list of (?:tables|figures)|inhalt|inhaltsverzeichnis|indhold)$", re.I)
+
+
+def _said_layout_plan(table: dict, continues: dict | None = None) -> dict | None:
+    """The layout of a table a fixer said is one: its cells' text, row by row.
+    The part of a table continued from the page before (_continued_table)
+    takes that table's layout instead of anything said of it alone."""
+    if table.get("_table_readability") or has_headers(table):
+        return None
+    if continues is None:
+        said = is_layout(table)
+    else:
+        said = bool((continues.get("_layout_table") or {}).get("said"))
+    rows = defaultdict(list)
+    for c in table.get("cells", []):
+        if isinstance(c, dict):
+            rows[c.get("row", 0)].append(c.get("col", 0))
+    if not said or not rows:
+        return None
+    groups = [[(row, col) for col in sorted(rows[row])] for row in sorted(rows)]
+    return {
+        "reason": "said to be a layout",
+        "order": "row",
+        "said": True,
+        "blocks": [{"role": "P", "groups": groups}],
+    }
 
 
 def _layout_table_plan(

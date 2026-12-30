@@ -66,7 +66,6 @@ export async function jobResponse(env: Env, job: JobRecord, includeStepResults: 
     ocr_language: job.ocrLanguage,
     page_count: job.pageCount,
     file_size_bytes: job.fileSizeBytes,
-    pipeline: job.pipeline,
     error: job.error,
     notice: job.notice,
     validation_compliant: job.validationCompliant,

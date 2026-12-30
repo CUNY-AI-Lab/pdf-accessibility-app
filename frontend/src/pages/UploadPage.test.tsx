@@ -97,21 +97,3 @@ it("removes refused and selected files and moves focus to the next control", () 
   expect(document.activeElement).toBe(dropzone());
   expect(network).not.toHaveBeenCalled();
 });
-
-it("asks for the quick version only while its box is ticked", async () => {
-  render();
-  const box = () => host.querySelector<HTMLInputElement>("input[type=checkbox]")!;
-  expect(box().checked).toBe(false);
-  expect(host.querySelector(`label[for=${box().id}]`)?.textContent).toContain("quick version");
-  pick(pdf("a.pdf", 10));
-  await act(async () => button("Start Processing").click());
-  expect(uploads()[0]).not.toContain("pipeline");
-  act(() => root.unmount());
-  root = createRoot(host);
-
-  render();
-  act(() => box().click());
-  pick(pdf("b.pdf", 10));
-  await act(async () => button("Start Processing").click());
-  expect(uploads()[1]).toContain("pipeline=standard");
-});

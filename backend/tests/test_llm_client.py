@@ -502,3 +502,25 @@ async def test_an_answer_that_breaks_off_is_not_taken_for_a_whole_one(last):
     with pytest.raises(httpx.RemoteProtocolError):
         await client.chat_completion([{"role": "user", "content": "Write them"}])
     await client.close()
+
+
+def _status_error(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://tools.test/v1/chat/completions")
+    return httpx.HTTPStatusError(
+        "error", request=request, response=httpx.Response(status, request=request),
+    )
+
+
+@pytest.mark.parametrize(
+    "exc,expected",
+    [
+        (_status_error(500), {"error": "HTTPStatusError", "status": 500}),
+        (_status_error(429), {"error": "HTTPStatusError", "status": 429}),
+        (httpx.ReadTimeout("slow"), {"error": "ReadTimeout", "status": None}),
+        # A rejected request or an unreadable answer is not an outage.
+        (_status_error(400), None),
+        (ValueError("Unexpected LLM response format"), None),
+    ],
+)
+def test_only_an_unanswered_request_is_a_service_failure(exc, expected):
+    assert model_service_failure(exc) == expected

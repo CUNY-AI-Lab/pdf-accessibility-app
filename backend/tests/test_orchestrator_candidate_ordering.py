@@ -14,7 +14,6 @@ from app.pipeline import orchestrator
 from app.pipeline.tagger import TaggingResult
 from app.pipeline.validator import ValidationResult, Violation
 from tests.test_orchestrator_release_decision import (
-    _audit,
     _blocking,
     _fidelity,
     _RecordingJobManager,
@@ -22,7 +21,7 @@ from tests.test_orchestrator_release_decision import (
 
 
 async def _run_ordering_flow(
-    tmp_path, monkeypatch, *, font_lane=False, accept_structure=True, font_map_rejection=None, review_edit=False,
+    tmp_path, monkeypatch, *, font_lane=False, font_map_rejection=None, review_edit=False, change_specs=None,
 ):
     input_pdf = tmp_path / "input.pdf"
     with pikepdf.new() as pdf:
@@ -35,8 +34,6 @@ async def _run_ordering_flow(
     async def tag(*, input_path, output_path, structure_json, **_kwargs):
         tag_inputs.append(Path(input_path))
         with pikepdf.open(input_path) as pdf:
-            if structure_json.get("auto_applied"):
-                pdf.docinfo["/AutoStructureApplied"] = "yes"
             pdf.save(output_path)
         return TaggingResult(output_path=Path(output_path), tags_added=1)
 
@@ -54,9 +51,8 @@ async def _run_ordering_flow(
     def fidelity(*, output_pdf, comparison_source_pdf, **_kwargs):
         fidelity_sources.append(Path(comparison_source_pdf))
         with pikepdf.open(output_pdf) as pdf:
-            auto_applied = str(pdf.docinfo.get("/AutoStructureApplied", "")) == "yes"
             font_mapped = str(pdf.docinfo.get("/FontMapApplied", "")) == "yes"
-        tasks = [] if (auto_applied and accept_structure) or font_mapped else [_blocking()]
+        tasks = [] if font_lane or font_mapped else [_blocking()]
         if font_map_rejection:
             tasks = [
                 {**_blocking("content_fidelity"), "source": source}
@@ -69,18 +65,6 @@ async def _run_ordering_flow(
                     else []
                 )
         return _fidelity(tasks), tasks
-
-    async def grounded(**kwargs):
-        return kwargs["structure_json"], _audit(applied_code_text_count=0)
-
-    async def tables(**kwargs):
-        return kwargs["structure_json"], _audit(confirmed_count=0, set_headers_count=0)
-
-    async def forms(**kwargs):
-        return kwargs["working_pdf"], _audit()
-
-    async def adjudicate(**kwargs):
-        return kwargs["review_tasks"], kwargs["fidelity_report"], {}
 
     async def lane(**kwargs):
         preprocessed = tmp_path / "lane_preprocessed.pdf"
@@ -100,15 +84,6 @@ async def _run_ordering_flow(
             "output_path": output,
             "structure_json": kwargs["structure_json"],
         }
-
-    async def auto_structure(**kwargs):
-        if font_map_rejection:
-            return kwargs["review_tasks"], kwargs["structure_json"], []
-        return (
-            kwargs["review_tasks"],
-            {**kwargs["structure_json"], "auto_applied": True},
-            [{"task_type": "table_semantics", "title": "Set table headers"}],
-        )
 
     async def font_map(*, output_pdf, **_kwargs):
         audit = {"enabled": not font_lane, "attempted": not font_lane, "applied": False}
@@ -138,15 +113,8 @@ async def _run_ordering_flow(
     monkeypatch.setattr(orchestrator, "validate_pdf", validate)
     monkeypatch.setattr(orchestrator, "assess_fidelity", fidelity)
     monkeypatch.setattr(orchestrator, "get_output_path", lambda _id, name: tmp_path / name)
-    monkeypatch.setattr(orchestrator, "_apply_pretag_grounded_text_resolutions", grounded)
-    monkeypatch.setattr(orchestrator, "_apply_pretag_table_intelligence", tables)
-    monkeypatch.setattr(orchestrator, "_apply_pretag_widget_rationalization", forms)
-    monkeypatch.setattr(orchestrator, "_apply_pretag_form_intelligence", forms)
-    monkeypatch.setattr(orchestrator, "_adjudicate_grounded_text_candidates", adjudicate)
-    monkeypatch.setattr(orchestrator, "docling_pretag_ambiguity_router", lambda **_kw: {})
     monkeypatch.setattr(orchestrator, "_font_remediation_lanes", lambda *_a, **_kw: (["embed_fonts"], []))
     monkeypatch.setattr(orchestrator, "_attempt_font_lane", lane)
-    monkeypatch.setattr(orchestrator, "auto_apply_structure_tasks", auto_structure)
     monkeypatch.setattr(orchestrator, "_attempt_auto_llm_font_map", font_map)
     settings = SimpleNamespace(
         verapdf_path="verapdf", verapdf_flavour="ua1", subprocess_timeout_validation=30,
@@ -180,7 +148,7 @@ async def _run_ordering_flow(
                 await apply_review_action(job=job, db=db, action="edit", change_id=1, text="New description")
             await orchestrator.run_tagging_and_validation(
                 job.id, db, settings, _RecordingJobManager(),
-                working_pdf=input_pdf, structure_json=structure,
+                working_pdf=input_pdf, structure_json=structure, pre_applied_change_specs=change_specs,
             )
             changes = (await db.execute(select(AppliedChange))).scalars().all()
             review_rows = (await db.execute(select(ReviewTask))).scalars().all()
@@ -190,7 +158,7 @@ async def _run_ordering_flow(
 
 
 @pytest.mark.asyncio
-async def test_structure_retry_preserves_selected_font_lane_output(tmp_path, monkeypatch):
+async def test_the_selected_font_lane_output_is_compared_and_released(tmp_path, monkeypatch):
     job, _, tag_inputs, fidelity_sources, _, _ = await _run_ordering_flow(
         tmp_path, monkeypatch, font_lane=True
     )
@@ -198,28 +166,22 @@ async def test_structure_retry_preserves_selected_font_lane_output(tmp_path, mon
     assert job.status == "complete"
     assert json.loads(job.validation_json)["remediation"]["font_remediation"]["applied"] is True
     assert tag_inputs[-1] == tmp_path / "lane_preprocessed.pdf"
-    assert fidelity_sources[-1] == tmp_path / "lane_preprocessed.pdf"
+    assert fidelity_sources == [tmp_path / "lane_preprocessed.pdf"]
     with pikepdf.open(job.output_path) as pdf:
         assert str(pdf.docinfo.get("/FontLaneApplied", "")) == "yes"
-        assert str(pdf.docinfo.get("/AutoStructureApplied", "")) == "yes"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("accept_structure", [True, False])
-async def test_font_map_uses_current_candidate_and_records_only_shipped_changes(
-    tmp_path, monkeypatch, accept_structure
-):
+async def test_an_adopted_font_map_keeps_the_candidates_changes(tmp_path, monkeypatch):
     job, changes, _, _, font_map_inputs, _ = await _run_ordering_flow(
-        tmp_path, monkeypatch, accept_structure=accept_structure
+        tmp_path, monkeypatch,
+        change_specs=[{"task_type": "table_semantics", "title": "Set table headers"}],
     )
 
     assert job.status == "complete"
-    expected_input = "accessible_auto_review_sample.pdf" if accept_structure else "accessible_sample.pdf"
-    assert font_map_inputs == [tmp_path / expected_input]
-    assert bool(json.loads(job.structure_json).get("auto_applied")) is accept_structure
-    assert [change.title for change in changes] == (["Set table headers"] if accept_structure else [])
+    assert font_map_inputs == [tmp_path / "accessible_sample.pdf"]
+    assert [change.title for change in changes] == ["Set table headers"]
     with pikepdf.open(job.output_path) as pdf:
-        assert (str(pdf.docinfo.get("/AutoStructureApplied", "")) == "yes") is accept_structure
         assert str(pdf.docinfo.get("/FontMapApplied", "")) == "yes"
 
 
