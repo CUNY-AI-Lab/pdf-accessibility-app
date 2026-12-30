@@ -26,7 +26,8 @@ read.
   `--out` folder.
 - **`--at-once 20`** is how many PDFs it keeps in line; it sends more as they
   finish. The app's limit is 50 for each person.
-- **`--version new`** uses the trial version, which costs more.
+- **`--version quick`** uses the quick version. It costs much less, but makes
+  more mistakes.
 - **`--retry`** sends the PDFs that could not be finished again.
 - It stops sending when your model budget is used up. Run it again once the
   budget resets.
@@ -51,7 +52,7 @@ and open your PDFs.
 
 | Request | What it does |
 |---|---|
-| `POST /jobs?filename=NAME.pdf` | Sends one PDF as the request body, with its `Content-Length`. Up to 100 MB. Add `&pipeline=model_led` for the trial version. Answers 201 with `{"jobs": [job]}`. |
+| `POST /jobs?filename=NAME.pdf` | Sends one PDF as the request body, with its `Content-Length`. Up to 100 MB. Add `&pipeline=standard` for the quick version. Answers 201 with `{"jobs": [job]}`. |
 | `GET /jobs` | All your PDFs: `{"jobs": [...], "total": n}`. |
 | `GET /jobs/ID` | One PDF, with its steps. |
 | `GET /jobs/ID/download` | The accessible PDF. |
@@ -81,7 +82,7 @@ request never reached the app.
 |---|---|
 | 400, 411, 413, 422 | The file or request is not acceptable. Sending it again will not help. |
 | 401, 403 | The key is wrong, has expired, or belongs to someone without access. |
-| 409 | The trial version is off. |
+| 409 | It isn't ready yet, or can't be done right now. `detail` says which. |
 | 429 | You have 50 PDFs in line. Send more as they finish. |
 | 503 | The line is full for everyone, or the service is briefly unavailable. Try again later. |
 

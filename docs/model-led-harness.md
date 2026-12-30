@@ -4,11 +4,12 @@ In this version a model decides how each page should be read aloud and changes t
 tools. Code still writes the PDF, and the result is read twice against the page's picture
 before a page passes.
 
-Uploads don't use it unless they ask. One upload can ask for it (`?pipeline=model_led`) while
-the Worker's `MODEL_LED_JOBS` is `on`, as it is in production for a trial. The upload page offers that to anyone who opens it with
-`?version=new`, and goes on offering it in that browser until opened with `?version=current`.
-The Worker hands out three such jobs at a time (`modelLedAtOnce`), so half of the six places
-stay free for everyone else. `USE_MODEL_LED_HARNESS=true` turns it on for every job of a runner.
+Uploads use it unless they ask for the quick version (`?pipeline=standard`), which the upload
+page has a checkbox for. That holds while the Worker's `MODEL_LED_JOBS` is `on`; with it off,
+every upload gets the quick version. The Worker hands out five model-led jobs at a time
+(`modelLedAtOnce`), so one of the six places stays free for quick uploads and review changes, and
+three at a time for one person (`modelLedPerPerson`). A runner used without the Worker needs
+`USE_MODEL_LED_HARNESS=true`.
 
 It replaces the app's separate model steps for figures, tables, reading order, headings, title
 and bookmarks. Text recognition, layout, tagging, the PDF/UA check and the fidelity checks stay
@@ -254,7 +255,7 @@ A file that would need a different repair to meet PDF/UA is held.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `MODEL_LED_JOBS` (Worker) | off when unset; `on` in production | `on` lets an upload ask for this version |
+| `MODEL_LED_JOBS` (Worker) | off when unset; `on` in production | `on` gives uploads this version unless they ask for the quick one |
 | `USE_MODEL_LED_HARNESS` | `false` | Turns this version on for every job |
 | `LLM_MODEL` | `inkling-2-small` | The fixer |
 | `LLM_HARNESS_REVIEW_MODELS` | `inkling-2-small,inkling-2-small` | Who reads each page, in turn. A model named twice reads twice |

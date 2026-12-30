@@ -45,8 +45,13 @@ export const LIMITS = {
   /** Files one person, and everyone together, may have waiting or being worked on. */
   activePerPerson: 50,
   activeGlobal: 500,
-  /** The runners hold six files. An hour-long model-led one never takes the last places. */
-  modelLedAtOnce: 3,
+  /**
+   * The runners hold six files. A model-led one can take an hour or more, so
+   * they leave a place for quick uploads and review changes, and one person's
+   * leave places for everyone else's.
+   */
+  modelLedAtOnce: 5,
+  modelLedPerPerson: 3,
   attempts: 2,
   leaseMs: 3 * MINUTE,
   /** How long models may work on one PDF. After that the runner keeps what is finished. */
@@ -780,7 +785,8 @@ export class JobBoard extends DurableObject<Env> {
 
   /**
    * Give a runner the first task in the line that it can take. A model-led
-   * file waits, and lets others by, while as many as may run are running.
+   * file waits, and lets others by, while as many as may run are running, in
+   * all or for its owner.
    */
   async claim(now: number, reviewActions: string[] = []): Promise<ClaimedTask | null> {
     this.sql.exec("UPDATE runner_contact SET asked_at = ? WHERE asked_at <= ?", now, now - MINUTE);
@@ -792,10 +798,12 @@ export class JobBoard extends DurableObject<Env> {
          WHERE (COALESCE(json_extract(queued.task_action_json, '$.type'), '') NOT IN ('batch_edit', 'check_repair')
              OR json_extract(queued.task_action_json, '$.type') IN (SELECT value FROM json_each(?)))
            AND (? OR NOT EXISTS (SELECT 1 FROM json_each(queued.files_json) WHERE value = 'repair.pdf'))
-           AND NOT (queued.task_kind = 'process' AND queued.pipeline = 'model_led' AND ? <= (
-             SELECT COUNT(*) FROM jobs AS running WHERE running.task_state = 'claimed' AND running.task_kind = 'process' AND running.pipeline = 'model_led'))
+           AND NOT (queued.task_kind = 'process' AND queued.pipeline = 'model_led' AND (
+             SELECT COUNT(*) >= ? OR COUNT(CASE WHEN running.owner = queued.owner THEN 1 END) >= ?
+             FROM jobs AS running WHERE running.task_state = 'claimed' AND running.task_kind = 'process' AND running.pipeline = 'model_led'))
          ORDER BY line.place LIMIT 1`,
-        now + LIMITS.claimMinimumMs, JSON.stringify(reviewActions), Number(reviewActions.includes("check_repair")), LIMITS.modelLedAtOnce,
+        now + LIMITS.claimMinimumMs, JSON.stringify(reviewActions), Number(reviewActions.includes("check_repair")),
+        LIMITS.modelLedAtOnce, LIMITS.modelLedPerPerson,
       )[0];
       if (row === undefined) return null;
       const kind = row.task_kind ?? "process";

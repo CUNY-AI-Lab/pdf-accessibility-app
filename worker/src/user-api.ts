@@ -307,7 +307,9 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
   const length = Number(declared);
   if (!Number.isInteger(length) || length <= 0 || request.body === null) return detail(400, "File is empty");
   if (length > MAX_UPLOAD_BYTES) return detail(413, "File too large");
-  const pipeline = pipelineSchema.safeParse(new URL(request.url).searchParams.get("pipeline") ?? "standard");
+  // Turning the model-led version off sends every upload that doesn't name it the other way.
+  const usual = env.MODEL_LED_JOBS === "on" ? "model_led" : "standard";
+  const pipeline = pipelineSchema.safeParse(new URL(request.url).searchParams.get("pipeline") ?? usual);
   if (!pipeline.success) return detail(422, "Unknown pipeline");
   if (pipeline.data === "model_led" && env.MODEL_LED_JOBS !== "on") return detail(409, DETAILS.newVersionOff);
 

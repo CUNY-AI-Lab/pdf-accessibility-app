@@ -133,9 +133,9 @@ def test_saves_every_result_under_its_own_folder(app, folder):
     assert KEY not in (out / "batch.json").read_text()
 
 
-def test_the_new_version_is_asked_for_by_name(app, folder):
-    run(folder, "--version", "new")
-    assert {query["pipeline"][0] for query in app.uploads} == {"model_led"}
+def test_the_quick_version_is_asked_for_by_name(app, folder):
+    run(folder, "--version", "quick")
+    assert {query["pipeline"][0] for query in app.uploads} == {"standard"}
 
 
 def test_running_again_sends_nothing_twice(app, folder):
