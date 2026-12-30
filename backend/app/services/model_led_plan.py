@@ -1505,7 +1505,8 @@ def _join_spoken(merged: dict[str, Any], targets: list[dict[str, Any]]) -> None:
                 text = text.replace(part["words"], part["spoken"], 1)
             spoken.append(str(elem.get("actual_text") or "").strip() or text.strip())
         merged["actual_text"] = " ".join(filter(None, spoken))
-        merged.pop("passages", None)
+        # What was replaced before is still what the file has there (changed_numbers).
+        merged["passages"] = [p for elem in targets for p in elem.get("passages") or [] if is_replaced(p)]
     else:
         passages = [
             passage

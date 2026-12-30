@@ -43,6 +43,7 @@ import httpx
 
 from app.config import Settings
 from app.pipeline.alt_text import AltTextResult
+from app.services.changed_numbers import changed_numbers
 from app.services.llm_client import (
     BUSY_RETRIES,
     LlmClient,
@@ -1806,6 +1807,7 @@ def _audit(
                 ]
             )
         ],
+        "changed_numbers": changed_numbers(plan.elements),
         "rounds": rounds,
         "total_edits": plan.edits_count,
         "fixers": [
