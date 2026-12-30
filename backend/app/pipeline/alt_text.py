@@ -37,17 +37,17 @@ def figure_applied_change_specs(
             continue
 
         if result.status == "rejected":
-            title = f"Hid figure {result.figure_index + 1}"
-            detail = "The model hid this figure from assistive technology."
+            title = f"Image {result.figure_index + 1} is decorative"
+            detail = "The AI found that this image adds nothing, so screen readers skip it."
         elif result.status == NEEDS_DESCRIPTION:
-            title = f"Figure {result.figure_index + 1} needs a description"
+            title = f"Image {result.figure_index + 1} needs a description"
             detail = (
-                "The app could not describe this figure, so it has no alt text. "
-                "Add a description before distribution."
+                "The app could not describe this image, so a screen reader can't say what it shows. "
+                "Write a description for it."
             )
         else:
-            title = f"Updated figure {result.figure_index + 1}"
-            detail = "The model updated this figure description."
+            title = f"Image {result.figure_index + 1} is described"
+            detail = "The AI wrote its description."
 
         metadata: dict[str, Any] = {
             "figure_index": result.figure_index,
