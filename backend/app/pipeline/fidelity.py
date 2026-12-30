@@ -1534,6 +1534,11 @@ def _font_pages(fonts: list[dict[str, Any]]) -> list[int]:
     })
 
 
+# "Figure tags shall include an alternative representation or replacement text."
+FIGURE_NEEDS_DESCRIPTION_RULE = "ISO 14289-1:2014-7.3-1"
+UNDESCRIBED_FIGURES_TASK = "review:alt_text:undescribed"
+
+
 def _check_compliance(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     if inputs.unresolved_errors:
         out.checks.append(
@@ -1553,6 +1558,8 @@ def _check_compliance(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
         for violation in inputs.unresolved_errors:
             task_type, title, detail = _task_for_violation(violation)
             key = f"review:{task_type}"
+            if violation.get("rule_id") == FIGURE_NEEDS_DESCRIPTION_RULE:
+                key = UNDESCRIBED_FIGURES_TASK
             entry = grouped.setdefault(
                 key,
                 {
@@ -2855,18 +2862,21 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
             )
         ]
         if undescribed_figures:
+            # The PDF/UA check says the same of these figures, but not where they are.
+            broken_rule = out.tasks_by_key.pop(UNDESCRIBED_FIGURES_TASK, {}).get("metadata", {})
             detail = (
                 f"{len(undescribed_figures)} figure(s) have no description a screen reader "
                 "can announce. Add a description for each before distribution."
             )
             out.add_task(
-                "review:alt_text:undescribed",
+                UNDESCRIBED_FIGURES_TASK,
                 task_type="alt_text",
                 title="Describe figures that have no description",
                 detail=detail,
                 severity="high",
                 blocking=True,
-                metadata={
+                metadata=broken_rule
+                | {
                     "check": "figure_descriptions",
                     "undescribed_figures": len(undescribed_figures),
                     "pages_to_check": sorted(

@@ -1965,6 +1965,31 @@ def test_figure_or_formula_without_alt_exempts_only_its_interior(tmp_path, descr
         assert _check(report, "figure_descriptions")["status"] == "fail"
 
 
+@pytest.mark.parametrize("described", [False, True])
+def test_a_figure_without_a_description_is_one_issue(tmp_path, described):
+    path = described_text(tmp_path / "figure.pdf", description="A bridge" if described else "")
+    broken = {
+        "rule_id": "ISO 14289-1:2014-7.3-1",
+        "severity": "error",
+        "description": "Figure tags shall include an alternative representation or replacement text",
+    }
+    _, tasks = assess_fidelity(
+        input_pdf=path,
+        output_pdf=path,
+        structure_json={"elements": []},
+        alt_entries=[],
+        validation_report=_validation_report(compliant=False, violations=[broken]),
+        tagging_metrics={"tables_tagged": 0},
+        classification="digital",
+    )
+
+    # Where the PDF/UA check finds one that the app does not, its word is kept.
+    [task] = [task for task in tasks if task["task_type"] == "alt_text"]
+    assert task["blocking"]
+    assert task["metadata"]["rules"] == [broken["rule_id"]]
+    assert ("undescribed_figures" in task["metadata"]) is not described
+
+
 def test_described_figure_does_not_exempt_artifact_body(tmp_path):
     path = described_text(tmp_path / "artifact-body.pdf", form=True, hidden_body=True)
     report, _ = _assess_real(path, path)
