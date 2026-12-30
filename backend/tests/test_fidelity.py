@@ -1,4 +1,6 @@
 import logging
+import random
+import shutil
 from pathlib import Path
 
 import pytest
@@ -1510,12 +1512,12 @@ def _text_pdf(path: Path, lines: list[str] = _BODY_LINES) -> Path:
     return path
 
 
-def _assess_real(input_pdf: Path, output_pdf: Path, classification: str = "digital", **structure):
+def _assess_real(input_pdf: Path, output_pdf: Path, classification: str = "digital", alt_entries=(), **structure):
     return assess_fidelity(
         input_pdf=input_pdf,
         output_pdf=output_pdf,
         structure_json={"elements": [], **structure},
-        alt_entries=[],
+        alt_entries=list(alt_entries),
         validation_report=_validation_report(compliant=True, violations=[]),
         tagging_metrics={"tables_tagged": 0},
         classification=classification,
@@ -1524,6 +1526,23 @@ def _assess_real(input_pdf: Path, output_pdf: Path, classification: str = "digit
 
 def _check(report: dict, name: str) -> dict:
     return next(check for check in report["checks"] if check["check"] == name)
+
+
+@pytest.mark.parametrize("kept", [True, False])
+@pytest.mark.parametrize("letters", ["abcdefgh", "\u0430\u0431\u0432\u0433\u0434\u0435\u0436\u0437"], ids=["Latin", "Cyrillic"])
+def test_text_is_compared_in_any_alphabet_and_wherever_text_was_added(monkeypatch, tmp_path, letters, kept):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    chosen = random.Random(1)
+    first, second = (" ".join("".join(chosen.choices(letters, k=6)) for _ in range(80)) for _ in range(2))
+    # The text of a scanned page, found between two that had their text already.
+    read = " ".join("".join(chosen.choices(letters, k=6)) for _ in range(160))
+    after = f"{first} {read} {second if kept else read}"
+    texts = iter([f"{first} {second}", after])
+    monkeypatch.setattr(fidelity, "_pdf_text_sample", lambda *_a: (fidelity._normalize_text(next(texts, after)), None))
+    other = tmp_path / "out.pdf"
+    shutil.copy(path, other)
+    report, _ = _assess_real(path, other, classification="mixed")
+    assert _check(report, "text_drift")["status"] == ("pass" if kept else "warning")
 
 
 def test_output_that_keeps_its_text_passes(tmp_path):
@@ -1799,6 +1818,49 @@ def test_an_unfinished_review_says_what_was_not_reviewed(tmp_path, unreviewed, t
     task = next(task for task in tasks if task["metadata"].get("check") == "independent_review")
     assert task["title"] == title
     assert ("Uploading the PDF again" in task["detail"]) is bool(unreviewed)
+
+
+def _left(**problem) -> dict:
+    return {"review": "unresolved", "unresolved": [{"page": 1, "quote": "", "fix": "", "models": ["reader"], **problem}]}
+
+
+@pytest.mark.parametrize(
+    ("quote", "edited", "held"),
+    [
+        ("A boat", {}, True),
+        ("A boat", {0: "Twelve circles"}, False),
+        ("A boat", {1: "Twelve circles"}, True),
+        # Marked decorative.
+        ("A boat", {0: "decorative"}, False),
+        # Which picture it is about is not known.
+        ("", {0: "Twelve circles"}, True),
+        ("", {0: "Twelve circles", 1: "A square"}, False),
+    ],
+)
+def test_a_picture_problem_ends_when_a_person_decides_about_the_picture(tmp_path, quote, edited, held):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    report, tasks = _assess_real(
+        path, path,
+        elements=[{"type": "figure", "figure_index": index, "page": 0} for index in range(2)],
+        alt_entries=[
+            {"figure_index": index, "generated_text": text, "edited_text": edited.get(index), "status": "approved"}
+            for index, text in enumerate(["A boat on a lake.", "A square."])
+        ],
+        model_led_harness_audit=_left(kind="picture", quote=quote, problem="It shows circles, not a boat."),
+    )
+    assert _check(report, "independent_review")["status"] == ("fail" if held else "pass")
+    assert any(task["metadata"].get("check") == "independent_review" for task in tasks) is held
+
+
+def test_a_problem_the_app_found_is_told_without_the_models_instructions(tmp_path):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    found = {"kind": "missing_text", "quote": "Room 12", "problem": "Never spoken: line 7.", "fix": "Use add_element."}
+    details = []
+    for models in (["check"], ["reader"]):
+        _, tasks = _assess_real(path, path, model_led_harness_audit=_left(**found, models=models))
+        details.append(next(t["detail"] for t in tasks if t["metadata"].get("check") == "independent_review"))
+    assert "Room 12" in details[0] and "add_element" not in details[0] and "line 7" not in details[0]
+    assert "line 7" in details[1]
 
 
 def test_a_review_the_budget_stopped_says_which_pages_are_not_finished(tmp_path):

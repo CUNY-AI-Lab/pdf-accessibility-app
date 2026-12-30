@@ -19,7 +19,6 @@ import pikepdf
 from pdfminer.high_level import extract_text
 from PIL import Image
 from rapidfuzz.distance import Indel, Levenshtein
-from rapidfuzz.fuzz import partial_ratio
 
 from app.pipeline.fonts.unembedded import describe_unembedded_font
 from app.pipeline.ocr import FORCED_OCR_PAGES_KEY, REREAD_PAGES_KEY
@@ -137,19 +136,12 @@ class FidelityThresholds:
 
     # --- OCR-document text drift (asymmetric) ----------------------------
     # OCR legitimately expands the text layer by pulling text from images, so
-    # we measure containment (original text preserved in output) rather than
-    # symmetric similarity. Values are rapidfuzz partial_ratio 0–100.
-    # Below 85 means >15% of original text is corrupted or missing — hard fail.
-    ocr_containment_fail: float = 85
-    # Between 85–92 is a warn: real drift but possibly benign (ligature splits,
-    # footnote renumbering); user spot-check is appropriate.
-    ocr_containment_warn: float = 92
-    # Character-level preservation (1 − Levenshtein/len). 90% is the minimum
-    # before we assume the OCR engine corrupted source glyphs.
+    # we measure how much of the original text is preserved (1 − its replaced
+    # and deleted characters / its length) rather than symmetric similarity.
+    # 90% is the minimum before we assume the OCR engine corrupted source glyphs.
     ocr_preservation_fail: float = 0.90
     ocr_preservation_warn: float = 0.95
-    # Losing >30% of chars overall is a fail even if containment passes
-    # (e.g. OCR dropped a whole region that partial_ratio didn't penalize).
+    # Losing >30% of chars overall is a fail.
     ocr_length_ratio_fail_low: float = 0.70
 
     # --- OCR-rescue spot-check (retag_input vs. output) ------------------
@@ -218,7 +210,7 @@ STRUCTURE_FRAGMENT_LIMIT = FIDELITY_THRESHOLDS.structure_fragment_limit
 STRUCTURE_FRAGMENT_MIN_LEN = FIDELITY_THRESHOLDS.structure_fragment_min_len
 GROUNDED_TEXT_TARGET_LIMIT = FIDELITY_THRESHOLDS.grounded_text_target_limit
 
-NORMALIZE_RE = re.compile(r"[^a-z0-9]+")
+NOT_WORDS = re.compile(r"[\W_]+")
 TABLE_KEYWORDS = ("table", "thead", "tbody", "tfoot", "tr", "th", "td")
 FONT_SUBSET_RE = re.compile(r"^[A-Z]{6}\+")
 USED_GLYPH_FONT_RE = re.compile(r"usedGlyphs\[\d+\]\(([^ )]+)")
@@ -242,8 +234,9 @@ def _suppress_pdfminer_fontbbox_warning():
 
 
 def _normalize_text(value: str | None) -> str:
-    raw = str(value or "").lower()
-    return " ".join(NORMALIZE_RE.sub(" ", raw).split())
+    """Its letters and digits, of any alphabet, in words."""
+    letters = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return " ".join(NOT_WORDS.sub(" ", letters).split())
 
 
 def _normalize_dense_text(value: str | None) -> str:
@@ -1743,14 +1736,12 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
         if is_ocr_document:
             # For scanned/mixed PDFs, use asymmetric metrics: OCR legitimately
             # adds text from images, so we measure whether the *original* text
-            # is preserved (containment + preservation) rather than whether the
+            # is preserved, wherever text was added, rather than whether the
             # texts match symmetrically.
-            containment = partial_ratio(inputs.source_text, inputs.kept_text)
             preservation = _compute_preservation(inputs.source_text, inputs.kept_text)
 
             if (
-                containment < FIDELITY_THRESHOLDS.ocr_containment_fail
-                or preservation < FIDELITY_THRESHOLDS.ocr_preservation_fail
+                preservation < FIDELITY_THRESHOLDS.ocr_preservation_fail
                 or length_ratio < FIDELITY_THRESHOLDS.ocr_length_ratio_fail_low
             ):
                 status = "warning"
@@ -1767,14 +1758,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                     metadata={
                         "similarity": round(similarity, 4),
                         "length_ratio": round(length_ratio, 4),
-                        "containment": round(containment, 1),
                         "preservation": round(preservation, 4),
                     },
                 )
-            elif (
-                containment < FIDELITY_THRESHOLDS.ocr_containment_warn
-                or preservation < FIDELITY_THRESHOLDS.ocr_preservation_warn
-            ):
+            elif preservation < FIDELITY_THRESHOLDS.ocr_preservation_warn:
                 status = "warning"
                 out.add_task(
                     "review:content_fidelity",
@@ -1789,7 +1776,6 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                     metadata={
                         "similarity": round(similarity, 4),
                         "length_ratio": round(length_ratio, 4),
-                        "containment": round(containment, 1),
                         "preservation": round(preservation, 4),
                     },
                 )
@@ -1799,13 +1785,12 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                     "check": "text_drift",
                     "status": status,
                     "message": (
-                        f"OCR document ({inputs.classification}): measured text containment and preservation "
+                        f"OCR document ({inputs.classification}): measured how much of the original text is kept "
                         f"instead of symmetric similarity."
                     ),
                     "metrics": {
                         "similarity": round(similarity, 4),
                         "length_ratio": round(length_ratio, 4),
-                        "containment": round(containment, 1),
                         "preservation": round(preservation, 4),
                         "source_chars": len(inputs.source_text),
                         "output_chars": len(inputs.kept_text),
@@ -1970,7 +1955,7 @@ def _passed_review(inputs: _FidelityInputs, page: int) -> bool:
         return False
     audit = inputs.structure_json["model_led_harness_audit"]
     return page not in (audit.get("unreviewed_pages") or []) and not any(
-        problem.get("page") == page for problem in audit.get("unresolved") or []
+        problem.get("page") == page for problem in _problems_left(inputs)
     )
 
 
@@ -2469,6 +2454,31 @@ def _reviewed(inputs: _FidelityInputs) -> bool:
     """Whether models compared every page with what is spoken for it."""
     audit = inputs.structure_json.get("model_led_harness_audit")
     return isinstance(audit, dict) and audit.get("review") not in {None, "off"}
+
+
+def _problems_left(inputs: _FidelityInputs) -> list[dict[str, Any]]:
+    """What the review ended without putting right, and no person has since."""
+    audit = inputs.structure_json["model_led_harness_audit"]
+    return [problem for problem in audit.get("unresolved") or [] if not _decided_by_a_person(inputs, problem)]
+
+
+def _decided_by_a_person(inputs: _FidelityInputs, problem: dict[str, Any]) -> bool:
+    """Whether the problem is with a picture that a person has described or
+    marked decorative since: the one whose description it quotes, or else
+    every picture on its page."""
+    if problem.get("kind") != "picture":
+        return False
+    on_page = [
+        entry for entry in inputs.alt_entries
+        if inputs.figure_pages.get(entry["figure_index"]) == problem.get("page")
+    ]
+    quote = _normalize_text(problem.get("quote"))
+    quoted = [
+        entry for entry in on_page
+        if (described := _normalize_text(entry.get("generated_text"))) and quote
+        and (quote in described or described in quote)
+    ]
+    return bool(on_page) and all(_normalize_text(entry.get("edited_text")) for entry in quoted or on_page)
 
 
 def _check_table_headers(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
@@ -3122,16 +3132,36 @@ def _check_font_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollector) 
         )
 
 
+# What the app's own checks of the finished file find. Their full wording tells a
+# model which of its tools to use.
+_FOUND_BY_CHECKS = {
+    "missing_text": "Screen readers do not say something that is printed on this page.",
+    "picture": "Screen readers do not say the description of a picture on this page.",
+    "wrong_words": "The file does not say which characters some of the text on this page stands for, "
+    "so screen readers skip them or say something else.",
+    "appearance": "This page no longer looks the same as in the original PDF.",
+}
+
+
+def _said_of(problem: dict[str, Any]) -> list[str | None]:
+    """A problem and what would put it right, for a person."""
+    plainly = _FOUND_BY_CHECKS.get(str(problem.get("kind")))
+    if plainly and problem.get("models") == ["check"]:
+        return [plainly]
+    return [problem.get("problem"), problem.get("fix")]
+
+
 def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     """Hold a document whose model-led review (model_led_remediation) did not
     end with every page passing."""
     if not _reviewed(inputs):
         return
     audit = inputs.structure_json["model_led_harness_audit"]
-    unresolved = audit.get("unresolved") or []
+    unresolved = _problems_left(inputs)
     unreviewed = audit.get("unreviewed_pages") or []
     for number, problem in enumerate(unresolved):
         page = problem.get("page")
+        what, *remedy = _said_of(problem)
         out.add_task(
             f"review:independent_review:{number}",
             task_type="content_fidelity",
@@ -3139,9 +3169,9 @@ def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) 
             detail=" ".join(
                 part
                 for part in (
-                    problem.get("problem"),
+                    what,
                     f"The words: \u201c{problem['quote']}\u201d." if problem.get("quote") else "",
-                    problem.get("fix"),
+                    *remedy,
                     f"Not fixed automatically: {problem['cannot_fix']}" if problem.get("cannot_fix") else "",
                 )
                 if part
@@ -3177,7 +3207,7 @@ def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) 
             severity="high",
             metadata={"check": "independent_review", "pages_to_check": unreviewed},
         )
-    passed = audit["review"] == "passed"
+    passed = audit["review"] == "passed" or (audit["review"] == "unresolved" and not unresolved)
     out.checks.append(
         {
             "check": "independent_review",
