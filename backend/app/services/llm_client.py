@@ -11,6 +11,8 @@ Each request has at most max_retries + 1 attempts and capped backoff. Connection
 failures and selected HTTP statuses retry; uncertain read timeouts do not, nor
 do streamed answers that break off. A model too busy to take a request has not
 failed it: that is waited out, up to BUSY_RETRIES times, on top of the attempts.
+Where the Gateway says not to repeat a request, a model may have run and been
+paid for, so it is repeated once and no more.
 Access is checked before dispatch, after semaphore acquisition and on response.
 A new job scope owns a new access latch; nested scopes share the outer latch.
 """
@@ -456,6 +458,15 @@ def _model_left_catalog(response: httpx.Response) -> bool:
     return isinstance(error, dict) and error.get("code") == "model_not_found"
 
 
+def _may_have_run(exc: BaseException) -> bool:
+    """Whether the Gateway says a model may have run, and been paid for, though
+    no answer came, as after an upstream timeout."""
+    return (
+        isinstance(exc, httpx.HTTPStatusError)
+        and exc.response.headers.get("x-should-retry", "").lower() == "false"
+    )
+
+
 def _is_retryable(exc: BaseException) -> bool:
     # Repeat only a request that never reached the provider. After a read
     # timeout the model may have run, and been paid for, anyway.
@@ -573,6 +584,16 @@ class StillThinking(Exception):
     """A model used up its time to think with nothing of its answer begun."""
 
 
+async def _read_to_the_end(lines: AsyncIterator[str]) -> None:
+    """Leaving a stream before it ends closes its connection, and the next request
+    has to open another."""
+    try:
+        async for _ in lines:
+            pass
+    except httpx.TransportError:
+        pass  # The answer was whole already.
+
+
 async def _read_stream(response: httpx.Response, thinking_seconds: float) -> dict[str, Any]:
     """An answer read as it is written, as the API gives it when it isn't
     streamed. Only the thinking before it has a time limit."""
@@ -580,10 +601,12 @@ async def _read_stream(response: httpx.Response, thinking_seconds: float) -> dic
     calls: dict[int, dict[str, Any]] = {}
     ended, usage = None, None
     until = time.monotonic() + thinking_seconds
-    async for line in response.aiter_lines():
+    lines = response.aiter_lines()
+    async for line in lines:
         if not line.startswith("data:"):
             continue
         if (data := line.removeprefix("data:").strip()) == "[DONE]":
+            await _read_to_the_end(lines)
             break
         event = json.loads(data)
         if error := event.get("error"):
@@ -687,6 +710,7 @@ class LlmClient:
             prepared = await self.prepare_request(messages, **kwargs)
             messages = prepared.pop("messages")
             prepared.pop("model")
+            repeated_though_paid = False
             while True:
                 _raise_if_refused()
                 attempt.transition(RequestState.REQUESTING)
@@ -702,6 +726,10 @@ class LlmClient:
                         attempt.was_turned_away()
                     elif not _is_retryable(exc) or attempt.attempts >= attempt.max_attempts:
                         raise
+                    if _may_have_run(exc):
+                        if repeated_though_paid:
+                            raise
+                        repeated_though_paid = True
                     attempt.transition(RequestState.BACKOFF)
                     delay = _retry_delay_seconds(
                         exc,
