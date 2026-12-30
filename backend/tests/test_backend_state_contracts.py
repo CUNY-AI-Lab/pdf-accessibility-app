@@ -39,7 +39,7 @@ from app.services.review_revisions import (
 from app.services.review_state import transition_review
 
 
-@pytest.mark.parametrize("current,target", itertools.product(JobStatus, repeat=2))
+@pytest.mark.parametrize("current,target", list(itertools.product(JobStatus, repeat=2)))
 def test_job_edges(current, target):
     allowed = {
         "queued": {"processing", "failed"},
@@ -55,7 +55,7 @@ def test_job_edges(current, target):
             guard_transition(current, target, JOB_TRANSITIONS, entity="job")
 
 
-@pytest.mark.parametrize("current,target", itertools.product(StepStatus, repeat=2))
+@pytest.mark.parametrize("current,target", list(itertools.product(StepStatus, repeat=2)))
 def test_step_edges(current, target):
     allowed = {
         "pending": {"running", "complete", "skipped", "failed"},
@@ -96,13 +96,13 @@ def test_figure_approved_requires_usable_description():
         set_figure_status(row, "reclassified")
 
 
-@pytest.mark.parametrize("compliant,nonregressing", itertools.product((True, False), repeat=2))
+@pytest.mark.parametrize("compliant,nonregressing", list(itertools.product((True, False), repeat=2)))
 def test_candidate_selection_contract(compliant, nonregressing):
     result = candidate_decision(compliant=compliant, nonregressing=nonregressing)
     assert (result == CandidateDecision.ACCEPTED) == (compliant and nonregressing)
 
 
-@pytest.mark.parametrize("current,target", itertools.product(CandidatePhase, repeat=2))
+@pytest.mark.parametrize("current,target", list(itertools.product(CandidatePhase, repeat=2)))
 def test_candidate_phases(current, target):
     allowed = {
         "inputs": {"tagged"},
@@ -276,7 +276,7 @@ async def test_unknown_legacy_state_is_readable_but_cannot_transition(sessions, 
 
 
 @pytest.mark.parametrize(
-    "current,target", itertools.product(("pending_review", "kept", "undone"), repeat=2)
+    "current,target", list(itertools.product(("pending_review", "kept", "undone"), repeat=2))
 )
 async def test_change_disposition_edges(sessions, tmp_path, current, target):
     async with sessions() as db:
@@ -298,7 +298,7 @@ async def test_change_disposition_edges(sessions, tmp_path, current, target):
 
 
 @pytest.mark.parametrize(
-    "current,target", itertools.product(("pending_review", "resolved"), repeat=2)
+    "current,target", list(itertools.product(("pending_review", "resolved"), repeat=2))
 )
 async def test_acknowledgement_edges(sessions, tmp_path, current, target):
     async with sessions() as db:
@@ -373,7 +373,7 @@ def test_saved_release_decisions_and_reasons_are_identical():
 
 
 @pytest.mark.parametrize(
-    "current,target", itertools.product(("prepared", "running", "published", "failed"), repeat=2)
+    "current,target", list(itertools.product(("prepared", "running", "published", "failed"), repeat=2))
 )
 def test_revision_phase_edges(current, target):
     from app.services.review_revisions import advance_revision
@@ -393,7 +393,7 @@ def test_revision_phase_edges(current, target):
 
 
 @pytest.mark.parametrize(
-    "current,target", itertools.product(("approved", "pending_review", "rejected"), repeat=2)
+    "current,target", list(itertools.product(("approved", "pending_review", "rejected"), repeat=2))
 )
 def test_persisted_figure_edges(current, target):
     row = AltTextEntry(status=current, generated_text="A chart of enrollment by year")
@@ -427,7 +427,7 @@ async def test_failed_command_can_be_retried_as_a_new_revision(sessions, tmp_pat
 
 
 @pytest.mark.parametrize(
-    "current,target", itertools.product(("pass", "fail", "warning", "skip", "error"), repeat=2)
+    "current,target", list(itertools.product(("pass", "fail", "warning", "skip", "error"), repeat=2))
 )
 def test_check_verdict_edges(current, target):
     from app.services.candidate_state import set_check_verdict

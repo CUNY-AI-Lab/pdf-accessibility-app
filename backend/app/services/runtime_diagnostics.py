@@ -113,7 +113,7 @@ def collect_runtime_diagnostics(settings: Any | None = None) -> dict[str, Any]:
     if docling_is_local and docling_port is not None:
         docling.update(_inspect_local_docling_serve(docling_port))
 
-    structure_runtime = "local docling"
+    structure_runtime = "not configured"
     if docling["configured"]:
         if docling["local"]:
             device = docling.get("device") or "unknown"
@@ -132,7 +132,7 @@ def collect_runtime_diagnostics(settings: Any | None = None) -> dict[str, Any]:
             "structure_runtime": structure_runtime,
             "tagging_runtime": "cpu",
             "notes": [
-                "The structure step follows DOCLING_SERVE_URL when configured.",
+                "The structure step runs on the server at DOCLING_SERVE_URL.",
                 "The tagging/writer step is local pikepdf/docling-parse work and remains CPU-bound.",
             ],
         },
