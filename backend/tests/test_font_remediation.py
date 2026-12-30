@@ -30,6 +30,7 @@ from app.pipeline.fonts.rules import (
     FONT_LANE_REPAIR_TOUNICODE,
 )
 from app.pipeline.orchestrator import _attempt_auto_llm_font_map
+from app.pipeline.validator import ValidationResult, Violation
 from app.services import font_intelligence_auto
 from tests.fixtures import TEST_SAMPLE_PDF
 
@@ -874,14 +875,14 @@ async def test_attempt_auto_llm_font_map_applies_only_when_validation_improves(
 
     monkeypatch.setattr(font_intelligence_auto, "apply_unicode_override_to_context", _copy_apply)
 
-    current_validation = SimpleNamespace(
+    current_validation = ValidationResult(
         compliant=False,
         violations=[
-            SimpleNamespace(rule_id="ISO 14289-1:2014-7.21.7-1", severity="error", count=3)
+            Violation(rule_id="ISO 14289-1:2014-7.21.7-1", severity="error", description="", count=3)
         ],
         raw_report={},
     )
-    improved_validation = SimpleNamespace(
+    improved_validation = ValidationResult(
         compliant=True,
         violations=[],
         raw_report={},
@@ -993,14 +994,14 @@ async def test_attempt_auto_llm_font_map_applies_decorative_artifact_when_valida
 
     monkeypatch.setattr(font_intelligence_auto, "apply_artifact_batch_to_contexts", _copy_artifact)
 
-    current_validation = SimpleNamespace(
+    current_validation = ValidationResult(
         compliant=False,
         violations=[
-            SimpleNamespace(rule_id="ISO 14289-1:2014-7.21.7-1", severity="error", count=3)
+            Violation(rule_id="ISO 14289-1:2014-7.21.7-1", severity="error", description="", count=3)
         ],
         raw_report={},
     )
-    improved_validation = SimpleNamespace(
+    improved_validation = ValidationResult(
         compliant=True,
         violations=[],
         raw_report={},
@@ -1120,21 +1121,21 @@ async def test_attempt_auto_llm_font_map_falls_back_to_font_map_when_artifact_do
     monkeypatch.setattr(font_intelligence_auto, "apply_artifact_batch_to_contexts", _copy_artifact)
     monkeypatch.setattr(font_intelligence_auto, "apply_unicode_override_to_context", _copy_font_map)
 
-    current_validation = SimpleNamespace(
+    current_validation = ValidationResult(
         compliant=False,
         violations=[
-            SimpleNamespace(rule_id="ISO 14289-1:2014-7.21.7-1", severity="error", count=3)
+            Violation(rule_id="ISO 14289-1:2014-7.21.7-1", severity="error", description="", count=3)
         ],
         raw_report={},
     )
-    unchanged_validation = SimpleNamespace(
+    unchanged_validation = ValidationResult(
         compliant=False,
         violations=[
-            SimpleNamespace(rule_id="ISO 14289-1:2014-7.21.7-1", severity="error", count=3)
+            Violation(rule_id="ISO 14289-1:2014-7.21.7-1", severity="error", description="", count=3)
         ],
         raw_report={},
     )
-    improved_validation = SimpleNamespace(
+    improved_validation = ValidationResult(
         compliant=True,
         violations=[],
         raw_report={},
