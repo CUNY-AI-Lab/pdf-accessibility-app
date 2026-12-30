@@ -226,6 +226,7 @@ inspect local PDF dependencies.
 
 ## Documentation
 
+- [Sending PDFs from a script](docs/api.md)
 - [Architecture](docs/architecture.md)
 - [Benchmarks](docs/benchmarks.md)
 - [Accessibility Coverage](ACCESSIBILITY_COVERAGE.md)
