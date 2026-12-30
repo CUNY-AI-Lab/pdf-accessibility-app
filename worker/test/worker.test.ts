@@ -187,9 +187,9 @@ describe("the budget", () => {
   const read = async (as?: Headers) => (await api("/budget", as === undefined ? {} : { as })).json();
 
   it("shows what is left, and the pages still to be spent on", async () => {
-    await createdJobId(await upload(undefined, "a.pdf", PDF, "&pipeline=model_led&pages=12"));
+    await createdJobId(await upload(undefined, "a.pdf", PDF, "&pages=12"));
     await createdJobId(await upload(undefined, "b.pdf", PDF, "&pipeline=model_led&pages=30"));
-    await createdJobId(await upload(undefined, "standard.pdf", PDF, "&pages=500"));
+    await createdJobId(await upload(undefined, "quick.pdf", PDF, "&pipeline=standard&pages=500"));
     await createdJobId(await upload(undefined, "uncounted.pdf", PDF, "&pipeline=model_led&pages=lots"));
     await createdJobId(await upload(await signedIn(bob), "c.pdf", PDF, "&pipeline=model_led&pages=7"));
     expect(await read()).toEqual({ limit_usd: 5, remaining_usd: 3.75, pages_under_way: 42 });
@@ -270,24 +270,36 @@ describe("the runner", () => {
     expect((await claim())?.job_id).toBe(first);
   });
 
-  it("gives the runner the way of working an upload asked for, and keeps it", async () => {
-    const plain = await createdJobId(await upload());
-    const asked = await createdJobId(await upload(undefined, "new.pdf", PDF, "&pipeline=model_led"));
-    expect((await claim())?.pipeline).toBe("standard");
+  it("works in the model-led way unless an upload asks for the quick one, and keeps to it", async () => {
+    const usual = await createdJobId(await upload());
+    const asked = await createdJobId(await upload(undefined, "quick.pdf", PDF, "&pipeline=standard"));
+    expect((await claim())?.pipeline).toBe("model_led");
     const task = await claim();
-    expect([task?.job_id, task?.pipeline]).toEqual([asked, "model_led"]);
-    expect([(await job(plain)).pipeline, (await job(asked)).pipeline]).toEqual(["standard", "model_led"]);
+    expect([task?.job_id, task?.pipeline]).toEqual([asked, "standard"]);
+    expect([(await job(usual)).pipeline, (await job(asked)).pipeline]).toEqual(["model_led", "standard"]);
     if (task === null) return;
     // An interrupted job is tried again the same way.
     expect((await runner(`/tasks/${asked}/release`, { method: "POST", lease: task.lease })).status).toBe(204);
-    expect((await claim())?.pipeline).toBe("model_led");
+    expect((await claim())?.pipeline).toBe("standard");
     expect((await upload(undefined, "x.pdf", PDF, "&pipeline=other")).status).toBe(422);
   });
 
-  it("runs a few model-led jobs at a time, and lets other jobs by", async () => {
+  it("runs one person's model-led jobs a few at a time, and leaves places for other people", async () => {
+    const mine: string[] = [];
+    for (let i = 0; i <= LIMITS.modelLedPerPerson; i += 1) mine.push(await createdJobId(await upload(undefined, `${i}.pdf`)));
+    const taken = [];
+    for (let i = 0; i < LIMITS.modelLedPerPerson; i += 1) taken.push((await claim())?.job_id);
+    expect(mine).toEqual(expect.arrayContaining(taken));
+    expect(await claim()).toBeNull();
+    const theirs = await createdJobId(await upload(await signedIn(bob), "theirs.pdf"));
+    expect((await claim())?.job_id).toBe(theirs);
+  });
+
+  it("keeps a place free of model-led jobs for quick ones", async () => {
     const led: string[] = [];
-    for (let i = 0; i <= LIMITS.modelLedAtOnce; i += 1) led.push(await createdJobId(await upload(undefined, `${i}.pdf`, PDF, "&pipeline=model_led")));
-    const plain = await createdJobId(await upload(undefined, "plain.pdf"));
+    // Two people take turns, and neither has more than one person may.
+    for (let i = 0; i <= LIMITS.modelLedAtOnce; i += 1) led.push(await createdJobId(await upload(await signedIn(i % 2 === 0 ? alice : bob), `${i}.pdf`)));
+    const plain = await createdJobId(await upload(undefined, "plain.pdf", PDF, "&pipeline=standard"));
     await runInDurableObject(jobBoard(env), (_board, state) => {
       for (const [order, id] of [...led, plain].entries()) {
         state.storage.sql.exec("UPDATE jobs SET task_queued_at = ? WHERE id = ?", 1_000 + order, id);
@@ -302,12 +314,13 @@ describe("the runner", () => {
     expect((await claim())?.job_id).toBe(led.at(-1));
   });
 
-  it("refuses the model-led way of working while it is off", async () => {
-    const response = await handleApi(
-      new Request(`${ORIGIN}/jobs?filename=a.pdf&pipeline=model_led`, { method: "POST", headers: { "content-length": "5" }, body: "%PDF-" }),
+  it("gives every upload the quick way of working while the model-led one is off", async () => {
+    const send = (options: string) => handleApi(
+      new Request(`${ORIGIN}/jobs?filename=a.pdf${options}`, { method: "POST", headers: { "content-length": "5" }, body: "%PDF-" }),
       { ...env, MODEL_LED_JOBS: "off" }, "/jobs", { subject: alice, gatewayJwt: "token", gatewayExpiresAt: Date.now() + 24 * 3600_000 },
     );
-    expect(response.status).toBe(409);
+    expect((await send("&pipeline=model_led")).status).toBe(409);
+    expect((await job(await createdJobId(await send("")))).pipeline).toBe("standard");
   });
 
   it("takes a job, relays its model calls as the person, and returns the result", async () => {

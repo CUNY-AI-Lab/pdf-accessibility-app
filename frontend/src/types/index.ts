@@ -28,7 +28,7 @@ export interface PipelineStep {
   result?: Record<string, unknown>;
 }
 
-/** The two ways a PDF can be worked on; an upload asks for one. */
+/** The two ways a PDF can be worked on. `standard` is the quick version; an upload that names none gets the usual one. */
 export type Pipeline = "standard" | "model_led";
 
 export interface Job {

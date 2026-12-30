@@ -82,9 +82,10 @@ Compose starts three copies of the runner, each working on two files. They
 share the data volume; every attempt has its own locked folder in it. To work
 on more or fewer files at once, change `replicas` in `compose.yml`. The host
 has 24 processors and 125 GB of memory, and each copy may use 8 GB. The
-Worker lets three model-led files run at once (`modelLedAtOnce` in
-`worker/src/board.ts`); keep `replicas` × 2 above that so other uploads
-always have room.
+Worker lets five model-led files run at once, three of them for one person
+(`modelLedAtOnce` and `modelLedPerPerson` in `worker/src/board.ts`); keep
+`replicas` × 2 above the first so quick uploads and review changes always
+have room.
 
 The image is the app's GHCR image (`Publish container` workflow), published
 for a commit on main. To update, run the same `up -d` with the new tag; a

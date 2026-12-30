@@ -16,10 +16,10 @@ function pdf(name: string, size: number) {
   Object.defineProperty(file, "size", { value: size });
   return file;
 }
-function render(at = "/") {
+function render() {
   act(() => root.render(
     <QueryClientProvider client={new QueryClient()}>
-      <MemoryRouter initialEntries={[at]}>
+      <MemoryRouter initialEntries={["/"]}>
         <Routes>
           <Route path="/" element={<UploadPage />} />
           <Route path="/jobs/:id" element={<output data-route="job" />} />
@@ -57,13 +57,6 @@ function remove(name: string) {
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   network.mockClear();
-  // Node's own localStorage hides jsdom's, and is undefined without a file.
-  const kept = new Map<string, string>();
-  vi.stubGlobal("localStorage", {
-    getItem: (key: string) => kept.get(key) ?? null,
-    setItem: (key: string, value: string) => { kept.set(key, value); },
-    removeItem: (key: string) => { kept.delete(key); },
-  });
   vi.stubGlobal("fetch", network);
   host = document.createElement("div");
   document.body.append(host);
@@ -105,32 +98,20 @@ it("removes refused and selected files and moves focus to the next control", () 
   expect(network).not.toHaveBeenCalled();
 });
 
-it("asks for the new version only from the link that offers it, and only while it is ticked", async () => {
+it("asks for the quick version only while its box is ticked", async () => {
   render();
-  expect(host.querySelector("input[type=checkbox]")).toBeNull();
-  act(() => root.unmount());
-  root = createRoot(host);
-
-  render("/?version=new");
-  const box = host.querySelector<HTMLInputElement>("input[type=checkbox]")!;
-  expect(box.checked).toBe(true);
-  expect(host.querySelector(`label[for=${box.id}]`)?.textContent).toContain("new version");
+  const box = () => host.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+  expect(box().checked).toBe(false);
+  expect(host.querySelector(`label[for=${box().id}]`)?.textContent).toContain("quick version");
   pick(pdf("a.pdf", 10));
   await act(async () => button("Start Processing").click());
-  expect(uploads()[0]).toContain("pipeline=model_led");
+  expect(uploads()[0]).not.toContain("pipeline");
   act(() => root.unmount());
   root = createRoot(host);
 
-  // Moving around the app drops the address's ending; the browser remembers.
-  render("/");
-  act(() => host.querySelector<HTMLInputElement>("input[type=checkbox]")!.click());
+  render();
+  act(() => box().click());
   pick(pdf("b.pdf", 10));
   await act(async () => button("Start Processing").click());
-  expect(uploads()[1]).toContain("b.pdf");
-  expect(uploads()[1]).not.toContain("pipeline");
-  act(() => root.unmount());
-  root = createRoot(host);
-
-  render("/?version=current");
-  expect(host.querySelector("input[type=checkbox]")).toBeNull();
+  expect(uploads()[1]).toContain("pipeline=standard");
 });

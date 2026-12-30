@@ -115,8 +115,8 @@ class Service:
     def upload(self, file: Path, version: str) -> dict:
         size = file.stat().st_size
         query = f"?filename={quote(file.name, safe='')}"
-        if version == "new":
-            query += "&pipeline=model_led"
+        if version == "quick":
+            query += "&pipeline=standard"
         try:
             with file.open("rb") as body, self.open(f"/jobs{query}", body, size) as response:
                 return json.load(response)["jobs"][0]
@@ -259,9 +259,6 @@ class Batch:
                 self.store()
                 if error.status in (429, 503):
                     return  # The line is full; there is room again as PDFs finish.
-                if error.status == 409:
-                    self.stopped = str(error)
-                    return
                 self.end(name, "refused", str(error))
                 continue
             entry["id"] = job["id"]
@@ -320,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("folder", type=Path, help="folder of PDFs; folders inside it are included")
     parser.add_argument("--out", type=Path, required=True, help="where results go")
-    parser.add_argument("--version", choices=("standard", "new"), default="standard", help="'new' is the trial version")
+    parser.add_argument("--version", choices=("new", "quick"), default="new", help="'quick' is faster and costs much less, but makes more mistakes")
     parser.add_argument("--at-once", type=at_once, default=20, help="PDFs in the app's line at a time (default 20)")
     parser.add_argument("--retry", action="store_true", help="send PDFs that failed before again")
     parser.add_argument("--service", default=SERVICE, help=argparse.SUPPRESS)

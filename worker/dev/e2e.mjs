@@ -4,7 +4,7 @@
 //
 //   DEV_GATEWAY_KEY=sk-cail-... DOCLING_SERVE_URL=... node dev/e2e.mjs some.pdf
 //
-// E2E_PIPELINE=model_led asks for the model-led version, as a trial upload does.
+// E2E_PIPELINE=model_led uses the usual, model-led version; this asks for the quick one.
 //
 // It uploads the PDF, waits for the runner to finish it, reads every view,
 // keeps one figure decision, edits one, and checks each result.

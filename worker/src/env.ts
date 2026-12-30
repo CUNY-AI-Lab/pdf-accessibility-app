@@ -6,7 +6,7 @@ export interface Env {
   FILES: R2Bucket;
   JOB_BOARD: DurableObjectNamespace<JobBoard>;
   PDF_RELAY_MODELS?: string;
-  /** "on" lets an upload ask for the model-led pipeline (see PIPELINES in contract.ts). */
+  /** "on" makes the model-led pipeline the usual one (see PIPELINES in contract.ts). */
   MODEL_LED_JOBS?: string;
   CAIL_API_BASE: string;
   CAIL_IDENTITY_ISSUER: string;

@@ -1,8 +1,14 @@
-import type { StepName } from "../types";
+import type { Pipeline, StepName } from "../types";
 import type { DisplayPipelineStep } from "../utils/steps";
 import { CheckIcon, XIcon } from "./Icons";
 
-const STEP_META: Record<StepName, { label: string; description: string; icon: string }> = {
+interface StepMeta {
+  label: string;
+  description: string;
+  icon: string;
+}
+
+const STEP_META: Record<StepName, StepMeta> = {
   classify: {
     label: "Classify",
     description: "Detecting document type",
@@ -40,6 +46,17 @@ const STEP_META: Record<StepName, { label: string; description: string; icon: st
   },
 };
 
+/** Where the quick version describes images, the usual one works through every page. */
+const PAGES_META: StepMeta = {
+  label: "Pages",
+  description: "Fixing and checking each page",
+  icon: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h5",
+};
+
+function stepMeta(name: StepName, pipeline: Pipeline | undefined): StepMeta {
+  return name === "alt_text" && pipeline === "model_led" ? PAGES_META : STEP_META[name];
+}
+
 /** A skipped step shows its status, so it needs no hidden text. */
 const STATUS_TEXT: Record<string, string> = {
   complete: "Done",
@@ -50,15 +67,16 @@ const STATUS_TEXT: Record<string, string> = {
 
 interface PipelineProgressProps {
   steps: DisplayPipelineStep[];
+  pipeline?: Pipeline;
 }
 
-export default function PipelineProgress({ steps }: PipelineProgressProps) {
+export default function PipelineProgress({ steps, pipeline }: PipelineProgressProps) {
   return (
     <>
-      <p className="sr-only" role="status">{steps.filter(step => step.status === "running" || step.status === "failed").map(step => `${STEP_META[step.step_name].label}: ${step.status}`).join(", ")}</p>
+      <p className="sr-only" role="status">{steps.filter(step => step.status === "running" || step.status === "failed").map(step => `${stepMeta(step.step_name, pipeline).label}: ${step.status}`).join(", ")}</p>
       <ol className="space-y-1">
       {steps.map((step, i) => {
-        const meta = STEP_META[step.step_name];
+        const meta = stepMeta(step.step_name, pipeline);
         const isLast = i === steps.length - 1;
 
         return (

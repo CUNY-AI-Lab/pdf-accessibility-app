@@ -14,8 +14,8 @@ const resolve = (page: Page) => page.getByRole("button", { name: /^Mark as Resol
 const PAGES: { name: string; path: string; prepare?: (page: Page, app: App) => Promise<void> }[] = [
   { name: "upload", path: "/" },
   { name: "upload with files chosen", path: "/", prepare: (page) => chooseFiles(page, "a.pdf", "b.pdf") },
-  { name: "upload with the new version offered", path: "/?version=new" },
-  { name: "upload that would go over the budget", path: "/?version=new", prepare: async (page) => {
+  { name: "upload with the quick version chosen", path: "/", prepare: (page) => page.getByRole("checkbox", { name: "Use the quick version" }).check() },
+  { name: "upload that would go over the budget", path: "/", prepare: async (page) => {
     await chooseFiles(page, "a.pdf", "b.pdf");
     await expect(page.getByText("Check your budget.")).toBeVisible();
   } },
@@ -100,7 +100,7 @@ test("lists the numbers the AI changed by page, for a person to check", async ({
 });
 
 test("warns about the budget before an upload, and still sends the files", async ({ app, page }) => {
-  await app.open("/?version=new");
+  await app.open("/");
   await chooseFiles(page, "a.pdf");
   await app.expectAnnounced(/^60 pages: about \$3\.00\. .*could go over/);
   await chooseFiles(page, "b.pdf");

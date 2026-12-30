@@ -242,7 +242,7 @@ describe("job_finished", () => {
     expect(finishedEvents()).toEqual([
       expect.objectContaining({
         status: "failed",
-        version: "standard",
+        version: "model_led",
         failure: "pipeline",
         failed_step: "alt_text",
         reason: "ModelAccessRefused:quota_exceeded",
@@ -255,9 +255,9 @@ describe("job_finished", () => {
   });
 
   it("names the version a person chose", async () => {
-    await upload(undefined, "syllabus.pdf", PDF, "&pipeline=model_led");
+    await upload(undefined, "syllabus.pdf", PDF, "&pipeline=standard");
     expect((await finishProcess(await claimed(), "complete")).status).toBe(204);
-    expect(finishedEvents().map((event) => [event.version, event.reason])).toEqual([["model_led", null]]);
+    expect(finishedEvents().map((event) => [event.version, event.reason])).toEqual([["standard", null]]);
   });
 
   it("takes a runner's word for why it gave up, and never a sentence", async () => {
