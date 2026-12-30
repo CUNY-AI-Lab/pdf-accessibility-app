@@ -201,6 +201,16 @@ describe("the budget", () => {
   });
 });
 
+describe("a runner image from before the old pipeline was removed", () => {
+  it("is told to work as today's does", async () => {
+    await createdJobId(await upload());
+    const answer = await runner("/claim", { method: "POST", body: JSON.stringify({ runner: "put-back" }) });
+    // What such an image reads from a claim; without it, it runs its old pipeline.
+    const { task } = z.object({ task: z.object({ pipeline: z.string().default("standard") }) }).parse(await answer.json());
+    expect(task.pipeline).toBe("model_led");
+  });
+});
+
 describe("the job list", () => {
   it("lists a day of jobs whose step results together pass the RPC limit", async () => {
     const id = await createdJobId(await upload());
