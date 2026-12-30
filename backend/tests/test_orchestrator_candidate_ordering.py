@@ -39,7 +39,7 @@ async def _run_ordering_flow(
 
     async def validate(*, pdf_path, **_kwargs):
         name = Path(pdf_path).name
-        compliant = name != "accessible_sample.pdf" or not font_lane
+        compliant = name != "accessible_job-1.pdf" or not font_lane
         if name == "font_map_candidate.pdf" and font_map_rejection == "noncompliant_candidate":
             compliant = False
         return ValidationResult(
@@ -179,7 +179,7 @@ async def test_an_adopted_font_map_keeps_the_candidates_changes(tmp_path, monkey
     )
 
     assert job.status == "complete"
-    assert font_map_inputs == [tmp_path / "accessible_sample.pdf"]
+    assert font_map_inputs == [tmp_path / "accessible_job-1.pdf"]
     assert [change.title for change in changes] == ["Set table headers"]
     with pikepdf.open(job.output_path) as pdf:
         assert str(pdf.docinfo.get("/FontMapApplied", "")) == "yes"
@@ -195,7 +195,7 @@ async def test_rejected_font_map_marks_every_task_metadata_as_not_applied(
     )
 
     assert job.status == "manual_remediation"
-    assert Path(job.output_path).name == "accessible_sample.pdf"
+    assert Path(job.output_path).name == "accessible_job-1.pdf"
     assert changes == []
     with pikepdf.open(job.output_path) as pdf:
         assert "/FontMapApplied" not in pdf.docinfo

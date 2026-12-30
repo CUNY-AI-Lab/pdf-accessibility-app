@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -110,7 +111,9 @@ def test_what_a_step_had_already_saved_is_not_counted_twice() -> None:
 class _Run:
     """A pipeline over one small PDF, with stand-ins for the slow parts."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str = "digital"):
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str = "digital",
+                 uploaded_as: str = "source.pdf"):
+        self.uploaded_as = uploaded_as
         self.source = tmp_path / "source.pdf"
         pdf = pikepdf.new()
         pdf.add_blank_page()
@@ -143,7 +146,8 @@ class _Run:
             await conn.run_sync(Base.metadata.create_all)
         maker = async_sessionmaker(engine, expire_on_commit=False)
         async with maker() as db:
-            db.add(Job(id="job", input_path=str(self.source), filename="source.pdf", original_filename="source.pdf",
+            db.add(Job(id="job", input_path=str(self.source), filename="source.pdf",
+                       original_filename=self.uploaded_as,
                        owner_session_hash="owner", status="queued"))
             for step in PIPELINE_STEPS:
                 db.add(JobStep(job_id="job", step_name=step))
@@ -237,3 +241,20 @@ async def test_failed_text_recognition_says_how_it_ended(
 
     assert job.status == "failed"
     assert results["ocr"]["failure"]["reason"] == f"OcrFailed:{code}"
+
+
+async def test_the_log_has_no_uploaded_file_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def remediate(**kwargs: Any) -> HarnessRemediationResult:
+        return HarnessRemediationResult(
+            structure_json={**kwargs["structure_json"], "plan_decided": True}, alt_texts=[],
+        )
+
+    monkeypatch.setattr(orchestrator, "remediate_with_harness", remediate)
+    caplog.set_level(logging.INFO)  # as the runner logs
+    job, _ = await _Run(tmp_path, monkeypatch, uploaded_as=f"{QUOTED}.pdf")()
+
+    assert job.status != "failed", job.error
+    assert "app.pipeline.tagger" in {record.name for record in caplog.records}
+    assert QUOTED not in caplog.text
