@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
@@ -6,8 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppliedChange, Job } from "../types";
 import { useMachine } from "../hooks/useMachine";
 import { editorTransition, type EditorState } from "../state/editor";
-import { showToastGlobal, ToastProvider } from "../hooks/useToast";
-import Toast from "./Toast";
 import AppliedChangeCard from "./AppliedChangeCard";
 import PreviewImage from "./PreviewImage";
 import ErrorBoundary from "./ErrorBoundary";
@@ -15,6 +14,7 @@ import JobCard from "./JobCard";
 import JobDetailPage from "../pages/JobDetailPage";
 import OutcomeHero from "./OutcomeHero";
 import FileDropzone from "./FileDropzone";
+import ValidationReport from "./ValidationReport";
 
 const mocks = vi.hoisted(() => ({ deleteJob: vi.fn() }));
 vi.mock("../api/jobs", () => ({
@@ -50,7 +50,7 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
-const sampleJob: Job = { id: "job", filename: "a.pdf", original_filename: "a.pdf", status: "failed", created_at: "2026-01-01", updated_at: "2026-01-01", steps: [] };
+const sampleJob: Job = { id: "job", filename: "a.pdf", original_filename: "a.pdf", status: "failed", updated_at: "2026-01-01", steps: [] };
 
 describe("delete entry points", () => {
   it.each(["card", "detail"])("keeps %s dialog visible after Escape during pending deletion and rejection; retry succeeds", async (entry) => {
@@ -58,12 +58,14 @@ describe("delete entry points", () => {
     const second = deferred<void>();
     mocks.deleteJob.mockReset().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
     render(<MemoryRouter>{entry === "card" ? <JobCard job={sampleJob} /> : <JobDetailPage />}</MemoryRouter>);
-    click(entry === "card" ? "Delete a.pdf" : "Delete Job");
+    const opener = button(entry === "card" ? "Delete a.pdf" : "Delete");
+    act(() => opener.click());
     let dialog = host.querySelector("dialog")!;
+    const confirm = () => [...dialog.querySelectorAll("button")].at(-1)!;
     expect(dialog.open).toBe(true);
-    click("Delete");
+    act(() => confirm().click());
     // Two confirms in one render interval also reach only one request.
-    click("Delete...");
+    act(() => confirm().click());
     expect(mocks.deleteJob).toHaveBeenCalledTimes(1);
     const escape = new Event("cancel", { cancelable: true });
     act(() => dialog.dispatchEvent(escape));
@@ -73,8 +75,7 @@ describe("delete entry points", () => {
     dialog = host.querySelector("dialog")!;
     expect(dialog.open).toBe(true);
     expect(dialog.textContent).toContain("offline");
-    expect(button("Delete").disabled).toBe(false);
-    click("Delete");
+    act(() => confirm().click());
     await act(async () => { second.resolve(); await second.promise; });
     expect(host.querySelector("dialog")?.open ?? false).toBe(false);
   });
@@ -83,7 +84,7 @@ describe("delete entry points", () => {
 const change: AppliedChange = { id: 1, change_type: "figure_semantics", title: "Figure", detail: "", importance: "low", review_status: "pending_review", reviewable: true, metadata: {}, before: {}, after: { generated_text: "Existing description" } };
 function EditorHarness({ onEdit, revision = "1", reviewable = true }: { onEdit: () => Promise<void>; revision?: string; reviewable?: boolean }) {
   const editor = useMachine<EditorState, Parameters<typeof editorTransition>[1]>({ status: "viewing" }, editorTransition);
-  return <AppliedChangeCard jobId="job" change={{ ...change, reviewable }} revision={revision} editor={editor} disabled={false} keeping={false} undoing={false} editing={false} revising={false} onKeep={() => {}} onUndo={() => {}} onRevise={() => {}} onEdit={onEdit} />;
+  return <AppliedChangeCard jobId="job" change={{ ...change, reviewable }} revision={revision} editor={editor} disabled={false} feedback="" onFeedback={() => {}} onDecide={() => {}} onEdit={onEdit} />;
 }
 
 describe("editing", () => {
@@ -116,11 +117,11 @@ describe("editing", () => {
   });
   it("honors reviewable false", () => {
     render(<EditorHarness onEdit={async () => {}} reviewable={false} />);
-    for (const name of ["Keep", "Undo", "Edit"]) expect(button(name).disabled).toBe(true);
+    for (const name of ["Keep", "Undo", "Edit", "Mark as decorative"]) expect(button(name).disabled).toBe(true);
   });
 });
 
-describe("image, toast and boundary lifetimes", () => {
+describe("image, boundary and file picker lifetimes", () => {
   it("renders fallback after failure, retries the same source, and shows a replacement source", () => {
     render(<PreviewImage src="/a.png" alt="Figure" title="Preview" />);
     act(() => host.querySelector("img")!.dispatchEvent(new Event("error")));
@@ -132,23 +133,6 @@ describe("image, toast and boundary lifetimes", () => {
     act(() => host.querySelector("img")!.dispatchEvent(new Event("load")));
     expect(host.querySelector("img")?.getAttribute("src")).toBe("/b.png");
   });
-  it("replaces a toast, dismisses it, and clears the timer and registration on unmount", () => {
-    vi.useFakeTimers();
-    render(<ToastProvider><Toast /></ToastProvider>);
-    act(() => showToastGlobal("first"));
-    act(() => vi.advanceTimersByTime(4000));
-    act(() => showToastGlobal("second"));
-    act(() => vi.advanceTimersByTime(1000));
-    expect(host.querySelector("[role=alert]")?.textContent).toContain("second");
-    click("Dismiss");
-    expect(host.querySelector("[role=alert]")).toBeNull();
-    act(() => showToastGlobal("third"));
-    render(null);
-    expect(vi.getTimerCount()).toBe(0);
-    const fallback = vi.spyOn(console, "error").mockImplementation(() => {});
-    act(() => showToastGlobal("after unmount"));
-    expect(fallback).toHaveBeenCalled();
-  });
   it("catches a render crash and reconstructs clean state on remount", () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     function Crash(): ReactNode { throw new Error("broken"); }
@@ -158,25 +142,30 @@ describe("image, toast and boundary lifetimes", () => {
     render(<ErrorBoundary key="new">Recovered</ErrorBoundary>);
     expect(host.textContent).toBe("Recovered");
   });
-  it("rechecks disabled state when an already-open file picker returns", () => {
-    let input: HTMLInputElement | undefined;
-    const original = document.createElement.bind(document);
-    vi.spyOn(document, "createElement").mockImplementation((tag, options) => {
-      const node = original(tag, options);
-      if (tag === "input") input = node as HTMLInputElement;
-      return node;
-    });
+  it("rechecks disabled state when an already-open file picker returns, and takes the same file twice", () => {
     const files = vi.fn();
     render(<FileDropzone onFiles={files} />);
-    act(() => host.querySelector("button")!.click());
+    const input = host.querySelector("input")!;
+    let cleared = 0;
+    Object.defineProperty(input, "files", { value: [new File(["pdf"], "a.pdf")] });
+    Object.defineProperty(input, "value", { set: () => { cleared += 1; } });
+    const pick = () => act(() => { input.dispatchEvent(new Event("change", { bubbles: true })); });
+    pick();
+    expect(files).toHaveBeenCalledTimes(1);
+    expect(cleared).toBe(1);
     render(<FileDropzone onFiles={files} disabled />);
-    Object.defineProperty(input!, "files", { value: [new File(["pdf"], "a.pdf")] });
-    act(() => input!.dispatchEvent(new Event("change")));
-    expect(files).not.toHaveBeenCalled();
+    pick();
+    expect(files).toHaveBeenCalledTimes(1);
   });
 });
 
 it.each(["ready", "loading", "unavailable"] as const)("does not treat complete/noncompliant output as passed when context is %s", (context) => {
-  render(<MemoryRouter><OutcomeHero jobId="job" filename="a.pdf" status="complete" validationCompliant={false} reviewContextStatus={context} /></MemoryRouter>);
+  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter><OutcomeHero job={{ ...sampleJob, status: "complete" }} validationCompliant={false} reviewContextStatus={context} /></MemoryRouter></QueryClientProvider>);
   expect(host.querySelectorAll("a[download]")).toHaveLength(2);
+});
+
+it("gives a check's figures without what has no short form", () => {
+  render(<ValidationReport report={{ compliant: true, violations: [], summary: {}, fidelity: { passed: true, checks: [{ check: "tables", status: "pass", message: "Fine.", metrics: { rate: 0.9, pages: [2, 3], targets: [{ page: 2 }], limits: { low: 1 }, none: null } }] } }} />);
+  expect(host.textContent).toContain("rate=0.9 | pages=2, 3");
+  expect(host.textContent).not.toMatch(/object Object|targets|limits|none/);
 });

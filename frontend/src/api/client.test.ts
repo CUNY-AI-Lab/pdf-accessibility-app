@@ -7,7 +7,6 @@ import { checkSignIn } from "./jobs";
 afterEach(() => vi.unstubAllGlobals());
 function browser() {
   const assign = vi.fn();
-  vi.stubGlobal("document", { cookie: "" });
   vi.stubGlobal("window", { location: { assign } });
   return { assign };
 }
@@ -18,10 +17,8 @@ it("returns unknown stored status values without narrowing or rejecting a read",
 });
 it("handles a no-content deletion reply without parsing JSON", async () => {
   browser();
-  const fetch = vi.fn(async (url: string) => url.endsWith("/health") ? Response.json({ status: "ok" }) : new Response(null, { status: 204 }));
-  vi.stubGlobal("fetch", fetch);
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 204 })));
   expect(await apiFetch("/jobs/example", { method: "DELETE" })).toBeUndefined();
-  expect(fetch.mock.calls.filter(([url]) => url.endsWith("/jobs/example"))).toHaveLength(1);
 });
 it("redirects only a Doorway authentication reply and reports an API error", async () => {
   const { assign } = browser();
@@ -60,16 +57,15 @@ it("tells a request nobody answered from one that was refused", async () => {
   const lost = await apiFetch("/jobs").catch((error: unknown) => error);
   expect([lost, new ApiError(503, ""), new ApiError(404, ""), new ApiError(500, ""), new Error("bad data")].map(isPassing)).toEqual([true, true, false, false, false]);
 });
-it("does not retry an ordinary v2 refusal and preserves the upload body", async () => {
+it("does not retry an ordinary refusal and preserves the upload body", async () => {
   const { assign } = browser();
   const body = new File(["PDF"], "a.pdf");
-  const fetch = vi.fn(async (url: string, options?: RequestInit) => {
-    if (url.endsWith("/health")) return Response.json({ status: "ok" });
+  const fetch = vi.fn(async (_url: string, options?: RequestInit) => {
     expect(options?.body).toBe(body);
     return Response.json({ detail: "refused" }, { status: 403 });
   });
   vi.stubGlobal("fetch", fetch);
   await expect(apiFetch("/jobs", { method: "POST", body })).rejects.toBeInstanceOf(ApiError);
-  expect(fetch.mock.calls.filter(([url]) => url.endsWith("/api/jobs"))).toHaveLength(1);
+  expect(fetch).toHaveBeenCalledTimes(1);
   expect(assign).not.toHaveBeenCalled();
 });

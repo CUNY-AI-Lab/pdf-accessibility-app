@@ -5,14 +5,15 @@ import { disclosureTransition, type DisclosureState } from "../state/modes";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useJob, useReviewContext } from "../api/jobs";
 import { useDeleteConfirmation } from "../hooks/useDeleteConfirmation";
-import { complianceOutcome, downloadCapabilities, LOAD_FAILED, OUTCOME_TITLES, waitingNote, projectJobView } from "../state/jobView";
+import { complianceOutcome, LOAD_FAILED, OUTCOME_TITLES, projectJobView, repairSummary, waitingNote } from "../state/jobView";
 import ConfirmDialog from "../components/ConfirmDialog";
 import { ChevronLeftIcon, ChevronRightIcon } from "../components/Icons";
-import OutcomeHero from "../components/OutcomeHero";
+import OutcomeHero, { OutcomeCard } from "../components/OutcomeHero";
 import PipelineProgress from "../components/PipelineProgress";
 import RemediationSummary from "../components/RemediationSummary";
+import RepairResult from "../components/RepairResult";
 import ValidationReport from "../components/ValidationReport";
-import { formatBytes, formatClassification } from "../utils/format";
+import { jobFacts } from "../utils/format";
 import { modelCost, pipelineSteps, removedProtection } from "../utils/steps";
 import { asNumber } from "../utils/typeGuards";
 
@@ -23,56 +24,47 @@ export default function JobDetailPage() {
 
 function JobDetail({ id }: { id: string }) {
   const navigate = useNavigate();
-  const { data: job, isLoading, error } = useJob(id!);
-  const deletion = useDeleteConfirmation(id!, () => {
-    announce(`Deleted ${job?.original_filename ?? "the job"}.`);
+  const { data: job, isLoading, error } = useJob(id);
+  const deletion = useDeleteConfirmation(id, () => {
+    announce(`Deleted ${job?.original_filename ?? "the PDF"}.`);
     navigate("/dashboard");
   });
   const view = projectJobView(job, isLoading, error);
   const waiting = job ? waitingNote(job) : null;
-  const capabilities = downloadCapabilities(job);
-  const hasFinalOutput = capabilities.pdf;
   const context = useReviewContext(job);
-  const validationReport = context.status === "ready" ? context.data.validation : undefined;
-  const followUpCount = context.status === "ready" ? context.data.tasks.filter((task) => task.status === "pending_review").length : 0;
-  const appliedChangeCount = context.status === "ready" ? context.data.changes.filter((change) => change.review_status === "pending_review").length : 0;
+  const review = context.status === "ready" ? context.data : null;
+  const validationReport = review?.validation;
+  const openTasks = review?.tasks.filter((task) => task.status === "pending_review") ?? [];
+  const issueCount = openTasks.filter((task) => task.blocking).length;
+  const repair = job?.has_repair_check ? review?.repair : null;
   const { state: details, send: toggleDetails } = useMachine<DisclosureState, "toggle">("collapsed", disclosureTransition);
   const showDetails = details === "expanded";
-  const reviewContextStatus = context.status;
-  const fidelity =
-    validationReport?.fidelity && typeof validationReport.fidelity === "object"
-      ? (validationReport.fidelity as Record<string, unknown>)
-      : {};
-  const fidelitySummary =
-    fidelity.summary && typeof fidelity.summary === "object"
-      ? (fidelity.summary as Record<string, unknown>)
-      : {};
-  const blockingIssueCount =
-    asNumber(fidelitySummary.blocking_tasks) ?? null;
 
   // The job query polls every few seconds while the job is active.
   const displaySteps = pipelineSteps(job?.steps);
   const taggingResult = displaySteps.find((s) => s.step_name === "tagging")?.result;
 
   const validationCompliant = job?.validation_compliant === true && validationReport?.compliant === true;
-  const result = view.status === "failed"
-    ? "Processing failed"
-    : view.status === "output_ready" && reviewContextStatus !== "loading"
-      ? OUTCOME_TITLES[complianceOutcome(view.job.status, validationCompliant, reviewContextStatus, view.job.issues_resolved)]
-      : null;
-  // Say how a job ended only to someone who was here while it ran.
+  let result: string | null = null;
+  if (view.status === "failed") result = "Processing failed.";
+  if (view.status === "output_ready" && context.status !== "loading") {
+    const outcome = `${OUTCOME_TITLES[complianceOutcome(view.job.status, validationCompliant, context.status, view.job.issues_resolved)]}.`;
+    // Someone who sent a copy they fixed is waiting to hear about that one.
+    result = repair ? `${repairSummary(repair)} The app's own version: ${outcome}` : outcome;
+  }
+  // Say how a PDF ended only to someone who was here while it ran.
   const wasActive = useRef(false);
   useEffect(() => {
     if (view.status === "active") wasActive.current = true;
     if (!wasActive.current || result === null) return;
     wasActive.current = false;
-    announce(`${result}.`);
+    announce(result);
   }, [view.status, result]);
 
   if (view.status === "loading") {
     return (
       <div className="max-w-2xl mx-auto animate-pulse">
-        <h1 className="sr-only">Loading document</h1>
+        <h1 className="sr-only">Loading PDF</h1>
         <div className="h-6 bg-tint rounded w-48 mb-2" />
         <div className="h-4 bg-tint rounded w-32 mb-8" />
         <div className="space-y-4">
@@ -94,9 +86,9 @@ function JobDetail({ id }: { id: string }) {
     const failedToLoad = view.status === "unavailable" && view.reason === "request";
     return (
       <div className="text-center py-20">
-        <h1 className="mb-2">{failedToLoad ? "Job temporarily unavailable" : "Job not found"}</h1>
+        <h1 className="mb-2">{failedToLoad ? "This PDF can't be shown right now" : "PDF not found"}</h1>
         <p className="text-sm text-ink-muted mb-6">
-          {failedToLoad ? LOAD_FAILED : "This job may have been deleted or doesn't exist. Files are deleted 48 hours after they finish."}
+          {failedToLoad ? LOAD_FAILED : "It may have been deleted. Files are deleted 48 hours after they finish."}
         </p>
         <Link
           to="/dashboard"
@@ -124,75 +116,54 @@ function JobDetail({ id }: { id: string }) {
         <h1 className="mb-1 wrap-anywhere">
           {job.original_filename}
         </h1>
-        <div className="flex items-center gap-3 text-sm text-ink-muted">
-          {job.file_size_bytes && (
-            <span>{formatBytes(job.file_size_bytes)}</span>
-          )}
-          {job.classification && (
-            <>
-              <span className="opacity-30">&middot;</span>
-              <span>{formatClassification(job.classification)}</span>
-            </>
-          )}
-          {job.page_count && (
-            <>
-              <span className="opacity-30">&middot;</span>
-              <span>{job.page_count} pages</span>
-            </>
-          )}
-        </div>
+        <p className="text-sm text-ink-muted">{jobFacts(job)}</p>
       </div>
 
       {job.notice && (
         <div role="status" className="card border-warning/40 bg-warning-light p-5 mb-6">
-          <h2 className="text-lg mb-1">Job update</h2>
-          <p className="text-sm text-ink-muted">{job.notice}</p>
+          <h2 className="text-lg mb-1">About your last change</h2>
+          <p className="text-sm text-ink">{job.notice}</p>
         </div>
       )}
 
-      {view.status === "unknown" && <p role="status" className="mb-6 text-ink-muted">This job has an unrecognized status. Its status will be checked again.</p>}
+      {view.status === "unknown" && <p role="status" className="mb-6 text-ink-muted">The app doesn't recognize the status of this PDF. It will check again.</p>}
 
-      {/* Pipeline progress */}
-      <div className="card p-6 mb-6">
-        <h2 className="text-lg mb-5">
-          Pipeline Progress
-        </h2>
-        {waiting && (
-          <p className="text-sm text-ink-muted mb-5">
-            {waiting}. You can close this page and come back; the file keeps its place.
-          </p>
-        )}
-        <PipelineProgress steps={displaySteps} />
-      </div>
+      {view.status === "active" && (
+        <div className="card p-6">
+          <h2 className="text-lg mb-5">Progress</h2>
+          {waiting && (
+            <p className="text-sm text-ink-muted mb-5">
+              {waiting}. You can close this page and come back; the PDF keeps its place.
+            </p>
+          )}
+          <PipelineProgress steps={displaySteps} />
+        </div>
+      )}
 
-      {hasFinalOutput && (
+      {view.status === "output_ready" && (
         <div className="space-y-6">
-          {/* Layer 1: Outcome Hero */}
+          {repair && <RepairResult job={job} repair={repair} />}
+
           <OutcomeHero
-            jobId={job.id}
-            filename={job.original_filename}
-            hasHtml={capabilities.html}
+            job={job}
             validationCompliant={validationCompliant}
-            status={job.status === "complete" ? "complete" : "manual_remediation"}
-            appliedChangeCount={appliedChangeCount}
-            reviewTaskCount={followUpCount}
-            blockingIssueCount={job.status === "manual_remediation" ? blockingIssueCount : null}
-            issuesResolved={job.issues_resolved}
-            reviewContextStatus={reviewContextStatus}
+            descriptionCount={review?.changes.filter((change) => change.review_status === "pending_review").length}
+            checkCount={openTasks.length - issueCount}
+            issueCount={issueCount}
+            reviewContextStatus={context.status}
           />
 
-          {reviewContextStatus === "unavailable" && (
+          {context.status === "unavailable" && (
             <div className="card border-warning/40 bg-warning-light p-5">
               <h2 className="text-lg mb-1">
-                Review details unavailable
+                The details can't be shown right now
               </h2>
-              <p className="text-sm text-ink-muted">
-                Could not load review details right now. Reload the page to try again.
+              <p className="text-sm text-ink">
+                Reload the page to try again.
               </p>
             </div>
           )}
 
-          {/* Layer 2: What We Did */}
           {validationReport && (
             <RemediationSummary
               report={validationReport}
@@ -202,7 +173,6 @@ function JobDetail({ id }: { id: string }) {
             />
           )}
 
-          {/* Layer 3: Collapsible Technical Details */}
           {validationReport && (
             <div>
               <button
@@ -215,14 +185,14 @@ function JobDetail({ id }: { id: string }) {
                   size={12}
                   className={`transition-transform duration-200 ${showDetails ? "rotate-90" : ""}`}
                 />
-                Technical Details
+                Technical details
               </button>
 
               {showDetails && (
                 <div className="space-y-6 mt-3">
                   <div className="card p-5">
                     <h3 className="text-lg mb-4">
-                      Accessibility Metadata
+                      About the check
                     </h3>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
                       <div className="rounded-lg bg-tint px-3 py-2">
@@ -233,31 +203,31 @@ function JobDetail({ id }: { id: string }) {
                         </p>
                       </div>
                       <div className="rounded-lg bg-tint px-3 py-2">
-                        <p className="text-ink-muted text-xs">Validator</p>
+                        <p className="text-ink-muted text-xs">Checked with</p>
                         <p className="text-ink mt-0.5">
                           {validationReport.validator || "unknown"}
                         </p>
                       </div>
                       <div className="rounded-lg bg-tint px-3 py-2">
-                        <p className="text-ink-muted text-xs">Links Tagged</p>
+                        <p className="text-ink-muted text-xs">Links tagged</p>
                         <p className="text-ink mt-0.5">
                           {asNumber(taggingResult?.links_tagged) ?? "n/a"}
                         </p>
                       </div>
                       <div className="rounded-lg bg-tint px-3 py-2">
-                        <p className="text-ink-muted text-xs">Decorative Figures Artifacted</p>
+                        <p className="text-ink-muted text-xs">Decorative images skipped</p>
                         <p className="text-ink mt-0.5">
                           {asNumber(taggingResult?.decorative_figures_artifacted) ?? "n/a"}
                         </p>
                       </div>
                       <div className="rounded-lg bg-tint px-3 py-2">
-                        <p className="text-ink-muted text-xs">Bookmarks Added</p>
+                        <p className="text-ink-muted text-xs">Bookmarks added</p>
                         <p className="text-ink mt-0.5">
                           {asNumber(taggingResult?.bookmarks_added) ?? "n/a"}
                         </p>
                       </div>
                       <div className="rounded-lg bg-tint px-3 py-2">
-                        <p className="text-ink-muted text-xs">Report Timestamp</p>
+                        <p className="text-ink-muted text-xs">Checked on</p>
                         <p className="text-ink mt-0.5">
                           {validationReport.generated_at
                             ? new Date(validationReport.generated_at).toLocaleString()
@@ -266,8 +236,8 @@ function JobDetail({ id }: { id: string }) {
                       </div>
                     </div>
                     <p className="text-xs text-ink-muted mt-4">
-                      Automated validation is a strong signal but not a complete substitute
-                      for manual assistive-technology testing.
+                      These checks are automatic. They don't replace listening to the PDF
+                      with a screen reader.
                     </p>
                   </div>
 
@@ -279,37 +249,28 @@ function JobDetail({ id }: { id: string }) {
         </div>
       )}
 
-      {job.status === "failed" && (
-        <div className="space-y-4">
-          <OutcomeHero
-            jobId={job.id}
-            filename={job.original_filename}
-            status="failed"
-            appliedChangeCount={0}
-            reviewTaskCount={0}
-            error={job.error}
-          />
-          <button
-            type="button"
-            onClick={() => {
-              deletion.show();
-            }}
-            className="btn btn-secondary"
-          >
-            Delete Job
-          </button>
+      {view.status === "failed" && (
+        <>
+          <OutcomeCard tone="error" title="Processing failed">
+            {job.error && <p className="text-sm text-ink wrap-anywhere">{job.error}</p>}
+            <div className="flex flex-wrap items-center gap-3 mt-4">
+              <Link to="/" className="btn btn-primary">Upload again</Link>
+              <button type="button" onClick={deletion.show} className="btn btn-secondary">
+                Delete
+              </button>
+            </div>
+          </OutcomeCard>
           <ConfirmDialog
             open={deletion.open}
-            title="Delete Job"
-            message="Delete this failed job? This action cannot be undone."
+            title="Delete this PDF?"
+            message="It will be taken off your dashboard. This can't be undone."
             confirmLabel="Delete"
-            cancelLabel="Cancel"
             confirmPending={deletion.pending}
             errorMessage={deletion.error}
             onConfirm={deletion.confirm}
             onCancel={deletion.cancel}
           />
-        </div>
+        </>
       )}
     </div>
   );

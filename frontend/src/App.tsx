@@ -1,4 +1,4 @@
-import { BrowserRouter, Link, Route, Routes } from "react-router-dom";
+import { createBrowserRouter, createRoutesFromElements, Link, Route, RouterProvider } from "react-router-dom";
 import { ROUTER_BASENAME } from "./api/client";
 import ErrorBoundary from "./components/ErrorBoundary";
 import Layout from "./components/Layout";
@@ -22,20 +22,17 @@ function NotFound() {
   );
 }
 
+// The boundary is inside the router, which would otherwise show its own page for a crash.
+const router = createBrowserRouter(createRoutesFromElements(
+  <Route element={<ErrorBoundary><Layout /></ErrorBoundary>}>
+    <Route path="/" element={<UploadPage />} />
+    <Route path="/dashboard" element={<DashboardPage />} />
+    <Route path="/jobs/:id" element={<JobDetailPage />} />
+    <Route path="/jobs/:id/review" element={<ReviewPage />} />
+    <Route path="*" element={<NotFound />} />
+  </Route>,
+), { basename: ROUTER_BASENAME });
+
 export default function App() {
-  return (
-    <ErrorBoundary>
-      <BrowserRouter basename={ROUTER_BASENAME}>
-        <Routes>
-          <Route element={<Layout />}>
-            <Route path="/" element={<UploadPage />} />
-            <Route path="/dashboard" element={<DashboardPage />} />
-            <Route path="/jobs/:id" element={<JobDetailPage />} />
-            <Route path="/jobs/:id/review" element={<ReviewPage />} />
-            <Route path="*" element={<NotFound />} />
-          </Route>
-        </Routes>
-      </BrowserRouter>
-    </ErrorBoundary>
-  );
+  return <RouterProvider router={router} />;
 }

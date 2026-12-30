@@ -1,4 +1,4 @@
-export type ReviewOperation = "keep" | "undo" | "revise" | "edit" | "resolve" | "reopen";
+export type ReviewOperation = "keep" | "undo" | "revise" | "edit" | "mark-decorative" | "resolve" | "reopen" | "describe-several" | "check-repair";
 export type ActionRequest = { requestId: string; operation: ReviewOperation; target: number; revision: string };
 export type ReviewAction =
   | { status: "idle" }

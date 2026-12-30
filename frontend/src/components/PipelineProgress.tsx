@@ -1,50 +1,7 @@
-import type { StepName } from "../types";
-import type { DisplayPipelineStep } from "../utils/steps";
+import { PIPELINE_STEPS, type DisplayPipelineStep } from "../utils/steps";
 import { CheckIcon, XIcon } from "./Icons";
 
-interface StepMeta {
-  label: string;
-  description: string;
-  icon: string;
-}
-
-const STEP_META: Record<StepName, StepMeta> = {
-  classify: {
-    label: "Classify",
-    description: "Detecting document type",
-    icon: "M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2M9 5h6",
-  },
-  ocr: {
-    label: "OCR",
-    description: "Extracting text from images",
-    icon: "M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z",
-  },
-  structure: {
-    label: "Structure",
-    description: "Analyzing document layout",
-    icon: "M3 3h18v18H3zM3 9h18M3 15h18M9 3v18",
-  },
-  alt_text: {
-    label: "Pages",
-    description: "Fixing and checking each page",
-    icon: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h5",
-  },
-  tagging: {
-    label: "Tag",
-    description: "Writing accessibility tags",
-    icon: "M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82zM7 7h.01",
-  },
-  validation: {
-    label: "Validate",
-    description: "Checking PDF/UA compliance",
-    icon: "M9 12l2 2 4-4m6 2a9 9 0 1 1-18 0 9 9 0 0 1 18 0z",
-  },
-  fidelity: {
-    label: "Fidelity",
-    description: "Checking content and reading fidelity",
-    icon: "M12 2l3 7 7 3-7 3-3 7-3-7-7-3 7-3 3-7z",
-  },
-};
+const STEP_WORDS = Object.fromEntries(PIPELINE_STEPS.map((step) => [step.name, step]));
 
 /** A skipped step shows its status, so it needs no hidden text. */
 const STATUS_TEXT: Record<string, string> = {
@@ -61,10 +18,10 @@ interface PipelineProgressProps {
 export default function PipelineProgress({ steps }: PipelineProgressProps) {
   return (
     <>
-      <p className="sr-only" role="status">{steps.filter(step => step.status === "running" || step.status === "failed").map(step => `${STEP_META[step.step_name].label}: ${step.status}`).join(", ")}</p>
+      <p className="sr-only" role="status">{steps.filter(step => step.status === "running" || step.status === "failed").map(step => `${STEP_WORDS[step.step_name].label}: ${STATUS_TEXT[step.status]}`).join(", ")}</p>
       <ol>
       {steps.map((step, i) => {
-        const meta = STEP_META[step.step_name];
+        const meta = STEP_WORDS[step.step_name];
         const isLast = i === steps.length - 1;
 
         return (
@@ -73,18 +30,18 @@ export default function PipelineProgress({ steps }: PipelineProgressProps) {
             <div className="flex flex-col items-center self-stretch">
               <div
                 className={`
-                  size-8 rounded-full flex items-center justify-center
+                  size-8 rounded-full flex items-center justify-center forced-colors:border
                   transition-colors
                   ${
                     step.status === "complete"
                       ? "bg-success text-white"
                       : step.status === "running"
-                        ? "bg-accent text-white animate-pulse"
+                        ? "bg-accent text-white animate-pulse forced-colors:border-4"
                         : step.status === "failed"
                           ? "bg-error text-white"
                           : step.status === "skipped"
                             ? "bg-tint text-ink-muted"
-                            : "bg-tint text-ink-muted/50"
+                            : "bg-tint text-ink-muted/50 forced-colors:border-dashed"
                   }
                 `}
               >

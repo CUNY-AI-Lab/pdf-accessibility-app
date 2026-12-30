@@ -10,8 +10,3 @@ export function dropzoneTransition(state: DropzoneState, event: "enter" | "leave
 export function dropzoneMode(state: DropzoneState, disabled: boolean): DropzoneState | "disabled" {
   return disabled ? "disabled" : state;
 }
-export function acceptPickedFiles(files: File[], disabled: boolean, onFiles: (files: File[]) => void) {
-  if (disabled) return;
-  const pdfs = files.filter((file) => file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf"));
-  if (pdfs.length > 0) onFiles(pdfs);
-}

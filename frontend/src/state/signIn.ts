@@ -28,6 +28,9 @@ export function holdWork(): () => void {
     held -= 1;
   };
 }
+export function workHeld(): boolean {
+  return held > 0;
+}
 export function signInEnded(launch: string, leave: (launch: string) => void): void {
   if (held === 0) leave(launch);
   else set({ kind: "ended", launch });

@@ -96,6 +96,9 @@
     line-height: 1.25;
     transition: background-color 150ms, color 150ms;
   }
+  .btn > svg {
+    flex-shrink: 0;
+  }
   .btn:disabled, .btn[aria-disabled="true"] {
     opacity: 0.5;
     cursor: not-allowed;

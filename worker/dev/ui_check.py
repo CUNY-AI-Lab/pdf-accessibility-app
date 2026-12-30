@@ -33,14 +33,14 @@ def main(base: str, pdf: str) -> str:
 
         page.goto(f"{base}/")
         with page.expect_file_chooser() as chooser:
-            page.get_by_role("button", name=re.compile("Upload PDF documents")).click()
+            page.get_by_role("button", name=re.compile("Upload PDFs")).click()
         chooser.value.set_files(pdf)
-        page.get_by_role("button", name=re.compile("Start Processing")).click()
+        page.get_by_role("button", name=re.compile("Start processing")).click()
 
         page.wait_for_url(re.compile(r"/pdf-accessibility/jobs/[0-9a-f-]{36}$"), timeout=60_000)
         job_id = page.url.rsplit("/", 1)[-1]
-        expect(page.get_by_role("heading", name="Pipeline Progress")).to_be_visible()
-        download = page.get_by_role("link", name="Download Accessible PDF")
+        expect(page.get_by_role("heading", name="Progress")).to_be_visible()
+        download = page.get_by_role("link", name=re.compile("Download (accessible PDF|PDF so far)"))
         expect(download.first).to_be_visible(timeout=180 * 60_000)
 
         # Chromium's download path leaves out the injected identity headers

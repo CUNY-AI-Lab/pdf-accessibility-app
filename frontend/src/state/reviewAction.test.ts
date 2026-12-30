@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { actionLeavesReview, reviewActionTransition, type ReviewAction, type ReviewOperation } from "./reviewAction";
-const operations: ReviewOperation[] = ["keep", "undo", "revise", "edit", "resolve"];
+const operations: ReviewOperation[] = ["keep", "undo", "revise", "edit", "mark-decorative", "resolve", "describe-several", "check-repair"];
 const start = (operation: ReviewOperation, requestId = "a") => ({ type: "start" as const, operation, requestId, target: 1, revision: "r1", permitted: true });
 
 describe("review action guard", () => {
