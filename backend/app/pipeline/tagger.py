@@ -20,7 +20,7 @@ from app.pipeline.element_text import readable as readable
 from app.pipeline.fonts.resources import TAGGER_RESOURCES as TAGGER_RESOURCES
 from app.pipeline.fonts.resources import _has_embedded_font as _has_embedded_font
 from app.pipeline.fonts.resources import _iter_pdf_fonts as _iter_pdf_fonts
-from app.pipeline.form_xobjects import unique_form_instances
+from app.pipeline.form_xobjects import share_equal_forms, unique_form_instances
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import WORD_MARGIN as WORD_MARGIN
 from app.pipeline.page_glyphs import MeasuredGlyph as MeasuredGlyph
@@ -1182,6 +1182,7 @@ async def tag_pdf(
             _apply_harness_pdf_overrides(pdf, structure_json)
             if right_to_left:
                 list_lines_as_read(pdf, right_to_left)
+            share_equal_forms(pdf)
             _save_pdf_for_viewer_compatibility(pdf, output_path, linearize=only_pages is None)
 
         total_tags = tags_added + builder.struct_elems_created
