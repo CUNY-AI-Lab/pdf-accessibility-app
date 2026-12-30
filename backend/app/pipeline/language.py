@@ -130,18 +130,40 @@ def normalize_lang_tag(value: str | None) -> str | None:
 def detect_language(text: str) -> str | None:
     """Detect the language of a text fragment.
 
-    Returns a BCP-47 tag (e.g. 'fr', 'es') or None if detection fails
-    or the text is too short to detect reliably.
+    Returns a BCP-47 tag (e.g. 'fr', 'zh-Hant') or None if detection fails
+    or the text is too short to detect reliably: fewer than eight words, or
+    than the forty letters eight words have where words are not spaced.
     """
-    if not text or len(text.split()) < 8:
+    if not text or (len(text.split()) < 8 and sum(map(str.isalpha, text)) < 40):
         return None
     try:
         result = LINGUA_DETECTOR.detect_language_of(text)
-        if result is not None:
-            return LINGUA_TO_BCP47.get(result.name)
     except Exception:
-        pass
-    return None
+        return None
+    if result is None:
+        return None
+    tag = LINGUA_TO_BCP47.get(result.name)
+    return _chinese_script(text) if tag == "zh" else tag
+
+
+def _chinese_script(text: str) -> str:
+    """Chinese in simplified or traditional characters, which OCR reads with
+    different packs: the older national encodings hold only their own."""
+
+    def held(character: str, encoding: str) -> bool:
+        try:
+            return bool(character.encode(encoding))
+        except UnicodeEncodeError:
+            return False
+
+    simplified = traditional = 0
+    for character in filter(str.isalpha, text):
+        in_china, in_taiwan = held(character, "gb2312"), held(character, "big5")
+        simplified += in_china and not in_taiwan
+        traditional += in_taiwan and not in_china
+    if simplified == traditional:
+        return "zh"
+    return "zh-Hans" if simplified > traditional else "zh-Hant"
 
 
 @functools.cache

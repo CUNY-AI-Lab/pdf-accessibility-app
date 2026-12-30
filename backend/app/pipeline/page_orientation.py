@@ -93,11 +93,17 @@ def text_turns(page: pdfium.PdfPage, *, invisible: bool = False) -> Counter[int]
         text_page.close()
 
 
-def _printed_rotation(page: pdfium.PdfPage) -> int | None:
-    """The /Rotate that shows the page's print upright, from Tesseract's
-    orientation detection, or None if the page has too little print to tell.
-    OCRmyPDF turns a page only where that detection is very sure, but its best
-    guess is enough to say whether an OCR layer follows the print."""
+@dataclass(frozen=True)
+class Print:
+    rotation: int  # the /Rotate that shows the page's print upright
+    script: str  # by Tesseract's name for it
+
+
+def detect_print(page: pdfium.PdfPage) -> Print | None:
+    """Tesseract's best guess at which way the page's print runs and in what
+    script, or None if the page has too little print to tell. OCRmyPDF turns a
+    page only where that guess is very sure, but it is enough to say whether an
+    OCR layer follows the print. Old Latin type is often taken for Cyrillic."""
     tesseract = resolve_binary("tesseract")
     if tesseract is None:
         return None
@@ -114,8 +120,10 @@ def _printed_rotation(page: pdfium.PdfPage) -> int | None:
         except (OSError, subprocess.TimeoutExpired):
             logger.warning("Could not detect a page's orientation", exc_info=True)
             return None
-    clockwise = re.search(r"^Rotate: (\d+)", found.stdout, re.MULTILINE)
-    return (PageFrame.of(page).rotation + int(clockwise[1])) % 360 if clockwise else None
+    told = dict(re.findall(r"^(Rotate|Script): (\w+)$", found.stdout, re.MULTILINE))
+    if len(told) < 2:
+        return None
+    return Print((PageFrame.of(page).rotation + int(told["Rotate"])) % 360, told["Script"])
 
 
 def rotation_to_read_again(page: pdfium.PdfPage) -> int | None:
@@ -130,8 +138,8 @@ def rotation_to_read_again(page: pdfium.PdfPage) -> int | None:
     turn, count = turns.most_common(1)[0]
     if count * 2 <= turns.total() or turn * 90 == PageFrame.of(page).rotation or text_turns(page):
         return None
-    printed = _printed_rotation(page)
-    return None if printed == turn * 90 else printed
+    printed = detect_print(page)
+    return None if printed is None or printed.rotation == turn * 90 else printed.rotation
 
 
 def sideways_pages(pdf_path: Path, only: Collection[int] | None = None) -> dict[int, SidewaysPage]:

@@ -16,7 +16,7 @@ from pdfminer.layout import LTChar, LTContainer, LTImage
 
 from app.pipeline.fonts.ocr import unmapped_type3_pages
 from app.pipeline.language import detect_language
-from app.pipeline.page_orientation import rotation_to_read_again
+from app.pipeline.page_orientation import Print, detect_print, rotation_to_read_again
 from app.pipeline.pdf_repair import pdfminer_readable
 from app.pipeline.subprocess_utils import communicate_with_timeout, subprocess_process_group_kwargs
 from app.services.pdf_preflight import (
@@ -29,12 +29,25 @@ from app.services.thread_work import to_thread
 
 logger = logging.getLogger(__name__)
 
-# All installed Tesseract language packs for the probe OCR pass.
-# Tesseract handles multi-language input and picks the best match per word.
-_PROBE_OCR_LANGUAGES = (
-    "eng+spa+fra+deu+chi_sim+chi_tra+rus+ara+kor"
-    "+ben+pol+heb+yid+hat+hin+ita+por+jpn"
-)
+# The installed Tesseract language packs, by the script they read. Tesseract
+# reads each word with every pack it is given and keeps the best, so a dense
+# page takes minutes with all of them. Chinese characters, kana and Hangul
+# share pages, and are taken for each other.
+_LATIN_PACKS = ("eng", "spa", "fra", "deu", "pol", "hat", "ita", "por")
+_EAST_ASIAN_PACKS = ("chi_sim", "chi_tra", "jpn", "kor")
+_PACKS_BY_SCRIPT = {
+    "Latin": _LATIN_PACKS,
+    "Fraktur": _LATIN_PACKS,
+    "Han": _EAST_ASIAN_PACKS,
+    "Japanese": _EAST_ASIAN_PACKS,
+    "Korean": _EAST_ASIAN_PACKS,
+    "Cyrillic": ("rus",),
+    "Arabic": ("ara",),
+    "Hebrew": ("heb", "yid"),
+    "Bengali": ("ben",),
+    "Devanagari": ("hin",),
+}
+_ALL_PACKS = tuple(dict.fromkeys(pack for packs in _PACKS_BY_SCRIPT.values() for pack in packs))
 
 # Text-based language detection sampling. We try progressively more pages
 # before giving up and falling back to expensive multi-language probe-OCR.
@@ -45,8 +58,7 @@ _TEXT_DETECT_SAMPLE_TIERS = (
 )
 
 # Hard timeouts protect the orchestrator from hanging on pathological PDFs.
-# pdfminer has no internal timeout and can stall on malformed streams; probe-OCR
-# is bounded internally at 30s but OCRmyPDF itself can exceed that in rare cases.
+# pdfminer has no internal timeout and can stall on malformed streams.
 _TEXT_DETECT_TIMEOUT_SECONDS = 20.0
 _PROBE_OCR_TIMEOUT_SECONDS = 90.0
 # A page whose images cover this share of it while it carries fewer native
@@ -287,15 +299,22 @@ def _is_ocr_scan_with_text(
     )
 
 
+def _probe_packs(script: str | None) -> tuple[str, ...]:
+    """The packs to find a page's language with. English is always among them:
+    old Latin type is often taken for another script."""
+    return tuple(dict.fromkeys(("eng", *_PACKS_BY_SCRIPT.get(script or "", _ALL_PACKS))))
+
+
 async def _probe_ocr_detect(
     pdf_path: Path, page: int = 0, rotation: int | None = None
 ) -> str | None:
-    """Probe-OCR a page with all languages, then detect from the OCR'd text.
+    """Probe-OCR a page, then detect the language from the OCR'd text.
 
-    Extracts ``page`` (0-based) into a temp single-page PDF, runs OCRmyPDF with
-    all installed language packs, then uses lingua to identify the dominant
+    Extracts the first page from ``page`` (0-based) on with enough print to
+    tell its script into a temp single-page PDF, runs OCRmyPDF with that
+    script's language packs, then uses lingua to identify the dominant
     language. A page whose own text was misread comes with the ``rotation`` to
-    read it at, and that text is not used.
+    read it at; it is read itself, and that text is not used.
     """
     try:
         from pdfminer.high_level import extract_text as pdfminer_extract
@@ -307,26 +326,32 @@ async def _probe_ocr_detect(
             probe_input = tmpdir_path / "page1.pdf"
             probe_output = tmpdir_path / "page1_ocr.pdf"
 
+            def _printed_in(index: int) -> tuple[Print | None, int]:
+                with pdfium.PdfDocument(pdf_path) as document:
+                    return detect_print(document[index]), len(document)
+
+            # A blank page or a cover says nothing about the pages after it.
+            printed, count = await to_thread(_printed_in, page)
+            for later in range(page + 1, count if rotation is None else 0):
+                if printed is not None:
+                    break
+                printed, _ = await to_thread(_printed_in, later)
+                page = later if printed else page
+
             def _extract_page():
                 with pikepdf.open(str(pdf_path)) as pdf:
-                    if not pdf.pages:
-                        return False
                     probe_pdf = pikepdf.Pdf.new()
                     probe_pdf.pages.append(pdf.pages[page])
                     if rotation is not None:
                         probe_pdf.pages[0].Rotate = rotation
                     probe_pdf.save(str(probe_input))
-                    return True
 
-            if not await to_thread(_extract_page):
-                return None
-
+            await to_thread(_extract_page)
             ocr_result = await run_ocr(
                 probe_input,
                 probe_output,
-                language=_PROBE_OCR_LANGUAGES,
+                language="+".join(_probe_packs(printed.script if printed else None)),
                 mode="skip" if rotation is None else "force",
-                timeout_seconds=30,
             )
             if not ocr_result.success:
                 logger.debug("Probe OCR failed: %s", ocr_result.message)
@@ -443,9 +468,6 @@ async def classify_pdf(pdf_path: Path) -> ClassificationResult:
 
     # For scanned/mixed docs without detected language, probe-OCR page 1, or the
     # first page to be read again.
-    # Bounded overall — the probe-OCR call has its own 30s OCR timeout, but
-    # OCRmyPDF setup/teardown plus pdfminer extraction can legitimately exceed
-    # that, so we cap the whole path here.
     if not result.detected_language and result.total_pages > 0:
         try:
             detected = await asyncio.wait_for(
