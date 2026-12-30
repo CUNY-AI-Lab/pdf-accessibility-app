@@ -1,11 +1,15 @@
 import zlib
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from itertools import takewhile
 from pathlib import Path
 from typing import Any
 
 import pikepdf
+import pypdfium2 as pdfium
+
+from app.pdfium_guard import PDFIUM_LOCK
 
 DECODE_CHUNK_BYTES = 1024 * 1024
 OCR_SCAN_METADATA_MARKERS = ("ocrmypdf", "paper capture", "tesseract")
@@ -182,27 +186,40 @@ def _page_image_pixels(page: pikepdf.Page) -> tuple[int, int]:
     return shown, shown + sum(map(_image_pixels, (*annotated, *masks.values())))
 
 
-def _flate_only(stream: pikepdf.Stream) -> bool:
+def _flate_layers(stream: pikepdf.Stream) -> int:
+    """How many times a stream is Flate-compressed, one inside the other."""
     filters = stream.get("/Filter")
-    if isinstance(filters, pikepdf.Array):
-        return len(filters) == 1 and filters[0] == pikepdf.Name("/FlateDecode")
-    return filters == pikepdf.Name("/FlateDecode")
+    named = list(filters) if isinstance(filters, pikepdf.Array) else [filters]
+    return len(list(takewhile(lambda name: name in (pikepdf.Name("/FlateDecode"), pikepdf.Name("/Fl")), named)))
 
 
-def _decoded_size(stream: pikepdf.Stream, cap: int) -> int:
-    """How many bytes a Flate stream decodes to, counting no further than cap + 1."""
+def _inflated(chunks: Iterable[bytes]) -> Iterator[bytes]:
+    """What Flate data decodes to, a megabyte at a time: counting a stream must
+    not itself hold all of it in memory."""
     decoder = zlib.decompressobj()
-    pending = stream.read_raw_bytes()
-    size = 0
-    try:
-        # Decode a megabyte at a time: counting must not itself hold the
-        # expanded stream in memory.
-        while pending and size <= cap:
-            size += len(decoder.decompress(pending, min(DECODE_CHUNK_BYTES, cap + 1 - size)))
+    for pending in chunks:
+        # Bytes can be left after the end of the data, which are not part of it.
+        while pending and not decoder.eof:
+            try:
+                decoded = decoder.decompress(pending, DECODE_CHUNK_BYTES)
+            except zlib.error:
+                # A damaged stream is not a bomb; the tools that read it repair or skip it.
+                return
             pending = decoder.unconsumed_tail
-    except zlib.error:
-        # A damaged stream is not a bomb; the tools that read it repair or skip it.
-        pass
+            yield decoded
+
+
+def _decoded_size(stream: pikepdf.Stream, layers: int, cap: int) -> int:
+    """How many bytes a Flate stream decodes to, counting no further than just
+    past the cap."""
+    decoded: Iterable[bytes] = [stream.read_raw_bytes()]
+    for _ in range(layers):
+        decoded = _inflated(decoded)
+    size = 0
+    for chunk in decoded:
+        size += len(chunk)
+        if size > cap:
+            break
     return size
 
 
@@ -211,6 +228,12 @@ class StreamWorkload:
     objects: int
     largest_decoded_bytes: int
     total_decoded_bytes: int
+
+
+NOT_READABLE = (
+    "The app can't read this file as a PDF. It may be damaged, or only part of it may have been "
+    "downloaded. Download it again, or save a new copy, then upload that."
+)
 
 
 @contextmanager
@@ -225,17 +248,49 @@ def _opened(path: Path) -> Iterator[pikepdf.Pdf]:
             status_code=400,
         ) from exc
     except pikepdf.PdfError as exc:
-        raise PdfUploadPreflightError("File is not a readable PDF", status_code=400) from exc
+        raise PdfUploadPreflightError(NOT_READABLE, status_code=400) from exc
+
+
+def _check_its_pages_are_the_document(path: Path) -> None:
+    """Refuse a file whose pages can't be shown, or only stand in for what it holds."""
+    try:
+        with PDFIUM_LOCK, closing(pdfium.PdfDocument(path)) as shown:
+            page_count = len(shown)
+    except pdfium.PdfiumError as exc:
+        # pikepdf repairs files that PDFium does not open, but every step needs both.
+        raise PdfUploadPreflightError(NOT_READABLE, status_code=400) from exc
+    with _opened(path) as pdf:
+        if len(pdf.pages) != page_count:
+            # The start of a PDF made for the web says how many pages it has.
+            # Repairing one that is cut off finds only those that arrived.
+            raise PdfUploadPreflightError(NOT_READABLE, status_code=400)
+        if "/Collection" in pdf.Root and len(pdf.attachments):
+            raise PdfUploadPreflightError(
+                "This PDF is a portfolio: a folder with other files in it. Save the PDFs from "
+                "inside it, and upload each one.",
+                status_code=400,
+            )
+        if pdf.Root.get("/NeedsRendering") is True:
+            raise PdfUploadPreflightError(
+                "This is a form that only Adobe's software can show (an XFA form), so the app can't "
+                "read it. Open it in Acrobat, print it to a new PDF, and upload that.",
+                status_code=400,
+            )
+
+
+# Four colors of 16 bits, the most PDF images commonly hold.
+MAX_BYTES_PER_PIXEL = 8
 
 
 def inspect_stream_workload(
-    path: Path, *, stream_cap: int, total_cap: int
+    path: Path, *, stream_cap: int, total_cap: int, image_pixel_cap: int
 ) -> StreamWorkload:
-    """Object count and decoded size of the non-image Flate streams.
+    """Object count and decoded size of the Flate streams.
 
-    Images are bounded by their pixel limits. Content streams, fonts and
-    forms are not, and a few kilobytes of Flate can expand to gigabytes, so
-    each is decoded incrementally and counting stops at the caps.
+    A few kilobytes of Flate can expand to gigabytes, so each is decoded
+    incrementally and counting stops at the caps. The pixel limits bound what
+    an image needs; only what one holds beyond that counts here, since the
+    name of image can be given to any stream.
     """
     with _opened(path) as pdf:
         objects = len(pdf.objects)
@@ -244,11 +299,12 @@ def inspect_stream_workload(
         for obj in pdf.objects:
             if total > total_cap:
                 break
-            if not isinstance(obj, pikepdf.Stream) or not _flate_only(obj):
+            if not isinstance(obj, pikepdf.Stream) or not (layers := _flate_layers(obj)):
                 continue
+            needed = 0
             if obj.get("/Subtype") == pikepdf.Name("/Image"):
-                continue
-            size = _decoded_size(obj, stream_cap)
+                needed = min(_image_pixels(obj), image_pixel_cap) * MAX_BYTES_PER_PIXEL
+            size = max(0, _decoded_size(obj, layers, stream_cap + needed) - needed)
             largest = max(largest, size)
             total += size
     return StreamWorkload(objects, largest, total)
@@ -321,7 +377,10 @@ def preflight_pdf_upload(path: Path, *, settings: Any) -> PdfUploadPreflightRepo
     max_objects = _setting_int(settings, "max_upload_objects", 1_000_000)
     stream_cap = _setting_int(settings, "max_upload_decoded_stream_bytes", 256 * 1024 * 1024)
     total_cap = _setting_int(settings, "max_upload_decoded_total_bytes", 2 * 1024 * 1024 * 1024)
-    streams = inspect_stream_workload(path, stream_cap=stream_cap, total_cap=total_cap)
+    max_image_pixels = _setting_int(settings, "max_upload_image_pixels", 75_000_000)
+    streams = inspect_stream_workload(
+        path, stream_cap=stream_cap, total_cap=total_cap, image_pixel_cap=max_image_pixels
+    )
     reasons: list[str] = []
     if streams.objects > max_objects:
         reasons.append(f"{streams.objects:,} objects exceeds the {max_objects:,}-object limit")
@@ -336,11 +395,11 @@ def preflight_pdf_upload(path: Path, *, settings: Any) -> PdfUploadPreflightRepo
     # Before its pages are read, which expands their content.
     if reasons:
         raise _too_large(reasons)
+    _check_its_pages_are_the_document(path)
     report = inspect_pdf_upload(path, settings=settings)
 
     max_pages = _setting_int(settings, "max_upload_pages", 300)
     max_page_render_pixels = _setting_int(settings, "max_upload_page_render_pixels", 75_000_000)
-    max_image_pixels = _setting_int(settings, "max_upload_image_pixels", 75_000_000)
     max_total_image_pixels = _setting_int(
         settings,
         "max_upload_total_image_pixels",
