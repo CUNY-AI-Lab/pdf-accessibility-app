@@ -56,12 +56,9 @@ def test_observed_description_payload_fields(field):
 @pytest.mark.parametrize(
     "placeholder", ["N/A", "No description available.", "Unable to describe", "[Generation failed]"]
 )
-def test_boilerplate_descriptions_and_captions_keep_the_hold(placeholder):
+def test_boilerplate_descriptions_keep_the_hold(placeholder):
     result = alt_text.AltTextResult(figure_index=0, generated_text=placeholder)
-    assert _alt_text_entry_state(result, caption=placeholder) == (
-        "pending_review",
-        "",
-    )
+    assert _alt_text_entry_state(result) == ("pending_review", "")
 
 
 @pytest.mark.parametrize('failed', [False, True])

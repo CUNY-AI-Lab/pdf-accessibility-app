@@ -28,7 +28,13 @@ from app.pipeline.tagger import tag_pdf
 from app.pipeline.tagger_geometry import ContentTarget
 from app.pipeline.tagger_ownership import _parted_by_passages
 from app.pipeline.validator import ValidationResult
-from app.services import llm_client, model_led_plan, model_led_remediation
+from app.services import (
+    llm_client,
+    model_led_plan,
+    model_led_remediation,
+    model_led_review,
+    unspoken_text,
+)
 from app.services.changed_numbers import changed_numbers
 from app.services.figure_state import FigureStatus
 from app.services.llm_client import ModelAccessRefused, make_llm_client_with_overrides
@@ -366,6 +372,28 @@ async def test_lines_can_be_named_as_a_run(tmp_path: Path) -> None:
     assert (await run_tool(plan, "keep_silent", {"line_ids": [shown[0]], "reason": why}, pages=[0]))[0]["ok"]
     assert not plan.found_by_checks()
     assert why in plan.silent_note(0) and " | ".join(rows[3]) in plan.silent_note(0)
+
+
+async def test_a_numbered_title_is_not_shown_as_a_line_that_repeats(tmp_path: Path) -> None:
+    pages = [[("Lab manual", 10, 740), (f"EXERCISE #{n}", 18, 700), (BODY, 12, 600)] for n in (1, 2, 3)]
+    path = _pdf(tmp_path / "lab.pdf", pages)
+    elements = [
+        elem
+        for page in range(3)
+        for elem in (
+            _element("artifact", f"EXERCISE #{page + 1}", 700, page=page, size=18, artifact_type="page_header"),
+            _element("paragraph", BODY, 600, page=page),
+        )
+    ]
+    plan = await _compiled(path, _structure(elements, pages=3))
+
+    told = {line.split('"')[1]: line.split('"')[2] for line in plan.silent_note(1).splitlines()}
+    assert told["EXERCISE #2"] != told["Lab manual"]
+
+
+@pytest.mark.parametrize(("line", "is_one"), [("xiv", True), ("Page 12", True), ("CIVIL", False), ("mix", False), ("- 3 -", True)])
+def test_a_word_of_roman_letters_is_no_page_number(line: str, is_one: bool) -> None:
+    assert bool(unspoken_text._PAGE_NUMBER.fullmatch(line)) is is_one
 
 
 async def test_a_number_kept_silent_leaves_the_others_to_decide(tmp_path: Path) -> None:
@@ -3746,6 +3774,14 @@ def test_two_reviewers_on_the_same_words_are_one_problem() -> None:
     assert [p.models for p in merged] == [{"a", "b"}, {"b"}]
 
 
+def test_two_reports_from_one_reviewer_are_two_problems() -> None:
+    reports = [
+        _problem(models={"a"}, kind="wrong_words", quote=BODY, problem="It begins with a small letter"),
+        _problem(models={"a"}, kind="wrong_words", quote="forty", problem="The page prints fourteen"),
+    ]
+    assert [p.problem for p in merge_problems(reports)] == [p.problem for p in reports]
+
+
 # The loop
 
 
@@ -4026,6 +4062,78 @@ async def test_a_reviewers_mistake_does_not_hold_a_document(tmp_path: Path) -> N
 
     assert result.audit["review"] == "passed"
     assert [p["problem"] for p in result.audit["settled"]] == ["Read too late"]
+
+
+async def test_a_mistake_about_a_sentence_does_not_hide_a_wrong_word_in_it(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "body.pdf", [[(BODY, 12, 600)]])
+    looked: list[str] = []
+
+    def review(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            return _say(json.dumps({"real": "fourteen" in text.split("The reported problem")[1], "why": "looked"}))
+        if _is_document_review(text) or "fourteen" in text:
+            return _found()
+        looked.append(text)
+        mistaken = {"page": 1, "kind": "wrong_words", "quote": BODY, "problem": "It begins with a small letter"}
+        right = {"page": 1, "kind": "wrong_words", "quote": "forty", "problem": "The page prints fourteen"}
+        return _found(mistaken) if len(looked) == 1 else _found(right)
+
+    fixer = Model(
+        "fixer",
+        lambda text: _call(("update_elements", {"edits": [{"id": 0, "actual_text": BODY.replace("forty", "fourteen")}]}))
+        if "prints fourteen" in text
+        else _call(("dispute_problem", {"problem_id": "P1", "reason": "It is a capital"}))
+        if "small letter" in text
+        else _say("Looks right."),
+    )
+    result = await _run(
+        path, _structure([_element("paragraph", BODY, 600)]), fixer, [Model("a", review), Model("b", review)]
+    )
+
+    assert [p["quote"] for p in result.audit["settled"]] == [BODY]
+    assert "fourteen" in json.dumps(result.structure_json["elements"][0])
+
+
+async def test_a_person_is_not_shown_a_fixers_calls_or_an_error_as_the_reason(tmp_path: Path) -> None:
+    lines = [f"Sentence number {n} of the report." for n in (1, 2, 3)]
+    path = _pdf(tmp_path / "three.pdf", [[(line, 12, 600)] for line in lines])
+    structure = _structure([_element("paragraph", line, 600, page=n) for n, line in enumerate(lines)], pages=3)
+    problem = {"page": 2, "kind": "wrong_words", "quote": lines[1], "problem": "The page prints two"}
+    tries = iter(range(100))
+
+    def fix(text: str) -> dict[str, Any]:
+        if "prints two" not in text:
+            return _say("Nothing to do.")
+        words = f"{lines[1]} Take {next(tries)}."
+        return _call(("update_elements", {"edits": [{"id": 1, "actual_text": words}]}))
+
+    result = await _run(path, structure, Model("fixer", fix), [_content_with("a", problem, "Page 2 of 3, as it looks")])
+
+    [left] = result.audit["unresolved"]
+    assert "update_elements" not in left["cannot_fix"]
+    assert "Error" not in left["cannot_fix"]
+
+
+async def test_the_best_title_is_kept_when_later_ones_are_worse(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+    structure["elements"][2] = _element("paragraph", NOTICE, 400)
+    titles = iter(["Harbor Survey", *(f"Draft {n}" for n in range(20))])
+
+    def fix(text: str) -> dict[str, Any]:
+        return _call(("set_title", {"title": next(titles)}), ("finish", {"summary": "A better title"}))
+
+    def review(text: str) -> dict[str, Any]:
+        if _is_arbiter(text):
+            return _say('{"real": true, "why": "it is not on the page"}')
+        if not _is_document_review(text):
+            return _found()
+        kinds = ["title"] if "Harbor Survey\n" in text else ["title", "structure", "language"]
+        return _found(*({"page": None, "kind": kind, "quote": kind, "problem": f"The {kind} is wrong"} for kind in kinds))
+
+    result = await _run(path, structure, Model("fixer", fix), [Model("a", review)])
+
+    assert result.audit["review"] == "unresolved"
+    assert result.structure_json["title"] == "Harbor Survey"
 
 
 async def test_fixing_one_problem_and_finding_another_is_progress(tmp_path: Path) -> None:
@@ -5144,6 +5252,60 @@ async def test_taking_back_a_change_leaves_what_others_did_since(tmp_path: Path)
     assert [e["type"] for e in plan.elements] == ["paragraph", "heading", "paragraph", "paragraph"]
 
 
+@pytest.mark.parametrize("since", [0, 1])
+async def test_a_merge_is_taken_back_whole_or_not_at_all(tmp_path: Path, since: int) -> None:
+    """Someone else has changed the page since: another element, or the merged one."""
+    lines = [(TITLE, 700), (BODY, 600), ("Owls hunt after dark.", 500), (NOTICE, 40)]
+    path = _pdf(tmp_path / "merged.pdf", [[(text, 12, y) for text, y in lines]])
+    plan = await _compiled(path, _structure([_element("paragraph", text, y) for text, y in lines]))
+    before = {0: plan.page_snapshot(0)}, plan.document_snapshot()
+    assert plan.handle_merge_elements([1, 2])["ok"]
+    change = plan.change_since(*before)
+    plan.handle_update_elements([{"id": since, "type": "heading", "level": 1}])
+
+    assert plan.take_back(change) == [0]
+    apart = [(0, "heading"), (1, "paragraph"), (2, "paragraph"), (3, "paragraph")]
+    merged = [(0, "paragraph"), (1, "heading"), (3, "paragraph")]
+    assert [(e["_id"], e["type"]) for e in plan.elements] == (merged if since else apart)
+    await plan.read_back()
+    assert not plan.found_by_checks() and all(plan.reading(0).count(text) == 1 for text, _ in lines)
+
+
+async def test_undo_takes_back_a_reason_to_stay_silent_and_not_what_came_before(tmp_path: Path) -> None:
+    """The reason alone changes nothing in the file."""
+    path, structure = _report(tmp_path)
+    structure["elements"][2]["type"] = "artifact"
+    plan = await _compiled(path, structure)
+    [line] = plan.undecided_lines(0)
+    look, finish = ("read_page", {"page": 1}), ("finish", {"summary": "Done."})
+    fixer = Model(
+        "fixer",
+        _script(
+            _call(("update_elements", {"edits": [{"id": 1, "type": "note"}]}), look),
+            _call(("keep_silent", {"line_ids": [line], "reason": "It repeats what was said."}), look),
+            _call(("undo", {})),
+            _call(finish),
+            _call(("keep_silent", {"line_ids": [line], "reason": "It repeats what was said."}), finish),
+        ),
+    )
+    await Fixers(plan, fixer, Reviewers(plan, [], "low"), "", "low").fix((0,))  # type: ignore[arg-type]
+    unfinished = next(said for said in fixer.sent if "This is not finished yet" in said)
+    assert "never spoken" in unfinished
+    assert plan.elements[1]["type"] == "note"
+
+
+async def test_undoing_a_join_puts_the_next_page_back_too(tmp_path: Path) -> None:
+    """A page's fixer takes back changes to its own page, and the join was to another."""
+    path = _pdf(tmp_path / "cut.pdf", [[(BODY, 12, 600)], [(TITLE, 24, 700)]])
+    title = _element("heading", TITLE, 700, page=1, size=24, level=1)
+    plan = await _compiled(path, _structure([_element("list_item", BODY, 600), title], pages=2))
+    was = plan.page_snapshot(0), plan.page_snapshot(1)
+    join = ("update_elements", {"edits": [{"id": 0, "continues_on_next_page": True}]})
+    fixer = Model("fixer", _script(_call(join, ("read_page", {"page": 1})), _call(("undo", {})), _call(("finish", {"summary": "Done."}))))
+    await Fixers(plan, fixer, Reviewers(plan, [], "low"), "", "low").fix((0,))  # type: ignore[arg-type]
+    assert (plan.page_snapshot(0), plan.page_snapshot(1)) == was
+
+
 async def test_the_documents_fixer_is_shown_what_it_changed_and_no_more(tmp_path: Path) -> None:
     """One change can be to every page, and a long document has many."""
     path = _pdf(tmp_path / "pages.pdf", [[(BODY, 12, 600), (NOTICE, 12, 40)] for _ in range(3)])
@@ -5235,6 +5397,40 @@ async def test_a_review_nobody_gave_holds_the_document(tmp_path: Path) -> None:
     assert one_works.audit["read_by_one_reviewer"] == [1]
 
 
+async def test_when_no_model_answers_anything_the_job_stops(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "pages.pdf", [[(BODY, 12, 600)]] * 3)
+    structure = _structure([_element("paragraph", BODY, 600, page=page) for page in range(3)], pages=3)
+    asked: list[str] = []
+
+    def down(text: str) -> dict[str, Any]:
+        asked.append(text)
+        raise httpx.ConnectError("no service")
+
+    with pytest.raises(model_led_remediation.ServiceDown):
+        await _run(path, structure, Model("fixer", down), [Model("a", down), Model("b", down)])
+    # Each page is tried once by a fixer and by each reader, and not again.
+    assert len(asked) <= 3 * 3 + 1
+
+
+async def test_a_page_whose_reviews_cannot_be_read_is_not_paid_for_again(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+    structure["elements"][2] = _element("paragraph", NOTICE, 400)
+    read: list[str] = []
+
+    def review(text: str) -> dict[str, Any]:
+        if _is_document_review(text):
+            return _found()
+        read.append(text)
+        return _say('{"problems": [{"page": 1, "kind": "missing_te')
+
+    path = _pdf(tmp_path / "pages.pdf", [[(BODY, 12, 600)]] * 2)
+    structure = _structure([_element("paragraph", BODY, 600, page=page) for page in range(2)], pages=2)
+    result = await _run(path, structure, Model("fixer", _script()), [Model("a", review)])
+
+    assert (result.audit["review"], result.audit["unreviewed_pages"]) == ("incomplete", [1, 2])
+    assert len(read) == 2 * model_led_review.READ_ATTEMPTS
+
+
 async def test_a_fixer_that_fails_leaves_its_pages_to_review(tmp_path: Path) -> None:
     path, structure = _report(tmp_path)
     calls = iter([RuntimeError("service down")])
@@ -5290,10 +5486,24 @@ async def test_refused_model_access_stops_the_job(tmp_path: Path) -> None:
 
 BUDGET_USED_UP = ModelAccessRefused(429, "quota_exceeded", "budget")
 OUT_OF_TIME = ModelAccessRefused(429, "job_time_limit", "time")
+SIGN_IN_ENDED = ModelAccessRefused(401, "unauthorized", "bad token")
+ACCESS_ENDED = ModelAccessRefused(403, "forbidden", "no access")
 
 
-@pytest.mark.parametrize("limit", [BUDGET_USED_UP, OUT_OF_TIME])
-async def test_pages_that_passed_are_kept_when_the_budget_or_the_time_runs_out(
+async def test_a_pdf_that_is_no_longer_this_runners_is_not_finished(tmp_path: Path) -> None:
+    path, structure = _report(tmp_path)
+
+    def review(text: str) -> dict[str, Any]:
+        if _is_document_review(text):
+            raise ModelAccessRefused(409, "lease_lost", "")
+        return _found()
+
+    with pytest.raises(ModelAccessRefused):
+        await _run(path, structure, Model("fixer", _script()), [Model("a", review)])
+
+
+@pytest.mark.parametrize("limit", [BUDGET_USED_UP, OUT_OF_TIME, SIGN_IN_ENDED, ACCESS_ENDED])
+async def test_pages_that_passed_are_kept_when_models_can_no_longer_be_used(
     tmp_path: Path, limit: ModelAccessRefused
 ) -> None:
     path = _pdf(tmp_path / "report.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)], [("The second page", 12, 600)]])
@@ -5875,3 +6085,108 @@ async def test_a_word_an_edit_leaves_in_no_element_gets_one_of_its_own(tmp_path:
     checked = await plan.handle_compile_and_verify()
     assert plan.reading(0).split("\n\n")[1:] == ["These two courses are"]
     assert [e["id"] for e in plan.serialize_page_elements(0)] == [0, 1] and checked["visual_fidelity"]["zero_diff"]
+
+
+# What a tool does with what it was not made for
+
+
+async def _prices(tmp_path: Path) -> RemediationPlan:
+    """A heading, a table of three rows and a note under it."""
+    cells = [("Item", 72, 700), ("Price", 200, 700), ("Desk", 72, 680), ("40", 200, 680), ("Lamp", 72, 660), ("15", 200, 660)]
+    drawn = "".join(f"BT /F1 12 Tf {x} {y} Td ({text}) Tj ET\n" for text, x, y in [*cells, ("Al1 prices in do11ars", 72, 640)])
+    path = _pdf(tmp_path / "prices.pdf", [[("Prices", 20, 740)]], shapes=drawn)
+    words = "Item Price Desk 40 Lamp 15 Al1 prices in do11ars"
+    return await _compiled(
+        path,
+        _structure(
+            [
+                _element("heading", "Prices", 740, size=20, level=1),
+                {"type": "paragraph", "text": words, "page": 0, "bbox": {"l": 70, "b": 635, "r": 300, "t": 714}},
+            ]
+        ),
+    )
+
+
+PRICES = "<table><tr><th>Item</th><th>Price</th></tr><tr><td>Desk</td><td>40</td></tr><tr><td>Lamp</td><td>15</td></tr>{more}</table>"
+
+
+@pytest.mark.parametrize("more", [{}, {"type": "table"}])
+async def test_a_table_is_not_joined_to_text_as_if_it_were_text(tmp_path: Path, more: dict[str, Any]) -> None:
+    plan = await _prices(tmp_path)
+    [table, note] = [made["_id"] for made in _written(plan, await plan.handle_write_table([1], PRICES.format(more="")))]
+    await plan.read_back()
+    before = plan.reading(0)
+
+    for ids in ([table, note], [note, table]):
+        assert "write_table" in plan.handle_merge_elements(ids, more.get("type"))["error"]
+    await plan.read_back()
+    assert plan.reading(0) == before
+
+
+def _written(plan: RemediationPlan, answer: dict[str, Any]) -> list[dict[str, Any]]:
+    assert answer["ok"], answer
+    return [elem for elem in plan.elements if elem["type"] != "heading"]
+
+
+async def test_a_picture_is_not_lost_in_text_it_is_joined_to(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "boats.pdf", [[("Seen from the pier.", 12, 300)]], shapes="1 0 0 rg 72 550 200 100 re f\n0 0 1 rg 72 400 200 100 re f\n")
+    pictures = [
+        {"type": "figure", "text": "", "page": 0, "figure_index": n, "bbox": {"l": 72, "b": b, "r": 272, "t": b + 100}}
+        for n, b in enumerate((550, 400))
+    ]
+    plan = await _compiled(path, _structure([*pictures, _element("paragraph", "Seen from the pier.", 300)]))
+    described = [{"id": 0, "alt_text": "A red boat."}, {"id": 1, "alt_text": "A blue boat."}]
+    assert plan.handle_update_elements(described)["ok"]
+
+    assert not plan.handle_merge_elements([2, 0])["ok"]
+    joined = plan.handle_merge_elements([0, 1])
+    assert joined["ok"]
+    assert "A blue boat." in json.dumps(joined)
+
+
+async def test_what_was_corrected_outside_a_table_stays_corrected(tmp_path: Path) -> None:
+    plan = await _prices(tmp_path)
+    for words, spoken in (("do11ars", "dollars"), ("Al1", "All")):
+        assert (await run_tool(plan, "replace_words", {"id": 1, "words": words, "spoken": spoken}))[0]["ok"]
+    assert (await plan.handle_write_table([1], PRICES.format(more="")))["ok"]
+    await plan.read_back()
+
+    assert "All prices in dollars" in plan.reading(0)
+
+
+async def test_a_page_given_as_text_is_a_page(tmp_path: Path) -> None:
+    path = _pdf(tmp_path / "pages.pdf", [[(BODY, 12, 600), (NOTICE, 12, 400)]] * 2)
+    elements = [_element("paragraph", BODY, 600, page=page) for page in range(2)]
+    plan = await _compiled(path, _structure(elements, pages=2))
+
+    order = {"page": "2", "element_ids": ["1"]}
+    with pytest.raises(ToolError):
+        await run_tool(plan, "reorder_page_elements", order, pages={0})
+    assert (await run_tool(plan, "reorder_page_elements", order, pages={1}))[0]["page"] == 2
+
+
+async def test_a_fixer_sees_what_was_not_done_before_it_is_finished(tmp_path: Path) -> None:
+    plan = await _prices(tmp_path)
+    written = PRICES.format(more="<tr><td>Chair</td><td>99</td></tr>")
+    fixer = Model(
+        "fixer",
+        _script(
+            _call(("write_table", {"ids": [1], "html": written}), ("finish", {"summary": "Wrote the table"})),
+            _call(("finish", {"summary": "The chair is not printed"})),
+        ),
+    )
+    reviewers = Reviewers(plan, [_happy("a")], "low")  # type: ignore[list-item]
+    run = await Fixers(plan, fixer, reviewers, "", "low").fix((0,))  # type: ignore[arg-type]
+
+    assert "Chair 99" in fixer.sent[1]
+    assert run.summary == "The chair is not printed"
+
+
+async def test_html_that_is_printed_is_not_read_as_marks(tmp_path: Path) -> None:
+    lines = ["Type <h1>My Page</h1> at the top.", 'Then <link rel="icon"> and <p>, once 3 < 4.']
+    path = _pdf(tmp_path / "html.pdf", [[(line, 12, 600 - 40 * n) for n, line in enumerate(lines)]])
+    plan = await _compiled(path, _structure([_element("paragraph", line, 600 - 40 * n) for n, line in enumerate(lines)]))
+
+    assert plan.outline() == []
+    assert [shown["text"] for shown in plan.serialize_page_elements(0)] == lines
+    assert without_marks(plan.reading(0)).split() == " ".join(lines).split()

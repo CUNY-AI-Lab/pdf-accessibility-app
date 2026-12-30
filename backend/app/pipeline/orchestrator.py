@@ -531,15 +531,14 @@ def _merge_review_task_metadata(
     return review_tasks
 
 
-def _alt_text_entry_state(alt, *, caption: str | None) -> tuple[str, str]:
+def _alt_text_entry_state(alt) -> tuple[str, str]:
     """Return the (status, text) to store for one figure's generated alt text.
 
     An empty or placeholder description is never approved: the figure keeps
-    no alt text and stays "pending_review" until a person describes it, unless
-    its visible caption can stand in.
+    no alt text and stays "pending_review" until a person describes it. Its
+    caption is heard by itself, and does not say what the picture shows.
     """
     generated_text = (alt.generated_text or "").strip()
-    caption_fallback = (caption or "").strip()
 
     if generated_text.lower() == "decorative":
         return "rejected", ""
@@ -547,8 +546,6 @@ def _alt_text_entry_state(alt, *, caption: str | None) -> tuple[str, str]:
         return "rejected", generated_text
     if usable_description(generated_text):
         return "approved", generated_text
-    if usable_description(caption_fallback):
-        return "approved", caption_fallback
     return "pending_review", ""
 
 
@@ -562,7 +559,7 @@ def _record_figure_decisions(
         fig = figures_by_index.get(alt.figure_index)
         if fig is None:
             continue
-        status, generated_text = _alt_text_entry_state(alt, caption=fig.caption)
+        status, generated_text = _alt_text_entry_state(alt)
         outcomes[status] += 1
         db.add(
             AltTextEntry(

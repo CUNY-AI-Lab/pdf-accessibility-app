@@ -107,7 +107,7 @@ number, letter or box to tick follows it; <new list> between two list items mean
 and not that the first goes on; <list continued> means that a list with items on an earlier
 page goes on here, and is not said of one that was only introduced there; <contents entry>
 begins each entry of a table of contents, set in like a list item; \\- or \\# begins a line
-where a dash or # is only printed; an empty line is where a paragraph, or anything else, ends;
+where a dash or # is only printed, and \\<li> is a tag that is, as on a page about HTML; an empty line is where a paragraph, or anything else, ends;
 <table> marks a table, and <table continued> one that began on the page before; where a
 paragraph, list item or table runs over pages, <continues on a later page> ends its part on one
 and <continued from an earlier page>, or <table continued>, begins the rest, which is heard
@@ -313,7 +313,7 @@ def _beginning(quote: str) -> str:
 
 
 class ReviewUnreadable(Exception):
-    """No reviewer gave an answer that could be read."""
+    """A reviewer answered each time it was asked, and none could be read."""
 
 
 def _words(text: str) -> str:
@@ -348,15 +348,17 @@ def with_empties_counted(text: str) -> str:
 # The marks the screen reader text (structure_text.py) adds of its own: the
 # tags of tables, of lists in cells, of links and of languages, those where
 # text runs over a page, and the marks that begin heading and list lines.
-_BLOCK_MARK = re.compile(r"\s*</?(?:ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued|new|list)\b[^>]*>\s*|<!-- \d+ more empty (?:cells|rows) -->")
-_INLINE_MARK = re.compile(r"</?link>|<lang [^>]*>|</lang>| ?\[Field \d+: [^\]]*\]")
+# One that is printed has a backslash before it.
+_BLOCK_MARK = re.compile(r"\s*(?<!\\)</?(?:ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued|new|list|contents)\b[^>]*>\s*|<!-- \d+ more empty (?:cells|rows) -->")
+_INLINE_MARK = re.compile(r"(?<!\\)(?:</?link>|<lang [^>]*>|</lang>)| ?\[Field \d+: [^\]]*\]")
 _LINE_MARK = re.compile(r"^[ \t]*(?:(?:#{1,6}|-) |\\(?=(?:#{1,6}|-) ))", re.MULTILINE)
+_PRINTED_TAG = re.compile(r"\\(?=</?[a-z])")
 
 
 def without_marks(text: str) -> str:
     """Spoken text, or a quote of it, without the marks the reader adds."""
     text = _BLOCK_MARK.sub(" ", _LINE_MARK.sub("", text))
-    return _INLINE_MARK.sub("", text)
+    return _PRINTED_TAG.sub("", _INLINE_MARK.sub("", text))
 
 
 def page_digest(*parts: object) -> str:
@@ -412,6 +414,10 @@ def parse_problems(
     return problems
 
 
+# Reports about what the letters on the page are.
+WORD_KINDS = frozenset({"wrong_words", "missing_text", "math"})
+
+
 def alike(one: Problem, other: Problem) -> bool:
     """Whether two reports say the same kind of thing about the same words.
     Two about the document may name different pages."""
@@ -423,11 +429,21 @@ def alike(one: Problem, other: Problem) -> bool:
     return mine in theirs or theirs in mine
 
 
-def same_problem(one: Problem, other: Problem) -> bool:
-    """Whether two reports are about the same thing on the same words of the
-    same page. A line printed on every page is what reports on quite different
-    things quote, so what was decided for one page says nothing of another."""
+def overlapping(one: Problem, other: Problem) -> bool:
+    """Whether two reports say the same kind of thing about the same words of
+    the same page. A line printed on every page is what reports on quite
+    different things quote, so what was decided for one page says nothing of
+    another."""
     return one.about == other.about and alike(one, other)
+
+
+def same_problem(one: Problem, other: Problem) -> bool:
+    """Whether two reports are about the same thing. One on the letters of a
+    whole sentence is not one on a single word of it, which can be wrong when
+    the first was mistaken."""
+    return overlapping(one, other) and (
+        one.kind not in WORD_KINDS or _words(one.quote) == _words(other.quote)
+    )
 
 
 def same_words(one: Problem, other: Problem) -> bool:
@@ -439,10 +455,19 @@ def same_words(one: Problem, other: Problem) -> bool:
 
 
 def merge_problems(found: Iterable[Problem]) -> list[Problem]:
-    """One entry for a problem two reviewers describe about the same words."""
+    """One entry for a problem two reviewers describe about the same words. Two
+    that one reviewer reports are two."""
     merged: list[Problem] = []
     for problem in found:
-        match = next((other for other in merged if same_problem(problem, other)), None)
+        match = next(
+            (
+                other
+                for other in merged
+                if same_problem(problem, other)
+                or (overlapping(problem, other) and not problem.models & other.models)
+            ),
+            None,
+        )
         if match is None:
             merged.append(problem)
         else:
@@ -513,7 +538,11 @@ async def review_with(
     effort: str,
     conversation: str | None = None,
 ) -> list[Problem] | None:
-    """One reviewer's problems, or None when it gave no usable answer."""
+    """One reviewer's problems, or None when the service gave no answer.
+
+    ReviewUnreadable is for answers that can't be read. Those are paid for, and
+    asking again about the same page is likely to bring more of them.
+    """
     for attempt in range(READ_ATTEMPTS):
         blocks = content if attempt == 0 else [
             *content,
@@ -531,7 +560,7 @@ async def review_with(
         if problems is not None:
             return problems
     logger.warning("Reviewer %s gave no readable answer", client.model)
-    return None
+    raise ReviewUnreadable(client.model)
 
 
 WHOLE_WORDS_PROMPT = f"""\

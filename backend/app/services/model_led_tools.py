@@ -6,6 +6,7 @@ other are worded. The plan counts them from 0; ``run_tool`` and
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from typing import Any
 
@@ -452,6 +453,19 @@ _PAGE_FIELDS = frozenset(
 )
 
 
+# The arguments that are numbers, or lists of them, whatever a model writes them as.
+_NUMBERS = _PAGE_FIELDS - {"same_on_pages"} | {"id", "ids", "element_ids", "after_id"}
+
+
+def _as_numbers(value: Any, *, is_number: bool = False) -> Any:
+    """The same arguments, with every page and id that came as text, "3", a number."""
+    if isinstance(value, dict):
+        return {key: _as_numbers(held, is_number=key in _NUMBERS) for key, held in value.items()}
+    if isinstance(value, list):
+        return [_as_numbers(held, is_number=is_number) for held in value]
+    return int(value) if is_number and isinstance(value, str) and re.fullmatch(r"\s*-?\d+\s*", value) else value
+
+
 def _renumbered(value: Any, by: int, *, is_page: bool = False) -> Any:
     if isinstance(value, dict):
         return {key: _renumbered(held, by, is_page=key in _PAGE_FIELDS) for key, held in value.items()}
@@ -498,6 +512,7 @@ async def run_tool(
     working on the rest at the same time. An edit that leaves everything as it
     was says so, or a model takes it for a fix.
     """
+    args = _as_numbers(args)
     if _lowest_page(args) < 1:
         raise ToolError(f"Pages count from 1, up to {plan.page_count}.")
     args = _renumbered(args, -1)

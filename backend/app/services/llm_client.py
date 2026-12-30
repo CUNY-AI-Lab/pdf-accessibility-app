@@ -257,9 +257,10 @@ class ModelAccessRefused(Exception):
         super().__init__(self.user_message)
 
     @property
-    def used_up(self) -> bool:
-        """Whether models were available until a limit was reached."""
-        return self.status_code == 429
+    def ended(self) -> bool:
+        """Whether models could be used until then, and what they did is worth
+        keeping. Otherwise the PDF is no longer this runner's to work on."""
+        return self.code not in {"lease_lost", "runner_auth"}
 
     @property
     def out_of_time(self) -> bool:

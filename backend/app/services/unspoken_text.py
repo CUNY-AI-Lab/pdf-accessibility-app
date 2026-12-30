@@ -25,7 +25,8 @@ from app.services.coverage_geometry import figure_boxes_for_coverage
 
 RUNNING_PAGES = 3
 _PAGE_NUMBER = re.compile(
-    r"\W*(?:page|p\.?|seite|s\.|página|pág\.?|side)?\s*(?:\d{1,4}|[ivxlc]{1,7})"
+    r"\W*(?:page|p\.?|seite|s\.|página|pág\.?|side)?\s*"
+    r"(?:\d{1,4}|(?=[ivxlc])c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3}))"
     r"(?:\s*(?:/|of|von|de|af)\s*\d{1,4})?\W*",
     re.IGNORECASE,
 )
