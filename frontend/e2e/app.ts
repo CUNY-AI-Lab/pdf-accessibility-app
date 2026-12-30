@@ -10,6 +10,14 @@ const RESULTS: Record<string, Record<string, unknown> | undefined> = {
   alt_text: { llm_usage: { cost_usd: 1.416 } },
 };
 
+const NUMBERS = [
+  { page: 12, was: "", now: "3.18", before: "as Example", after: "shows", times: 1 },
+  { page: 3, was: "450", now: "540", before: "The fee is", after: "dollars, not refundable.", times: 1 },
+  { page: 3, was: "vp)", now: "75", before: "", after: "", row: 4, column: 2, times: 1 },
+  { page: 3, was: "l0", now: "10", before: "", after: "", times: 2 },
+  { page: 3, was: "1".repeat(60), now: "", before: "", after: "", times: 1 },
+];
+
 /** The first `done` steps are complete and the next one is running. */
 export function steps(done: number) {
   return STEPS.map((step_name, index) => ({
@@ -45,7 +53,7 @@ function validation(compliant: boolean): ValidationReport {
     compliant, standard: "PDF/UA-1", validator: "veraPDF", generated_at: TIME, summary: {},
     violations: compliant ? [] : [{ rule_id: "7.1-3", description: "Content is not tagged", severity: "error", count: 14, category: "structure", location: "Page 4", remediation_status: "needs_remediation", fix_hint: "Tag the remaining content." }],
     changes: [{ rule_id: "7.18.5-1", description: "Links must be tagged", severity: "error", baseline_count: 9, post_count: 0, remediation_status: "auto_remediated", category: "annotations" }],
-    remediation: { auto_remediated_errors: 6, baseline_error_rules: 7, post_error_rules: compliant ? 0 : 1 },
+    remediation: { auto_remediated_errors: 6, baseline_error_rules: 7, post_error_rules: compliant ? 0 : 1, ...(compliant ? { model_led_harness: { review: "passed", changed_numbers: NUMBERS } } : {}) },
     fidelity: { passed: compliant, summary: { blocking_tasks: compliant ? 0 : 1, advisory_tasks: 1 }, checks: ["pass", "fail", "warning", "skip"].map((status) => ({ check: `${status}_check`, status, message: "Checked.", metrics: { rate: 0.9 } })) },
     tagging: { headings_tagged: 14, tables_tagged: 2, figures_tagged: 3, title_set: true },
   };

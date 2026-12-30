@@ -25,6 +25,7 @@ const PAGES: { name: string; path: string; prepare?: (page: Page, app: App) => P
   { name: "failed job", path: "/jobs/failed" },
   { name: "missing job", path: "/jobs/missing" },
   { name: "finished job with details", path: "/jobs/finished", prepare: (page) => page.getByRole("button", { name: "Technical Details" }).click() },
+  { name: "finished job with its changed numbers", path: "/jobs/finished", prepare: (page) => page.getByText(/^Numbers to check/).click() },
   { name: "held job with details", path: "/jobs/held", prepare: (page) => page.getByRole("button", { name: "Technical Details" }).click() },
   { name: "review", path: "/jobs/finished/review", prepare: (page) => page.getByText("Retry with AI feedback").first().click() },
   { name: "review of a held job", path: "/jobs/held/review" },
@@ -81,6 +82,21 @@ test("says what a document cost and what protection it lost, when that is known"
   await app.open("/jobs/held");
   await expect(page.getByRole("heading", { name: "What we did" })).toBeVisible();
   await expect(page.getByText(/model budget|digital signature/)).toHaveCount(0);
+});
+
+test("lists the numbers the AI changed by page, for a person to check", async ({ app, page }) => {
+  await app.open("/jobs/finished");
+  const change = page.getByRole("listitem").filter({ hasText: "450" });
+  await expect(change).toBeHidden();
+  await page.getByText(/^Numbers to check/).press("Enter");
+  await expect(change).toContainText("540");
+  await expect(change).toContainText("The fee is 540 dollars");
+  await expect(page.getByRole("heading", { name: /^Page \d+$/ })).toHaveText(["Page 3", "Page 12"]);
+  await expect(page.getByRole("listitem").filter({ hasText: "vp)" })).toContainText(/row 4, column 2/);
+
+  await app.open("/jobs/held");
+  await expect(page.getByRole("heading", { name: "What we did" })).toBeVisible();
+  await expect(page.getByText(/^Numbers to check/)).toHaveCount(0);
 });
 
 test("warns about the budget before an upload, and still sends the files", async ({ app, page }) => {

@@ -29,6 +29,7 @@ from app.pipeline.tagger_geometry import ContentTarget
 from app.pipeline.tagger_ownership import _parted_by_passages
 from app.pipeline.validator import ValidationResult
 from app.services import llm_client, model_led_plan, model_led_remediation
+from app.services.changed_numbers import changed_numbers
 from app.services.figure_state import FigureStatus
 from app.services.llm_client import ModelAccessRefused, make_llm_client_with_overrides
 from app.services.model_led_plan import RemediationPlan, words_by_language
@@ -490,6 +491,33 @@ async def test_an_element_can_be_silenced_with_its_reason(tmp_path: Path) -> Non
     plan.handle_update_elements([{"id": footer, "type": "paragraph"}])
     plan.handle_update_elements([{"id": footer, "type": "artifact"}])
     assert plan.found_by_checks()
+
+
+async def test_a_number_a_fixer_changes_is_listed_for_a_person(tmp_path: Path) -> None:
+    fee = "The fee is 450 dollars."
+    path = _pdf(tmp_path / "fee.pdf", [[(TITLE, 24, 700), (fee, 12, 600)]])
+    structure = _structure([_element("heading", TITLE, 700, size=24, level=1), _element("paragraph", fee, 600)])
+    changes = _call(
+        ("replace_words", {"id": 1, "words": "450", "spoken": "540"}),
+        ("replace_words", {"id": 1, "words": "dollars", "spoken": "euros"}),
+        ("finish", {"summary": "Corrected the fee."}),
+    )
+    out = await _run(path, structure, Model("fixer", _script(changes)), [Model("a", lambda text: _found())])
+    [change] = out.audit["changed_numbers"]
+    assert (change["page"], change["was"], change["now"], change["before"]) == (1, "450", "540", "The fee is")
+
+
+async def test_a_changed_number_is_still_known_once_its_paragraph_is_joined_to_another(tmp_path: Path) -> None:
+    lines = ["The fee is 450 dollars.", "It is due in Mav."]
+    path = _pdf(tmp_path / "fee.pdf", [[(line, 12, 600 - 20 * i) for i, line in enumerate(lines)]])
+    plan = await _compiled(path, _structure([_element("paragraph", line, 600 - 20 * i) for i, line in enumerate(lines)]))
+    await _replace(plan, 0, "450", "540")
+    assert plan.handle_update_elements([{"id": 1, "actual_text": "It is due in May."}])["ok"]
+    assert plan.handle_merge_elements([0, 1])["ok"]
+    await plan.handle_compile_and_verify()
+    assert plan.reading(0).strip() == "The fee is 540 dollars. It is due in May."
+    [change] = changed_numbers(plan.elements)
+    assert (change["was"], change["now"]) == ("450", "540")
 
 
 async def test_a_reviewer_is_told_of_drawn_words_left_silent(tmp_path: Path) -> None:

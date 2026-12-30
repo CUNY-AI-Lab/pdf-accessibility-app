@@ -2,6 +2,8 @@ import type { ValidationReport } from "../types";
 import { formatCost, formatList, pluralize } from "../utils/format";
 import type { Protection } from "../utils/steps";
 import { asBool, asNumber } from "../utils/typeGuards";
+import { changedNumbers } from "../utils/changedNumbers";
+import ChangedNumbers from "./ChangedNumbers";
 
 type IconName = "wrench" | "scan" | "layout" | "image" | "eye-off" | "bookmark" | "link" | "file-text" | "coins" | "unlock";
 
@@ -154,6 +156,7 @@ export default function RemediationSummary({
           (item) => typeof item?.text === "string" && typeof item?.reason === "string",
         )
       : [];
+  const numbers = changedNumbers(harness?.changed_numbers);
   const harnessHeadings =
     harness && Array.isArray(harness.headings)
       ? (harness.headings as Array<{ level?: unknown; text?: unknown }>).filter(
@@ -167,7 +170,7 @@ export default function RemediationSummary({
         )
       : [];
 
-  if (lines.length === 0 && !everyPagePassed && leftSilent.length === 0) return null;
+  if (lines.length === 0 && !everyPagePassed && leftSilent.length === 0 && numbers.length === 0) return null;
 
   return (
     <div className="rounded-xl border border-ink/6 bg-cream p-5 animate-slide-up">
@@ -193,6 +196,7 @@ export default function RemediationSummary({
           ))}
         </ul>
       )}
+      {numbers.length > 0 && <ChangedNumbers items={numbers} />}
       {(harnessHeadings.length > 0 || harnessFigures.length > 0 || leftSilent.length > 0) && (
         <details className="mt-4 pt-3 border-t border-ink/8">
           <summary className="text-xs font-semibold text-ink cursor-pointer select-none">
