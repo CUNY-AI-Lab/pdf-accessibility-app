@@ -47,13 +47,11 @@ function ContentFidelityDetails({ task }: { task: ReviewTask }) {
   const similarity = num(task, "similarity");
   const lengthRatio = num(task, "length_ratio");
   const outputChars = num(task, "output_chars");
-  const containment = num(task, "containment");
   const preservation = num(task, "preservation");
-  const hasStats = similarity > 0 || lengthRatio > 0 || outputChars > 0 || containment > 0 || preservation > 0;
+  const hasStats = similarity > 0 || lengthRatio > 0 || outputChars > 0 || preservation > 0;
   if (!hasStats) return null;
   return (
     <dl className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-      {containment > 0 && <Stat label="Original text kept" value={`${Math.round(containment)}%`} />}
       {preservation > 0 && <Stat label="Characters unchanged" value={pct(preservation)} />}
       {similarity > 0 && <Stat label="Match with the original" value={pct(similarity)} />}
       {lengthRatio > 0 && <Stat label="Length compared with the original" value={lengthRatio.toFixed(2)} />}
@@ -170,7 +168,7 @@ export default function FidelityIssueCard({ jobId, task, onMark, marking, disabl
   const hasMetadata = (() => {
     switch (task.task_type) {
       case "content_fidelity":
-        return num(task, "similarity") > 0 || num(task, "length_ratio") > 0 || num(task, "output_chars") > 0 || num(task, "containment") > 0 || num(task, "preservation") > 0;
+        return num(task, "similarity") > 0 || num(task, "length_ratio") > 0 || num(task, "output_chars") > 0 || num(task, "preservation") > 0;
       case "reading_order":
         return num(task, "hit_rate") > 0 || num(task, "order_rate") > 0;
       case "table_semantics":
