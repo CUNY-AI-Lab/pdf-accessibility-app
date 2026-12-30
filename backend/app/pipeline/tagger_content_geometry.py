@@ -537,7 +537,7 @@ def _split_text_ops_across_targets(
     as opendataloader-pdf does for a string that crosses table cells; a
     number (a position adjustment) stays with the string before it.
     Rendering is unchanged: the text position carries over from one TJ to
-    the next.
+    the next. The pieces of a string shown in reverse each say so.
 
     Returns the new instructions, their measurements, and for each original
     instruction index (and one past the end) its new index, so positions
@@ -600,7 +600,10 @@ def _split_text_ops_across_targets(
             groups[-1].append(piece)
             if glyphs:
                 group_owner = owner
-        for group in groups:
+        reverse = idx and str(instructions[idx - 1].operator) == "BMC"
+        for number, group in enumerate(groups):
+            if number and reverse:
+                new_instructions.extend([_END_MARK, _REVERSED_CHARS])
             new_measured[len(new_instructions)] = MeasuredTextOp(
                 glyphs=[
                     dataclasses.replace(glyph, element=position)
@@ -704,15 +707,23 @@ def _extract_form_invocations(content_owner, instructions: list) -> list[FormInv
 # Content stream rewriting — position-based
 # ──────────────────────────────────────────────────────────────────────────────
 
+_REVERSED_CHARS = pikepdf.ContentStreamInstruction([pikepdf.Name("/ReversedChars")], pikepdf.Operator("BMC"))
+_END_MARK = pikepdf.ContentStreamInstruction([], pikepdf.Operator("EMC"))
+
+
 def _strip_existing_markers(instructions: list, resources=None) -> list:
     """Discard old tagging IDs, retaining the source's text replacements.
 
     /ActualText is part of how a PDF encodes text (ISO 32000-1, 14.9.4),
     including fonts whose glyph codes have no Unicode mapping. Removing it
-    along with the old MCIDs changes what the page says.
+    along with the old MCIDs changes what the page says. So does removing
+    /ReversedChars, which says that right-to-left strings are shown from their
+    last letter: each such string gets one of its own, so that
+    strings of one sequence can go to different tags.
     """
     stripped = []
     retained: list[bool] = []
+    reversed_in: list[int] = []
     properties = resources.get("/Properties", {}) if resources is not None else {}
     for instr in instructions:
         op = str(instr.operator)
@@ -721,6 +732,8 @@ def _strip_existing_markers(instructions: list, resources=None) -> list:
             if isinstance(props, pikepdf.Name):
                 props = properties.get(props)
             keep = isinstance(props, pikepdf.Dictionary) and "/ActualText" in props
+            if instr.operands and instr.operands[0] == pikepdf.Name("/ReversedChars"):
+                reversed_in.append(len(retained))
             retained.append(keep)
             if keep:
                 stripped.append(pikepdf.ContentStreamInstruction(
@@ -730,6 +743,10 @@ def _strip_existing_markers(instructions: list, resources=None) -> list:
         elif op == "EMC":
             if retained and retained.pop():
                 stripped.append(instr)
+            if reversed_in and reversed_in[-1] == len(retained):
+                reversed_in.pop()
+        elif reversed_in and op in TEXT_SHOW_OPERATORS:
+            stripped.extend([_REVERSED_CHARS, instr, _END_MARK])
         else:
             stripped.append(instr)
     return stripped

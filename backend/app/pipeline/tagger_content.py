@@ -791,13 +791,14 @@ def _prepare_content_stream(
         for idx in range(region.start_idx, region.end_idx):
             mark_by_idx[idx] = _PASSTHROUGH_MARK
 
-    # Keep each source replacement inside one new MCID, with its closing
-    # EMC inside that same sequence. Otherwise a new fragment boundary can
-    # close the source Span early or leave its replacement outside the tree.
+    # Keep each source replacement, and each string shown in reverse, inside
+    # one new MCID, with its closing EMC inside that same sequence. Otherwise a
+    # new fragment boundary can close the source Span early or leave its
+    # replacement outside the tree.
     replacements: list[int] = []
     for index, instr in enumerate(instructions):
         op = str(instr.operator)
-        if op == "BDC":
+        if op in {"BDC", "BMC"}:
             replacements.append(index)
         elif op == "EMC" and replacements:
             start = replacements.pop()
