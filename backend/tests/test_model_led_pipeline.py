@@ -54,9 +54,17 @@ def _descriptions(path: Path) -> list[str]:
         ]
 
 
-@pytest.mark.parametrize("budget_ran_out", [False, True])
-async def test_a_person_can_rewrite_a_description_the_models_settled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget_ran_out: bool
+@pytest.mark.parametrize(
+    "budget_ran_out,figure,action",
+    [
+        (False, 0, {"type": "edit", "text": "A red square, 90 points wide"}),
+        (True, 0, {"type": "edit", "text": "A red square, 90 points wide"}),
+        (False, 0, {"type": "mark_decorative"}),
+        (False, 1, {"type": "mark_decorative"}),
+    ],
+)
+async def test_a_person_can_settle_what_the_models_did_or_did_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget_ran_out: bool, figure: int, action: dict[str, str]
 ) -> None:
     source = tmp_path / "source.pdf"
     boxes = _page_with_two_squares(source)
@@ -129,9 +137,11 @@ async def test_a_person_can_rewrite_a_description_the_models_settled(
         assert (described.review_status, missing.review_status) == ("kept", "pending_review")
 
         # As the runner does it (runner/tasks.py).
-        edit = {"type": "edit", "change_id": described.id, "text": "A red square, 90 points wide"}
-        revision = await prepare_review(db, job, edit)
-        await apply_review_action(job=job, db=db, action="edit", change_id=described.id, text=edit["text"])
+        change = by_figure[figure]
+        revision = await prepare_review(db, job, action | {"change_id": change.id})
+        await apply_review_action(
+            job=job, db=db, action=action["type"], change_id=change.id, text=action.get("text")
+        )
         await start_review(db, job, revision)
         clear_terminal_artifacts(job)
         await reset_rerun_steps(db, "job")
@@ -139,6 +149,17 @@ async def test_a_person_can_rewrite_a_description_the_models_settled(
         await orchestrator.run_tagging_and_validation("job", db, settings, _RecordingJobManager())
         job = await db.get(Job, "job")
         assert job and job.output_path
-        assert "A red square, 90 points wide" in _descriptions(Path(job.output_path))
+        heard = _descriptions(Path(job.output_path))
+        if "text" in action:
+            assert action["text"] in heard
+        else:
+            assert heard == [text for index, text in enumerate(["A red square", ""]) if text and index != figure]
         assert _numbers_reported(job) == CHANGED
+        # The person decided this one, so it does not come back for their approval.
+        settled = {
+            json.loads(change.metadata_json)["figure_index"]: change
+            for change in await list_figure_changes(db=db, job_id="job")
+        }[figure]
+        assert (settled.id != change.id, settled.review_status) == (True, "kept")
+        assert json.loads(settled.after_json)["status"] == ("approved" if "text" in action else "rejected")
     await engine.dispose()

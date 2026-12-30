@@ -264,6 +264,11 @@ class ModelAccessRefused(Exception):
         return self.code == "job_time_limit"
 
     @property
+    def runner_refused(self) -> bool:
+        """Whether the runner itself was refused, which no person can put right."""
+        return self.code in {"lease_lost", "runner_auth"}
+
+    @property
     def user_message(self) -> str:
         if self.code == "lease_lost":
             return "The runner no longer holds this PDF processing task."
