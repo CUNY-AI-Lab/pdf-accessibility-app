@@ -177,13 +177,13 @@ def _render_brand_header() -> str:
 # ---------------------------------------------------------------------------
 def _status_badge(status: str, validation: dict[str, Any]) -> str:
     if status == "complete" and validation.get("compliant") is False:
-        return '<span class="badge badge-warning">Needs Fixes</span>'
+        return '<span class="badge badge-warning">Needs fixes</span>'
     if status == "complete" and validation.get("compliant") is True:
         return '<span class="badge badge-success">Compliant</span>'
     if status == "complete":
         return '<span class="badge">Validation unavailable</span>'
     if status in ("manual_remediation",):
-        return '<span class="badge badge-warning">Needs Fixes</span>'
+        return '<span class="badge badge-warning">Needs fixes</span>'
     if status in ("failed",):
         return '<span class="badge badge-error">Failed</span>'
     return f'<span class="badge">{_e(status)}</span>'
@@ -354,27 +354,27 @@ def _render_job_section(
         parts.append(f"<{h_sub}>Changes to the file's protection</{h_sub}>")
         parts.append(f"<ul>{''.join(f'<li>{_e(line)}</li>' for line in removed)}</ul>")
 
-    # --- Figure descriptions ---
+    # --- Image descriptions ---
     if alt_texts:
-        parts.append(f"<{h_sub}>Figure descriptions</{h_sub}>")
+        parts.append(f"<{h_sub}>Image descriptions</{h_sub}>")
         parts.append("""
         <table>
           <thead>
-            <tr><th>Figure</th><th>Description</th><th>Status</th></tr>
+            <tr><th>Image</th><th>Description</th><th>Status</th></tr>
           </thead>
           <tbody>
         """)
         for entry in sorted(alt_texts, key=lambda e: e.figure_index):
             desc = entry.edited_text or entry.generated_text
             if entry.status == "rejected" or desc == "decorative":
-                display = "<em>Decorative (no alt text)</em>"
+                display = "<em>Decorative, so screen readers skip it</em>"
             elif desc:
                 display = _e(desc)
             else:
                 display = "<em>No description</em>"
             parts.append(f"""
             <tr>
-              <td>Figure {entry.figure_index + 1}</td>
+              <td>Image {entry.figure_index + 1}</td>
               <td class="alt-text-cell">{display}</td>
               <td>{_review_status_label(entry.status)}</td>
             </tr>
