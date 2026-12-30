@@ -2,7 +2,7 @@ import type { Ref } from "react";
 import { Link } from "react-router-dom";
 import { useDeleteConfirmation } from "../hooks/useDeleteConfirmation";
 import { announce } from "../state/announcer";
-import { jobProgress, knownJobStatus, placeInLine } from "../state/jobView";
+import { jobProgress, knownJobStatus, OUTCOME_TITLES, waitingNote } from "../state/jobView";
 import { formatBytes, formatClassification, formatDate } from "../utils/format";
 import ConfirmDialog from "./ConfirmDialog";
 import type { Job, JobStatus } from "../types";
@@ -44,6 +44,9 @@ const STATUS_CONFIG: Record<
   },
 };
 
+/** Still held, but a person has been through every issue. */
+const REVIEWED = { label: "Reviewed", color: "text-ink", bg: "bg-paper-warm", dot: "bg-ink-muted" };
+
 interface JobCardProps {
   job: Job;
   linkRef?: Ref<HTMLAnchorElement>;
@@ -52,14 +55,14 @@ interface JobCardProps {
 
 export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
   const status = knownJobStatus(job.status);
-  const config = status === "unknown" ? { label: "Unknown status", color: "text-ink-muted", bg: "bg-paper-warm", dot: "bg-ink-muted" } : STATUS_CONFIG[status];
+  const config = job.issues_resolved ? REVIEWED : status === "unknown" ? { label: "Unknown status", color: "text-ink-muted", bg: "bg-paper-warm", dot: "bg-ink-muted" } : STATUS_CONFIG[status];
   const deletion = useDeleteConfirmation(job.id, () => {
     announce(`Deleted ${job.original_filename}.`);
     onDeleted?.();
   });
   const { completed: completedSteps, total, percent: progress } = jobProgress(job);
 
-  const place = placeInLine(job);
+  const waiting = waitingNote(job);
   const isCompliant = job.validation_compliant ?? null;
   const linkTo = `/jobs/${job.id}`;
 
@@ -124,10 +127,10 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
           </span>
         </div>
 
-        {place && <p className="text-xs text-ink-muted mb-3">{place}</p>}
+        {waiting && <p className="text-xs text-ink-muted mb-3">{waiting}</p>}
 
         {/* Progress bar */}
-        {!place && (job.status === "processing" || job.status === "queued") && (
+        {!waiting && (job.status === "processing" || job.status === "queued") && (
           <div className="mb-3">
             <div className="h-1.5 bg-paper-warm rounded-full overflow-hidden">
               <div
@@ -155,8 +158,8 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
         )}
 
         {job.status === "manual_remediation" && (
-          <p className="text-xs text-warning font-medium mb-3">
-            Needs manual fixes
+          <p className={`text-xs font-medium mb-3 ${job.issues_resolved ? "text-ink-muted" : "text-warning"}`}>
+            {OUTCOME_TITLES[job.issues_resolved ? "resolved" : "needs_fixes"]}
           </p>
         )}
 

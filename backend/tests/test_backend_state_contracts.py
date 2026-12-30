@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pikepdf
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -311,11 +312,15 @@ async def test_acknowledgement_edges(sessions, tmp_path, current, target):
         )
         db.add(row)
         await db.flush()
-        if current == target or (current, target) == ("pending_review", "resolved"):
+        # A person may change their mind, but asking twice for the same thing is refused
+        # unless it repeats an action that was already applied.
+        if current == target:
+            with pytest.raises(ReviewRefusal):
+                await transition_review(db, row, target)
             await transition_review(db, row, target, replay=True)
         else:
-            with pytest.raises(ReviewRefusal):
-                await transition_review(db, row, target, replay=True)
+            await transition_review(db, row, target)
+        assert row.status == target
 
 
 def test_running_clears_legacy_completion_time_and_empty_success_clears_results():
@@ -680,7 +685,7 @@ _ORM_EDGES = {
         "review_status",
         {"pending_review": {"kept", "undone"}, "kept": {"undone"}, "undone": set()},
     ),
-    ReviewTask: ("status", {"pending_review": {"resolved"}, "resolved": set()}),
+    ReviewTask: ("status", {"pending_review": {"resolved"}, "resolved": {"pending_review"}}),
 }
 
 
@@ -740,6 +745,9 @@ async def test_failure_after_committed_skipped_step_does_not_mask_original_error
     monkeypatch.setattr(orchestrator, "classify_pdf", classify)
     monkeypatch.setattr(orchestrator, "create_job_dir", lambda _job_id: tmp_path)
     monkeypatch.setattr(orchestrator, "read_author_structure", lambda _path: {})
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    pdf.save(tmp_path / "input.pdf")
     async with sessions() as db:
         db.add(
             Job(
@@ -752,7 +760,7 @@ async def test_failure_after_committed_skipped_step_does_not_mask_original_error
         )
         await db.commit()
     await orchestrator.run_pipeline(
-        "j", sessions, SimpleNamespace(ocr_language="eng"), FailingProgress()
+        "j", sessions, SimpleNamespace(ocr_language="eng", upload_dir=tmp_path), FailingProgress()
     )
     async with sessions() as db:
         job = await db.get(Job, "j")

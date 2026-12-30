@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import Any
 
 import pikepdf
-from docling_parse.pdf_parser import DoclingPdfParser
 from PIL import Image
 
 from app.pipeline.author_structure import apply_author_structure, read_author_structure
+from app.pipeline.docling_pages import open_pages
 from app.pipeline.element_text import accounts_for as accounts_for
 from app.pipeline.element_text import readable as readable
 from app.pipeline.fonts.resources import TAGGER_RESOURCES as TAGGER_RESOURCES
@@ -32,9 +32,6 @@ from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.reading_order import choose_order as choose_order
 from app.pipeline.tagger_annotations import (
     _build_docling_parse_page_hyperlinks as _build_docling_parse_page_hyperlinks,
-)
-from app.pipeline.tagger_annotations import (
-    _build_docling_parse_page_widgets as _build_docling_parse_page_widgets,
 )
 from app.pipeline.tagger_annotations import (
     _build_docling_parse_page_words as _build_docling_parse_page_words,
@@ -200,9 +197,6 @@ from app.pipeline.tagger_link_labels import (
     _best_annotation_source_element as _best_annotation_source_element,
 )
 from app.pipeline.tagger_link_labels import _infer_link_contents as _infer_link_contents
-from app.pipeline.tagger_link_labels import (
-    _infer_widget_accessible_name as _infer_widget_accessible_name,
-)
 from app.pipeline.tagger_link_labels import (
     _is_safe_inferred_link_label as _is_safe_inferred_link_label,
 )
@@ -628,14 +622,10 @@ async def tag_pdf(
         parser_doc = None
         docling_parse_word_cache: dict[int, list[dict]] = {}
         docling_parse_hyperlink_cache: dict[int, list[dict]] = {}
-        docling_parse_widget_cache: dict[int, list[dict]] = {}
         document_language = _resolve_document_language(structure_json, language)
 
         try:
-            parser_doc = DoclingPdfParser(loglevel="fatal").load(
-                str(input_path),
-                lazy=True,
-            )
+            parser_doc = open_pages(input_path)
             if hasattr(parser_doc, "unload"):
                 resources.callback(parser_doc.unload)
         except Exception as e:
@@ -904,12 +894,6 @@ async def tag_pdf(
                     ),
                     frames[page_index],
                 )
-                page_widgets = _items_in_user_space(
-                    _build_docling_parse_page_widgets(
-                        parser_doc, page_index, docling_parse_widget_cache
-                    ),
-                    frames[page_index],
-                )
                 _ensure_annotation_baseline(page)
                 page["/Tabs"] = pikepdf.Name("/S")
                 page_tagged_elements: list[dict] = []
@@ -1082,7 +1066,7 @@ async def tag_pdf(
 
                 # Widgets and links participate in page order; other OBJRs are
                 # attached after ordering. Finalize before adding bookmarks.
-                _tag_widget_annotations(page, page.obj, builder, page_widgets, page_tagged_elements, field_places)
+                _tag_widget_annotations(page, page.obj, builder, page_tagged_elements, field_places)
                 links_tagged += _tag_link_annotations(
                     page,
                     page.obj,

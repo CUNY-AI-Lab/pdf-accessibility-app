@@ -29,6 +29,7 @@ from app.pipeline.author_repairs import author_table_readability, repair_author_
 from app.pipeline.author_structure import apply_author_structure, read_author_structure
 from app.pipeline.classify import OCR_TEXT_CLASSIFICATIONS, classify_pdf
 from app.pipeline.corrected_text import finish_corrections
+from app.pipeline.editable_copy import is_signed, make_editable
 from app.pipeline.fidelity import _table_semantics_risk, assess_fidelity
 
 # Keep the former font entry points importable; dependency patches belong in fonts.*.
@@ -159,9 +160,16 @@ from app.pipeline.llm_operations import (
 from app.pipeline.llm_operations import (
     pretag_llm_operation_timeout_seconds as _pretag_llm_operation_timeout_seconds,
 )
-from app.pipeline.ocr import FORCED_OCR_PAGES_KEY, REREAD_PAGES_KEY, read_again, run_ocr
+from app.pipeline.ocr import (
+    FORCED_OCR_PAGES_KEY,
+    REREAD_PAGES_KEY,
+    OcrFailed,
+    read_again,
+    run_ocr,
+)
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.pdfium_text import PdfiumText
+from app.pipeline.step_work import StepWork, describe_failure
 from app.pipeline.structure import (
     docling_table_cell_matching,
     ensure_figure_images,
@@ -279,6 +287,7 @@ from app.services.semantic_pretag_policy import (
 from app.services.semantic_pretag_policy import (
     widget_targets_for_rationalization as _widget_targets_for_rationalization,
 )
+from app.services.settled_plan import is_settled, sounds_the_same
 from app.services.structure_text import screen_reader_text
 from app.services.table_decisions import (
     queue_table_decision,
@@ -647,6 +656,7 @@ def _build_validation_payload(
             "review": model_led_harness_audit.get("review"),
             "unresolved": model_led_harness_audit.get("unresolved", []),
             "left_silent": model_led_harness_audit.get("left_silent", []),
+            "changed_numbers": model_led_harness_audit.get("changed_numbers", []),
             "total_edits": model_led_harness_audit.get("total_edits", 0),
             "headings": sr.get("headings", [])[:30],
             "figures": sr.get("figures", [])[:20],
@@ -2084,6 +2094,57 @@ async def _update_step(
     await db.commit()
 
 
+async def _fail_job(
+    db: AsyncSession,
+    job_id: str,
+    job_manager: ProgressReporter,
+    work: StepWork,
+    error: Exception,
+    user_error: str,
+    *,
+    job_error: str,
+) -> None:
+    """End the job, keeping why it failed and what its step had found and used."""
+    if work.step:
+        saved = await db.scalar(
+            select(JobStep.result_json).where(JobStep.job_id == job_id, JobStep.step_name == work.step)
+        )
+        await _update_step(
+            db,
+            job_id,
+            work.step,
+            "failed",
+            result={
+                **work.so_far(json.loads(saved) if saved else None),
+                "failure": describe_failure(error),
+            },
+            error=user_error or str(error),
+        )
+    job = await db.get(Job, job_id)
+    if job:
+        set_job_status(job, "failed")
+        job.error = job_error
+        clear_terminal_artifacts(job)
+        await db.commit()
+    job_manager.emit_progress(
+        job_id,
+        step=work.step or "error",
+        status="failed",
+        message=user_error,
+    )
+
+
+async def _open_for_changes(job: Job, settings: Settings) -> list[str]:
+    """Go on with a copy of the upload that can be changed, if it is not one
+    itself. Returns the protections the copy does not have."""
+    copy = settings.upload_dir / f"{job.id}.pdf"
+    lost = await to_thread(make_editable, Path(job.input_path), copy)
+    if lost is None:
+        return []
+    job.input_path = str(copy)
+    return lost
+
+
 async def run_pipeline(
     job_id: str,
     db_session_maker,
@@ -2091,7 +2152,7 @@ async def run_pipeline(
     job_manager: ProgressReporter,
 ):
     """Execute the full PDF accessibility pipeline for a job."""
-    with job_model_access():
+    with job_model_access(), track_llm_usage():
         await _run_pipeline(job_id, db_session_maker, settings, job_manager)
 
 
@@ -2109,16 +2170,22 @@ async def _run_pipeline(
 
         input_path = Path(job.input_path)
         job_dir = create_job_dir(job_id)
-        current_step = None
+        work = StepWork()
 
         try:
             set_job_status(job, "processing")
             await db.commit()
 
             # ── Step 1: Classify ──
-            current_step = "classify"
+            work.begin("classify")
             await _update_step(db, job_id, "classify", "running")
             job_manager.emit_progress(job_id, step="classify", status="running")
+
+            # Any change breaks a signature, so a signed file is changed only if
+            # it does not pass as it is.
+            signed = await to_thread(is_signed, input_path)
+            removed_protection = [] if signed else await _open_for_changes(job, settings)
+            input_path = Path(job.input_path)
 
             classification = await classify_pdf(input_path)
 
@@ -2131,23 +2198,19 @@ async def _run_pipeline(
                 )
             elif not job.ocr_language:
                 job.ocr_language = settings.ocr_language
-            await _update_step(
-                db,
-                job_id,
-                "classify",
-                "complete",
-                result={
-                    "type": classification.type,
-                    "confidence": classification.confidence,
-                    "pages_with_text": classification.pages_with_text,
-                    "total_pages": classification.total_pages,
-                    "image_heavy_pages": classification.image_heavy_pages,
-                    "total_image_pixels": classification.total_image_pixels,
-                    "ocr_scan_like": classification.ocr_scan_like,
-                    "detected_language": classification.detected_language,
-                    "ocr_language": job.ocr_language,
-                },
-            )
+            classified = {
+                "type": classification.type,
+                "confidence": classification.confidence,
+                "pages_with_text": classification.pages_with_text,
+                "total_pages": classification.total_pages,
+                "image_heavy_pages": classification.image_heavy_pages,
+                "total_image_pixels": classification.total_image_pixels,
+                "ocr_scan_like": classification.ocr_scan_like,
+                "detected_language": classification.detected_language,
+                "ocr_language": job.ocr_language,
+                "removed_protection": removed_protection,
+            }
+            await _update_step(db, job_id, "classify", "complete", result=classified)
             job_manager.emit_progress(
                 job_id,
                 step="classify",
@@ -2160,10 +2223,19 @@ async def _run_pipeline(
             except Exception as exc:
                 logger.warning("Could not recover author evidence", exc_info=True)
                 author_evidence = {"elements": [], "author_read_error": type(exc).__name__}
-            if author_evidence and not author_evidence.get("author_read_error"):
+            needs_ocr = classification.type in ("scanned", "mixed")
+            # What a page says in a picture is not in its tags, nor in the
+            # text they are checked against, until it has been read.
+            if (
+                author_evidence
+                and not author_evidence.get("author_read_error")
+                and not needs_ocr
+                and not classification.misread_pages
+            ):
                 preserved = await _preserve_author_candidate(
                     job=job, settings=settings, evidence=author_evidence,
                     output_path=get_output_path(job_id, f"accessible_{job.original_filename}"),
+                    repair=not signed,
                 )
                 if preserved is not None:
                     for step in ("ocr", "structure", "alt_text", "tagging"):
@@ -2176,16 +2248,19 @@ async def _run_pipeline(
                         alt_entries=[], review_task_metadata_overrides={},
                     )
                     return
+            if signed:
+                classified["removed_protection"] = await _open_for_changes(job, settings)
+                input_path = Path(job.input_path)
+                await _update_step(db, job_id, "classify", "complete", result=classified)
 
             # ── Step 2: OCR (conditional) ──
-            current_step = "ocr"
+            work.begin("ocr")
             working_pdf = input_path
             # 1-based pages whose text forced OCR recovered from drawn letters.
             forced_ocr_pages: list[int] = []
             # 1-based pages whose misread OCR layer was replaced.
             reread_ocr_pages: list[int] = []
             ocr_output = job_dir / "ocred.pdf"
-            needs_ocr = classification.type in ("scanned", "mixed")
 
             if needs_ocr or classification.misread_pages:
                 await _update_step(db, job_id, "ocr", "running")
@@ -2246,8 +2321,9 @@ async def _run_pipeline(
                         status="failed",
                         message=ocr_result.message,
                     )
-                    raise RuntimeError(
-                        f"OCR failed for {classification.type} document: {ocr_result.message}"
+                    raise OcrFailed(
+                        f"OCR failed for {classification.type} document: {ocr_result.message}",
+                        ocr_result.code,
                     )
             elif classification.misread_pages:
                 await _update_step(
@@ -2293,7 +2369,7 @@ async def _run_pipeline(
                 working_pdf = await with_readable_characters(working_pdf, job_dir / "readable.pdf")
 
             # ── Step 3: Structure Extraction ──
-            current_step = "structure"
+            work.begin("structure")
             await _update_step(db, job_id, "structure", "running")
             job_manager.emit_progress(job_id, step="structure", status="running")
 
@@ -2591,16 +2667,21 @@ async def _run_pipeline(
             raise_if_model_access_refused()
 
             # ── Step 4: Model-Led Remediation Harness (feature-flagged) or Alt Text ──
-            current_step = "alt_text"
+            work.begin("alt_text")
             if _model_led(settings):
                 await _update_step(db, job_id, "alt_text", "running")
                 job_manager.emit_progress(job_id, step="alt_text", status="running")
                 def _emit_harness_progress(payload: dict[str, Any]) -> None:
+                    # The Worker keeps the last of these if the runner is lost.
                     job_manager.emit_progress(
                         job_id,
                         step="alt_text",
                         status="running",
-                        result={"phase": payload.get("phase"), "phase_message": payload.get("message")},
+                        result={
+                            "phase": payload.get("phase"),
+                            "phase_message": payload.get("message"),
+                            **work.so_far(),
+                        },
                     )
 
                 with track_llm_usage() as usage:
@@ -2610,6 +2691,7 @@ async def _run_pipeline(
                         original_filename=job.original_filename or "",
                         settings=settings,
                         on_progress=_emit_harness_progress,
+                        found=work.found,
                     )
                 alt_text_llm_usage = _llm_usage_snapshot(usage)
                 structure.document_json = harness_result.structure_json
@@ -2805,25 +2887,9 @@ async def _run_pipeline(
             # Sanitize error: strip filesystem paths (multi-segment, e.g. /home/user/...)
             # but preserve single-segment PDF names like /Font, /Subtype
             user_error = re.sub(r"/(?:[^\s/]+/)+[^\s]*", "", str(e)).strip(": ")
-            if current_step:
-                await _update_step(
-                    db,
-                    job_id,
-                    current_step,
-                    "failed",
-                    error=user_error or str(e),
-                )
-            job = await db.get(Job, job_id)
-            if job:
-                set_job_status(job, "failed")
-                job.error = user_error or f"Pipeline failed at step: {current_step}"
-                clear_terminal_artifacts(job)
-                await db.commit()
-            job_manager.emit_progress(
-                job_id,
-                step=current_step or "error",
-                status="failed",
-                message=user_error,
+            await _fail_job(
+                db, job_id, job_manager, work, e, user_error,
+                job_error=user_error or f"Pipeline failed at step: {work.step}",
             )
 
 
@@ -2837,7 +2903,7 @@ async def run_tagging_and_validation(
     pre_applied_change_specs: list[dict[str, object]] | None = None,
 ):
     """Run steps 5-6 (tagging + validation), after alt text or a review action."""
-    with job_model_access():
+    with job_model_access(), track_llm_usage():
         await _run_tagging_and_validation(
             job_id,
             db,
@@ -2847,6 +2913,11 @@ async def run_tagging_and_validation(
             structure_json,
             pre_applied_change_specs,
         )
+
+
+# In a saved structure: which file in the job's folder it was made from, when
+# that is not the upload.
+WORKING_PDF_KEY = "working_pdf"
 
 
 @dataclass
@@ -2900,7 +2971,7 @@ async def _assess_candidate_fidelity(
         ocr_language=job.ocr_language,
     )
     candidate.fidelity_report["adjudication_state"] = AdjudicationState.NOT_REQUESTED
-    if adjudicate:
+    if adjudicate and not is_settled(candidate.structure_json):
         (
             candidate.review_tasks,
             candidate.fidelity_report,
@@ -3084,21 +3155,9 @@ def _prefer_author_candidate(original: Candidate | None, retagged: Candidate | N
     return retagged
 
 
-async def _preserve_author_candidate(
-    *, job: Job, settings: Settings, evidence: dict, output_path: Path,
+async def _repaired_author_candidate(
+    original: Candidate, *, job: Job, settings: Settings, evidence: dict, output_path: Path, selection: dict,
 ) -> Candidate | None:
-    if not evidence:
-        return None
-    original = await _evaluate_author_candidate(
-        job=job, settings=settings, path=Path(job.input_path), evidence=evidence,
-    )
-    selection = {
-        "original_passed": bool(original.fidelity_report.get("passed")),
-        "original_checks": original.fidelity_report.get("checks", []),
-    }
-    evidence["author_candidate_audit"] = selection
-    if _prefer_author_candidate(original, None) is None:
-        return None
     # Repair only a passing original. Re-evaluate the exact repaired file;
     # failure or an exception can never displace the passing source bytes.
     try:
@@ -3124,6 +3183,31 @@ async def _preserve_author_candidate(
     except Exception as exc:
         logger.warning("Author-only repairs failed; retaining passing original", exc_info=True)
         selection["repair_error"] = type(exc).__name__
+    return None
+
+
+async def _preserve_author_candidate(
+    *, job: Job, settings: Settings, evidence: dict, output_path: Path, repair: bool = True,
+) -> Candidate | None:
+    if not evidence:
+        return None
+    original = await _evaluate_author_candidate(
+        job=job, settings=settings, path=Path(job.input_path), evidence=evidence,
+    )
+    selection = {
+        "original_passed": bool(original.fidelity_report.get("passed")),
+        "original_checks": original.fidelity_report.get("checks", []),
+    }
+    evidence["author_candidate_audit"] = selection
+    if _prefer_author_candidate(original, None) is None:
+        return None
+    if repair:
+        repaired = await _repaired_author_candidate(
+            original, job=job, settings=settings, evidence=evidence,
+            output_path=output_path, selection=selection,
+        )
+        if repaired is not None:
+            return repaired
     # Copy without serialization: fallback is the unrepaired original, byte for byte.
     fallback = output_path.with_name("author-original.pdf")
     await to_thread(shutil.copyfile, original.output_path, fallback)
@@ -3271,13 +3355,20 @@ async def _retry_font_map_candidate(
             validation=validation,
             adjudicate=False,
         )
-        if _candidate_is_acceptable(retry, candidate):
+        acceptable = _candidate_is_acceptable(retry, candidate)
+        if acceptable and (
+            not is_settled(candidate.structure_json)
+            or await to_thread(sounds_the_same, retry.output_path, candidate.output_path)
+        ):
             return retry, metadata_overrides
         if output_pdf != candidate.output_path and output_pdf != candidate.working_pdf:
             Path(output_pdf).unlink(missing_ok=True)
-        rejection_reason = (
-            "fidelity_regression" if retry.validation.compliant else "noncompliant_candidate"
-        )
+        if acceptable:
+            rejection_reason = "reviewed_reading_changed"
+        else:
+            rejection_reason = (
+                "fidelity_regression" if retry.validation.compliant else "noncompliant_candidate"
+            )
         llm_font_map_auto["applied"] = False
         llm_font_map_auto["reason"] = rejection_reason
         for metadata in metadata_overrides.values():
@@ -3313,8 +3404,7 @@ async def _prepare_tagging_inputs(
     evidence = {}
     # A decided plan has been reviewed as it stands. The steps below would
     # change its tables, words and labels after the fact.
-    decided = bool(structure_json.get("plan_decided"))
-    if decided:
+    if is_settled(structure_json):
         settings = settings.model_copy(
             update={
                 "auto_apply_grounded_text": False,
@@ -3553,6 +3643,7 @@ async def _select_font_lanes(
             pdf_features=remediation_pdf_features,
             settings=settings,
             unicode_gate=unicode_gate,
+            words_settled=is_settled(structure_json),
         )
         font_remediation.lanes_planned = planned_lanes
         font_remediation.lanes_skipped = skipped_lanes
@@ -3614,6 +3705,10 @@ async def _select_font_lanes(
                         lane_result["errors"] = candidate_errors
                         lane_result["warnings"] = candidate_warnings
                         lane_result["improved"] = improved
+                        if improved and is_settled(structure_json) and not await to_thread(
+                            sounds_the_same, Path(attempt["output_path"]), best_tagged_pdf
+                        ):
+                            regressions.append("the document no longer sounds as reviewed")
                         if regressions:
                             lane_result["regressions"] = regressions
 
@@ -3845,10 +3940,6 @@ async def _run_tagging_and_validation(
     if not job:
         return
 
-    if working_pdf is None:
-        # Check if an OCR'd version exists in the processing directory
-        ocred_path = settings.processing_dir / job_id / "ocred.pdf"
-        working_pdf = ocred_path if ocred_path.exists() else Path(job.input_path)
     if structure_json is None:
         if job.structure_json:
             structure_json = json.loads(
@@ -3856,8 +3947,16 @@ async def _run_tagging_and_validation(
             )  # let JSONDecodeError propagate — fail the job
         else:
             structure_json = {}
+    if working_pdf is None:
+        # After a person's change: the file this structure was made from, or
+        # the one text recognition made.
+        saved = settings.processing_dir / job_id / (structure_json.get(WORKING_PDF_KEY) or "ocred.pdf")
+        working_pdf = saved if saved.exists() else Path(job.input_path)
+    elif working_pdf != Path(job.input_path):
+        structure_json = {**structure_json, WORKING_PDF_KEY: working_pdf.name}
 
-    current_step = "validation"
+    work = StepWork()
+    work.begin("validation")
     try:
         set_job_status(job, "processing")
         await db.commit()
@@ -3872,7 +3971,7 @@ async def _run_tagging_and_validation(
         raise_if_model_access_refused()
 
         # ── Step 5: Tagging ──
-        current_step = "tagging"
+        work.begin("tagging")
         await _update_step(db, job_id, "tagging", "running")
         job_manager.emit_progress(job_id, step="tagging", status="running")
 
@@ -3885,7 +3984,6 @@ async def _run_tagging_and_validation(
         ) = await _prepare_tagging_inputs(job, db, settings, working_pdf, structure_json)
 
         async def on_tagged(tagging_result):
-            nonlocal current_step
             await _update_step(
                 db,
                 job_id,
@@ -3894,14 +3992,13 @@ async def _run_tagging_and_validation(
                 result=_tagging_step_result(tagging_result, pretag_details),
             )
             job_manager.emit_progress(job_id, step="tagging", status="complete")
-            current_step = "validation"
+            work.begin("validation")
             await _update_step(db, job_id, "validation", "running")
             job_manager.emit_progress(job_id, step="validation", status="running")
 
         font_remediation = FontRemediation()
 
         async def on_validated(candidate):
-            nonlocal current_step
             result = {
                 "compliant": candidate.validation.compliant,
                 "font_remediation_attempted": bool(font_remediation.attempted),
@@ -3916,7 +4013,7 @@ async def _run_tagging_and_validation(
                 result={**result, "violations_count": len(candidate.validation.violations)},
             )
             job_manager.emit_progress(job_id, step="validation", status="complete", result=result)
-            current_step = "fidelity"
+            work.begin("fidelity")
             await _update_step(db, job_id, "fidelity", "running")
             job_manager.emit_progress(job_id, step="fidelity", status="running")
 
@@ -3948,12 +4045,13 @@ async def _run_tagging_and_validation(
             on_tagged=on_tagged,
             on_validated=on_validated,
         )
-        candidate = await _retry_grounded_candidate(
-            candidate, job=job, settings=settings, evaluate=evaluate
-        )
-        candidate = await _retry_structure_candidate(
-            candidate, job=job, settings=settings, evaluate=evaluate
-        )
+        if not is_settled(structure_json):
+            candidate = await _retry_grounded_candidate(
+                candidate, job=job, settings=settings, evaluate=evaluate
+            )
+            candidate = await _retry_structure_candidate(
+                candidate, job=job, settings=settings, evaluate=evaluate
+            )
         # The font-map patch must inherit the selected structure retry's bytes.
         candidate, metadata_overrides = await _retry_font_map_candidate(
             candidate,
@@ -3979,22 +4077,7 @@ async def _run_tagging_and_validation(
         logger.exception(f"Tagging/validation failed for job {job_id}")
         await db.rollback()
         user_error = re.sub(r"/\S*", "", str(e)).strip(": ")
-        await _update_step(
-            db,
-            job_id,
-            current_step,
-            "failed",
-            error=user_error or str(e),
-        )
-        job = await db.get(Job, job_id)
-        if job:
-            set_job_status(job, "failed")
-            job.error = user_error or "Tagging/validation failed"
-            clear_terminal_artifacts(job)
-            await db.commit()
-        job_manager.emit_progress(
-            job_id,
-            step=current_step,
-            status="failed",
-            message=user_error,
+        await _fail_job(
+            db, job_id, job_manager, work, e, user_error,
+            job_error=user_error or "Tagging/validation failed",
         )

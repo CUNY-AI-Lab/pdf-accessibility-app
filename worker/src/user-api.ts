@@ -19,6 +19,7 @@ import {
   type ReviewAction,
   reviseRequestSchema,
 } from "./contract";
+import { credentialEligibility } from "./credential";
 import { type Env, jobBoard } from "./env";
 import { attachment, detail, json, noContent, safeFilename } from "./http";
 import type { Person } from "./identity";
@@ -45,7 +46,7 @@ const DETAILS = {
   perPerson:
     `You already have ${LIMITS.activePerPerson} PDFs waiting or being worked on. Upload more as those finish.`,
   global: "The line is full right now. Try again after some PDFs finish.",
-  signInEnding: "Your sign-in ends soon. Sign in again, then upload the PDF.",
+  signInEnding: "Your sign-in ends too soon for this PDF to finish. Sign out, sign in again, then upload it.",
   uploadExpired: "The upload did not finish in time. Try again.",
   newVersionOff: "The new version is turned off right now. Upload the PDF without it.",
 };
@@ -103,7 +104,7 @@ export async function handleApi(request: Request, env: Env, path: string, person
   const rest = parts.slice(2);
 
   if (rest.length === 0) {
-    if (method === "GET") return json(jobResponse(job, true));
+    if (method === "GET") return json(await jobResponse(env, job, true));
     if (method === "DELETE") {
       await board.deleteJob(person.subject, jobId);
       return noContent();
@@ -201,8 +202,8 @@ export async function handleApi(request: Request, env: Env, path: string, person
   if (method === "POST" && rest[0] === "applied-changes" && rest.length === 3) {
     return changeAction(request, env, person, job, Number(rest[1]), rest[2] ?? "", now);
   }
-  if (method === "POST" && rest[0] === "review-tasks" && rest[2] === "resolve" && rest.length === 3) {
-    return resolveTask(env, person, job, Number(rest[1]), now);
+  if (method === "POST" && rest[0] === "review-tasks" && (rest[2] === "resolve" || rest[2] === "reopen") && rest.length === 3) {
+    return markTask(env, person, job, Number(rest[1]), rest[2], now);
   }
   return detail(405, "Method Not Allowed");
 }
@@ -230,8 +231,12 @@ function signIn({ gatewayJwt, gatewayExpiresAt }: Person): SignIn {
 
 async function listJobs(request: Request, env: Env, person: Person): Promise<Response> {
   const status = new URL(request.url).searchParams.get("status");
-  const jobs = (await jobBoard(env).listJobs(person.subject, signIn(person))).filter((job) => status === null || job.status === status);
-  return json({ jobs: jobs.map((job) => jobResponse(job, false)), total: jobs.length });
+  const records = (await jobBoard(env).listJobs(person.subject, signIn(person))).filter((job) => status === null || job.status === status);
+  const listed = await Promise.all(records.map((job) => jobResponse(env, job, false)));
+  // Asking for what needs fixes leaves out what a person has already been through.
+  const jobs = status === "manual_remediation" ? listed.filter((job) => job["issues_resolved"] !== true) : listed;
+  const signInEnding = credentialEligibility("process", person.gatewayJwt, person.gatewayExpiresAt, Date.now()) !== "queue_eligible";
+  return json({ jobs, total: jobs.length, sign_in_ending: signInEnding });
 }
 
 /**
@@ -386,7 +391,7 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
       await board.abandonUpload(id, Date.now());
       return refused(created.admission.ok ? "global" : created.admission.reason);
     }
-    return json({ jobs: [jobResponse(created.record, true)] }, 201);
+    return json({ jobs: [await jobResponse(env, created.record, true)] }, 201);
   } catch {
     await board.abandonUpload(id, Date.now(), repairJob?.id);
     return detail(503, "The upload could not be saved. Try again.");
@@ -457,11 +462,17 @@ async function changeAction(
   return json({ ...reply, job_status: "processing" });
 }
 
-async function resolveTask(env: Env, person: Person, job: JobRecord, taskId: number, now: number): Promise<Response> {
+/** Mark an issue as resolved, or put it back. */
+async function markTask(env: Env, person: Person, job: JobRecord, taskId: number, verb: "resolve" | "reopen", now: number): Promise<Response> {
   if (!outputReady(job)) return detail(409, DETAILS.surface);
   const task = (await reviewTasks(env, job)).find((candidate) => candidate.id === taskId);
   if (task === undefined) return detail(404, "Review task not found");
-  if (task.status === "resolved") return detail(409, "This task is already resolved.");
-  const updated = await jobBoard(env).setOverride(person.subject, job.id, "tasks", taskId, now);
-  return json({ status: "resolved", message: "Marked this issue as resolved.", job_status: updated?.status ?? job.status });
+  const resolving = verb === "resolve";
+  if ((task.status === "resolved") === resolving) return detail(409, resolving ? "This issue is already resolved." : "This issue is already open.");
+  const updated = await jobBoard(env).setOverride(person.subject, job.id, resolving ? "tasks" : "reopened", taskId, now);
+  return json({
+    status: resolving ? "resolved" : "pending_review",
+    message: resolving ? "Marked this issue as resolved." : "Reopened this issue.",
+    job_status: updated?.status ?? job.status,
+  });
 }

@@ -41,6 +41,15 @@ flowchart TD
     N --> P["Optional visible review surface"]
 ```
 
+Work starts from a copy that can be changed (`editable_copy.py`). It has no
+limits on printing, copying or editing, and no signatures, which any change
+would break; what a signature shows stays on the page. A signed file whose tags
+already pass is returned as it came. The classify step's `removed_protection`
+says what was lost, and the document's page and report tell the person.
+
+A tagged file is accepted as it is only when every page's text could be read:
+tags on a scan can pass every check while its pages are silent.
+
 ## Session boundary
 
 The deployed app is for signed-in CUNY people. Doorway signs them in, checks
@@ -118,7 +127,11 @@ flowchart LR
   ten minutes before the leg expires, whichever is earlier; the relay then
   answers 429 `job_time_limit`. The runner has one more hour, the task's
   deadline, to write, check and send the file. A lease lasts three minutes
-  and is renewed by progress. A job whose runner goes quiet is retried once.
+  and is renewed by progress. A job whose runner goes quiet is retried once;
+  one that a stopping runner hands back keeps its retry. When no runner has
+  asked for work or renewed a lease for three minutes, waiting files stay in
+  the line, their owners' pages say processing is down, and the sweep logs
+  `no_runner` each minute.
   Jobs and files are deleted 48 hours after their last change, and never
   while they wait.
 

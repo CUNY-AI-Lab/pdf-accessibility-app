@@ -112,7 +112,7 @@ export default function DashboardPage() {
             className="
               inline-flex items-center gap-2 px-4 py-2.5 rounded-xl
               bg-accent text-white text-sm font-medium
-              hover:bg-accent/90 shadow-sm hover:shadow-md
+              hover:bg-accent-deep shadow-sm hover:shadow-md
               transition-all duration-200 no-underline
             "
           >
@@ -162,7 +162,7 @@ export default function DashboardPage() {
             </div>
           ))}
         </div>
-      ) : error ? (
+      ) : error && !data ? (
         <div role="alert" className="text-center py-16">
           <div className="w-12 h-12 rounded-2xl bg-error-light text-error mx-auto mb-4 flex items-center justify-center">
             <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -193,7 +193,7 @@ export default function DashboardPage() {
             className="
               inline-flex items-center gap-2 px-5 py-2.5 rounded-xl
               bg-accent text-white text-sm font-medium
-              hover:bg-accent/90 transition-colors no-underline
+              hover:bg-accent-deep transition-colors no-underline
             "
           >
             Upload a PDF

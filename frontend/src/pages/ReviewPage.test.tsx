@@ -8,13 +8,13 @@ import type { AppliedChange, Job, ReviewTask, ValidationReport } from "../types"
 import type { ReviewContext } from "../state/jobView";
 import ReviewPage from "./ReviewPage";
 
-const api = vi.hoisted(() => ({ job: {} as Job, context: {} as ReviewContext<{ tasks: ReviewTask[]; changes: AppliedChange[]; figures: AppliedChange[]; validation: ValidationReport }>, keep: vi.fn(), edit: vi.fn(), resolve: vi.fn(), undo: vi.fn(), revise: vi.fn() }));
+const api = vi.hoisted(() => ({ job: {} as Job, context: {} as ReviewContext<{ tasks: ReviewTask[]; changes: AppliedChange[]; figures: AppliedChange[]; validation: ValidationReport }>, keep: vi.fn(), edit: vi.fn(), mark: vi.fn(), undo: vi.fn(), revise: vi.fn() }));
 vi.mock("../api/jobs", () => ({
   useJob: () => ({ data: api.job, isLoading: false, error: null }),
   useReviewContext: () => api.context,
   useKeepAppliedChange: () => ({ mutateAsync: api.keep }),
   useEditAppliedChange: () => ({ mutateAsync: api.edit }),
-  useResolveReviewTask: () => ({ mutateAsync: api.resolve }),
+  useMarkReviewTask: () => ({ mutateAsync: api.mark }),
   useUndoAppliedChange: () => ({ mutateAsync: api.undo }),
   useReviseAppliedChange: () => ({ mutateAsync: api.revise }),
 }));
@@ -28,7 +28,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   api.job = { id: "job", filename: "a.pdf", original_filename: "a.pdf", status: "complete", validation_compliant: true, created_at: "0", updated_at: "1", steps: [] };
   api.context = ready();
-  for (const fn of [api.keep, api.edit, api.resolve, api.undo, api.revise]) fn.mockReset();
+  for (const fn of [api.keep, api.edit, api.mark, api.undo, api.revise]) fn.mockReset();
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); });
@@ -66,7 +66,7 @@ it("holds a job-wide draft lock and preserves the draft across context loading a
   expect(buttons("Keep").every((button) => !button.disabled)).toBe(true);
 });
 it("shows a failed resolve as an error and releases its busy state for retry", async () => {
-  api.resolve.mockRejectedValue(new Error("resolve refused"));
+  api.mark.mockRejectedValue(new Error("resolve refused"));
   render();
   await act(async () => { buttons("Mark as Resolved")[0].click(); await Promise.resolve(); });
   expect(host.querySelector("[role=alert]")?.textContent).toContain("resolve refused");
@@ -82,4 +82,15 @@ it("shows a figure task that holds the output beside the image cards", () => {
   expect(buttons("Keep")).toHaveLength(2);
   expect(host.textContent).toContain("Description missing from the PDF");
   expect(host.textContent).not.toContain("Optional Check");
+});
+it("lets every issue that holds the output be settled, whatever kind it is", async () => {
+  const context = ready();
+  if (context.status !== "ready") throw new Error("context is not ready");
+  context.data.tasks = ["annotation_description", "a_kind_added_later"].map((task_type, index) => ({ id: 20 + index, task_type, title: task_type, detail: "", severity: "high", blocking: true, status: index === 0 ? "pending_review" : "resolved", source: "validation", metadata: {} }));
+  api.context = context;
+  api.mark.mockResolvedValue({ job_status: "complete" });
+  render();
+  await act(async () => { buttons("Mark as Resolved")[0].click(); });
+  await act(async () => { buttons("Reopen")[0].click(); });
+  expect(api.mark.mock.calls.map(([call]) => call)).toEqual([{ taskId: 20, verb: "resolve" }, { taskId: 21, verb: "reopen" }]);
 });

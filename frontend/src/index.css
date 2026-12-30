@@ -12,6 +12,7 @@
 
   /* Amber accent system */
   --color-accent: #b45309;
+  --color-accent-deep: #92400e;
   --color-accent-bright: #d97706;
   --color-accent-light: #fef3c7;
   --color-accent-glow: #fffbeb;
@@ -51,6 +52,9 @@ html {
   text-rendering: optimizeLegibility;
   /* Keep a focused control clear of the sticky header. */
   scroll-padding-top: 5rem;
+}
+html:has([data-notice]) {
+  scroll-padding-top: 9rem;
 }
 
 body {

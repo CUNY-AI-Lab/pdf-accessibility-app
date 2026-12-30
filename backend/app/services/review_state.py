@@ -7,7 +7,7 @@ undone               terminal
 
 Task from            To
 pending_review       resolved (acknowledged, never release approval)
-resolved             terminal
+resolved             pending_review (reopened)
 
 Sync permits equivalent self-replay; other duplicate commands conflict.
 Superseded edits retain the deployed wire status undone plus metadata.
@@ -43,7 +43,7 @@ class ReviewStatus(StrEnum):
 
 REVIEW_TRANSITIONS = {
     ReviewStatus.PENDING: {ReviewStatus.RESOLVED},
-    ReviewStatus.RESOLVED: set(),
+    ReviewStatus.RESOLVED: {ReviewStatus.PENDING},
 }
 
 

@@ -5,7 +5,7 @@ import { disclosureTransition, type DisclosureState } from "../state/modes";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useJob, useReviewContext } from "../api/jobs";
 import { useDeleteConfirmation } from "../hooks/useDeleteConfirmation";
-import { complianceOutcome, downloadCapabilities, OUTCOME_TITLES, placeInLine, projectJobView } from "../state/jobView";
+import { complianceOutcome, downloadCapabilities, LOAD_FAILED, OUTCOME_TITLES, waitingNote, projectJobView } from "../state/jobView";
 import ConfirmDialog from "../components/ConfirmDialog";
 import { ChevronLeftIcon, ChevronRightIcon } from "../components/Icons";
 import OutcomeHero from "../components/OutcomeHero";
@@ -13,7 +13,7 @@ import PipelineProgress from "../components/PipelineProgress";
 import RemediationSummary from "../components/RemediationSummary";
 import ValidationReport from "../components/ValidationReport";
 import { formatBytes, formatClassification } from "../utils/format";
-import { modelCost, pipelineSteps } from "../utils/steps";
+import { modelCost, pipelineSteps, removedProtection } from "../utils/steps";
 import { asNumber } from "../utils/typeGuards";
 
 export default function JobDetailPage() {
@@ -29,7 +29,7 @@ function JobDetail({ id }: { id: string }) {
     navigate("/dashboard");
   });
   const view = projectJobView(job, isLoading, error);
-  const place = job ? placeInLine(job) : null;
+  const waiting = job ? waitingNote(job) : null;
   const capabilities = downloadCapabilities(job);
   const hasFinalOutput = capabilities.pdf;
   const context = useReviewContext(job);
@@ -58,7 +58,7 @@ function JobDetail({ id }: { id: string }) {
   const result = view.status === "failed"
     ? "Processing failed"
     : view.status === "output_ready" && reviewContextStatus !== "loading"
-      ? OUTCOME_TITLES[complianceOutcome(view.job.status, validationCompliant, reviewContextStatus)]
+      ? OUTCOME_TITLES[complianceOutcome(view.job.status, validationCompliant, reviewContextStatus, view.job.issues_resolved)]
       : null;
   // Say how a job ended only to someone who was here while it ran.
   const wasActive = useRef(false);
@@ -91,11 +91,12 @@ function JobDetail({ id }: { id: string }) {
   }
 
   if (view.status === "unavailable" || !job) {
+    const failedToLoad = view.status === "unavailable" && view.reason === "request";
     return (
       <div className="text-center py-20">
-        <h1 className="text-xl font-display text-ink mb-2">{view.status === "unavailable" && view.reason === "request" ? "Job temporarily unavailable" : "Job not found"}</h1>
+        <h1 className="text-xl font-display text-ink mb-2">{failedToLoad ? "Job temporarily unavailable" : "Job not found"}</h1>
         <p className="text-sm text-ink-muted mb-6">
-          This job may have been deleted or doesn't exist.
+          {failedToLoad ? LOAD_FAILED : "This job may have been deleted or doesn't exist. Files are deleted 48 hours after they finish."}
         </p>
         <Link
           to="/dashboard"
@@ -165,9 +166,9 @@ function JobDetail({ id }: { id: string }) {
         <h2 className="text-lg font-display text-ink mb-5">
           Pipeline Progress
         </h2>
-        {place && (
+        {waiting && (
           <p className="text-sm text-ink-muted mb-5">
-            {place}. You can close this page and come back; the file keeps its place.
+            {waiting}. You can close this page and come back; the file keeps its place.
           </p>
         )}
         <PipelineProgress steps={displaySteps} />
@@ -185,6 +186,7 @@ function JobDetail({ id }: { id: string }) {
             appliedChangeCount={appliedChangeCount}
             reviewTaskCount={followUpCount}
             blockingIssueCount={job.status === "manual_remediation" ? blockingIssueCount : null}
+            issuesResolved={job.issues_resolved}
             reviewContextStatus={reviewContextStatus}
           />
 
@@ -205,6 +207,7 @@ function JobDetail({ id }: { id: string }) {
               report={validationReport}
               classification={job.classification}
               cost={modelCost(job.steps)}
+              removed={removedProtection(job.steps)}
             />
           )}
 

@@ -29,6 +29,15 @@ export function modelCost(steps?: PipelineStep[]): number | null {
   return total > 0 ? total : null;
 }
 
+export type Protection = "signature" | "restrictions";
+
+/** What the uploaded file was protected with that the result is not. */
+export function removedProtection(steps?: PipelineStep[]): Protection[] {
+  const removed = steps?.find((step) => step.step_name === "classify")?.result?.removed_protection;
+  if (!Array.isArray(removed)) return [];
+  return removed.filter((one): one is Protection => one === "signature" || one === "restrictions");
+}
+
 /** Every pipeline step in order, pending until the job reports it. */
 export function pipelineSteps(steps?: PipelineStep[]): DisplayPipelineStep[] {
   const reported = new Map((steps ?? []).map((step) => [step.step_name, step]));

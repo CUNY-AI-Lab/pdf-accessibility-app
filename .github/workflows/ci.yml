@@ -198,15 +198,18 @@ jobs:
             pdf-accessibility-app:ci
 
           expect_exit() {
-            local name="$1" message="$2" code
+            local name="$1" message="$2" code logs
             code="$(timeout 240 docker wait "$name")" || {
               echo "$name kept running" >&2
               docker logs "$name"
               return 1
             }
-            if [[ "$code" == 0 ]] || ! docker logs "$name" 2>&1 | grep -q "$message"; then
+            # Read the whole log first: under pipefail, `docker logs | grep -q` fails
+            # on a match when more lines follow it.
+            logs="$(docker logs "$name" 2>&1)"
+            if [[ "$code" == 0 || "$logs" != *"$message"* ]]; then
               echo "$name exited $code without the expected message" >&2
-              docker logs "$name"
+              echo "$logs"
               return 1
             fi
           }

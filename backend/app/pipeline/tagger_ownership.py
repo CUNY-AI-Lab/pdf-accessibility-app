@@ -165,6 +165,8 @@ def _owner_of(
         else:
             share = 1.0 if target_box["l"] <= box["l"] <= target_box["r"] else 0.0
         area = _bbox_area(target_box)
+        if target.cell is not None and not is_in_passage(target.cell, at):
+            continue
         if target.passage is not None:
             # A passage's box is drawn around its own words, line by line. A large
             # first letter's hangs over the line below, whose words are not its.
@@ -228,7 +230,7 @@ def _measured_words(
         for glyph in measured[idx].glyphs:
             if glyph.again:
                 continue
-            last, cell = cell, _owner_of(glyph.bbox, written, glyph.turn) if written else None
+            last, cell = cell, _owner_of(glyph.bbox, written, glyph.turn, glyph.at) if written else None
             if not glyph.text.strip():
                 spaces.append((glyph, len(words) - 1))
                 previous = None
@@ -411,7 +413,7 @@ def _parted_by_cells(
     parts = [word[start:end] for start, end in beside_leaders([glyph.text for glyph in word])]
     if len(parts) == 1:
         return parts
-    owners = [_owner_of(union_bbox(glyph.bbox for glyph in part), cells, word[0].turn) for part in parts]
+    owners = [_owner_of(union_bbox(glyph.bbox for glyph in part), cells, word[0].turn, part[0].at) for part in parts]
     held = {(owner.elem_idx, owner.cell_key) for owner in owners if owner is not None}
     return parts if len(held) > 1 else [word]
 

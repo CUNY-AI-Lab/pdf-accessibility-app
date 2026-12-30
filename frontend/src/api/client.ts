@@ -1,4 +1,6 @@
+import { ConnectionError } from "../state/connection";
 import { responseOutcome } from "../state/request";
+import { signInEnded, signInEnding, signInWorked } from "../state/signIn";
 
 function normalizeBasePath(basePath: string): string {
   if (!basePath || basePath === "/") {
@@ -76,11 +78,17 @@ async function sendApiRequest(
   options: RequestInit | undefined,
   csrfToken: string | null,
 ): Promise<Response> {
-  return fetch(url, {
-    ...options,
-    credentials: options?.credentials ?? "same-origin",
-    headers: requestHeaders(options, csrfToken),
-  });
+  try {
+    return await fetch(url, {
+      ...options,
+      credentials: options?.credentials ?? "same-origin",
+      headers: requestHeaders(options, csrfToken),
+    });
+  } catch (error) {
+    // What fetch throws when no answer came.
+    if (error instanceof TypeError) throw new ConnectionError();
+    throw error;
+  }
 }
 
 async function isCsrfFailure(response: Response): Promise<boolean> {
@@ -135,7 +143,9 @@ export async function apiFetch<T>(
     }
   }
   const outcome = responseOutcome(response.status, detail, launch);
-  if (outcome.status === "redirect") window.location.assign(outcome.launch);
+  if (outcome.status === "success") signInWorked();
+  if (outcome.status === "sign_in") signInEnded(outcome.launch, (launch) => window.location.assign(launch));
+  if (outcome.status === "sign_in_ending") signInEnding();
   if (outcome.status !== "success") throw new ApiError(response.status, detail);
 
   if (response.status === 204) {

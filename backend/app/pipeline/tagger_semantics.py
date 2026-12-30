@@ -48,7 +48,7 @@ def _elements_in_user_space(elements: list[dict], frames: list[PageFrame]) -> li
             for owner in [element, *(element.get("cells") or [])]:
                 if isinstance(owner.get("bbox"), dict):
                     owner["bbox"] = frame.to_user_space(owner["bbox"])
-                for part in (*(owner.get("passages") or []), *(owner.get("items") or [])):
+                for part in (owner, *(owner.get("passages") or []), *(owner.get("items") or [])):
                     for kind in ("boxes", "letters", "other_letters"):
                         if kind in part:
                             part[kind] = [frame.to_user_space(box) for box in part[kind]]
@@ -63,7 +63,7 @@ def _elements_in_user_space(elements: list[dict], frames: list[PageFrame]) -> li
 
 
 def _items_in_user_space(items: list[dict], frame: PageFrame) -> list[dict]:
-    """docling-parse's lines, words, links, or widgets, their boxes moved from
+    """docling-parse's lines, words or links, their boxes moved from
     Docling's page frame into PDF user space."""
     return [
         {**item, "bbox": frame.to_user_space(item["bbox"])}
@@ -110,7 +110,7 @@ def _attach_glyph_text(
                 for cell in elem.get("cells") or []:
                     if isinstance(cell, dict) and (box := _table_cell_bbox(elem, cell)):
                         text = readable(pdfium_text.in_boxes(page_index, [box]))
-                        if accounts_for(text, str(cell.get("text") or "")):
+                        if not cell.get("other_letters") and accounts_for(text, str(cell.get("text") or "")):
                             cell["glyph_text"] = text
                         _speak_as_read(
                             cell, pdfium_text.respelled_words(page_index, [box, *(cell.get("extra_bboxes") or [])])

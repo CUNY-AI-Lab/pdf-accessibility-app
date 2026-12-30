@@ -178,6 +178,9 @@ class LlmUsageRecorder:
     completion_tokens: int = 0
     total_tokens: int = 0
     cost_usd: float = 0.0
+    # The one this was opened within, which counts the same calls. What it has
+    # is still there when an error ends the work this one was opened for.
+    within: "LlmUsageRecorder | None" = None
 
     def record(
         self,
@@ -192,11 +195,22 @@ class LlmUsageRecorder:
         self.completion_tokens += max(0, int(completion_tokens))
         self.total_tokens += max(0, int(total_tokens))
         self.cost_usd += max(0.0, float(cost_usd))
+        if self.within is not None:
+            self.within.record(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                cost_usd=cost_usd,
+            )
+
+
+def active_llm_usage() -> LlmUsageRecorder | None:
+    return _ACTIVE_USAGE_RECORDER.get()
 
 
 @contextmanager
 def track_llm_usage():
-    recorder = LlmUsageRecorder()
+    recorder = LlmUsageRecorder(within=active_llm_usage())
     token = _ACTIVE_USAGE_RECORDER.set(recorder)
     try:
         yield recorder

@@ -298,26 +298,6 @@ def _infer_link_contents(
     return "Link"
 
 
-def _infer_widget_accessible_name(
-    annotation: pikepdf.Object,
-    page_widgets: list[dict[str, Any]] | None = None,
-) -> str:
-    """Infer a widget accessible name from matched docling-parse widget metadata."""
-    try:
-        annotation_bbox = _rect_array_to_bbox(annotation.get("/Rect"))
-    except Exception:
-        annotation_bbox = None
-    matched = _best_bbox_match(annotation_bbox, page_widgets)
-    if not matched:
-        return ""
-
-    for key in ("description", "field_name", "text"):
-        value = " ".join(str(matched.get(key) or "").split()).strip()
-        if value and len(value) <= 200:
-            return value
-    return ""
-
-
 def _best_annotation_source_element(
     annotation: pikepdf.Object,
     page_elements: list[dict[str, Any]] | None,

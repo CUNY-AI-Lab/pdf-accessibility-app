@@ -4,8 +4,9 @@ import { announce } from "../state/announcer";
 import { editorTransition, type EditorState } from "../state/editor";
 import { showToastGlobal } from "../hooks/useToast";
 import { useMachine } from "../hooks/useMachine";
+import { useUnsavedWork } from "../hooks/useUnsavedWork";
 import { actionLeavesReview, reviewActionTransition, type ReviewAction, type ReviewOperation } from "../state/reviewAction";
-import { downloadCapabilities, jobRevision, outputReady, projectJobView } from "../state/jobView";
+import { downloadCapabilities, jobRevision, LOAD_FAILED, OUTCOME_TITLES, outputReady, projectJobView } from "../state/jobView";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { apiFetch, apiUrl } from "../api/client";
 import {
@@ -13,7 +14,7 @@ import {
   useJob,
   useReviewContext,
   useKeepAppliedChange,
-  useResolveReviewTask,
+  useMarkReviewTask,
   useReviseAppliedChange,
   useUndoAppliedChange,
 } from "../api/jobs";
@@ -119,21 +120,24 @@ function ReviewJob({ id }: { id: string }) {
   const capabilities = downloadCapabilities(job);
   const view = projectJobView(job, jobLoading, jobError);
   const context = useReviewContext(job);
-  const reviewTasks = context.status === "ready" ? context.data.tasks : undefined;
-  const appliedChanges = context.status === "ready" ? context.data.changes : undefined;
-  const figureChanges = context.status === "ready" ? context.data.figures : undefined;
-  const validationReport = context.status === "ready" ? context.data.validation : undefined;
+  // While a decision is being taken in, the page stays as it was, with whatever is typed on it.
+  const shown = context.status === "ready" ? context.data : context.status === "loading" ? context.previous : undefined;
+  const reviewTasks = shown?.tasks;
+  const appliedChanges = shown?.changes;
+  const figureChanges = shown?.figures;
+  const validationReport = shown?.validation;
   const keepAppliedChange = useKeepAppliedChange(id!);
   const undoAppliedChange = useUndoAppliedChange(id!);
   const reviseAppliedChange = useReviseAppliedChange(id!);
   const editAppliedChange = useEditAppliedChange(id!);
-  const resolveReviewTask = useResolveReviewTask(id!);
+  const markReviewTask = useMarkReviewTask(id!);
 
   const actions = useMachine<ReviewAction, Parameters<typeof reviewActionTransition>[1]>({ status: "idle" }, reviewActionTransition);
   const editor = useMachine<EditorState, Parameters<typeof editorTransition>[1]>({ status: "viewing" }, editorTransition);
   const draftOwner = editor.state.status === "viewing" ? null : editor.state.target;
-  const busy = applying || actions.state.status === "pending";
-  const isLoading = view.status === "loading" || context.status === "loading";
+  useUnsavedWork(draftOwner !== null || repairFile !== null || (batch !== null && Object.keys(batch.edits).length > 0));
+  const busy = applying || actions.state.status === "pending" || context.status === "loading";
+  const isLoading = view.status === "loading" || (context.status === "loading" && shown === undefined);
   const isManualRemediation = job?.status === "manual_remediation";
   const reviewContextError = context.status === "unavailable" ? context.error : null;
   const busyId = (operation: ReviewOperation) => actions.state.status === "pending" && actions.state.operation === operation ? actions.state.target : null;
@@ -141,24 +145,25 @@ function ReviewJob({ id }: { id: string }) {
   const undoingChangeId = busyId("undo");
   const revisingChangeId = busyId("revise");
   const editingChangeId = busyId("edit");
-  const resolvingTaskId = busyId("resolve");
-  const changeActionErrorId = actions.state.status === "failed" && actions.state.operation !== "resolve" ? actions.state.target : null;
+  const marking = (taskId: number) => (["resolve", "reopen"] as const).find((verb) => busyId(verb) === taskId);
+  const markError = actions.state.status === "failed" && (actions.state.operation === "resolve" || actions.state.operation === "reopen") ? actions.state.error : null;
+  const changeActionErrorId = actions.state.status === "failed" && markError === null ? actions.state.target : null;
   const changeActionError = actions.state.status === "failed" ? actions.state.error : null;
   const pendingAppliedChanges = appliedChanges?.filter((change) => change.review_status === "pending_review") ?? [];
   const pendingIds = new Set(pendingAppliedChanges.map((c) => c.id));
   const keptFigureChanges = figureChanges?.filter((c) => !pendingIds.has(c.id) && c.review_status === "kept") ?? [];
   const hasFigureCards = pendingAppliedChanges.some((c) => c.change_type === "figure_semantics") || keptFigureChanges.length > 0;
   const allOpenTasks = reviewTasks?.filter((task) => task.status === "pending_review") ?? [];
-  // A figure task that holds the output is shown even beside the image cards.
-  const blockingFidelityTasks = allOpenTasks.filter(
-    (task) => task.blocking && (FIDELITY_TASK_TYPES.has(task.task_type) || task.task_type === "alt_text"),
-  );
+  const resolvedTasks = reviewTasks?.filter((task) => task.status === "resolved") ?? [];
+  // Whatever holds the output is an issue to settle here, a figure's included.
+  const blockingTasks = allOpenTasks.filter((task) => task.blocking);
+  const everyIssueResolved = blockingTasks.length === 0 && resolvedTasks.some((task) => task.blocking);
   const nonBlockingFidelityTasks = allOpenTasks.filter(
     (task) => !task.blocking && FIDELITY_TASK_TYPES.has(task.task_type),
   );
   const optionalReviewTasks = allOpenTasks
-    .filter((task) => !FIDELITY_TASK_TYPES.has(task.task_type))
-    .filter((task) => !(task.task_type === "alt_text" && (task.blocking || hasFigureCards)));
+    .filter((task) => !task.blocking && !FIDELITY_TASK_TYPES.has(task.task_type))
+    .filter((task) => !(task.task_type === "alt_text" && hasFigureCards));
   const additionalCheckTasks = [...nonBlockingFidelityTasks, ...optionalReviewTasks];
   const unremediatedViolations = validationReport?.violations?.filter(
     (v) => v.remediation_status === "needs_remediation" && v.severity === "error",
@@ -231,9 +236,14 @@ function ReviewJob({ id }: { id: string }) {
     const permitted = change.reviewable || (change.change_type === "figure_semantics" && change.review_status === "kept");
     return runAction("edit", change.id, permitted, () => editAppliedChange.mutateAsync({ changeId: change.id, text }), { message: `Description saved: ${change.title}. ${RECHECKING}` });
   };
-  const handleResolveTask = (taskId: number) => runAction("resolve", taskId, canInspectOutput, () => resolveReviewTask.mutateAsync({ taskId }), {
-    message: `Marked as resolved: ${allOpenTasks.find((task) => task.id === taskId)?.title ?? "issue"}.`,
-    next: neighbors([...blockingFidelityTasks, ...nonBlockingFidelityTasks].map((task) => `task-${task.id}`), `task-${taskId}`),
+  const taskTitle = (taskId: number) => reviewTasks?.find((task) => task.id === taskId)?.title ?? "issue";
+  const handleResolveTask = (taskId: number) => runAction("resolve", taskId, canInspectOutput, () => markReviewTask.mutateAsync({ taskId, verb: "resolve" }), {
+    message: `Marked as resolved: ${taskTitle(taskId)}. You can reopen it below.`,
+    next: neighbors([...blockingTasks, ...nonBlockingFidelityTasks].map((task) => `task-${task.id}`), `task-${taskId}`),
+  });
+  const handleReopenTask = (taskId: number) => runAction("reopen", taskId, canInspectOutput, () => markReviewTask.mutateAsync({ taskId, verb: "reopen" }), {
+    message: `Reopened: ${taskTitle(taskId)}.`,
+    next: [`task-${taskId}`],
   });
 
   if (isLoading) {
@@ -255,7 +265,7 @@ function ReviewJob({ id }: { id: string }) {
       <div className="text-center py-20">
         <h1 className="text-xl font-display text-ink mb-2">Review unavailable</h1>
         <p className="text-sm text-ink-muted mb-6">
-          This job may have expired, been deleted, or never existed.
+          {view.status === "unavailable" && view.reason === "request" ? LOAD_FAILED : "This job may have expired, been deleted, or never existed."}
         </p>
         <Link
           to="/dashboard"
@@ -346,7 +356,12 @@ function ReviewJob({ id }: { id: string }) {
               });
               await queryClient.invalidateQueries({ queryKey: ["jobs"] });
               navigate(`/jobs/${id}`);
-            } catch (error) { focusNext.current = [control]; setRepairError(error instanceof Error ? error.message : "Repair check failed"); }
+            } catch (error) {
+              focusNext.current = [control];
+              setRepairError(error instanceof Error ? error.message : "Repair check failed");
+              // It may have been refused because the output changed, which this page then has to show.
+              void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+            }
             finally { setApplying(false); }
           }}>Check repaired PDF</button>
         {repairError && <p role="alert">{repairError}</p>}
@@ -373,7 +388,11 @@ function ReviewJob({ id }: { id: string }) {
               focusNext.current = ["batch-start"];
               announce(`Descriptions saved. ${RECHECKING}`);
               await queryClient.invalidateQueries({ queryKey: ["jobs"] });
-            } catch (error) { focusNext.current = [control]; setBatchError(error instanceof Error ? error.message : "Could not apply edits"); }
+            } catch (error) {
+              focusNext.current = [control];
+              setBatchError(error instanceof Error ? error.message : "Could not apply edits");
+              void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+            }
             finally { setApplying(false); }
           }}>Apply all descriptions</button>
           <button type="button" disabled={applying || draftOwner !== null} onClick={() => { focusNext.current = ["batch-start"]; setBatch(null); setBatchError(""); }}>Cancel batch</button>
@@ -385,7 +404,7 @@ function ReviewJob({ id }: { id: string }) {
         A description draft is open. Finish or cancel it before another review action.
         <button type="button" className="ml-3 text-accent" disabled={editor.state.status === "saving"} onClick={() => editor.send({ type: "cancel" })}>Cancel draft</button>
       </div>}
-      {actions.state.status === "failed" && actions.state.operation === "resolve" && <p role="alert" className="mb-4 text-error">{actions.state.error.message}</p>}
+      {markError && <p role="alert" className="mb-4 text-error">{markError.message}</p>}
       {reviewContextError && (
         <div className="mb-8 rounded-xl border border-warning/30 bg-warning-light/20 p-5">
           <p className="text-sm text-ink-muted">
@@ -394,23 +413,23 @@ function ReviewJob({ id }: { id: string }) {
         </div>
       )}
 
-      {blockingFidelityTasks.length > 0 && (
+      {blockingTasks.length > 0 && (
         <section className="space-y-4 mb-8">
           <div className="rounded-xl border border-error/20 bg-error-light/10 p-6">
             <h2 className="text-lg text-ink mb-1">
               Issues to review
             </h2>
             <p className="text-sm text-ink-muted">
-              {blockingFidelityTasks.length === 1
+              {blockingTasks.length === 1
                 ? "1 issue needs your attention."
-                : `${blockingFidelityTasks.length} issues need your attention.`}
+                : `${blockingTasks.length} issues need your attention.`}
               {" "}Review each one below and either resolve it or fix it in an external tool like Adobe Acrobat Pro.
             </p>
             <div className="mt-4 flex flex-wrap items-center gap-4">
               <a
                 href={apiUrl(`/jobs/${id}/download`)}
                 download={job ? `accessible_${job.original_filename}` : undefined}
-                className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white no-underline hover:bg-accent/90"
+                className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white no-underline hover:bg-accent-deep"
               >
                 Download Accessible PDF
               </a>
@@ -425,26 +444,28 @@ function ReviewJob({ id }: { id: string }) {
             </div>
             <UnremediatedViolations violations={unremediatedViolations} />
           </div>
-          {blockingFidelityTasks.map((task) => (
+          {blockingTasks.map((task) => (
             <FidelityIssueCard
               key={task.id}
               jobId={id!}
               task={task}
               onResolve={handleResolveTask}
-              resolving={resolvingTaskId === task.id}
+              marking={marking(task.id)}
               disabled={busy || draftOwner !== null || batch !== null}
             />
           ))}
         </section>
       )}
 
-      {isManualRemediation && blockingFidelityTasks.length === 0 && (
-        <div className="mb-8 rounded-xl border border-warning/30 bg-warning-light/30 p-6">
+      {isManualRemediation && blockingTasks.length === 0 && (
+        <div className={`mb-8 rounded-xl border p-6 ${everyIssueResolved ? "border-ink/10 bg-cream" : "border-warning/30 bg-warning-light/30"}`}>
           <h2 className="text-lg text-ink mb-1">
-            Needs manual fixes
+            {OUTCOME_TITLES[everyIssueResolved ? "resolved" : "needs_fixes"]}
           </h2>
           <p className="text-sm text-ink-muted">
-            {unremediatedViolations.length > 0
+            {everyIssueResolved
+              ? "Marking an issue doesn't change the PDF. Make any fixes you planned in an external tool like Adobe Acrobat Pro."
+              : unremediatedViolations.length > 0
               ? "The validator found issues that could not be fixed automatically. Download the PDF and fix them in an external tool like Adobe Acrobat Pro."
               : "Some issues could not be fixed automatically. Download the report and current PDF to continue in an external tool."}
           </p>
@@ -452,7 +473,7 @@ function ReviewJob({ id }: { id: string }) {
             <a
               href={apiUrl(`/jobs/${id}/download`)}
               download={job ? `accessible_${job.original_filename}` : undefined}
-              className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white no-underline hover:bg-accent/90"
+              className="inline-flex items-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-white no-underline hover:bg-accent-deep"
             >
               Download Accessible PDF
             </a>
@@ -553,7 +574,7 @@ function ReviewJob({ id }: { id: string }) {
                   jobId={id!}
                   task={task}
                   onResolve={handleResolveTask}
-                  resolving={resolvingTaskId === task.id}
+                  marking={marking(task.id)}
                   disabled={busy || draftOwner !== null || batch !== null}
                 />
               ) : (
@@ -561,6 +582,25 @@ function ReviewJob({ id }: { id: string }) {
               ),
             )}
           </div>
+        </section>
+      )}
+
+      {resolvedTasks.length > 0 && (
+        <section className="space-y-4 mb-8">
+          <div className="rounded-xl border border-ink/6 bg-cream p-5">
+            <h2 className="text-lg text-ink mb-1">Resolved</h2>
+            <p className="text-sm text-ink-muted">Issues you marked as resolved. Reopen one to put it back on your list.</p>
+          </div>
+          {resolvedTasks.map((task) => (
+            <FidelityIssueCard
+              key={task.id}
+              jobId={id!}
+              task={task}
+              onReopen={handleReopenTask}
+              marking={marking(task.id)}
+              disabled={busy || draftOwner !== null || batch !== null}
+            />
+          ))}
         </section>
       )}
 

@@ -43,6 +43,8 @@ export interface Job {
   pipeline?: Pipeline;
   /** How many files go before this one, while it waits. */
   ahead?: number | null;
+  /** It waits, and nothing is running that could take it. */
+  stalled?: boolean;
   error?: string;
   /** Why the last review action could not be applied, when it could not. */
   notice?: string | null;
@@ -51,6 +53,8 @@ export interface Job {
   has_html?: boolean;
   has_review_state?: boolean;
   has_repair_check?: boolean;
+  /** Held for issues that a person has since marked as resolved, every one. */
+  issues_resolved?: boolean;
   created_at: string;
   updated_at: string;
   steps: PipelineStep[];

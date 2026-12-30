@@ -38,6 +38,13 @@ def _page_with_two_squares(path: Path) -> list[dict[str, float]]:
     return [{"l": 78.0, "b": b, "r": 172.0, "t": b + 94.0} for b in (498.0, 298.0)]
 
 
+CHANGED = [{"page": 1, "was": "Two", "now": "2", "before": "", "after": "squares", "times": 1}]
+
+
+def _numbers_reported(job: Job) -> object:
+    return json.loads(job.validation_json or "{}")["remediation"]["model_led_harness"]["changed_numbers"]
+
+
 def _descriptions(path: Path) -> list[str]:
     with pikepdf.open(path) as pdf:
         return [
@@ -61,7 +68,7 @@ async def test_a_person_can_rewrite_a_description_the_models_settled(
                 for index, box in enumerate(boxes)
             ),
         ]
-    )
+    ) | {"model_led_harness_audit": {"review": "passed", "changed_numbers": CHANGED}}
 
     async def classify(path: Path) -> ClassificationResult:
         return ClassificationResult(
@@ -112,6 +119,7 @@ async def test_a_person_can_rewrite_a_description_the_models_settled(
         assert job and job.output_path, job and job.error
         assert job.status != "failed"
         assert "A red square" in _descriptions(Path(job.output_path))
+        assert _numbers_reported(job) == CHANGED
         by_figure = {
             json.loads(change.metadata_json)["figure_index"]: change
             for change in await list_figure_changes(db=db, job_id="job")
@@ -132,4 +140,5 @@ async def test_a_person_can_rewrite_a_description_the_models_settled(
         job = await db.get(Job, "job")
         assert job and job.output_path
         assert "A red square, 90 points wide" in _descriptions(Path(job.output_path))
+        assert _numbers_reported(job) == CHANGED
     await engine.dispose()

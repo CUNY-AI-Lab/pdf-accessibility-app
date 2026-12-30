@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import Announcer from "./Announcer";
+import ConnectionNotice from "./ConnectionNotice";
 
 const navLinkClass = ({ isActive }: { isActive: boolean }) =>
   `px-3 py-1.5 rounded-lg text-sm font-medium transition-all duration-200 no-underline ${
@@ -54,6 +55,7 @@ export default function Layout() {
             </a>
           </nav>
         </div>
+        <ConnectionNotice />
       </header>
 
       {/* Main content */}

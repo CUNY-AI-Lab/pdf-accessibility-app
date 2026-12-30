@@ -39,8 +39,8 @@ logger = logging.getLogger(__name__)
 ACCESSIBILITY_RULES = """\
 Rules for what a screen reader should speak:
 - Everything real on the page is spoken once. Only three things stay silent: page numbers,
-  running headers and footers that repeat across pages, and pure decoration (rules, borders,
-  backgrounds, ornaments). A table's title or header row printed again where the table goes on
+  running headers and footers after the first page that has them, and pure decoration (rules,
+  borders, backgrounds, ornaments). A table's title or header row printed again where the table goes on
   over a page is such a repeat. Text that appears once is never decoration: cover-page notices,
   contact and copyright lines, dates, captions, photo credits, form instructions.
 - Order follows how a sighted reader takes the page in. Finish a column before the next one.
@@ -70,7 +70,10 @@ Rules for what a screen reader should speak:
   entry and its number is decoration.
 - A data table has its header row and header column marked. A header column says what each row is
   about, in words or in numbers, such as a year. A grid used only for layout is not
-  a table. Cells stay in their own row and column. A table whose words the file has as text is a
+  a table. A table is heard row by row, so the cells of a row belong together. Text that is only
+  printed side by side, such as columns that each run on down the page or several small pages on
+  one sheet, does not: each is heard to its end before the next, as a table of its own if it is one.
+  Cells stay in their own row and column. A table whose words the file has as text is a
   table, even in the middle of a poster, a screenshot or a scan, where a machine may have read them
   off the picture: a description can't be read cell by cell.
 - A picture's description says what it means here, including any words, numbers or web address
@@ -203,7 +206,8 @@ go down the page in the picture and look for the marks of each thing that is set
 means something:
 - Items set in under another item: is their list set in under it?
 - Lines that end where their author ended them: is each heard as a line, or do they run together?
-- A table: are its header row and its header column marked, and is each cell in its place?
+- A table: heard across, does each row say one thing, or are texts that each run on down the page mixed
+  line by line? Are its header row and its header column marked, and is each cell in its place?
 - What works as a heading: is it marked as one, and is nothing else?
 - What stands apart, such as a box, a column or a note: is it heard whole, and where it belongs?
 - A picture or a chart: does its description give a listener what a reader takes from it?
@@ -222,9 +226,12 @@ outline is real text in the file, whatever it looks like in the picture.
 
 You may also be told how each page is put together. Pages that hold the same kind of thing, such
 as the pages of one long list of names, are spoken in the same way: not each name by itself on
-one and all of them in a single paragraph on the next. Look at such pages in the pictures, and
-report each one that is spoken otherwise than most, with the way it should be. Pages that hold
-different things are put together differently, and that is right.
+one and all of them in a single paragraph on the next. Look at such pages in the pictures. Where
+they are spoken in different ways, decide by the rules below which way serves a listener, and
+report each page that isn't spoken so, with the way it should be, even if that is most of them.
+You may be told what was wrong with how a page was put together before it was changed: pages
+like it may still have the same thing wrong. Pages that hold different things are put together
+differently, and that is right.
 
 {ACCESSIBILITY_RULES}
 
@@ -232,10 +239,12 @@ Report a problem only when it would cost a listener something: a title that does
 document (a file name, the wrong title, run-together words), the wrong language, an outline
 where sections of the same rank have different levels or a part sits under the wrong section,
 headings that are clearly not headings, a running header or footer that is listed as spoken
-on some pages and silent on others, or a page that is spoken otherwise than the ones like it. Matters of taste are not problems.
+on some pages and silent on others, or pages alike that are spoken in different ways. Matters of
+taste are not problems.
 
 Reply with only JSON:
-{{"problems": [{{"page": 1, "kind": "title" | "language" | "heading" | "bookmarks" | "other",
+{{"problems": [{{"page": 1, "kind": "title" | "language" | "heading" | "bookmarks" | "order" |
+"list" | "table" | "other",
 "quote": "the exact words it concerns", "problem": "what is wrong", "fix": "what it should be"}}]}}
 An empty list means it passes."""
 
@@ -403,14 +412,22 @@ def parse_problems(
     return problems
 
 
-def same_problem(one: Problem, other: Problem) -> bool:
-    """Whether two reports are about the same thing on the same words."""
+def alike(one: Problem, other: Problem) -> bool:
+    """Whether two reports say the same kind of thing about the same words.
+    Two about the document may name different pages."""
     if (one.page, one.kind) != (other.page, other.kind):
         return False
     mine, theirs = _words(one.quote), _words(other.quote)
     if not mine or not theirs:
         return mine == theirs and _words(one.problem) == _words(other.problem)
     return mine in theirs or theirs in mine
+
+
+def same_problem(one: Problem, other: Problem) -> bool:
+    """Whether two reports are about the same thing on the same words of the
+    same page. A line printed on every page is what reports on quite different
+    things quote, so what was decided for one page says nothing of another."""
+    return one.about == other.about and alike(one, other)
 
 
 def same_words(one: Problem, other: Problem) -> bool:

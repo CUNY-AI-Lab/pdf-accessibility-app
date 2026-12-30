@@ -108,7 +108,8 @@ describe("toast lifetime", () => {
 describe("request and dropzone modes", () => {
   it("only accepts a Doorway launch redirect on authentication failure", () => {
     expect(responseOutcome(200, "", null).status).toBe("success");
-    expect(responseOutcome(401, "ended", "/launch/pdf")).toEqual({ status: "redirect", launch: "/launch/pdf" });
+    expect(responseOutcome(401, "ended", "/launch/pdf")).toEqual({ status: "sign_in", launch: "/launch/pdf" });
+    expect(responseOutcome(401, "too soon", undefined)).toEqual({ status: "sign_in_ending" });
     for (const [status, launch] of [[403, "/launch/pdf"], [401, "https://other.test/launch/pdf"], [401, null]] as const) expect(responseOutcome(status, "error", launch)).toEqual({ status: "failed", detail: "error" });
   });
   it("projects disabled state over dragging and rechecks a late picker result", () => {

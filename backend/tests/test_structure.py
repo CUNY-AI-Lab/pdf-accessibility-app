@@ -415,6 +415,36 @@ def test_toc_rows_from_word_cells_reconstructs_visible_rows():
     ]
 
 
+def test_an_entry_that_wraps_in_a_rebuilt_toc_stays_whole_and_in_its_place():
+    def row(text, top):
+        return {"text": text, "bbox": {"l": 54.0, "b": top - 10.0, "r": 540.0, "t": top}}
+
+    elements = [
+        {"type": "toc_caption", "text": "TABLE OF CONTENTS", "page": 0, "toc_group_ref": "toc-0",
+         "bbox": {"l": 50.0, "b": 690.0, "r": 230.0, "t": 705.0}},
+        {"type": "toc_item_table", "page": 0, "toc_group_ref": "toc-0", "cells": [],
+         "bbox": {"l": 50.0, "b": 500.0, "r": 545.0, "t": 680.0}},
+    ]
+    page_rows = {0: [
+        row("TABLE OF CONTENTS", 705.0),
+        row("I. POLICY STATEMENT 4", 670.0),
+        row("II. RESOURCES AND INFORMATION FOR INDIVIDUALS", 650.0),
+        row("AFFECTED BY SEXUAL MISCONDUCT 10", 630.0),
+        row("Notes on how this policy was drafted", 610.0),
+        row("A line of the page that is outside of the contents", 300.0),
+    ]}
+
+    rebuilt = _rebuild_toc_elements_from_page_rows(elements, page_rows)
+
+    assert [element["text"] for element in rebuilt] == [
+        "TABLE OF CONTENTS",
+        "I. POLICY STATEMENT 4",
+        "II. RESOURCES AND INFORMATION FOR INDIVIDUALS AFFECTED BY SEXUAL MISCONDUCT 10",
+        "Notes on how this policy was drafted",
+    ]
+    assert rebuilt[2]["bbox"] == {"l": 54.0, "b": 620.0, "r": 540.0, "t": 650.0}
+
+
 def test_rebuild_toc_elements_from_page_rows_replaces_malformed_entries():
     elements = [
         {"type": "heading", "text": "Management Track Assessments Fall 2022", "page": 0},

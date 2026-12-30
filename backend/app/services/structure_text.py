@@ -827,7 +827,12 @@ def _screen_reader_text(
                     if cut_row[0]:
                         block_page.pop()
                         on = _cell_by_page(text, cut_row[0][0])
-                        cut_cells.append((f"<{tag}{_cell_spans(node)}{spoken_in}>", f"</{tag}>", on))
+                        opened, closed = f"<{tag}{_cell_spans(node)}{spoken_in}>", f"</{tag}>"
+                        cut_cells.append((opened, closed, on))
+                        # The row is put together below. This is for ``cells``:
+                        # the cell begins on the first page, and the rest of it
+                        # is another cell of the plan.
+                        out.append(f"{opened}{on.get(cut_row[0][0], '')}{closed}")
                         marked.pop()
                         return
                     where = page if page is not None else first_page(node)
