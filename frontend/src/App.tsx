@@ -9,12 +9,12 @@ import UploadPage from "./pages/UploadPage";
 
 function NotFound() {
   return (
-    <div className="text-center py-20 animate-fade-in">
-      <h1 className="text-5xl text-ink mb-2">404</h1>
+    <div className="text-center py-20">
+      <h1 className="mb-2">404</h1>
       <p className="text-ink-muted mb-6">Page not found</p>
       <Link
         to="/"
-        className="text-sm text-accent hover:text-accent-bright font-medium no-underline"
+        className="link"
       >
         Go home
       </Link>

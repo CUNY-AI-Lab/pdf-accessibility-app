@@ -77,15 +77,12 @@ export default function UploadPage() {
   };
 
   return (
-    <div className="animate-fade-in">
-      {/* Hero heading */}
-      <div className="text-center mb-10">
-        <h1 className="text-4xl md:text-5xl text-ink mb-3 tracking-tight">
-          Make PDFs accessible
-        </h1>
-        <p className="text-lg text-ink-muted max-w-lg mx-auto leading-relaxed">
-          Upload a PDF and we'll analyze its structure, generate alt text
-          for images, add accessibility tags, and validate compliance.
+    <div>
+      <div className="text-center mb-8">
+        <h1 className="mb-3">Make PDFs accessible</h1>
+        <p className="sm:text-lg text-ink-muted max-w-xl mx-auto text-balance">
+          The app tags your PDF for screen readers, describes its images, and checks
+          the result against the PDF/UA standard.
         </p>
       </div>
 
@@ -99,20 +96,17 @@ export default function UploadPage() {
 
         {/* Selected files list */}
         {state.items.length > 0 && (
-          <div className="mt-6 space-y-2 animate-slide-up">
-            <h2 className="text-sm font-semibold text-ink-light mb-3">
+          <div className="mt-6 space-y-2">
+            <h2 className="text-sm font-semibold mb-3">
               Selected files ({state.items.length})
             </h2>
             {state.items.map(({ id, file, outcome }) => (
               <div
                 key={id}
-                className="
-                  flex items-center justify-between gap-3
-                  px-4 py-3 rounded-xl bg-cream border border-ink/6
-                "
+                className="flex items-center justify-between gap-3 px-4 py-3 rounded-lg bg-surface border border-line"
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-8 h-8 rounded-lg bg-error-light text-error flex items-center justify-center shrink-0">
+                  <div className="w-8 h-8 rounded-lg bg-accent-light text-accent flex items-center justify-center shrink-0">
                     <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                       <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
                       <polyline points="14 2 14 8 20 8" />
@@ -136,7 +130,7 @@ export default function UploadPage() {
                   type="button"
                   onClick={() => removeFile(id)}
                   disabled={busy}
-                  className="text-ink-muted hover:text-error transition-colors p-1"
+                  className="grid size-8 shrink-0 place-items-center rounded-lg text-ink-muted hover:bg-error-light hover:text-error transition-colors"
                   aria-label={`Remove ${file.name}`}
                 >
                   <XIcon size={14} />
@@ -145,7 +139,7 @@ export default function UploadPage() {
             ))}
 
             {notice && (
-              <p className={`mt-4 px-4 py-3 rounded-xl text-sm ${notice.level === "warning" ? "bg-warning-light text-ink border border-warning/40" : "text-ink-muted"}`}>
+              <p className={`mt-4 px-4 py-3 rounded-lg text-sm ${notice.level === "warning" ? "bg-warning-light text-ink border border-warning/40" : "text-ink-muted"}`}>
                 {notice.level === "warning" && <strong>Check your budget. </strong>}
                 {notice.text}
               </p>
@@ -159,16 +153,7 @@ export default function UploadPage() {
                 // While uploading it stays focusable, so a failure leaves focus here to retry.
                 aria-disabled={busy}
                 disabled={!busy && retryableUploads(state).length === 0}
-                className="
-                  w-full py-3.5 rounded-xl
-                  bg-accent text-white font-semibold text-sm
-                  hover:bg-accent-deep active:bg-accent
-                  shadow-sm hover:shadow-md
-                  transition-all duration-200
-                  disabled:opacity-50 disabled:cursor-not-allowed
-                  aria-disabled:opacity-50 aria-disabled:cursor-not-allowed
-                  flex items-center justify-center gap-2
-                "
+                className="btn btn-primary w-full min-h-12"
               >
                 {busy ? (
                   <>
@@ -191,41 +176,26 @@ export default function UploadPage() {
         )}
       </div>
 
-      {/* Pipeline overview — full width */}
-      <div className="mt-16 mb-4">
-        <div className="text-center mb-8">
-          <h2 className="text-lg font-display text-ink mb-2">
-            What to expect
-          </h2>
-          <p className="text-sm text-ink-muted leading-relaxed max-w-md mx-auto">
-            A short PDF takes a few minutes once it starts, and a long one can take an hour or more.
-            You'll get an accessible PDF with proper structure tags, alt text for images, and a compliance report.
-          </p>
-        </div>
-
-        {/* Horizontal pipeline as connected steps */}
-        <div className="rounded-xl border border-ink/6 bg-cream p-5">
-          <div className="flex flex-wrap justify-center gap-3">
-            {PIPELINE_STEPS.map((step, i) => (
-              <div
-                key={step.label}
-                className="rounded-lg bg-paper-warm/50 px-4 py-4 text-center flex flex-col items-center gap-2 animate-fade-in min-w-[7rem] flex-1 max-w-[10rem]"
-                style={{ animationDelay: `${i * 60}ms` }}
-              >
-                <div className="w-9 h-9 rounded-xl bg-paper-warm text-ink-muted flex items-center justify-center">
-                  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                    <path d={step.icon} />
-                  </svg>
-                </div>
-                <div>
-                  <p className="text-sm font-semibold text-ink leading-tight">{step.label}</p>
-                  <p className="text-xs text-ink-muted mt-0.5">{step.desc}</p>
-                </div>
+      <section className="card max-w-2xl mx-auto mt-10 p-6">
+        <h2 className="text-lg mb-2">What to expect</h2>
+        <p className="text-sm text-ink-muted mb-5">
+          A short PDF takes a few minutes once it starts, and a long one can take an hour or more.
+          You get an accessible PDF and a report on what was checked.
+        </p>
+        <ol className="grid gap-x-6 gap-y-4 sm:grid-cols-2">
+          {PIPELINE_STEPS.map((step, i) => (
+            <li key={step.label} className="flex items-start gap-3">
+              <span aria-hidden="true" className="grid size-7 shrink-0 place-items-center rounded-full bg-accent-deep text-xs font-semibold text-white">
+                {i + 1}
+              </span>
+              <div>
+                <p className="text-sm font-semibold">{step.label}</p>
+                <p className="text-xs text-ink-muted">{step.desc}</p>
               </div>
-            ))}
-          </div>
-        </div>
-      </div>
+            </li>
+          ))}
+        </ol>
+      </section>
     </div>
   );
 }

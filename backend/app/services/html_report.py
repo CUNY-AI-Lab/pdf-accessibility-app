@@ -13,14 +13,16 @@ from app.pipeline.editable_copy import RESTRICTIONS, SIGNATURE
 # ---------------------------------------------------------------------------
 # Palette (matches the frontend Tailwind theme)
 # ---------------------------------------------------------------------------
-_INK = "#1B2A4A"
-_INK_MUTED = "#475569"
-_ACCENT = "#3B6BCC"
-_TEAL = "#2DC4C4"
-_CREAM = "#FAF8F5"
-_SUCCESS = "#166534"
-_WARNING = "#92400E"
-_ERROR = "#991B1B"
+_INK = "#1A1D26"
+_HEADING = "#001F4C"
+_INK_MUTED = "#545C70"
+_ACCENT = "#003DA5"
+_LINE = "#D1D5DE"
+_TINT = "#EEF1F6"
+_SUCCESS = "#0B6B4B"
+_WARNING = "#7A5200"
+_ERROR = "#A61E2B"
+_SANS = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif'
 
 
 def _e(text: str | None) -> str:
@@ -42,7 +44,7 @@ def _render_styles() -> str:
     <style>
       *, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
       body {{
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        font-family: {_SANS};
         color: {_INK};
         background: #fff;
         line-height: 1.6;
@@ -51,27 +53,27 @@ def _render_styles() -> str:
         max-width: 900px;
         margin: 0 auto;
       }}
-      h1 {{ font-size: 1.6rem; font-weight: 700; margin-bottom: .25rem; }}
-      h2 {{ font-size: 1.15rem; font-weight: 600; margin: 2rem 0 .75rem; padding-bottom: .4rem; border-bottom: 2px solid {_ACCENT}; }}
-      h3 {{ font-size: 1rem; font-weight: 600; margin: 1.25rem 0 .5rem; }}
+      h1, h2, h3 {{ font-family: Georgia, serif; font-weight: 600; color: {_HEADING}; }}
+      h1 {{ font-size: 1.75rem; margin-bottom: .25rem; }}
+      h2 {{ font-size: 1.25rem; margin: 2rem 0 .75rem; padding-bottom: .4rem; border-bottom: 1px solid {_LINE}; }}
+      h3 {{ font-size: 1.05rem; margin: 1.25rem 0 .5rem; }}
       .subtitle {{ color: {_INK_MUTED}; font-size: .85rem; }}
       .brand {{ display: flex; align-items: center; gap: .6rem; margin-bottom: 1.5rem; }}
       .brand svg {{ flex-shrink: 0; }}
-      .brand-text {{ font-size: .75rem; color: {_INK_MUTED}; text-transform: uppercase; letter-spacing: .05em; font-weight: 600; }}
+      .brand-text {{ font-size: .8125rem; color: {_INK_MUTED}; font-weight: 600; }}
 
       /* Status badges */
       .badge {{
+        font-family: {_SANS};
         display: inline-block;
         padding: .15rem .6rem;
         border-radius: 999px;
-        font-size: .75rem;
+        font-size: .8125rem;
         font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: .03em;
       }}
-      .badge-success {{ background: #DCFCE7; color: {_SUCCESS}; }}
-      .badge-warning {{ background: #FEF3C7; color: {_WARNING}; }}
-      .badge-error {{ background: #FEE2E2; color: {_ERROR}; }}
+      .badge-success {{ background: #E6F4EE; color: {_SUCCESS}; }}
+      .badge-warning {{ background: #FFF5DC; color: {_WARNING}; }}
+      .badge-error {{ background: #FBEAEC; color: {_ERROR}; }}
 
       /* Summary grid */
       .stats {{
@@ -81,12 +83,12 @@ def _render_styles() -> str:
         margin: 1rem 0;
       }}
       .stat {{
-        background: {_CREAM};
+        background: {_TINT};
         border-radius: .5rem;
         padding: .75rem 1rem;
       }}
       .stat-value {{ font-size: 1.4rem; font-weight: 700; }}
-      .stat-label {{ font-size: .75rem; color: {_INK_MUTED}; text-transform: uppercase; letter-spacing: .04em; }}
+      .stat-label {{ font-size: .8125rem; color: {_INK_MUTED}; }}
 
       /* Tables */
       table {{
@@ -98,14 +100,12 @@ def _render_styles() -> str:
       th, td {{
         text-align: left;
         padding: .5rem .75rem;
-        border-bottom: 1px solid #E5E7EB;
+        border-bottom: 1px solid {_LINE};
       }}
       th {{
-        background: {_CREAM};
+        background: {_TINT};
         font-weight: 600;
-        font-size: .75rem;
-        text-transform: uppercase;
-        letter-spacing: .04em;
+        font-size: .8125rem;
         color: {_INK_MUTED};
       }}
       tr:last-child td {{ border-bottom: none; }}
@@ -113,7 +113,7 @@ def _render_styles() -> str:
 
       /* Issues */
       .issue {{
-        background: {_CREAM};
+        background: {_TINT};
         border-radius: .5rem;
         padding: .75rem 1rem;
         margin: .5rem 0;
@@ -127,15 +127,15 @@ def _render_styles() -> str:
 
       /* Batch summary */
       .batch-summary {{ margin: 1.5rem 0; }}
-      .job-section {{ page-break-inside: avoid; margin-bottom: 2rem; padding-top: 1rem; border-top: 2px solid #E5E7EB; }}
+      .job-section {{ page-break-inside: avoid; margin-bottom: 2rem; padding-top: 1rem; border-top: 2px solid {_LINE}; }}
       .job-section:first-of-type {{ border-top: none; padding-top: 0; }}
 
       /* Footer */
       .footer {{
         margin-top: 3rem;
         padding-top: 1rem;
-        border-top: 1px solid #E5E7EB;
-        font-size: .75rem;
+        border-top: 1px solid {_LINE};
+        font-size: .8125rem;
         color: {_INK_MUTED};
       }}
 

@@ -37,7 +37,7 @@ function strList(task: ReviewTask, key: string): string[] {
 function Stat({ label, value }: { label: string; value: string | number }) {
   return (
     <div>
-      <dt className="text-xs font-medium uppercase tracking-wide text-ink-muted">{label}</dt>
+      <dt className="text-xs font-medium text-ink-muted">{label}</dt>
       <dd className="mt-0.5 text-sm text-ink">{value}</dd>
     </div>
   );
@@ -173,9 +173,9 @@ function WhatWeFound({ task }: { task: ReviewTask }) {
   const suggestedAction = firstBlock?.suggested_action as string | undefined;
 
   return (
-    <div className="mt-4 rounded-lg border border-ink/8 bg-white/70 px-4 py-3 space-y-3">
+    <div className="mt-4 rounded-lg border border-line bg-page px-4 py-3 space-y-3">
       <div>
-        <h4 className="text-xs font-semibold uppercase tracking-wide text-ink-muted mb-1">
+        <h4 className="text-xs font-semibold text-ink-muted mb-1">
           What we found
         </h4>
         <p className="text-sm text-ink leading-relaxed">
@@ -185,7 +185,7 @@ function WhatWeFound({ task }: { task: ReviewTask }) {
 
       {suggestedAction && (
         <div>
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-ink-muted mb-1">
+          <h4 className="text-xs font-semibold text-ink-muted mb-1">
             Suggested fix
           </h4>
           <p className="text-sm text-ink">
@@ -227,31 +227,29 @@ export default function FidelityIssueCard({ jobId, task, onResolve, onReopen, ma
   const typeLabel = TASK_TYPE_LABELS[task.task_type] ?? "Fidelity";
 
   const severityBadge = isResolved ? (
-    <span className="rounded-full bg-success-light px-2 py-1 text-[11px] font-medium text-success">
+    <span className="rounded-full bg-success-light px-2 py-1 text-xs font-medium text-success">
       Resolved
     </span>
   ) : task.blocking ? (
-    <span className="rounded-full bg-error-light px-2 py-1 text-[11px] font-medium text-error">
+    <span className="rounded-full bg-error-light px-2 py-1 text-xs font-medium text-error">
       Needs Fix
     </span>
   ) : (
-    <span className="rounded-full bg-warning-light px-2 py-1 text-[11px] font-medium text-warning">
+    <span className="rounded-full bg-warning-light px-2 py-1 text-xs font-medium text-warning">
       Advisory
     </span>
   );
 
   return (
-    <div className={`rounded-xl border p-5 ${
-      task.blocking && !isResolved ? "border-error/20 bg-error-light/5" : "border-ink/6 bg-cream"
-    }`}>
+    <div className={`card p-5 ${task.blocking && !isResolved ? "border-error/40" : ""}`}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1 basis-48 wrap-anywhere">
-          <h3 id={`task-${task.id}`} tabIndex={-1} className="font-display text-lg text-ink">{task.title}</h3>
-          <p className="mt-1 text-sm text-ink-light">{task.detail}</p>
+          <h3 id={`task-${task.id}`} tabIndex={-1} className="text-lg">{task.title}</h3>
+          <p className="mt-1 text-sm text-ink">{task.detail}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {severityBadge}
-          <span className="rounded-full bg-paper-warm px-2 py-1 text-[11px] text-ink-muted">
+          <span className="rounded-full bg-tint px-2 py-1 text-xs text-ink-muted">
             {typeLabel}
           </span>
         </div>
@@ -278,10 +276,10 @@ export default function FidelityIssueCard({ jobId, task, onResolve, onReopen, ma
       <WhatWeFound task={task} />
 
       {(hasMetadata || pagesToCheck.length > 0) && (
-        <div className="mt-4 rounded-lg border border-ink/8 bg-white/70 px-3 py-3 space-y-3">
+        <div className="mt-4 rounded-lg border border-line bg-page px-3 py-3 space-y-3">
           {hasMetadata && <MetadataPanel task={task} />}
           {pagesToCheck.length > 0 && (
-            <p className="text-xs font-medium uppercase tracking-wide text-ink-muted">
+            <p className="text-xs font-medium text-ink-muted">
               Pages to check: {pagesToCheck.join(", ")}
             </p>
           )}
@@ -296,14 +294,7 @@ export default function FidelityIssueCard({ jobId, task, onResolve, onReopen, ma
             aria-labelledby={`mark-${task.id} task-${task.id}`}
             onClick={() => mark(task.id)}
             disabled={marking !== undefined || disabled}
-            className="
-              inline-flex items-center gap-1.5 rounded-lg
-              border border-ink/15 bg-white px-3.5 py-2
-              text-sm font-medium text-ink
-              hover:bg-cream hover:border-ink/25
-              disabled:opacity-50 disabled:cursor-not-allowed
-              transition-colors
-            "
+            className="btn btn-secondary"
           >
             {marking ? (
               <>

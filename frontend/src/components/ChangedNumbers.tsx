@@ -21,7 +21,7 @@ function Change({ item }: { item: ChangedNumber }) {
 export default function ChangedNumbers({ items }: { items: ChangedNumber[] }) {
   const pages = [...new Set(items.map((item) => item.page))].sort((a, b) => a - b);
   return (
-    <details className="mt-4 pt-3 border-t border-ink/8">
+    <details className="mt-4 pt-3 border-t border-line">
       <summary className="text-xs font-semibold text-ink cursor-pointer select-none">
         Numbers to check ({items.length})
       </summary>
