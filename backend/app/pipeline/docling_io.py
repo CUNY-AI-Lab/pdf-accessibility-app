@@ -17,6 +17,8 @@ so it measures the conversion, or a server that has stopped, and not the wait.
 Docker restarts a server that dies. Until the deadline, a request that can't
 reach it is sent again, and a file it no longer knows is submitted again: one
 restart must not fail every file in the line.
+A conversion that fails while the server doesn't answer waits for it and starts
+over (``DoclingConversion.convert``), for as long as the job has time.
 Unknown remote statuses fail; a claimed instance cannot be reused concurrently.
 
 Local transitions::
@@ -28,6 +30,8 @@ Local conversion makes at most one repair and one repaired-input attempt.
 """
 
 import asyncio
+import contextvars
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,6 +44,11 @@ import httpx
 DOCLING_SERVE_REQUEST_ATTEMPTS = 3
 DOCLING_SERVE_RETRY_DELAY_SECONDS = 2.0
 DOCLING_SERVE_RETRY_STATUS_CODES = {502, 503, 504}
+
+logger = logging.getLogger(__name__)
+
+# When the job being worked on has to be done (Unix time). The runner sets it.
+job_ends: contextvars.ContextVar[float | None] = contextvars.ContextVar("job_ends", default=None)
 
 
 class DoclingPhase(Enum):
@@ -86,6 +95,14 @@ class DoclingSubmissionUnknown(RuntimeError):
     """The server may have accepted work, but supplied no usable task ID."""
 
 
+class LayoutServiceDown(RuntimeError):
+    """The server didn't answer for as long as the job could wait."""
+
+
+class LayoutNotRead(RuntimeError):
+    """The server is there, but this file could not be converted."""
+
+
 class RemoteTaskState(Enum):
     PENDING = "pending"
     STARTED = "started"
@@ -103,7 +120,7 @@ class RemoteTaskState(Enum):
 
 def _is_retryable_docling_serve_error(exc: Exception) -> bool:
     return isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
-                            httpx.ReadTimeout, httpx.RemoteProtocolError))
+                            httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError))
 
 
 async def _request_once(client: Any, method: str, url: str, deadline: float | None, **kwargs: Any):
@@ -138,6 +155,14 @@ async def _retry_sleep(delay: float, deadline: float | None) -> None:
     if remaining <= 0:
         raise TimeoutError("Docling conversion deadline reached")
     await asyncio.sleep(min(max(0, delay), remaining))
+
+
+async def _answers(client: Any, base_url: str) -> bool:
+    try:
+        response = await client.get(f"{base_url}/version")
+    except httpx.TransportError:
+        return False
+    return response.status_code not in DOCLING_SERVE_RETRY_STATUS_CODES
 
 
 async def _docling_serve_request(
@@ -218,6 +243,34 @@ class DoclingConversion:
             self.transition(DoclingPhase.POLLING)
             return response
 
+    @classmethod
+    async def convert(cls, client: Any, base_url: str, timeout: float, **submission: Any) -> dict:
+        """Convert a file, however long the server is away, if the job has the time.
+
+        A file that fails while the server answers has failed. The number of
+        tries stops one that brings the server down each time. The messages are
+        for people; what happened is in the error behind them.
+        """
+        for attempt in range(1, DOCLING_SERVE_REQUEST_ATTEMPTS + 1):
+            try:
+                return await cls().run(client, base_url, timeout, **submission)
+            except Exception as exc:
+                if attempt == DOCLING_SERVE_REQUEST_ATTEMPTS or await _answers(client, base_url):
+                    raise LayoutNotRead("The page layout of this PDF could not be read.") from exc
+                logger.warning("The layout service does not answer; waiting for it: %s", exc)
+                # The last moment at which a conversion could still be done in time.
+                last_start = (job_ends.get() or 0) - timeout
+                while time.time() < last_start:
+                    await asyncio.sleep(DOCLING_SERVE_RETRY_DELAY_SECONDS)
+                    if await _answers(client, base_url):
+                        break
+                else:
+                    raise LayoutServiceDown(
+                        "The service that reads page layout did not answer, so this PDF could not "
+                        "be processed. Upload it again later."
+                    ) from exc
+        raise AssertionError("unreachable")
+
     async def run(self, client: Any, base_url: str, timeout: float, **submission: Any) -> dict:
         # Claim the instance before the first await, preventing concurrent reuse.
         self.transition(DoclingPhase.SUBMITTING)
@@ -233,6 +286,7 @@ class DoclingConversion:
                 await _docling_serve_request(
                     client, "POST", convert, deadline=deadline, conversion=self, **submission,
                 )
+                deadline = start_again()
                 headers = submission.get("headers", {})
                 turn = None
                 while True:

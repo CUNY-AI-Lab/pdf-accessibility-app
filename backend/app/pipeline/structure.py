@@ -1629,7 +1629,7 @@ async def _convert_via_docling_serve(
                 "include_images": "true",
                 "images_scale": "2.0",
             })
-        result_data = await DoclingConversion().run(
+        result_data = await DoclingConversion.convert(
             client, base_url, timeout,
             headers=auth_headers,
             files={"files": (pdf_path.name, pdf_bytes, "application/pdf")},
