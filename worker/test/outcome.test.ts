@@ -5,7 +5,7 @@ import { LIMITS } from "../src/board";
 import type { JsonValue } from "../src/contract";
 import { jobBoard } from "../src/env";
 import { type JobFinished, jobFinishedSchema, storedJobFinishedSchema } from "../src/outcome";
-import { alice, api, claim, createdJobId, finishedJob, finishProcess, ORIGIN, putFile, runner, type TestTask, upload } from "./helpers";
+import { alice, api, claim, createdJobId, finishedJob, finishProcess, job, ORIGIN, PDF, putFile, runner, type TestTask, upload } from "./helpers";
 
 const usage = (requests: number) => ({
   request_count: requests,
@@ -96,6 +96,25 @@ async function completeHeld(task: TestTask): Promise<Response> {
       files: ["views/review-tasks.json", "views/report.json"],
       has_state: false,
       overrides_version: task.overrides_version,
+    }),
+  });
+}
+
+/** A pipeline that failed at the alt text step, as the runner reports it. */
+async function finishFailed(task: TestTask, result: { [key: string]: JsonValue }): Promise<Response> {
+  const view = finishedJob("failed");
+  const reached = view.steps.findIndex((step) => step.step_name === "alt_text");
+  const error = "Your CUNY AI Lab model budget is used up for now.";
+  const steps = view.steps.map((step, index) => {
+    if (index < reached) return step;
+    if (index === reached) return { ...step, status: "failed", error, result };
+    return { ...step, status: "pending", started_at: null, completed_at: null, result: null };
+  });
+  return runner(`/tasks/${task.job_id}/complete`, {
+    method: "POST",
+    lease: task.lease,
+    body: JSON.stringify({
+      job: { ...view, error, steps }, figures: [], previews: [], files: [], has_state: false, overrides_version: task.overrides_version,
     }),
   });
 }
@@ -211,6 +230,102 @@ describe("job_finished", () => {
     ]);
   });
 
+  it("says why a step failed, how far it had come and what it had used, and which version ran", async () => {
+    await upload();
+    const task = await claimed();
+    const done = await finishFailed(task, {
+      found: { pages: 45, pages_finished: 3, problems: 7 },
+      llm_usage: usage(4),
+      failure: { reason: "ModelAccessRefused:quota_exceeded", where: "orchestrator._run_pipeline:2640 > llm_client._raise_if_refused:408" },
+    });
+    expect(done.status).toBe(204);
+    expect(finishedEvents()).toEqual([
+      expect.objectContaining({
+        status: "failed",
+        version: "standard",
+        failure: "pipeline",
+        failed_step: "alt_text",
+        reason: "ModelAccessRefused:quota_exceeded",
+        where: "orchestrator._run_pipeline:2640 > llm_client._raise_if_refused:408",
+        found: { pages: 45, pages_finished: 3, problems: 7 },
+      }),
+    ]);
+    expect(finishedEvents()[0]?.model_usage?.requests).toBe(4);
+    expect(logged.join("\n")).not.toContain("budget is used up");
+  });
+
+  it("names the version a person chose", async () => {
+    await upload(undefined, "syllabus.pdf", PDF, "&pipeline=model_led");
+    expect((await finishProcess(await claimed(), "complete")).status).toBe(204);
+    expect(finishedEvents().map((event) => [event.version, event.reason])).toEqual([["model_led", null]]);
+  });
+
+  it("takes a runner's word for why it gave up, and never a sentence", async () => {
+    for (const [failure, reason] of [
+      [{ reason: "PdfUploadPreflightError", where: "pdf_preflight.preflight_pdf_upload:222" }, "PdfUploadPreflightError"],
+      [{ reason: "Ada Lovelace failed the course", where: "" }, null],
+      [undefined, null],
+    ]) {
+      await upload();
+      const task = await claimed();
+      const failed = await runner(`/tasks/${task.job_id}/fail`, {
+        method: "POST",
+        lease: task.lease,
+        body: JSON.stringify({ error: "This PDF needs a password to open.", failure }),
+      });
+      expect(failed.status).toBe(204);
+      expect(finishedEvents().at(-1)).toMatchObject({ status: "failed", failure: "runner", reason });
+    }
+    expect(logged.join("\n")).not.toContain("Lovelace");
+  });
+
+  it("keeps what a lost runner had last reported", async () => {
+    await upload();
+    const board = jobBoard(env);
+    await claimed();
+    await board.sweep(Date.now() + LIMITS.leaseMs + 1000);
+    const task = await claimed();
+    for (const event of [
+      { step: "alt_text", status: "running" },
+      { step: "alt_text", status: "running", result: { phase_message: "3 of 45 pages", found: { pages: 45, pages_finished: 3 }, llm_usage: usage(4) } },
+    ]) {
+      await runner(`/tasks/${task.job_id}/progress`, { method: "POST", lease: task.lease, body: JSON.stringify(event) });
+    }
+    await board.sweep(Date.now() + LIMITS.leaseMs + 1000);
+    const [event] = finishedEvents();
+    expect(event).toMatchObject({ failure: "interrupted", failed_step: "alt_text", reason: null, found: { pages: 45, pages_finished: 3 } });
+    expect(event?.model_usage?.requests).toBe(4);
+  });
+
+  it.each([
+    ["tagging", "KeyError"],
+    // Every step was done, and saving it failed.
+    [null, "RuntimeError"],
+  ])("reports a change that could not be applied as failed, though the result is kept (%s)", async (failedAt, reason) => {
+    const id = await createdJobId(await upload());
+    await finishProcess(await claimed());
+    await api(`/jobs/${id}/applied-changes/1/undo`, { method: "POST", headers: { origin: ORIGIN } });
+    const review = await claimed();
+    const kept = finishedJob("manual_remediation");
+    const steps = failedAt === null ? kept.steps : kept.steps.map((step) => step.step_name !== failedAt ? step : {
+      ...step, status: "failed", result: { failure: { reason: "KeyError", where: "tagger.tag_pdf:90" } },
+    });
+    const done = await runner(`/tasks/${id}/complete`, {
+      method: "POST",
+      lease: review.lease,
+      body: JSON.stringify({
+        job: kept, figures: [], previews: [], files: [], has_state: false, review_restored: true,
+        failure: { reason: "RuntimeError", where: "review_revisions.finish_review:270" }, failed_steps: steps,
+        overrides_version: review.overrides_version,
+      }),
+    });
+    expect(done.status).toBe(204);
+    expect(finishedEvents().at(-1)).toMatchObject({
+      kind: "review", status: "failed", failure: "pipeline", failed_step: failedAt, reason,
+    });
+    expect((await job(id)).status).toBe("manual_remediation");
+  });
+
   it("counts only a review's re-run steps", async () => {
     const id = await createdJobId(await upload());
     await finishProcess(await claimed());
@@ -280,6 +395,8 @@ describe("job_finished read back from Workers Logs", () => {
     const event = storedJobFinishedSchema.parse(storedHeldUpload);
     expect(event.failure).toBeNull();
     expect(event.failed_step).toBeNull();
+    // From before the event had them.
+    expect([event.version, event.reason, event.where, event.found]).toEqual([null, null, null, {}]);
     expect(event.steps["ocr"]).toEqual({ status: "skipped", seconds: null });
     expect(event.held_by).toEqual(["compliance"]);
   });

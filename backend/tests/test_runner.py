@@ -13,7 +13,7 @@ import httpx
 import pytest
 
 from app.config import Settings, get_settings
-from app.models import AltTextEntry, AppliedChange, Job, ReviewTask
+from app.models import AltTextEntry, AppliedChange, Job, JobStep, ReviewTask
 from app.runner import tasks as runner_tasks
 from app.runner import views as runner_views
 from app.runner.client import (
@@ -114,7 +114,8 @@ class FakeWorker:
             self.completed = json.loads(request.content)
             return httpx.Response(204)
         if action == "/fail":
-            self.failed = json.loads(request.content)["error"]
+            sent = json.loads(request.content)
+            self.failed, self.failure = sent["error"], sent.get("failure")
             return httpx.Response(204)
         raise AssertionError(f"unexpected request {request.method} {path}")
 
@@ -297,6 +298,7 @@ async def test_preflight_refusal_fails_the_task_with_its_reason(tmp_path, monkey
     await client.close()
 
     assert worker.failed == "This PDF has more than 300 pages."
+    assert worker.failure["reason"] == "PdfUploadPreflightError"
     assert worker.completed is None
 
 
@@ -601,6 +603,7 @@ async def test_deadline_stops_the_pipeline_and_fails_the_job(tmp_path, monkeypat
     await client.close()
 
     assert worker.failed == runner_tasks.DEADLINE_ERROR
+    assert worker.failure["reason"] == "TimeoutError"
 
 
 def test_unpack_refuses_paths_outside_the_job(tmp_path):
@@ -732,7 +735,7 @@ async def test_failure_reporting_keeps_renewing_until_acknowledged(
         if failure_source == "work":
             raise RuntimeError("work failed")
         if failure_source == "outcome":
-            return runner_tasks.Outcome(failed="Preflight refused")
+            return runner_tasks.Outcome(failed="Preflight refused", failure={"reason": "Refused", "where": ""})
         return _publication_outcome()
 
     monkeypatch.setattr(runner_tasks, "_perform", perform)
@@ -744,6 +747,7 @@ async def test_failure_reporting_keeps_renewing_until_acknowledged(
     assert worker.failed == (
         "Preflight refused" if failure_source == "outcome" else runner_tasks.INTERNAL_ERROR
     )
+    assert worker.failure["reason"] == ("Refused" if failure_source == "outcome" else "RuntimeError")
     assert worker.completed is None
     assert execution.phase is runner_tasks.TaskPhase.FAILED
 
@@ -1531,6 +1535,8 @@ async def test_failed_review_rerun_publishes_prior_bytes_and_keeps_command_histo
         job.status = "failed"
         job.output_path = None
         job.error = "failed candidate"
+        failure = {"failure": {"reason": "KeyError", "where": "tagger.x:1"}}
+        db.add(JobStep(job_id=job_id, step_name="tagging", status="failed", result_json=json.dumps(failure)))
         await db.commit()
 
     monkeypatch.setattr(runner_tasks, "run_tagging_and_validation", fail_after_edit)
@@ -1539,6 +1545,11 @@ async def test_failed_review_rerun_publishes_prior_bytes_and_keeps_command_histo
     assert worker.completed["review_restored"] is True
     assert worker.failed is None
     assert worker.completed["job"]["status"] == "manual_remediation"
+    # The result is the one from before; why the change failed goes with it.
+    assert "failed" not in {step["status"] for step in worker.completed["job"]["steps"]}
+    tagging = next(step for step in worker.completed["failed_steps"] if step["step_name"] == "tagging")
+    assert (tagging["status"], tagging["result"]["failure"]["reason"]) == ("failed", "KeyError")
+    assert worker.completed["failure"]["reason"] == "RuntimeError"
     assert worker.uploads["output.pdf"][1] == PDF
     changes = json.loads(worker.uploads["views/figure-changes.json"][1])
     assert len(changes) == 1 and changes[0]["review_status"] == "pending_review"

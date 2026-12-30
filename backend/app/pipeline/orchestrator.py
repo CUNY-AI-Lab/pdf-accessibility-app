@@ -160,9 +160,16 @@ from app.pipeline.llm_operations import (
 from app.pipeline.llm_operations import (
     pretag_llm_operation_timeout_seconds as _pretag_llm_operation_timeout_seconds,
 )
-from app.pipeline.ocr import FORCED_OCR_PAGES_KEY, REREAD_PAGES_KEY, read_again, run_ocr
+from app.pipeline.ocr import (
+    FORCED_OCR_PAGES_KEY,
+    REREAD_PAGES_KEY,
+    OcrFailed,
+    read_again,
+    run_ocr,
+)
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.pdfium_text import PdfiumText
+from app.pipeline.step_work import StepWork, describe_failure
 from app.pipeline.structure import (
     docling_table_cell_matching,
     ensure_figure_images,
@@ -2086,6 +2093,46 @@ async def _update_step(
     await db.commit()
 
 
+async def _fail_job(
+    db: AsyncSession,
+    job_id: str,
+    job_manager: ProgressReporter,
+    work: StepWork,
+    error: Exception,
+    user_error: str,
+    *,
+    job_error: str,
+) -> None:
+    """End the job, keeping why it failed and what its step had found and used."""
+    if work.step:
+        saved = await db.scalar(
+            select(JobStep.result_json).where(JobStep.job_id == job_id, JobStep.step_name == work.step)
+        )
+        await _update_step(
+            db,
+            job_id,
+            work.step,
+            "failed",
+            result={
+                **work.so_far(json.loads(saved) if saved else None),
+                "failure": describe_failure(error),
+            },
+            error=user_error or str(error),
+        )
+    job = await db.get(Job, job_id)
+    if job:
+        set_job_status(job, "failed")
+        job.error = job_error
+        clear_terminal_artifacts(job)
+        await db.commit()
+    job_manager.emit_progress(
+        job_id,
+        step=work.step or "error",
+        status="failed",
+        message=user_error,
+    )
+
+
 async def _open_for_changes(job: Job, settings: Settings) -> list[str]:
     """Go on with a copy of the upload that can be changed, if it is not one
     itself. Returns the protections the copy does not have."""
@@ -2104,7 +2151,7 @@ async def run_pipeline(
     job_manager: ProgressReporter,
 ):
     """Execute the full PDF accessibility pipeline for a job."""
-    with job_model_access():
+    with job_model_access(), track_llm_usage():
         await _run_pipeline(job_id, db_session_maker, settings, job_manager)
 
 
@@ -2122,14 +2169,14 @@ async def _run_pipeline(
 
         input_path = Path(job.input_path)
         job_dir = create_job_dir(job_id)
-        current_step = None
+        work = StepWork()
 
         try:
             set_job_status(job, "processing")
             await db.commit()
 
             # ── Step 1: Classify ──
-            current_step = "classify"
+            work.begin("classify")
             await _update_step(db, job_id, "classify", "running")
             job_manager.emit_progress(job_id, step="classify", status="running")
 
@@ -2206,7 +2253,7 @@ async def _run_pipeline(
                 await _update_step(db, job_id, "classify", "complete", result=classified)
 
             # ── Step 2: OCR (conditional) ──
-            current_step = "ocr"
+            work.begin("ocr")
             working_pdf = input_path
             # 1-based pages whose text forced OCR recovered from drawn letters.
             forced_ocr_pages: list[int] = []
@@ -2273,8 +2320,9 @@ async def _run_pipeline(
                         status="failed",
                         message=ocr_result.message,
                     )
-                    raise RuntimeError(
-                        f"OCR failed for {classification.type} document: {ocr_result.message}"
+                    raise OcrFailed(
+                        f"OCR failed for {classification.type} document: {ocr_result.message}",
+                        ocr_result.code,
                     )
             elif classification.misread_pages:
                 await _update_step(
@@ -2320,7 +2368,7 @@ async def _run_pipeline(
                 working_pdf = await with_readable_characters(working_pdf, job_dir / "readable.pdf")
 
             # ── Step 3: Structure Extraction ──
-            current_step = "structure"
+            work.begin("structure")
             await _update_step(db, job_id, "structure", "running")
             job_manager.emit_progress(job_id, step="structure", status="running")
 
@@ -2618,16 +2666,21 @@ async def _run_pipeline(
             raise_if_model_access_refused()
 
             # ── Step 4: Model-Led Remediation Harness (feature-flagged) or Alt Text ──
-            current_step = "alt_text"
+            work.begin("alt_text")
             if _model_led(settings):
                 await _update_step(db, job_id, "alt_text", "running")
                 job_manager.emit_progress(job_id, step="alt_text", status="running")
                 def _emit_harness_progress(payload: dict[str, Any]) -> None:
+                    # The Worker keeps the last of these if the runner is lost.
                     job_manager.emit_progress(
                         job_id,
                         step="alt_text",
                         status="running",
-                        result={"phase": payload.get("phase"), "phase_message": payload.get("message")},
+                        result={
+                            "phase": payload.get("phase"),
+                            "phase_message": payload.get("message"),
+                            **work.so_far(),
+                        },
                     )
 
                 with track_llm_usage() as usage:
@@ -2637,6 +2690,7 @@ async def _run_pipeline(
                         original_filename=job.original_filename or "",
                         settings=settings,
                         on_progress=_emit_harness_progress,
+                        found=work.found,
                     )
                 alt_text_llm_usage = _llm_usage_snapshot(usage)
                 structure.document_json = harness_result.structure_json
@@ -2832,25 +2886,9 @@ async def _run_pipeline(
             # Sanitize error: strip filesystem paths (multi-segment, e.g. /home/user/...)
             # but preserve single-segment PDF names like /Font, /Subtype
             user_error = re.sub(r"/(?:[^\s/]+/)+[^\s]*", "", str(e)).strip(": ")
-            if current_step:
-                await _update_step(
-                    db,
-                    job_id,
-                    current_step,
-                    "failed",
-                    error=user_error or str(e),
-                )
-            job = await db.get(Job, job_id)
-            if job:
-                set_job_status(job, "failed")
-                job.error = user_error or f"Pipeline failed at step: {current_step}"
-                clear_terminal_artifacts(job)
-                await db.commit()
-            job_manager.emit_progress(
-                job_id,
-                step=current_step or "error",
-                status="failed",
-                message=user_error,
+            await _fail_job(
+                db, job_id, job_manager, work, e, user_error,
+                job_error=user_error or f"Pipeline failed at step: {work.step}",
             )
 
 
@@ -2864,7 +2902,7 @@ async def run_tagging_and_validation(
     pre_applied_change_specs: list[dict[str, object]] | None = None,
 ):
     """Run steps 5-6 (tagging + validation), after alt text or a review action."""
-    with job_model_access():
+    with job_model_access(), track_llm_usage():
         await _run_tagging_and_validation(
             job_id,
             db,
@@ -3916,7 +3954,8 @@ async def _run_tagging_and_validation(
     elif working_pdf != Path(job.input_path):
         structure_json = {**structure_json, WORKING_PDF_KEY: working_pdf.name}
 
-    current_step = "validation"
+    work = StepWork()
+    work.begin("validation")
     try:
         set_job_status(job, "processing")
         await db.commit()
@@ -3931,7 +3970,7 @@ async def _run_tagging_and_validation(
         raise_if_model_access_refused()
 
         # ── Step 5: Tagging ──
-        current_step = "tagging"
+        work.begin("tagging")
         await _update_step(db, job_id, "tagging", "running")
         job_manager.emit_progress(job_id, step="tagging", status="running")
 
@@ -3944,7 +3983,6 @@ async def _run_tagging_and_validation(
         ) = await _prepare_tagging_inputs(job, db, settings, working_pdf, structure_json)
 
         async def on_tagged(tagging_result):
-            nonlocal current_step
             await _update_step(
                 db,
                 job_id,
@@ -3953,14 +3991,13 @@ async def _run_tagging_and_validation(
                 result=_tagging_step_result(tagging_result, pretag_details),
             )
             job_manager.emit_progress(job_id, step="tagging", status="complete")
-            current_step = "validation"
+            work.begin("validation")
             await _update_step(db, job_id, "validation", "running")
             job_manager.emit_progress(job_id, step="validation", status="running")
 
         font_remediation = FontRemediation()
 
         async def on_validated(candidate):
-            nonlocal current_step
             result = {
                 "compliant": candidate.validation.compliant,
                 "font_remediation_attempted": bool(font_remediation.attempted),
@@ -3975,7 +4012,7 @@ async def _run_tagging_and_validation(
                 result={**result, "violations_count": len(candidate.validation.violations)},
             )
             job_manager.emit_progress(job_id, step="validation", status="complete", result=result)
-            current_step = "fidelity"
+            work.begin("fidelity")
             await _update_step(db, job_id, "fidelity", "running")
             job_manager.emit_progress(job_id, step="fidelity", status="running")
 
@@ -4039,22 +4076,7 @@ async def _run_tagging_and_validation(
         logger.exception(f"Tagging/validation failed for job {job_id}")
         await db.rollback()
         user_error = re.sub(r"/\S*", "", str(e)).strip(": ")
-        await _update_step(
-            db,
-            job_id,
-            current_step,
-            "failed",
-            error=user_error or str(e),
-        )
-        job = await db.get(Job, job_id)
-        if job:
-            set_job_status(job, "failed")
-            job.error = user_error or "Tagging/validation failed"
-            clear_terminal_artifacts(job)
-            await db.commit()
-        job_manager.emit_progress(
-            job_id,
-            step=current_step,
-            status="failed",
-            message=user_error,
+        await _fail_job(
+            db, job_id, job_manager, work, e, user_error,
+            job_error=user_error or "Tagging/validation failed",
         )

@@ -127,7 +127,7 @@ export async function handleRunner(request: Request, env: Env, path: string): Pr
   if (action === "fail" && request.method === "POST") {
     const failure = failRequestSchema.safeParse(await request.json().catch(() => null));
     if (!failure.success) return detail(422, "Invalid failure");
-    return (await board.fail(jobId, lease, failure.data.error, now)) ? noContent() : leaseLost();
+    return (await board.fail(jobId, lease, failure.data.error, now, failure.data.failure ?? null)) ? noContent() : leaseLost();
   }
 
   const held = await board.checkLease(jobId, lease, now, true);

@@ -24,6 +24,7 @@ from sqlalchemy import select
 from app.config import Settings, task_settings
 from app.models import AppliedChange, Job, JobStep, ReviewTask
 from app.pipeline.orchestrator import run_pipeline, run_tagging_and_validation
+from app.pipeline.step_work import describe_failure
 from app.pipeline.steps import PIPELINE_STEPS
 from app.pipeline.validator import validate_pdf
 from app.runner.client import MODEL_LED, LeaseLost, Task, WorkerClient
@@ -35,7 +36,7 @@ from app.runner.state import (
     pack_state,
     unpack_state,
 )
-from app.runner.views import OUTPUT_READY_STATUSES, RenderedViews, render_views
+from app.runner.views import OUTPUT_READY_STATUSES, RenderedViews, render_steps, render_views
 from app.services.job_state import clear_terminal_artifacts, reset_rerun_steps
 from app.services.llm_client import job_model_access
 from app.services.pdf_preflight import PdfUploadPreflightError, preflight_pdf_upload
@@ -79,6 +80,10 @@ class Outcome:
     failed: str | None = None
     review_refused: str | None = None
     review_restored: bool = False
+    # Why the task, or the change a person asked for, failed (describe_failure).
+    failure: dict[str, str] | None = None
+    # The steps of a change that failed. The views have the result it left alone.
+    failed_steps: list[dict[str, Any]] | None = None
 
     def __post_init__(self) -> None:
         if sum(value is not None for value in (self.views, self.failed, self.review_refused)) != 1:
@@ -137,16 +142,16 @@ class ClaimedTaskExecution:
                 return
             except LeaseLost:
                 raise
-            except TimeoutError:
-                error = DEADLINE_ERROR
-            except Exception:
+            except TimeoutError as exc:
+                error, failure = DEADLINE_ERROR, describe_failure(exc)
+            except Exception as exc:
                 logger.exception("Task %s for job %s failed", self.task.kind, self.task.job_id)
-                error = INTERNAL_ERROR
+                error, failure = INTERNAL_ERROR, describe_failure(exc)
             # Failure reporting is also publication: keep renewing until its acknowledgement.
             if self.phase is TaskPhase.WORKING:
                 self.transition(TaskPhase.PUBLISHING)
             try:
-                await self.while_held(self.client.fail(self.task, error), forward, deadline=False)
+                await self.while_held(self.client.fail(self.task, error, failure), forward, deadline=False)
             except httpx.HTTPError:
                 logger.exception("Could not report the failure of job %s", self.task.job_id)
             self.transition(TaskPhase.FAILED)
@@ -237,7 +242,7 @@ async def _process(
     try:
         await to_thread(preflight_pdf_upload, path, settings=settings)
     except PdfUploadPreflightError as exc:
-        return Outcome(failed=exc.detail)
+        return Outcome(failed=exc.detail, failure=describe_failure(exc))
 
     engine, session_maker = await open_job_database(settings, task.job_id)
     try:
@@ -267,7 +272,7 @@ async def _revisit(
 ) -> Outcome:
     archive = input_path(settings, task.job_id).with_suffix(".state.tar.gz")
     await client.download(task, "state", archive)
-    restored = False
+    restored: dict[str, Any] = {}
     unpack_state(settings, task.job_id, archive)
     archive.unlink()
 
@@ -320,8 +325,13 @@ async def _revisit(
                     await run_tagging_and_validation(task.job_id, db, settings, sink)
                     await finish_review(db, job, revision)
                 except Exception as exc:
+                    await db.rollback()
+                    restored = {
+                        "review_restored": True,
+                        "failure": describe_failure(exc),
+                        "failed_steps": await render_steps(db, task.job_id),
+                    }
                     await fail_review(db, task.job_id, revision_number, str(exc))
-                    restored = True
             else:
                 revision = await prepare_review(db, job, {
                     "type": "sync", "overrides": task.overrides,
@@ -334,7 +344,7 @@ async def _revisit(
                     await db.commit()
                     await finish_review(db, job, revision)
         async with session_maker() as db:
-            return Outcome(views=await render_views(db, task.job_id), review_restored=restored)
+            return Outcome(views=await render_views(db, task.job_id), **restored)
     finally:
         await engine.dispose()
 
@@ -352,7 +362,7 @@ async def _finish(
     client: WorkerClient, task: Task, settings: Settings, outcome: Outcome, archive_root=None
 ) -> None:
     if outcome.failed is not None:
-        await client.fail(task, outcome.failed)
+        await client.fail(task, outcome.failed, outcome.failure)
         return
     if outcome.review_refused is not None:
         await client.complete(
@@ -382,7 +392,15 @@ async def _finish(
             "previews": views.previews,
             "files": [rendered.name for rendered in views.files],
             "has_state": has_state,
-            **({"review_restored": True} if outcome.review_restored else {}),
+            **(
+                {
+                    "review_restored": True,
+                    "failure": outcome.failure,
+                    "failed_steps": outcome.failed_steps,
+                }
+                if outcome.review_restored
+                else {}
+            ),
             "overrides_version": task.overrides_version,
         },
     )

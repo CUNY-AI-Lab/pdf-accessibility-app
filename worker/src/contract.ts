@@ -66,6 +66,19 @@ export const progressEventSchema = z.object({
 });
 export type ProgressEvent = z.infer<typeof progressEventSchema>;
 
+/**
+ * Why a task or a step failed (backend pipeline/step_work.describe_failure):
+ * the kind of error, what caused it, and the calls that led to it. It goes to the log, so
+ * anything that could be a sentence, and so quote a document, does not fit.
+ */
+export const failureDetailSchema = z.object({
+  reason: z.string().regex(/^[\w.:<-]{1,200}$/),
+  where: z.string().regex(/^[\w.:> ]{0,1000}$/),
+});
+export type FailureDetail = z.infer<typeof failureDetailSchema>;
+/** A detail that does not fit must not keep the failure itself from being recorded. */
+const reportedFailure = failureDetailSchema.nullish().catch(null);
+
 export const completeRequestSchema = z.union([
   z.object({ review_refused: z.string().max(2000), overrides_version: z.number().int().min(0) }),
   z.object({
@@ -75,12 +88,15 @@ export const completeRequestSchema = z.union([
     files: z.array(z.string()),
     has_state: z.boolean(),
     review_restored: z.literal(true).optional(),
+    /** With review_restored: why the change failed, and its steps. `job` has the result it left alone. */
+    failure: reportedFailure,
+    failed_steps: stepsSchema.nullish(),
     overrides_version: z.number().int().min(0),
   }),
 ]);
 export type CompleteRequest = z.infer<typeof completeRequestSchema>;
 
-export const failRequestSchema = z.object({ error: z.string().min(1).max(2000) });
+export const failRequestSchema = z.object({ error: z.string().min(1).max(2000), failure: reportedFailure });
 
 export const overridesSchema = z.object({
   changes: z.record(z.string(), z.literal("kept")),
