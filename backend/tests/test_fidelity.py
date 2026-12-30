@@ -19,6 +19,7 @@ from app.pipeline.fidelity import (
     _table_semantics_risk,
     assess_fidelity,
 )
+from app.services.release_policy import apply_release_policy
 from tests.fixtures import TEST_SAMPLE_PDF
 from tests.pdf_fixtures import described_text, tagged_table, tagged_text_pages
 
@@ -1818,6 +1819,20 @@ def test_an_unfinished_review_says_what_was_not_reviewed(tmp_path, unreviewed, t
     task = next(task for task in tasks if task["metadata"].get("check") == "independent_review")
     assert task["title"] == title
     assert ("Uploading the PDF again" in task["detail"]) is bool(unreviewed)
+
+
+def test_a_validator_that_gave_no_answer_is_not_a_failed_standard(tmp_path):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    report, tasks = assess_fidelity(
+        input_pdf=path, output_pdf=path, structure_json={"elements": []}, alt_entries=[],
+        validation_report=_validation_report(compliant=False, violations=[]) | {"error": "veraPDF timed out"},
+        tagging_metrics={"tables_tagged": 0}, classification="digital",
+    )
+    apply_release_policy(report, tasks, compliant=False)
+    assert report["passed"] is False
+    held = [task for task in tasks if task["blocking"]]
+    assert [task["metadata"]["check"] for task in held] == ["compliance"]
+    assert "unknown" in held[0]["detail"] and "not compliant" not in held[0]["detail"]
 
 
 def _left(**problem) -> dict:

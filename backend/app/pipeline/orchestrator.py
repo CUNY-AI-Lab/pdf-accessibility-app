@@ -429,6 +429,8 @@ def _build_validation_payload(
 
     return {
         "compliant": selected_validation.compliant,
+        # Why the validator gave no answer, if it did not.
+        "error": selected_validation.error,
         "profile": settings.verapdf_flavour,
         "standard": "PDF/UA",
         "validator": validator_name,
@@ -804,7 +806,7 @@ async def _run_pipeline(
             ):
                 preserved = await _preserve_author_candidate(
                     job=job, settings=settings, evidence=author_evidence,
-                    output_path=get_output_path(job_id, "accessible.pdf"),
+                    output_path=get_output_path(job_id, f"accessible_{job_id}.pdf"),
                     repair=not signed,
                 )
                 if preserved is not None:
@@ -1972,7 +1974,7 @@ async def _run_tagging_and_validation(
         )
         candidate = await evaluate(
             input_path=working_pdf,
-            output_path=get_output_path(job_id, "accessible.pdf"),
+            output_path=get_output_path(job_id, f"accessible_{job_id}.pdf"),
             structure_json=structure_json,
             fidelity_source_pdf=Path(job.input_path),
             applied_change_specs=pre_applied_change_specs or [],

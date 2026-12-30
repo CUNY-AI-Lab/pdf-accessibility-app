@@ -1598,6 +1598,8 @@ def _check_compliance(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 source="validation",
                 metadata=metadata,
             )
+    elif error := inputs.validation_report.get("error"):
+        out.add_check_error("compliance", "The PDF/UA check could not finish", str(error))
     else:
         out.checks.append(
             {

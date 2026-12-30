@@ -130,7 +130,7 @@ async def attempt_auto_llm_font_map(
 
     patched_output = get_output_path(
         job.id,
-        "accessible_auto_llm_fontmap.pdf",
+        f"accessible_auto_llm_fontmap_{job.id}.pdf",
     )
     resolution_type = str(selected.get("resolution_type") or "font_map")
 
@@ -210,7 +210,7 @@ async def attempt_auto_llm_font_map(
         ):
             fallback_output = get_output_path(
                 job.id,
-                "accessible_auto_llm_fontmap_fallback.pdf",
+                f"accessible_auto_llm_fontmap_fallback_{job.id}.pdf",
             )
             try:
                 apply_unicode_override_to_context(
