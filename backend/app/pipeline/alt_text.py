@@ -79,14 +79,6 @@ def figure_applied_change_specs(
                     "edited_text": None,
                     "status": result.status,
                 },
-                "undo_payload": {
-                    "kind": "alt_text_entry",
-                    "figure_index": result.figure_index,
-                    "generated_text": None,
-                    "edited_text": None,
-                    "status": None,
-                    "delete_if_absent": True,
-                },
             }
         )
     return specs

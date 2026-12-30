@@ -82,9 +82,9 @@ describe("delete entry points", () => {
 });
 
 const change: AppliedChange = { id: 1, change_type: "figure_semantics", title: "Figure", detail: "", importance: "low", review_status: "pending_review", reviewable: true, metadata: {}, before: {}, after: { generated_text: "Existing description" } };
-function EditorHarness({ onEdit, revision = "1", reviewable = true }: { onEdit: () => Promise<void>; revision?: string; reviewable?: boolean }) {
+function EditorHarness({ onEdit = async () => {}, revision = "1", ...changed }: { onEdit?: () => Promise<void>; revision?: string } & Partial<AppliedChange>) {
   const editor = useMachine<EditorState, Parameters<typeof editorTransition>[1]>({ status: "viewing" }, editorTransition);
-  return <AppliedChangeCard jobId="job" change={{ ...change, reviewable }} revision={revision} editor={editor} disabled={false} feedback="" onFeedback={() => {}} onDecide={() => {}} onEdit={onEdit} />;
+  return <AppliedChangeCard jobId="job" change={{ ...change, ...changed }} revision={revision} editor={editor} disabled={false} feedback="" onFeedback={() => {}} onDecide={() => {}} onEdit={onEdit} />;
 }
 
 describe("editing", () => {
@@ -114,6 +114,12 @@ describe("editing", () => {
     expect(button("Save").disabled).toBe(true);
     expect(host.querySelector("[role=alert]")).not.toBeNull();
     expect(save).not.toHaveBeenCalled();
+  });
+  it("offers to describe an image that has no description, and nothing to keep or undo", () => {
+    render(<EditorHarness after={{ status: "pending_review", generated_text: "" }} />);
+    expect(button("Add").disabled).toBe(false);
+    expect(button("Mark as decorative").disabled).toBe(false);
+    expect([...host.querySelectorAll("button")].map((each) => each.textContent)).not.toContain("Undo");
   });
   it("honors reviewable false", () => {
     render(<EditorHarness onEdit={async () => {}} reviewable={false} />);

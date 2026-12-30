@@ -1793,31 +1793,18 @@ async def _store_candidate_result(
         after = change_spec.get("after")
         if not isinstance(after, dict):
             after = {}
-        undo_payload = change_spec.get("undo_payload")
-        if not isinstance(undo_payload, dict):
-            undo_payload = {}
         if task_type == "figure_semantics":
-            figure_index_raw = metadata.get("figure_index", undo_payload.get("figure_index"))
+            figure_index_raw = metadata.get("figure_index")
             try:
                 figure_index = int(figure_index_raw)
             except (TypeError, ValueError):
                 figure_index = -1
             entry = alt_entry_by_index.get(figure_index)
             if entry is not None:
-                before = {
-                    "generated_text": undo_payload.get("generated_text"),
-                    "edited_text": undo_payload.get("edited_text"),
-                    "status": undo_payload.get("status"),
-                }
                 after = {
                     "generated_text": entry.generated_text,
                     "edited_text": entry.edited_text,
                     "status": entry.status,
-                }
-                undo_payload = {
-                    **undo_payload,
-                    "entry_id": entry.id,
-                    "figure_index": figure_index,
                 }
         await add_applied_change(
             db=db,
@@ -1831,7 +1818,6 @@ async def _store_candidate_result(
             metadata=metadata,
             before=before,
             after=after,
-            undo_payload=undo_payload,
         )
     blocking_task_count = _blocking_task_count(review_tasks)
     await _update_step(

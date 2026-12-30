@@ -307,40 +307,35 @@ async def apply_undo(
                     )
                 )
                 entry = entry_result.scalar_one_or_none()
-        if entry is None and not bool(undo_payload.get("delete_if_absent", False)):
+        if entry is None:
             raise ReviewRefusal(code=404, detail="Alt text entry not found for undo.")
         replaced_state = {
-            "generated_text": entry.generated_text if entry else None,
-            "edited_text": entry.edited_text if entry else None,
-            "status": entry.status if entry else None,
+            "generated_text": entry.generated_text,
+            "edited_text": entry.edited_text,
+            "status": entry.status,
         }
-        if bool(undo_payload.get("delete_if_absent", False)):
-            if entry is not None:
-                await db.delete(entry)
-        elif entry is not None:
-            await restore_stored_figure(db, entry, undo_payload)
+        await restore_stored_figure(db, entry, undo_payload)
         await transition_review(db, change, "undone")
-        if entry is not None and not bool(undo_payload.get("delete_if_absent", False)):
-            # The restored semantics get their own revision; never reopen a superseded row.
-            await add_applied_change(
-                db=db,
-                job=job,
-                change_type="figure_semantics",
-                title=f"Image {entry.figure_index + 1}",
-                detail="Put back as it was before.",
-                reviewable=False,
-                metadata={
-                    **_parse_json(change.metadata_json),
-                    "figure_index": entry.figure_index,
-                    "restored_by_undo_of": change.id,
-                },
-                before=replaced_state,
-                after={
-                    "generated_text": entry.generated_text,
-                    "edited_text": entry.edited_text,
-                    "status": entry.status,
-                },
-            )
+        # The restored semantics get their own revision; never reopen a superseded row.
+        await add_applied_change(
+            db=db,
+            job=job,
+            change_type="figure_semantics",
+            title=f"Image {entry.figure_index + 1}",
+            detail="Put back as it was before.",
+            reviewable=False,
+            metadata={
+                **_parse_json(change.metadata_json),
+                "figure_index": entry.figure_index,
+                "restored_by_undo_of": change.id,
+            },
+            before=replaced_state,
+            after={
+                "generated_text": entry.generated_text,
+                "edited_text": entry.edited_text,
+                "status": entry.status,
+            },
+        )
 
         return AppliedChangeActionResponse(
             status="undone",

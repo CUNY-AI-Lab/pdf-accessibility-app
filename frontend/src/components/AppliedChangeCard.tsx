@@ -52,6 +52,8 @@ export default function AppliedChangeCard({
   const editable = change.reviewable || change.review_status === "kept";
   const locked = disabled || !editable || pending !== null || isEditing;
   const waiting = change.review_status === "pending_review" && !batchMode;
+  // An image the app could not describe has nothing to keep or undo yet.
+  const undescribed = change.after.status === "pending_review";
 
   // Buttons share the same few words, so each is named with its image.
   const titleId = `change-${change.id}`;
@@ -176,7 +178,7 @@ export default function AppliedChangeCard({
 
       {waiting && (
         <>
-          <div className="mt-4 flex flex-wrap gap-2">
+          {!undescribed && <div className="mt-4 flex flex-wrap gap-2">
             <button
               type="button"
               {...named("keep")}
@@ -195,7 +197,7 @@ export default function AppliedChangeCard({
             >
               {pending === "undo" ? "Undoing..." : "Undo"}
             </button>
-          </div>
+          </div>}
 
           <details className="mt-4">
             <summary className="cursor-pointer text-xs font-medium text-ink-muted hover:text-ink">
