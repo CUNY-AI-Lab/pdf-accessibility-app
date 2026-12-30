@@ -137,12 +137,6 @@ function JobDetail({ id }: { id: string }) {
               <span>{formatClassification(job.classification)}</span>
             </>
           )}
-          {job.pipeline === "standard" && (
-            <>
-              <span className="opacity-30">&middot;</span>
-              <span>Quick version</span>
-            </>
-          )}
           {job.page_count && (
             <>
               <span className="opacity-30">&middot;</span>
@@ -171,7 +165,7 @@ function JobDetail({ id }: { id: string }) {
             {waiting}. You can close this page and come back; the file keeps its place.
           </p>
         )}
-        <PipelineProgress steps={displaySteps} pipeline={job.pipeline} />
+        <PipelineProgress steps={displaySteps} />
       </div>
 
       {hasFinalOutput && (

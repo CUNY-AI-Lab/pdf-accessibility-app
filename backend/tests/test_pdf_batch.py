@@ -133,11 +133,6 @@ def test_saves_every_result_under_its_own_folder(app, folder):
     assert KEY not in (out / "batch.json").read_text()
 
 
-def test_the_quick_version_is_asked_for_by_name(app, folder):
-    run(folder, "--version", "quick")
-    assert {query["pipeline"][0] for query in app.uploads} == {"standard"}
-
-
 def test_running_again_sends_nothing_twice(app, folder):
     run(folder)
     (folder / "new.pdf").write_bytes(b"%PDF new")

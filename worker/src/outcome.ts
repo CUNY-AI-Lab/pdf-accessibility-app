@@ -72,8 +72,6 @@ export const jobFinishedSchema = z.object({
   job: z.string(),
   kind: z.string(),
   attempt: z.number(),
-  /** Which way of working made it: contract.ts PIPELINES. */
-  version: z.string().nullable(),
   status: z.string(),
   /**
    * Why a job failed: the pipeline failed and the runner reported its
@@ -119,7 +117,6 @@ export const jobFinishedSchema = z.object({
  */
 export const storedJobFinishedSchema = jobFinishedSchema.extend({
   failure: failureSchema.default(null),
-  version: z.string().nullable().default(null),
   failed_step: z.string().nullable().default(null),
   reason: z.string().nullable().default(null),
   where: z.string().nullable().default(null),
@@ -143,7 +140,6 @@ export interface FinishedTask {
   jobId: string;
   kind: string;
   attempt: number;
-  version: string;
   since: number;
   status: string;
   failure: FailureReason | null;
@@ -219,7 +215,6 @@ export function jobFinished(task: FinishedTask, now: number): JobFinished {
     job: task.jobId,
     kind: task.kind,
     attempt: task.attempt,
-    version: task.version,
     status: task.status,
     failure: task.failure,
     failed_step: stopped,

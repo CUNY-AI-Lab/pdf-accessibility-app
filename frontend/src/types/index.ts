@@ -28,9 +28,6 @@ export interface PipelineStep {
   result?: Record<string, unknown>;
 }
 
-/** The two ways a PDF can be worked on. `standard` is the quick version; an upload that names none gets the usual one. */
-export type Pipeline = "standard" | "model_led";
-
 export interface Job {
   id: string;
   filename: string;
@@ -40,7 +37,6 @@ export interface Job {
   ocr_language?: string;
   page_count?: number;
   file_size_bytes?: number;
-  pipeline?: Pipeline;
   /** How many files go before this one, while it waits. */
   ahead?: number | null;
   /** It waits, and nothing is running that could take it. */

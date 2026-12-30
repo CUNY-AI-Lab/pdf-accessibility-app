@@ -96,7 +96,7 @@ from app.services.page_letters import letters_at
 from app.services.pdf_inspection import inspection_pdf
 from app.services.plan_elements import PlanElements
 from app.services.structure_text import screen_reader_page_markdown
-from app.services.table_decisions import has_headers, header_selection, table_action
+from app.services.table_decisions import is_layout
 from app.services.table_writing import (
     Cell,
     Found,
@@ -2778,7 +2778,7 @@ class RemediationPlan:
             for eid, elem in self.page_elements(page)
             if elem.get("type") == "table"
             and (cells := elem.get("cells"))
-            and not elem.get("table_llm_decisions")
+            and not is_layout(elem)
             and not any(heads_row(cell) or cell.get("header_given") for cell in cells)
         ]
 
@@ -2879,29 +2879,14 @@ class RemediationPlan:
                 self.figure_overrides[elem["_id"]] = {"text": text, "decorative": False}
 
     def _adopt_table_headers(self, found: dict[int, list[dict[str, Any]]]) -> None:
-        """Start from the headers the tagger's own draft gave each table, or an
-        earlier step chose for it. From here a table has the headers the plan
-        says, or none."""
+        """Start from the headers the tagger's own draft gave each table. From
+        here a table has the headers the plan says, or none."""
         by_id = self._by_id()
         for eid, headers in found.items():
             at = {(int(c.get("row", 0)), int(c.get("col", 0))): c for c in by_id[eid].get("cells") or []}
             for header in headers:
                 if cell := at.get((header["row"], header["col"])):
                     cell |= header
-        for table in self.elements:
-            chosen = table.get("table_llm_decisions") or []
-            waiting = [item for item in chosen if table_action(item) != "set_table_headers"]
-            for item in chosen:
-                if item in waiting or has_headers(table):
-                    continue
-                for cell, scope in header_selection(table, item):
-                    cell |= {
-                        "is_header": True,
-                        "column_header": scope == "Column",
-                        "row_header": scope == "Row",
-                    }
-            if len(waiting) < len(chosen):
-                table["table_llm_decisions"] = waiting
 
     def _adopt_beyond_cells(self, found: dict[int, list[tuple[int, int, dict[str, float]]]]) -> None:
         """Know which words outside a cell's boxes are spoken as its, or they
@@ -3962,13 +3947,7 @@ class RemediationPlan:
                 cell["row_header"] = False
                 cell["is_header"] = False
                 updated += 1
-            elem["table_llm_decisions"] = [
-                {
-                    "suggested_action": "reclassify_region",
-                    "resolved_kind": "layout_grid",
-                    "confidence": "high",
-                }
-            ]
+            elem["table_llm_decisions"] = [{"resolved_kind": "layout_grid"}]
         else:
             if is_layout_table is False:
                 elem.pop("table_llm_decisions", None)

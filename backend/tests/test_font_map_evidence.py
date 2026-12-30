@@ -10,9 +10,9 @@ from fontTools.ttLib import TTFont
 from PIL import Image
 
 from app.pipeline.fonts.encoding import _glyph_name_for_code
-from app.services import pdf_preview, remediation_intelligence
+from app.services import font_review, pdf_preview
 from app.services.font_unicode_override import inspect_context_font_target
-from tests.test_remediation_intelligence import _job, _task
+from tests.test_font_review import _job, _task
 from tests.test_tex_font_unicode import ARRAY_ENCODING, _type1_program
 
 
@@ -170,17 +170,17 @@ def test_glyph_previews_are_png_images(tmp_path):
 
 def test_font_prompt_carries_glyph_names_and_every_preview_image(monkeypatch, tmp_path):
     monkeypatch.setattr(
-        remediation_intelligence,
+        font_review,
         "render_page_jpeg_data_url",
         lambda pdf_path, page_number: f"data:image/jpeg;base64,page-{page_number}",
     )
     monkeypatch.setattr(
-        remediation_intelligence,
+        font_review,
         "render_target_previews_png_data_urls",
         lambda pdf_path, context_path: [("circled", "data:c"), ("alone", "data:a")],
     )
     monkeypatch.setattr(
-        remediation_intelligence,
+        font_review,
         "inspect_context_font_target",
         lambda pdf_path, context_path: {
             "font_code": 31,
@@ -193,7 +193,7 @@ def test_font_prompt_carries_glyph_names_and_every_preview_image(monkeypatch, tm
     )
     target = {"page": 7, "font": "HardingText", "operator_index": 1906, "context_path": "ctx"}
 
-    prompt_text, content = remediation_intelligence._font_task_payload(
+    content = font_review._font_review_content(
         _job(tmp_path),
         _task(
             "font_text_fidelity",
@@ -201,6 +201,7 @@ def test_font_prompt_carries_glyph_names_and_every_preview_image(monkeypatch, tm
         ),
     )
 
+    prompt_text = content[0]["text"]
     assert '"glyph_name": "epsilonlunatesymbol"' in prompt_text
     assert '"images": [\n        "circled",\n        "alone"\n      ]' in prompt_text
     assert [part["image_url"]["url"] for part in content[1:]] == [

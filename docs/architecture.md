@@ -1,6 +1,6 @@
 # Architecture
 
-Updated: 2026-10-30
+Updated: 2026-12-30
 
 This app has two distinct layers:
 
@@ -22,18 +22,13 @@ flowchart TD
     A["Input PDF"] --> B["Classify"]
     B --> C["OCR when needed"]
     C --> D["Structure extraction"]
-    D --> E["Canonical document model"]
-    E --> F["Semantic unit builder"]
-    F --> G["Grounding evidence"]
-    G --> G1["page image"]
-    G --> G2["crop image"]
-    G --> G3["native text"]
-    G --> G4["OCR text"]
-    G --> G5["nearby context"]
-    F --> H["Open-weight vision model on the CAIL Gateway\nstructured outputs over page images"]
-    H --> I["Resolved semantic decisions"]
-    I --> J["Pretag rationalization\n(widgets, figures, structure)"]
-    J --> K["Deterministic tagger/remediator"]
+    D --> E["Draft: a tagged PDF made from the layout"]
+    E --> F["A fixer model works on each page\npage picture + what a screen reader would say"]
+    F --> G["Tags written again and read back"]
+    G --> H["Two readings of each page against its picture"]
+    H -->|"a real problem"| F
+    H -->|"nothing found"| I["Whole-document review"]
+    I --> K["Final tagging and font repair"]
     K --> L["veraPDF + fidelity gate"]
     L --> M{"Release-ready"}
     M -->|Yes| N["Release-ready PDF"]
@@ -116,7 +111,7 @@ flowchart LR
   call to the Gateway with the person's own leg, so spend lands on the
   person's budget and the Gateway rechecks membership and quota on every
   call. A refused credential fails the job instead of being papered over,
-  but for a budget or a time limit that runs out in the model-led version
+  but for a budget or a time limit that runs out
   after some pages have passed: those are kept, and the job is held with the
   others named. There is no limit on the number of calls.
   A request may name its conversation in `x-pdf-conversation`, which the
@@ -139,46 +134,24 @@ The runner contract (paths, headers, payloads) is defined on both sides,
 `worker/src/contract.ts` and `backend/app/runner/client.py`; change them
 together. `worker/dev/e2e.mjs` runs the real Worker and runner on one PDF.
 
-## Semantic units
-
-The semantic layer no longer treats text, tables, forms, figures, and TOC candidates as unrelated flows. It normalizes them into local regions with shared evidence:
-
-- page number
-- bounding box
-- kind candidate
-- native text candidate
-- OCR text candidate
-- image crop
-- nearby structure context
-- confidence and provenance
-
-Current semantic-unit families:
-
-- suspicious text blocks
-- reading-order pages
-- tables
-- forms
-- figures
-- TOC groups
-
 ## The model's role
 
-An open-weight vision model, reached through the CAIL Gateway, is the semantic judge for hard units.
+An open-weight vision model, reached through the CAIL Gateway, decides what each
+page should say and how it is set out: reading order, headings, lists, tables,
+form labels, figure descriptions, title and bookmarks. It works with tools on a
+plan of the document and never writes PDF objects.
+[model-led-harness.md](model-led-harness.md) describes how.
 
-It decides things like:
-- what assistive tech should hear for a garbled block
-- which table rows are headers
-- what a form field should be labeled
-- whether a figure candidate is actually a figure, a table, or a form region
-- whether a page region is a TOC group
+Two smaller questions go to the model outside that loop:
 
-The model is not allowed to write PDF objects directly.
+- which character a font fails to name (`font_review.py`)
+- a new description when a person asks for one on the review page
+  (`intelligence_figures.py`)
 
 ## Deterministic layer
 
 The deterministic layer is responsible for:
 
-- pretag rationalization of suspicious widgets and under-described visual figures
 - PDF/UA tag tree construction
 - `/ActualText`
 - form `/TU`
@@ -198,20 +171,16 @@ Main implementation files:
 
 ## Key services
 
-### Canonical model
-- [backend/app/services/document_intelligence_models.py](../backend/app/services/document_intelligence_models.py)
-- [backend/app/services/document_intelligence.py](../backend/app/services/document_intelligence.py)
+### Remediation with the model
+- [backend/app/services/model_led_remediation.py](../backend/app/services/model_led_remediation.py)
+- [backend/app/services/model_led_plan.py](../backend/app/services/model_led_plan.py)
+- [backend/app/services/model_led_tools.py](../backend/app/services/model_led_tools.py)
+- [backend/app/services/model_led_review.py](../backend/app/services/model_led_review.py)
 
-### Generic semantic adjudication
-- [backend/app/services/semantic_units.py](../backend/app/services/semantic_units.py)
-- [backend/app/services/intelligence_semantics.py](../backend/app/services/intelligence_semantics.py)
-
-### Specialized wrappers over the shared semantic engine
-- [backend/app/services/intelligence_pages.py](../backend/app/services/intelligence_pages.py)
-- [backend/app/services/intelligence_tables.py](../backend/app/services/intelligence_tables.py)
-- [backend/app/services/intelligence_forms.py](../backend/app/services/intelligence_forms.py)
-- [backend/app/services/intelligence_figures.py](../backend/app/services/intelligence_figures.py)
-- [backend/app/services/intelligence_toc.py](../backend/app/services/intelligence_toc.py)
+### Before and after it
+- [backend/app/services/toc_intelligence.py](../backend/app/services/toc_intelligence.py): finds a table of contents in the layout
+- [backend/app/services/font_review.py](../backend/app/services/font_review.py): characters a font fails to name
+- [backend/app/services/intelligence_figures.py](../backend/app/services/intelligence_figures.py): a figure's description, asked for again by a person
 
 ### Shared LLM transport
 - [backend/app/services/llm_client.py](../backend/app/services/llm_client.py)
@@ -223,16 +192,10 @@ Every AI step uses one transport: chat completions at `LLM_BASE_URL`, the
 CAIL Gateway, with an open-weight vision `LLM_MODEL`. The model sees rendered
 page images and figure crops, never PDF files.
 
-The decision rule is Docling-first:
-- trust Docling-native title, language, hyperlink/widget metadata, and native TOC when present
-- escalate to the model only when the extracted document evidence is missing, weak, or semantically ambiguous
-- build Docling-derived ambiguity plans first so the model sees only unresolved units, not whole lanes
-
 Important properties:
 - `json_schema` structured output where the model supports it, `json_object` otherwise
-- candidate-ID adjudication for bookmark and navigation decisions
-- retry and timeout bounds
-- audit-grade token and cost tracking
+- retries for refused and dropped requests
+- token and cost tracking from the provider's own figures
 
 ## Release gate
 
@@ -250,4 +213,3 @@ Optional visible review items do not block release. Hidden structural blockers s
 - visual WCAG issues such as contrast are not yet a first-class audit layer
 - math support is conservative formula tagging plus speakable formula text, not rich equation semantics
 - rich media remains partial
-- semantic adjudication still depends on good local page/crop evidence

@@ -15,7 +15,6 @@ import {
   editRequestSchema,
   jsonValue,
   OUTPUT_READY_STATUSES,
-  pipelineSchema,
   type ReviewAction,
   reviseRequestSchema,
 } from "./contract";
@@ -48,7 +47,7 @@ const DETAILS = {
   global: "The line is full right now. Try again after some PDFs finish.",
   signInEnding: "Your sign-in ends too soon for this PDF to finish. Sign out, sign in again, then upload it.",
   uploadExpired: "The upload did not finish in time. Try again.",
-  newVersionOff: "The new version is turned off right now. Upload the PDF without it.",
+
 };
 
 const ACTION_REPLIES = {
@@ -307,11 +306,6 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
   const length = Number(declared);
   if (!Number.isInteger(length) || length <= 0 || request.body === null) return detail(400, "File is empty");
   if (length > MAX_UPLOAD_BYTES) return detail(413, "File too large");
-  // Turning the model-led version off sends every upload that doesn't name it the other way.
-  const usual = env.MODEL_LED_JOBS === "on" ? "model_led" : "standard";
-  const pipeline = pipelineSchema.safeParse(new URL(request.url).searchParams.get("pipeline") ?? usual);
-  if (!pipeline.success) return detail(422, "Unknown pipeline");
-  if (pipeline.data === "model_led" && env.MODEL_LED_JOBS !== "on") return detail(409, DETAILS.newVersionOff);
 
   // A wrong or missing count only makes the budget warning less exact.
   const pages = z.coerce.number().int().min(1).max(100_000).safeParse(new URL(request.url).searchParams.get("pages"));
@@ -383,7 +377,6 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
       owner: person.subject,
       originalFilename: filename,
       fileSizeBytes: length,
-      pipeline: pipeline.data,
       pages: pages.success ? pages.data : null,
       gatewayJwt: person.gatewayJwt,
       gatewayExpiresAt: person.gatewayExpiresAt,

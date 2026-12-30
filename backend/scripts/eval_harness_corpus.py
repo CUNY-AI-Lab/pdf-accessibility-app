@@ -229,7 +229,6 @@ async def run_all(opts: argparse.Namespace) -> None:
     settings = Settings(
         llm_api_key=key,
         llm_model=opts.model,
-        use_model_led_harness=True,
         llm_harness_workers=opts.workers,
         llm_harness_review_models=opts.reviewers,
         llm_harness_judge_model=opts.judge,

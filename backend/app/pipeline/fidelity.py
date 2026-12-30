@@ -38,9 +38,6 @@ from app.services.pdf_objects import author_text, pdf_integer, pdf_text
 from app.services.pdf_operator_context import extract_operator_text_context
 from app.services.pdf_preview import render_page_png_bytes
 from app.services.release_policy import apply_release_policy
-from app.services.semantic_pretag_policy import (
-    widget_targets_for_rationalization as _widget_targets_for_rationalization,
-)
 from app.services.structure_text import _standard_role, screen_reader_coverage_text
 from app.services.visual_figure_rationalization import (
     collect_missing_visual_figure_targets as _collect_missing_visual_figure_targets,
@@ -676,30 +673,21 @@ def _table_semantics_risk(
         weak_header_signal = header_cell_count == 0 or (num_cols >= 4 and len(header_rows) == 0)
         multi_level_headers = len(header_rows) > 1 or len(row_header_columns) > 1
         sparse_text = nonempty_cells < max(4, len(cells) * 0.35)
-        llm_confirmed = (
-            bool(element.get("table_llm_confirmed", False))
-            and (str(element.get("table_llm_confidence") or "").strip() == "high")
-            and (
-                str(element.get("table_llm_action") or "").strip()
-                in {"confirm_current_headers", "set_table_headers"}
-            )
-        )
-
         risk_score = 0.0
         reasons: list[str] = []
-        if spans_present and not llm_confirmed:
+        if spans_present:
             risk_score += 1.0
             reasons.append("merged cells or spans present")
-        if dense_matrix and not llm_confirmed:
+        if dense_matrix:
             risk_score += 1.0
             reasons.append("large table matrix")
-        if very_dense_matrix and not llm_confirmed:
+        if very_dense_matrix:
             risk_score += 1.0
             reasons.append("very dense table")
-        if weak_header_signal and not llm_confirmed:
+        if weak_header_signal:
             risk_score += 1.5
             reasons.append("weak header signal")
-        if multi_level_headers and not llm_confirmed:
+        if multi_level_headers:
             risk_score += 1.0
             reasons.append("multi-level header pattern")
         if sparse_text:
@@ -725,7 +713,6 @@ def _table_semantics_risk(
                 "risk_reasons": reasons,
                 "header_rows": sorted(header_rows),
                 "row_header_columns": sorted(row_header_columns),
-                "llm_confirmed": llm_confirmed,
                 "text_excerpt": _normalize_text(element.get("text"))[:240],
             }
         )
@@ -2674,57 +2661,6 @@ def _check_form_semantics(inputs: _FidelityInputs, out: _FidelityCollector) -> N
         )
 
 
-def _check_static_widget_artifacts(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
-    suspicious_widgets = _widget_targets_for_rationalization(
-        working_pdf=inputs.output_pdf,
-        structure_json=inputs.structure_json,
-    )
-    if suspicious_widgets:
-        out.add_task(
-            "review:form_semantics:static_widgets",
-            task_type="form_semantics",
-            title="Remove static widget artifacts",
-            detail=(
-                "The output still contains text widgets that look like duplicated static content, "
-                "page chrome, or screenshot overlay text rather than real interactive controls."
-            ),
-            severity="high",
-            blocking=False,
-            metadata={
-                "candidate_count": len(suspicious_widgets),
-                "pages_to_check": sorted(
-                    {
-                        int(target["page"])
-                        for target in suspicious_widgets
-                        if isinstance(target.get("page"), int)
-                    }
-                ),
-                "field_review_targets": suspicious_widgets[:12],
-            },
-        )
-        out.checks.append(
-            {
-                "check": "static_widget_artifacts",
-                "status": "warning",
-                "message": "Detected text widgets that still appear to be static duplicate content.",
-                "metrics": {
-                    "candidate_count": len(suspicious_widgets),
-                },
-            }
-        )
-    else:
-        out.checks.append(
-            {
-                "check": "static_widget_artifacts",
-                "status": "pass",
-                "message": "No suspicious static text widgets were detected in the output PDF.",
-                "metrics": {
-                    "candidate_count": 0,
-                },
-            }
-        )
-
-
 def _check_visual_meaning_gap(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     try:
         missing_visual_figures = _collect_missing_visual_figure_targets(
@@ -2896,11 +2832,6 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
             {
                 "figure_index": entry["figure_index"],
                 "page": inputs.figure_pages.get(entry["figure_index"]),
-                **(
-                    {"model_service_failure": entry["service_failure"]}
-                    if isinstance(entry.get("service_failure"), dict)
-                    else {}
-                ),
             }
             for entry in inputs.alt_entries
             if isinstance(entry, dict)
@@ -2911,21 +2842,11 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
                 or is_placeholder_alt_text(entry.get("edited_text") or entry.get("generated_text"))
             )
         ]
-        # Figures left undescribed because the model service did not answer;
-        # a later run can describe them, so the person is told to upload again.
-        model_unavailable = sum("model_service_failure" in item for item in waiting_figures)
         if undescribed_figures:
             detail = (
                 f"{len(undescribed_figures)} figure(s) have no description a screen reader "
                 "can announce. Add a description for each before distribution."
             )
-            if model_unavailable:
-                detail = (
-                    f"{len(undescribed_figures)} figure(s) have no description a screen reader "
-                    f"can announce. The model service was unavailable for {model_unavailable} "
-                    "of them, so uploading the PDF again should describe those. Add a "
-                    "description for any figure still without one before distribution."
-                )
             out.add_task(
                 "review:alt_text:undescribed",
                 task_type="alt_text",
@@ -2936,7 +2857,6 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
                 metadata={
                     "check": "figure_descriptions",
                     "undescribed_figures": len(undescribed_figures),
-                    "figures_model_unavailable": model_unavailable,
                     "pages_to_check": sorted(
                         {
                             int(item["page"])
@@ -2980,7 +2900,6 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
                     "undescribed_figures": len(undescribed_figures),
                     "descriptions_without_figure": len(without_figure),
                     "figures_awaiting_description": len(waiting_figures),
-                    "figures_model_unavailable": model_unavailable,
                 },
             }
         )
@@ -3316,7 +3235,6 @@ def assess_fidelity(
     _check_table_headers(inputs, out)
     _check_table_risk(inputs, out)
     _check_form_semantics(inputs, out)
-    _check_static_widget_artifacts(inputs, out)
     _check_visual_meaning_gap(inputs, out)
     _check_alt_text_provenance(inputs, out)
     _check_figure_descriptions(inputs, out)

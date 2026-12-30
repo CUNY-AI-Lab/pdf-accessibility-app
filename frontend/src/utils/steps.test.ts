@@ -11,8 +11,8 @@ describe("modelCost", () => {
     const steps = [
       step("classify"),
       step("structure", {
-        structure_intelligence_llm_usage: { cost_usd: 0.02 },
-        title_intelligence_assist: { llm_usage: { cost_usd: 0.02 } },
+        llm_usage: { cost_usd: 0.02 },
+        toc_assist: { llm_usage: { cost_usd: 0.02 } },
       }),
       step("alt_text", { llm_usage: { cost_usd: 1.4 } }),
     ];

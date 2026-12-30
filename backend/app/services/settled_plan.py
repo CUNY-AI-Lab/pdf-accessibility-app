@@ -6,13 +6,8 @@ heard in it stays as they left it, and so do the problems they left open.
 """
 
 from pathlib import Path
-from typing import Any
 
 from app.services.structure_text import screen_reader_page_markdown
-
-
-def is_settled(structure_json: dict[str, Any] | None) -> bool:
-    return isinstance(structure_json, dict) and bool(structure_json.get("plan_decided"))
 
 
 def sounds_the_same(changed: Path, reviewed: Path) -> bool:

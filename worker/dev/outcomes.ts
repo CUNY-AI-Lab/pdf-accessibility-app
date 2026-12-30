@@ -184,7 +184,6 @@ const summary = {
   ),
   failed_cost_usd: failed.reduce((sum, event) => sum + (event.model_usage?.cost_usd ?? 0), 0),
   failed_reviews: reviews.filter((event) => event.status === "failed").length,
-  versions: tally(uploads.map((event) => event.version ?? "unknown")),
   classification: tally(uploads.map((event) => event.classification ?? "unknown")),
   median_seconds: median(uploads.map((event) => event.seconds)),
   median_pages: median(pages),
@@ -214,7 +213,6 @@ if (options.json) {
     ...summary.review_tasks.map(([type, count]) => `  ${type.padEnd(28)}${count}`),
     `failures (who ended it at which step, and the error: uploads), cost reported $${summary.failed_cost_usd.toFixed(4)}`,
     ...summary.failures.map(([reason, count]) => `  ${reason.padEnd(60)}${count}`),
-    `version ${summary.versions.map(([version, count]) => `${version} ${count}`).join(", ") || "-"}`,
     `classification ${summary.classification.map(([kind, count]) => `${kind} ${count}`).join(", ") || "-"}`,
     `median seconds ${summary.median_seconds ?? "-"}, median pages ${summary.median_pages ?? "-"}, pages ${summary.total_pages}`,
     `model requests ${summary.model_requests}, tokens ${promptTokens} in / ${completionTokens} out,` +

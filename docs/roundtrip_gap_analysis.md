@@ -84,9 +84,7 @@ Observed failure mode:
 
 Relevant code paths:
 
-- `backend/app/services/intelligence_forms.py`
-- `backend/app/services/intelligence_semantics.py`
-- `backend/app/services/semantic_pretag_policy.py`
+- `backend/app/services/model_led_remediation.py`
 - `backend/app/pipeline/orchestrator.py`
 
 What changed:

@@ -13,7 +13,6 @@ from app.pipeline import classify, language, orchestrator, structure
 from app.pipeline.classify import ClassificationResult
 from app.pipeline.language import tesseract_languages_to_bcp47
 from app.pipeline.tagger import tag_pdf
-from app.services.docling_escalation import docling_structure_escalation_plan
 from tests.pdf_fixtures import helvetica
 
 TEXT = "The zine collective met on Tuesday to plan the next issue of the newsletter."
@@ -67,39 +66,6 @@ def test_digital_text_keeps_whatever_lingua_detects(monkeypatch):
     monkeypatch.setattr(structure, "_detect_language", lambda _text: "yo")
 
     assert structure._infer_document_language(_elements())["language"] == "yo"
-
-
-def test_escalation_plan_records_the_rejected_detection():
-    plan = docling_structure_escalation_plan(
-        {
-            "language": "en",
-            "language_evidence": {
-                "language": "en",
-                "reason": "classify_language",
-                "detected": "yo",
-                "ocr_languages": ["en"],
-                "classify_language": "en",
-            },
-        }
-    )
-
-    assert plan["language"]["signal"] == "en"
-    assert plan["language"]["reason"] == "classify_language"
-    assert plan["language"]["detected"] == "yo"
-    assert plan["language"]["ocr_languages"] == ["en"]
-    assert plan["language"]["classify_language"] == "en"
-
-
-def test_escalation_plan_does_not_claim_a_reason_for_a_language_set_later():
-    plan = docling_structure_escalation_plan(
-        {
-            "language": "fr",
-            "language_evidence": {"language": None, "reason": "no_language_signal"},
-        }
-    )
-
-    assert plan["language"]["signal"] == "fr"
-    assert plan["language"]["reason"] != "no_language_signal"
 
 
 DUTCH = [

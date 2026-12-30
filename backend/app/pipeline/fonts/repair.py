@@ -396,10 +396,3 @@ def _sync_pdf_cid_cff_widths_sync(
         )
     except Exception as exc:
         return False, f"CID CFF width sync failed: {exc}", stats
-
-
-async def _sync_pdf_cid_cff_widths(
-    input_path: Path,
-    output_path: Path,
-) -> tuple[bool, str, dict[str, int]]:
-    return await to_thread(_sync_pdf_cid_cff_widths_sync, input_path, output_path)

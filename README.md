@@ -125,8 +125,6 @@ Configure the app via `.env`. Key variables:
 | `LLM_MODEL` | Open-weight vision model on the Gateway | `inkling-2-small` |
 | `LLM_JSON_SCHEMA` | Ask for a strict JSON schema (`response_format: json_schema`). Set `true` only for a model the Gateway lists with `json` in `GET /v1/models`; otherwise requests ask for `json_object` and state the schema in the prompt | `false` |
 | `LLM_MAX_REQUEST_BYTES` | Maximum complete encoded vision request body; oversized page/crop images are recompressed or downscaled before transport | `15728640` (15 MiB; the Worker's relay and the Gateway take 16) |
-| `ALT_TEXT_MAX_CONCURRENCY` | Max concurrent alt-text requests per PDF | `8` |
-| `ALT_TEXT_GLOBAL_MAX_CONCURRENCY` | Process-wide cap for alt-text requests | `12` |
 | `MAX_UPLOAD_SIZE_BYTES` | Maximum raw upload size accepted by the app | `104857600` |
 | `MAX_UPLOAD_PAGES` | Maximum pages accepted for self-service processing | `300` |
 | `MAX_UPLOAD_PAGE_RENDER_PIXELS` | Maximum estimated pixels for one page rendered at `UPLOAD_PREFLIGHT_RENDER_DPI` | `300000000` |
@@ -179,7 +177,7 @@ backend/
   app/
     runner/           Worker task claims, pipeline execution, and view publication
     pipeline/         Classify, OCR, structure, tag, validate, fidelity
-    services/         Semantic adjudication, storage, LLM client
+    services/         The model's work on each page, storage, LLM client
     models.py         SQLAlchemy ORM models
     config.py         App settings
   tests/

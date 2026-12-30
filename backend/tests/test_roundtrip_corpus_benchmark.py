@@ -9,7 +9,6 @@ import scripts.roundtrip_corpus_benchmark as roundtrip_corpus_benchmark
 from scripts.roundtrip_corpus_benchmark import (
     RoundtripCorpusRow,
     discover_manifests,
-    resolve_workflow_runner,
     run_roundtrip_case,
     run_roundtrip_case_isolated,
     write_outputs,
@@ -331,8 +330,3 @@ def test_discover_manifests_and_write_outputs(tmp_path: Path) -> None:
     assert "## Family Coverage" in report
     assert "manual: cases=1" in report
     assert "avg_recoverable_bookmark_match=1.0" in report
-
-
-def test_resolve_workflow_runner_returns_callable() -> None:
-    runner = resolve_workflow_runner("assistive-core")
-    assert callable(runner)

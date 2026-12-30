@@ -556,6 +556,21 @@ class _AnsweringLlm:
         return {"choices": [{"message": {"content": content}, "finish_reason": finish}]}
 
 
+_FIGURE_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["task_type", "decisions"],
+    "properties": {
+        "task_type": {"type": "string", "enum": ["figure_batch_intelligence"]},
+        "decisions": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["figure_index", "summary", "confidence", "suggested_action", "reason"],
+            "properties": {
+                "figure_index": {"type": "integer", "minimum": 0},
+                **{key: {"type": "string"} for key in ("summary", "confidence", "suggested_action", "reason", "alt_text")},
+            },
+        }},
+    },
+}
+
 _FIGURE_REPLY = {
     "task_type": "figure_batch_intelligence",
     "decisions": [{
@@ -566,21 +581,17 @@ _FIGURE_REPLY = {
 
 
 def _ask_about_figures(*answers):
-    from app.services.intelligence_figures import FIGURE_BATCH_SCHEMA
-
     llm = _AnsweringLlm(*((json.dumps(answer), "stop") for answer in answers))
     parsed = asyncio.run(request_llm_json(
         llm_client=llm, content=[{"type": "text", "text": "hi"}],
-        schema_name="figure_batch_intelligence", response_schema=FIGURE_BATCH_SCHEMA,
+        schema_name="figure_batch_intelligence", response_schema=_FIGURE_SCHEMA,
     ))
     return parsed, len(llm.calls)
 
 
 def test_values_written_into_a_copy_of_the_schema_are_read_without_asking_again():
-    from app.services.intelligence_figures import FIGURE_BATCH_SCHEMA
-
     wrapper = {"type": "object", "additionalProperties": False}
-    definition = FIGURE_BATCH_SCHEMA["properties"]["task_type"]
+    definition = _FIGURE_SCHEMA["properties"]["task_type"]
     values = {key: value for key, value in _FIGURE_REPLY.items() if key != "task_type"}
     for answer in (
         {**wrapper, "properties": _FIGURE_REPLY},
@@ -592,9 +603,7 @@ def test_values_written_into_a_copy_of_the_schema_are_read_without_asking_again(
 
 
 def test_a_copy_of_the_schema_without_values_is_asked_again():
-    from app.services.intelligence_figures import FIGURE_BATCH_SCHEMA
-
-    assert _ask_about_figures(FIGURE_BATCH_SCHEMA, _FIGURE_REPLY) == (_FIGURE_REPLY, 2)
+    assert _ask_about_figures(_FIGURE_SCHEMA, _FIGURE_REPLY) == (_FIGURE_REPLY, 2)
 
 
 def test_a_wrapped_reply_still_has_to_match_the_schema():

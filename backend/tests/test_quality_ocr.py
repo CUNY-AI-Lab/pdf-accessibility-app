@@ -157,6 +157,11 @@ async def _run_to_extraction(tmp_path, monkeypatch, source, classification, reco
     monkeypatch.setattr(orchestrator, "classify_pdf", classify_source)
     monkeypatch.setattr(orchestrator, "run_ocr", recognize)
     monkeypatch.setattr(ocr, "run_ocr", recognize)
+    # Which file goes on, before its characters are repaired.
+    async def as_it_is(path, _output):
+        return path
+
+    monkeypatch.setattr(orchestrator, "with_readable_characters", as_it_is)
     monkeypatch.setattr(orchestrator, "extract_structure", extract)
     monkeypatch.setattr(orchestrator, "create_job_dir", lambda _: tmp_path)
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")

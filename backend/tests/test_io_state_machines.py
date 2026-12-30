@@ -16,12 +16,6 @@ from app.pipeline import docling_io, ocr, ocr_vlm_plugin, table_model
 from app.pipeline.docling_io import DoclingConversion, DoclingPhase, DoclingSubmissionUnknown
 from app.services import intelligence_llm_utils as structured
 from app.services import llm_client
-from app.services.alt_text_cache import (
-    AltTextCache,
-    CacheEntryState,
-    cache_entry_state,
-    guard_cache_transition,
-)
 from app.services.llm_client import (
     LlmClient,
     ModelAccess,
@@ -491,14 +485,6 @@ def test_table_circuit_transition_contract():
         table_model.TableServiceCircuit().transition(table_model.TableServiceState.UNAVAILABLE_FOR_DOCUMENT)
 
 
-def test_cache_transition_contract_and_lenient_storage_time():
-    allowed = {("absent", "fresh"), ("fresh", "fresh"), ("fresh", "absent"),
-               ("expired", "fresh"), ("expired", "absent")}
-    _assert_transitions(CacheEntryState, allowed, lambda s: s, guard_cache_transition)
-    assert cache_entry_state("legacy", 1) is CacheEntryState.EXPIRED
-    assert cache_entry_state(None, 1, present=False) is CacheEntryState.ABSENT
-
-
 def test_schema_ledger_transition_contract():
     _assert_transitions(database.MigrationState, {("pending", "applied")}, lambda s: s,
                         database.guard_migration_transition)
@@ -623,17 +609,6 @@ async def test_schema_migration_failure_is_rolled_back_and_replayed(tmp_path):
         assert len(calls) == 2
     finally:
         await engine.dispose()
-
-
-def test_malformed_cache_timestamp_is_a_miss_and_can_be_replaced(tmp_path):
-    import sqlite3
-    cache = AltTextCache(tmp_path / "cache.db")
-    cache.put("image", "model", "v", "input", "a description")
-    with sqlite3.connect(cache.path) as connection:
-        connection.execute("UPDATE descriptions SET stored_at = 'legacy-time'")
-    assert cache.get("image", "model", "v", "input") is None
-    cache.put("image", "model", "v", "input", "new description")
-    assert cache.get("image", "model", "v", "input") == "new description"
 
 
 def test_ocr_deadline_spans_backoff_and_regeneration(monkeypatch, tmp_path):

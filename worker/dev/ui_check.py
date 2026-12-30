@@ -2,8 +2,7 @@
 
 Run by dev/e2e.mjs with E2E_BROWSER=1. The identity headers stand in for
 Doorway. It uploads a PDF through the upload page, follows the job page until
-the result appears, and fetches the accessible PDF its link points to. It
-ticks the box for the quick version unless E2E_PIPELINE=model_led.
+the result appears, and fetches the accessible PDF its link points to.
 
     E2E_IDENTITY_HEADERS='{...}' uv run python ../worker/dev/ui_check.py BASE_URL file.pdf
 """
@@ -32,10 +31,7 @@ def main(base: str, pdf: str) -> str:
             else None,
         )
 
-        quick = os.environ.get("E2E_PIPELINE") != "model_led"
         page.goto(f"{base}/")
-        if quick:
-            page.get_by_role("checkbox", name="Use the quick version").check()
         with page.expect_file_chooser() as chooser:
             page.get_by_role("button", name=re.compile("Upload PDF documents")).click()
         chooser.value.set_files(pdf)
@@ -44,10 +40,8 @@ def main(base: str, pdf: str) -> str:
         page.wait_for_url(re.compile(r"/pdf-accessibility/jobs/[0-9a-f-]{36}$"), timeout=60_000)
         job_id = page.url.rsplit("/", 1)[-1]
         expect(page.get_by_role("heading", name="Pipeline Progress")).to_be_visible()
-        if quick:
-            expect(page.get_by_text("Quick version")).to_be_visible()
         download = page.get_by_role("link", name="Download Accessible PDF")
-        expect(download.first).to_be_visible(timeout=20 * 60_000)
+        expect(download.first).to_be_visible(timeout=180 * 60_000)
 
         # Chromium's download path leaves out the injected identity headers
         # (Doorway adds them from the session in production), so follow the

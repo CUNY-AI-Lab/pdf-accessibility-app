@@ -192,7 +192,7 @@ from app.pipeline.tagger_geometry import _resolve_dictionary as _resolve_diction
 from app.pipeline.tagger_geometry import _safe_float as _safe_float
 from app.pipeline.tagger_geometry import _table_cell_bbox as _table_cell_bbox
 from app.pipeline.tagger_geometry import _transform_point as _transform_point
-from app.pipeline.tagger_layout_tables import CONTENTS, _layout_table_plan
+from app.pipeline.tagger_layout_tables import CONTENTS, _layout_table_plan, _said_layout_plan
 from app.pipeline.tagger_link_labels import (
     _best_annotation_source_element as _best_annotation_source_element,
 )
@@ -294,7 +294,6 @@ from app.pipeline.tagger_semantics import is_placeholder_alt_text as is_placehol
 from app.pipeline.tagger_structure import StructTreeBuilder as StructTreeBuilder
 from app.pipeline.tagger_structure import _source_key as _source_key
 from app.pipeline.tagger_structure import group_lists_in_order
-from app.pipeline.tagger_table_intelligence import _apply_model_table_headers, _model_table_layout
 from app.pipeline.tagger_table_readability import _mark_unreadable_tables
 from app.pipeline.tagger_table_structure import (
     HEADER_FLAGS,
@@ -344,7 +343,6 @@ class TaggingResult:
     # Zero-based page index and unclaimed word counts (including words
     # deliberately left hidden); exact Artifact owners are already claimed.
     unowned_words_by_page: list[dict[str, int]] = field(default_factory=list)
-    table_intelligence_audit: list[dict[str, Any]] = field(default_factory=list)
     table_readability: list[dict[str, Any]] = field(default_factory=list)
     # Indexes of figures tagged as the text they show (see tagger_figure_text).
     figures_read_as_text: list[int] = field(default_factory=list)
@@ -778,14 +776,14 @@ async def tag_pdf(
                 )
                 for elem in page_elems:
                     if elem.get("type") == "table":
-                        # The model reviewed this page's part of a continued
-                        # table alone; the table it continues decides.
+                        # What a table is decides what its part on the next
+                        # page is.
                         continues = continued[0] if continued and elem is continued[1] else None
                         elem["_layout_table"] = (
                             None
                             if elem.get("_table_readability")
                             else (
-                                _model_table_layout(elem, continues)
+                                _said_layout_plan(elem, continues)
                                 or _layout_table_plan(
                                     elem,
                                     page_elems,
@@ -1085,7 +1083,6 @@ async def tag_pdf(
                 e.get("type") == "heading" and bool(e.get("_table_header_recovered"))
                 for e in elements
             )
-            table_intelligence_audit = _apply_model_table_headers(builder, pages_elements)
             tables_joined = [
                 {
                     "page": elem["page"] + 1,
@@ -1214,7 +1211,6 @@ async def tag_pdf(
             headings=_named(builder.headings),
             pages_tagged=chosen,
             unowned_words_by_page=unowned_words_by_page,
-            table_intelligence_audit=table_intelligence_audit,
             table_readability=table_readability,
             figures_read_as_text=[
                 elem["figure_index"]

@@ -10,7 +10,7 @@ from app.services.document_intelligence import (
 )
 
 
-def test_build_document_model_normalizes_blocks_and_tables():
+def test_build_document_model_normalizes_blocks():
     job = SimpleNamespace(
         structure_json="""
         {
@@ -56,11 +56,7 @@ def test_build_document_model_normalizes_blocks_and_tables():
     assert page.blocks[0].text == "Heading One"
     assert page.blocks[0].native_text_candidate == "Heading One"
     assert page.blocks[0].bbox is not None
-    assert len(page.tables) == 1
-    assert page.tables[0].table_review_id == "review-2"
-    assert page.tables[0].header_rows == [0]
-    assert page.tables[0].row_header_columns == [0]
-    assert len(page.tables[0].cells) == 4
+
 
 
 def test_collect_structure_fragments_uses_document_model():
@@ -96,34 +92,6 @@ def test_collect_structure_fragments_uses_document_model():
             "confidence": 0.5,
         },
     ]
-
-
-def test_build_document_model_carries_resolved_text_metadata():
-    document = build_document_model(
-        structure_json={
-            "elements": [
-                {
-                    "review_id": "review-1",
-                    "type": "heading",
-                    "page": 0,
-                    "text": "A B S T R A C T",
-                    "actual_text": "ABSTRACT",
-                    "resolution_source": "pretag_ocr",
-                    "resolution_reason": "OCR resolves the heading cleanly.",
-                    "semantic_issue_type": "spacing_only",
-                }
-            ]
-        }
-    )
-
-    block = document.pages[0].blocks[0]
-    assert block.text == "A B S T R A C T"
-    assert block.native_text_candidate == "A B S T R A C T"
-    assert block.resolved_text == "ABSTRACT"
-    assert block.semantic_text_hint == "ABSTRACT"
-    assert block.resolution_source == "pretag_ocr"
-    assert block.resolution_reason == "OCR resolves the heading cleanly."
-    assert block.semantic_issue_type == "spacing_only"
 
 
 def _pdf_with_widget(path: Path) -> None:

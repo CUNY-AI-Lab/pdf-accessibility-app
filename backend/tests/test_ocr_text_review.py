@@ -13,10 +13,7 @@ import pytest
 from app.config import Settings
 from app.pipeline import classify, fidelity, orchestrator
 from app.pipeline.fidelity import assess_fidelity
-from app.pipeline.fonts import lanes
-from app.pipeline.fonts.rules import FONT_LANE_OCR_REDO
 from app.pipeline.ocr import FORCED_OCR_PAGES_KEY
-from app.services import remediation_intelligence
 from app.services.candidate_state import CandidatePhase
 from app.services.page_intelligence import (
     _normalize_dense_text,
@@ -26,11 +23,6 @@ from app.services.page_intelligence import (
 from app.services.release_policy import release_decision
 from tests.pdf_fixtures import helvetica
 from tests.test_quality_ocr import outline_document, type3_document
-from tests.test_remediation_intelligence import (
-    _document_model,
-    _job,
-    _page_blocks_for_review_from_document,
-)
 
 SPACED_BLOCK = {
     "review_id": "review-1",
@@ -91,38 +83,6 @@ def test_fidelity_reads_crops_in_the_jobs_language(monkeypatch):
     assert seen == ["rus"]
 
 
-def test_reading_review_reads_crops_in_the_jobs_language(monkeypatch, tmp_path):
-    seen = _capture_crop_language(
-        monkeypatch, "app.services.remediation_intelligence.extract_ocr_text_from_bbox"
-    )
-    job = _job(tmp_path, structure={"elements": [SPACED_BLOCK]}, ocr_language="kor")
-    page_blocks = _page_blocks_for_review_from_document(_document_model(job), [1])
-
-    remediation_intelligence._suspicious_reading_blocks_from_page_blocks(job, page_blocks)
-
-    assert seen == ["kor"]
-
-
-async def test_pretag_grounding_passes_the_jobs_language(monkeypatch, tmp_path):
-    seen = {}
-
-    def collect(pdf_path, structure_json, **kwargs):
-        seen.update(kwargs)
-        return {"targets": []}
-
-    monkeypatch.setattr(orchestrator, "collect_grounded_text_candidates", collect)
-
-    _, audit = await orchestrator._apply_pretag_grounded_text_resolutions(
-        job=SimpleNamespace(ocr_language="ara"),
-        settings=Settings(llm_api_key="check-only", auto_apply_grounded_text=True),
-        working_pdf=tmp_path / "working.pdf",
-        structure_json={"elements": []},
-    )
-
-    assert audit["reason"] == "no_candidates"
-    assert seen["ocr_language"] == "ara"
-
-
 async def test_candidate_fidelity_passes_the_jobs_language(monkeypatch, tmp_path):
     seen = {}
 
@@ -146,8 +106,6 @@ async def test_candidate_fidelity_passes_the_jobs_language(monkeypatch, tmp_path
         candidate,
         job=SimpleNamespace(input_path=str(tmp_path / "in.pdf"), classification="mixed",
                             ocr_language="heb"),
-        settings=Settings(llm_api_key="check-only"),
-        adjudicate=False,
     )
 
     assert seen["ocr_language"] == "heb"
@@ -334,70 +292,9 @@ async def test_pipeline_records_force_ocrd_pages(tmp_path, monkeypatch, build, r
     settings = Settings(
         llm_api_key="check-only",
         assist_toc_with_llm=False,
-        assist_title_with_llm=False,
-        assist_bookmarks_with_llm=False,
     )
     await orchestrator._run_pipeline("job", maker, settings, _RecordingJobManager())
     await engine.dispose()
 
     assert stored, "the pipeline did not reach the end of the structure step"
     assert stored.get(FORCED_OCR_PAGES_KEY) == recorded
-
-
-async def test_font_ocr_lane_candidate_keeps_the_forced_ocr_advisory(tmp_path, monkeypatch):
-    working_pdf = tmp_path / "working.pdf"
-    working_pdf.write_bytes(b"%PDF-1.7\n")
-    tagged_pdf = tmp_path / "tagged.pdf"
-    tagged_pdf.write_bytes(b"%PDF-1.7\n")
-
-    async def fake_run_ocr(*args, **kwargs):
-        return SimpleNamespace(success=True, output_path=working_pdf, skipped=False, message="")
-
-    async def rebuilt_structure(input_path, job_dir, **_kwargs):
-        return SimpleNamespace(
-            document_json={"elements": [{"type": "paragraph", "text": "fresh", "page": 0}]}
-        )
-
-    async def fake_tag_pdf(*args, **kwargs):
-        output = kwargs["output_path"]
-        output.write_bytes(b"%PDF-1.7\n")
-        return SimpleNamespace(output_path=output, struct_elems_created=1)
-
-    async def fake_validate(pdf_path, verapdf_path, flavour, **kwargs):
-        return SimpleNamespace(compliant=True, violations=[], raw_report={}, validated_path=Path(pdf_path))
-
-    monkeypatch.setattr(lanes, "create_job_dir", lambda job_id: tmp_path)
-    monkeypatch.setattr(lanes, "run_ocr", fake_run_ocr)
-    monkeypatch.setattr(lanes, "extract_structure", rebuilt_structure)
-    monkeypatch.setattr(lanes, "tag_pdf", fake_tag_pdf)
-    monkeypatch.setattr(lanes, "validate_pdf", fake_validate)
-
-    result = await lanes._attempt_font_lane(
-        job_id="job-ocr",
-        job=SimpleNamespace(original_filename="sample.pdf", ocr_language=None),
-        settings=Settings(llm_api_key="check-only"),
-        working_pdf=working_pdf,
-        tagged_pdf=tagged_pdf,
-        structure_json={
-            "elements": [{"type": "paragraph", "text": "stale", "page": 0}],
-            FORCED_OCR_PAGES_KEY: [2],
-        },
-        reviewed_alts=[],
-        lane=FONT_LANE_OCR_REDO,
-        current_tagging_result=SimpleNamespace(),
-    )
-    assert result["details"]["structure_refreshed"] is True
-
-    # Fidelity on the lane's candidate still asks for the spot-check.
-    monkeypatch.setattr(fidelity, "_extract_pdf_text_sample", lambda path: "sample text " * 50)
-    _, tasks = assess_fidelity(
-        input_pdf=Path("in.pdf"),
-        output_pdf=Path("out.pdf"),
-        structure_json=result["structure_json"],
-        alt_entries=[],
-        validation_report=_validation_report(),
-        tagging_metrics={"tables_tagged": 0},
-        classification="mixed",
-    )
-    (task,) = _forced_ocr_task(tasks)
-    assert task["metadata"]["pages_to_check"] == [2]

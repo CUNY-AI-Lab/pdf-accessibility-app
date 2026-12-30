@@ -5,7 +5,7 @@ import json
 from app.pipeline.fonts.result import FontRemediation
 
 
-def test_font_remediation_serializes_the_existing_twenty_keys_and_values():
+def test_font_remediation_serializes_the_stored_keys_and_values():
     features = {"pages": 3, "has_forms": False}
     result = FontRemediation(
         document_features=features,
@@ -31,8 +31,6 @@ def test_font_remediation_serializes_the_existing_twenty_keys_and_values():
         "selected_lane": None,
         "selected_lanes": [],
         "error": None,
-        "ocr_message": "",
-        "ocr_skipped": False,
     }
     assert result.to_dict() == expected
     assert json.dumps(result.to_dict()) == json.dumps(expected)

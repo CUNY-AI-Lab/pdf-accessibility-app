@@ -10,9 +10,12 @@ from app.config import get_settings
 from app.models import AltTextEntry, AppliedChange, Job
 from app.pipeline.structure import FigureInfo
 from app.schemas import AppliedChangeActionResponse
-from app.services.alt_text_cache import usable_description
 from app.services.applied_changes import add_applied_change, parse_json_dict
-from app.services.figure_state import restore_stored_figure, set_figure_status
+from app.services.figure_state import (
+    restore_stored_figure,
+    set_figure_status,
+    usable_description,
+)
 from app.services.intelligence_figures import generate_figure_intelligence
 from app.services.llm_client import make_llm_client
 from app.services.path_safety import PathAccessError, validate_path_within_allowed_roots
@@ -158,7 +161,6 @@ async def apply_revised_figure_change(
             figure=_figure_info_from_change_metadata(entry=entry, metadata=metadata),
             llm_client=llm_client,
             job=job,
-            original_filename=job.original_filename,
             reviewer_feedback=reviewer_feedback,
             previous_intelligence=metadata.get("remediation_intelligence")
             if isinstance(metadata.get("remediation_intelligence"), dict)

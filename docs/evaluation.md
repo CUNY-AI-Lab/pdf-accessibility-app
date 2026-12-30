@@ -54,7 +54,9 @@ reads pdfium's text in its own order, so there only the text layer counts.
 - **Full pipeline:** `backend/scripts/run_pipeline_bench.sh` runs
   `run_pipeline` (classify, OCR, Docling structure through docling-serve as in
   production, tagging, validation) on each page and reads the tagged result.
-  The app's AI steps are off unless a run names a Gateway model (`--llm`).
+  Every run names a Gateway model (`--llm`), since a model works on every page.
+  Results below marked "AI steps off" are from when the pipeline could run
+  without one.
   It runs in `pdf-a11y-eval:branch`, the production image built from the
   checkout (`--image` names another, such as a published runner image).
   Pipeline results here used docling-serve 1.35.0 (Docling 2.130), on CPU
@@ -69,7 +71,7 @@ reads pdfium's text in its own order, so there only the text layer counts.
   `data/eval/cache/docling-serve`, keyed by the PDF's bytes, the request's
   options and the Docling version, so a page converted before is not
   converted again (a scan's OCR output differs from run to run, so only
-  born-digital pages repeat). With `--llm`, model calls go through a
+  born-digital pages repeat). Model calls go through a
   cassette (`scripts/bench_caches.py`): `replay` answers the requests it
   has recorded and records the rest, `record` calls the model every time,
   `strict` calls nothing and fails what it lacks. The caches live in the

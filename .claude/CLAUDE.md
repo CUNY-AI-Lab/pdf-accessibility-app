@@ -39,7 +39,7 @@ Frontend proxies `/api` and `/health` to `http://localhost:8001` via Vite config
 1. Classify (scanned vs digital + language detection)
 2. OCR (OCRmyPDF, auto-detected language)
 3. Structure (Docling — docling-serve or local fallback)
-4. Alt Text (Vision LLM via OpenAI-compatible API)
+4. Pages (a vision LLM works on each page with tools; the step is still named `alt_text`, see `docs/model-led-harness.md`)
 5. Tag (pikepdf PDF/UA)
 6. Validate (veraPDF)
 7. Fidelity (see below)

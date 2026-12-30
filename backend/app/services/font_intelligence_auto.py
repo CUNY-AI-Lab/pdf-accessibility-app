@@ -10,12 +10,12 @@ from typing import TYPE_CHECKING
 from app.pipeline.validator import validate_pdf
 from app.services.file_storage import get_output_path
 from app.services.font_artifact import apply_artifact_batch_to_contexts
-from app.services.font_unicode_override import apply_unicode_override_to_context
-from app.services.llm_client import make_llm_client
-from app.services.remediation_intelligence import (
-    generate_remediation_intelligence,
+from app.services.font_review import (
+    generate_font_review,
     select_auto_font_resolution,
 )
+from app.services.font_unicode_override import apply_unicode_override_to_context
+from app.services.llm_client import make_llm_client
 from app.services.validation_compare import is_better_validation
 
 if TYPE_CHECKING:
@@ -97,7 +97,7 @@ async def attempt_auto_llm_font_map(
     llm_client = make_llm_client(settings)
     audit["attempted"] = True
     try:
-        intelligence = await generate_remediation_intelligence(
+        intelligence = await generate_font_review(
             job=job,
             task=pseudo_task,
             llm_client=llm_client,

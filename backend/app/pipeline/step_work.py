@@ -56,23 +56,11 @@ class StepWork:
         self._before = llm_usage_snapshot(self._usage)
 
     def so_far(self, saved: dict[str, Any] | None = None) -> dict[str, Any]:
-        """The step's result as it stands, on top of what it had ``saved``.
-
-        Every ``*llm_usage`` in a result counts towards the PDF's cost, so what
-        was saved under another name is not counted again.
-        """
-        saved = saved or {}
-        counted = [
-            value for key, value in saved.items()
-            if key.endswith("llm_usage") and key != "llm_usage" and isinstance(value, dict)
-        ]
+        """The step's result as it stands, on top of what it had ``saved``."""
         now = llm_usage_snapshot(self._usage)
-        used = {
-            key: max(0, now[key] - self._before[key] - sum(usage.get(key) or 0 for usage in counted))
-            for key in empty_llm_usage()
-        }
+        used = {key: max(0, now[key] - self._before[key]) for key in empty_llm_usage()}
         return {
-            **saved,
+            **(saved or {}),
             **({"found": dict(self.found)} if self.found else {}),
             **({"llm_usage": used} if used["request_count"] else {}),
         }

@@ -5,7 +5,7 @@ import { LIMITS } from "../src/board";
 import type { JsonValue } from "../src/contract";
 import { jobBoard } from "../src/env";
 import { type JobFinished, jobFinishedSchema, storedJobFinishedSchema } from "../src/outcome";
-import { alice, api, claim, createdJobId, finishedJob, finishProcess, job, ORIGIN, PDF, putFile, runner, type TestTask, upload } from "./helpers";
+import { alice, api, claim, createdJobId, finishedJob, finishProcess, job, ORIGIN, putFile, runner, type TestTask, upload } from "./helpers";
 
 const usage = (requests: number) => ({
   request_count: requests,
@@ -70,9 +70,9 @@ async function completeHeld(task: TestTask): Promise<Response> {
   const view = finishedJob("manual_remediation");
   const results = new Map<string, { [key: string]: JsonValue }>([
     ["classify", { type: "scanned", total_pages: 4 }],
-    ["structure", { figures: 2, structure_intelligence_llm_usage: usage(2), title_intelligence_assist: { llm_usage: usage(1) } }],
+    ["structure", { figures: 2, structure_llm_usage: usage(2), toc_assist: { llm_usage: usage(1) } }],
     ["alt_text", { count: 2, llm_usage: usage(3) }],
-    ["tagging", { title_set: true, pretag_llm_usage: usage(1), grounded_text_audit: { llm_usage: usage(1) } }],
+    ["tagging", { title_set: true, first_llm_usage: usage(1), audit: { llm_usage: usage(1) } }],
     ["fidelity", { passed: false, blocking_tasks: 4, advisory_tasks: 1 }],
   ]);
   const job = {
@@ -230,7 +230,7 @@ describe("job_finished", () => {
     ]);
   });
 
-  it("says why a step failed, how far it had come and what it had used, and which version ran", async () => {
+  it("says why a step failed, how far it had come and what it had used", async () => {
     await upload();
     const task = await claimed();
     const done = await finishFailed(task, {
@@ -242,7 +242,6 @@ describe("job_finished", () => {
     expect(finishedEvents()).toEqual([
       expect.objectContaining({
         status: "failed",
-        version: "model_led",
         failure: "pipeline",
         failed_step: "alt_text",
         reason: "ModelAccessRefused:quota_exceeded",
@@ -252,12 +251,6 @@ describe("job_finished", () => {
     ]);
     expect(finishedEvents()[0]?.model_usage?.requests).toBe(4);
     expect(logged.join("\n")).not.toContain("budget is used up");
-  });
-
-  it("names the version a person chose", async () => {
-    await upload(undefined, "syllabus.pdf", PDF, "&pipeline=standard");
-    expect((await finishProcess(await claimed(), "complete")).status).toBe(204);
-    expect(finishedEvents().map((event) => [event.version, event.reason])).toEqual([["standard", null]]);
   });
 
   it("takes a runner's word for why it gave up, and never a sentence", async () => {
@@ -396,7 +389,7 @@ describe("job_finished read back from Workers Logs", () => {
     expect(event.failure).toBeNull();
     expect(event.failed_step).toBeNull();
     // From before the event had them.
-    expect([event.version, event.reason, event.where, event.found]).toEqual([null, null, null, {}]);
+    expect([event.reason, event.where, event.found]).toEqual([null, null, {}]);
     expect(event.steps["ocr"]).toEqual({ status: "skipped", seconds: null });
     expect(event.held_by).toEqual(["compliance"]);
   });

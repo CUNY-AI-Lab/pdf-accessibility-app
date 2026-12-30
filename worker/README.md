@@ -37,7 +37,7 @@ its download link.
 
 When a process or review task ends, the JobBoard logs one `job_finished`
 event to Workers Observability (`src/outcome.ts`): the final status
-(`complete`, `manual_remediation`, `failed`), the version that ran, the
+(`complete`, `manual_remediation`, `failed`), the
 classification and pages, each step's seconds, the review tasks by type and
 how many block, blocking tasks the review screen does not show, the release
 gate checks that failed or could not run, and the model use the steps

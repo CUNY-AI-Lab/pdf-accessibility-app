@@ -4,25 +4,30 @@ State                Meaning / next states
 approved             usable description; any known semantic decision
 pending_review       needs description; any known semantic decision
 rejected             decorative; any known semantic decision
-reclassified         transient proposal; covered replacement or pending_review
 
-Persistent reclassified writes are forbidden. Approved new writes require
-usable text. The legacy accepted alias maps to approved for new decisions;
+Approved new writes require usable text. The legacy accepted alias maps to approved for new decisions;
 undo replays stored semantics exactly using conditional SQL, including legacy
 statuses or descriptions. Unknown stored values never fail an ordinary read.
 """
 
 from enum import StrEnum
 
-from app.services.alt_text_cache import usable_description
 from app.services.job_transitions import guard_transition
+
+
+def usable_description(text: str) -> bool:
+    text = text.strip()
+    return bool(text) and not text.startswith("[") and text.lower().rstrip(".") not in {
+        "decorative", "n/a", "none", "null", "unknown", "no description",
+        "no description available", "no alt text", "no alt text available",
+        "unable to describe", "could not determine figure semantics",
+    }
 
 
 class FigureStatus(StrEnum):
     DESCRIPTION = "approved"
     NEEDS_DESCRIPTION = "pending_review"
     DECORATIVE = "rejected"
-    RECLASSIFIED = "reclassified"  # Transient: replacement must cover the figure.
 
 
 FIGURE_TRANSITIONS = {state: set(FigureStatus) for state in FigureStatus}
@@ -33,10 +38,8 @@ def figure_status(raw: str) -> str:
     return FigureStatus.DESCRIPTION if raw == "accepted" else raw
 
 
-def set_figure_status(entry, status: str, *, persistent: bool = True) -> None:
+def set_figure_status(entry, status: str) -> None:
     guard_transition(figure_status(entry.status), status, FIGURE_TRANSITIONS, entity="figure")
-    if persistent and status == FigureStatus.RECLASSIFIED:
-        raise ValueError("A reclassified figure needs verified replacement before persistence")
     if status == FigureStatus.DESCRIPTION and not usable_description(
         getattr(entry, "edited_text", None)
         if getattr(entry, "edited_text", None) is not None
@@ -44,15 +47,6 @@ def set_figure_status(entry, status: str, *, persistent: bool = True) -> None:
     ):
         raise ValueError("An approved figure needs a usable description")
     entry.status = status
-
-
-def resolve_figure_for_storage(result, covered_indexes: list[int]) -> bool:
-    """Omit only verified replacements; retain every uncovered figure."""
-    if result.status == FigureStatus.RECLASSIFIED:
-        if result.figure_index in covered_indexes:
-            return False
-        set_figure_status(result, FigureStatus.NEEDS_DESCRIPTION, persistent=False)
-    return True
 
 
 async def restore_stored_figure(db, entry, state: dict) -> None:
