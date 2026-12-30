@@ -1090,14 +1090,15 @@ def _task_for_violation(violation: dict[str, Any]) -> tuple[str, str, str]:
     ):
         return (
             "form_semantics",
-            "Verify form field labels",
-            "Some form fields still need human follow-up for accessible labeling.",
+            "Check the names of the form fields",
+            "Some form fields have no name for a screen reader to say.",
         )
     if category == "fonts" or FONT_RULE_FRAGMENT in rule_id:
         return (
             "font_text_fidelity",
-            "Verify font-to-text mapping",
-            "Remaining font and Unicode errors can change what assistive technology reads.",
+            "Check the fonts",
+            "Some fonts are not in the PDF, or do not say which letters they hold, so a screen reader "
+            "may say something else than the page shows.",
         )
     if (
         category == "figures"
@@ -1108,25 +1109,25 @@ def _task_for_violation(violation: dict[str, Any]) -> tuple[str, str, str]:
     ):
         return (
             "alt_text",
-            "Verify figure descriptions",
-            "Some figure descriptions still need a human spot-check for accuracy.",
+            "Check the image descriptions",
+            "Some images have no description.",
         )
     if category in {"annotations", "links"}:
         return (
             "annotation_description",
-            "Verify annotations and link descriptions",
-            "Annotations or links still need human review for accessible naming and structure.",
+            "Check the links and comments",
+            "Some links or comments have no description for a screen reader to say.",
         )
     if category == "tables" or any(keyword in description for keyword in TABLE_KEYWORDS):
         return (
             "table_semantics",
-            "Verify table semantics",
-            "Table structure still needs structural follow-up for headers and reading order.",
+            "Check the tables",
+            "Some tables are not marked up as the standard asks.",
         )
     return (
         "reading_order",
-        "Verify reading order and structure",
-        "Remaining structural issues may affect the document reading experience.",
+        "Check the reading order and structure",
+        "Some of the PDF's tags are not as the standard asks, which can change how it is read aloud.",
     )
 
 
@@ -1350,8 +1351,8 @@ class _FidelityCollector:
             task_type="content_fidelity",
             title=title,
             detail=(
-                "An automatic check could not read the remediated PDF, so its result is unknown. "
-                "Check this part of the document by hand before distribution."
+                "An automatic check could not read the finished PDF, so its result is unknown. "
+                "Check this part of the PDF by hand."
             ),
             severity="high",
             blocking=True,
@@ -1579,7 +1580,7 @@ def _check_compliance(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
         unembedded = _unembedded_fonts(inputs)
         for key, entry in grouped.items():
             title = entry["title"]
-            detail = f"{entry['detail']} Remaining occurrences: {entry['count']}."
+            detail = f"{entry['detail']} Times found: {entry['count']}."
             metadata: dict[str, Any] = {"rules": entry["rules"], "count": entry["count"]}
             if entry["task_type"] == "font_text_fidelity" and unembedded:
                 # No font lane embedded a program for these fonts, so the
@@ -1592,7 +1593,7 @@ def _check_compliance(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                     if len(unembedded) == 1
                     else f"These fonts are not embedded in the PDF: {fonts}. Embed them in the "
                     "source PDF, then upload the PDF again. "
-                ) + f"Remaining font errors: {entry['count']}."
+                ) + f"Times found: {entry['count']}."
                 metadata["unembedded_fonts"] = unembedded
                 metadata["pages_to_check"] = _font_pages(unembedded)
             out.add_task(
@@ -1643,10 +1644,10 @@ def _check_ocr_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> Non
             out.add_task(
                 "review:content_fidelity",
                 task_type="content_fidelity",
-                title="Verify OCR text coverage",
+                title="Check the text read from the scan",
                 detail=(
-                    "The scanned PDF appears to contain visible page content, but OCR and structure extraction "
-                    "produced little or no usable text. Review the OCR result or rescan the source document."
+                    "The pages show print, but little or no text could be read from them. Check "
+                    "the result, or scan the document again."
                 ),
                 severity="high",
                 blocking=False,
@@ -1664,10 +1665,10 @@ def _check_ocr_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> Non
             out.add_task(
                 "review:content_fidelity",
                 task_type="content_fidelity",
-                title="Spot-check OCR text coverage",
+                title="Check the text read from the scan",
                 detail=(
-                    "The scanned PDF produced very little extractable text. Check whether the output text "
-                    "matches the visible content before distribution."
+                    "Very little text could be read from the scan. Check that it matches what "
+                    "the pages show."
                 ),
                 severity="medium",
                 blocking=False,
@@ -1726,10 +1727,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 out.add_task(
                     "review:content_fidelity:ocr_rescue",
                     task_type="content_fidelity",
-                    title="Spot-check OCR rescue text fidelity",
+                    title="Check the text that was read again",
                     detail=(
-                        "OCR rescue replaced the original extractable text layer. "
-                        "Spot-check a few pages against the visible document before distribution."
+                        "The text stored in your PDF could not be used, so the app read the "
+                        "pages again from their picture. Compare a few pages."
                     ),
                     severity="medium",
                     blocking=False,
@@ -1757,10 +1758,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 out.add_task(
                     "review:content_fidelity",
                     task_type="content_fidelity",
-                    title="Verify extracted text fidelity",
+                    title="Check that no text was lost or changed",
                     detail=(
-                        "The original text may not be fully preserved in the remediated PDF. "
-                        "Check for corrupted or missing text in pages that had an existing text layer."
+                        "Much of the finished PDF's text differs from the text of yours. Check "
+                        "for missing or wrong words."
                     ),
                     severity="high",
                     blocking=False,
@@ -1775,10 +1776,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 out.add_task(
                     "review:content_fidelity",
                     task_type="content_fidelity",
-                    title="Spot-check extracted text fidelity",
+                    title="Check that no text was lost or changed",
                     detail=(
-                        "Minor differences detected between source and remediated text. "
-                        "A manual spot-check of pages with existing text is recommended."
+                        "Some of the finished PDF's text differs from the text of yours. Look "
+                        "over a few pages."
                     ),
                     severity="medium",
                     blocking=False,
@@ -1831,10 +1832,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 out.add_task(
                     "review:content_fidelity",
                     task_type="content_fidelity",
-                    title="Verify extracted text fidelity",
+                    title="Check that no text was lost or changed",
                     detail=(
-                        "The remediated PDF text differs substantially from the source text sample. "
-                        "Check for OCR drift, Unicode remaps, or missing content."
+                        "Much of the finished PDF's text differs from the text of yours. Check "
+                        "for missing or wrong words."
                     ),
                     severity="high",
                     blocking=False,
@@ -1852,10 +1853,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 out.add_task(
                     "review:content_fidelity",
                     task_type="content_fidelity",
-                    title="Spot-check extracted text fidelity",
+                    title="Check that no text was lost or changed",
                     detail=(
-                        "The remediated PDF text sample differs moderately from the source. "
-                        "A manual spot-check is recommended."
+                        "Some of the finished PDF's text differs from the text of yours. Look "
+                        "over a few pages."
                     ),
                     severity="medium",
                     blocking=False,
@@ -1900,11 +1901,8 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
         out.add_task(
             "review:content_fidelity:text_missing",
             task_type="content_fidelity",
-            title="Verify the remediated PDF still has its text",
-            detail=(
-                "The source PDF has a text layer, but little or no text could be extracted from "
-                "the remediated PDF. Check that its text is still present and readable."
-            ),
+            title="Check that the text is still there",
+            detail="Your PDF has text, but little or none could be read back from the finished one.",
             severity="high",
             blocking=False,
             metadata={
@@ -2133,10 +2131,10 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
         out.add_task(
             "review:tagged_text_coverage",
             task_type="content_fidelity",
-            title="Restore text missing from the tags" if blocking else "Spot-check tagged text coverage",
+            title="Text that a screen reader does not read" if blocking else "Check for text that a screen reader skips",
             detail=(
-                "Some text-layer words are missing from the screen-reader reading. "
-                f"Review artifacts and untagged content on pages {', '.join(map(str, warning_pages))}."
+                "Some words on the page have no tag, or are marked as decoration. See "
+                f"pages {', '.join(map(str, warning_pages))}."
             ),
             severity="high" if blocking else "medium",
             blocking=blocking,
@@ -2160,12 +2158,8 @@ def _check_grounded_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollect
         out.add_task(
             "review:content_fidelity:grounded_text",
             task_type="content_fidelity",
-            title="Review suspicious extracted text",
-            detail=(
-                "Suspicious text blocks were found, and OCR on the same crop disagrees with the "
-                "extracted accessible text. A grounded semantic review is needed before treating this "
-                "as a release blocker."
-            ),
+            title="Check words that may be misread",
+            detail="A screen reader may say these words differently from how they look on the page.",
             severity="medium",
             blocking=False,
             metadata={
@@ -2248,6 +2242,12 @@ def _check_forced_ocr_text(inputs: _FidelityInputs, out: _FidelityCollector) -> 
     )
 
 
+READ_IN_ANOTHER_ORDER = (
+    "A screen reader reads some of the text in another order than the app first found it in. "
+    "Check that it makes sense when read aloud."
+)
+
+
 def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     fragments = _collect_structural_fragments(inputs.structure_json)
     sample = out.tagged_text_sample or inputs.output_text
@@ -2278,10 +2278,8 @@ def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> No
             out.add_task(
                 "review:reading_order",
                 task_type="reading_order",
-                title="Verify reading order",
-                detail=(
-                    f"Docling text order differs from {source} text order."
-                ),
+                title="Check the reading order",
+                detail=READ_IN_ANOTHER_ORDER,
                 severity="high",
                 blocking=False,
                 metadata=order_metrics,
@@ -2294,11 +2292,8 @@ def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> No
             out.add_task(
                 "review:reading_order",
                 task_type="reading_order",
-                title="Spot-check reading order",
-                detail=(
-                    "The structural text order signal is weaker than expected. "
-                    "A manual reading-order spot-check is recommended."
-                ),
+                title="Check the reading order",
+                detail=READ_IN_ANOTHER_ORDER,
                 severity="medium",
                 blocking=False,
                 metadata=order_metrics,
@@ -2331,10 +2326,10 @@ def _check_figure_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> 
             out.add_task(
                 "review:figure_semantics",
                 task_type="figure_semantics",
-                title="Verify figure semantics",
+                title="Check that no image was missed",
                 detail=(
-                    "Not all detected figures were exposed as figure structure in the final PDF. "
-                    "Spot-check figure tags and descriptions."
+                    "The app found more images than the finished PDF marks as images. Check that "
+                    "each one that matters has a description."
                 ),
                 severity="high" if coverage < 0.75 else "medium",
                 blocking=False,
@@ -2390,10 +2385,10 @@ def _check_table_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> N
             out.add_task(
                 "review:table_semantics",
                 task_type="table_semantics",
-                title="Verify table semantics",
+                title="Check the tables",
                 detail=(
-                    "Not all detected tables were tagged in the final PDF. "
-                    "Manual review is required for table headers and structure."
+                    "The app found more tables than the finished PDF marks as tables. Check that "
+                    "none was missed, and that each has its headers."
                 ),
                 severity="high" if coverage < 0.75 else "medium",
                 blocking=False,
@@ -2444,7 +2439,10 @@ def _check_table_readability(tagging_metrics: dict[str, Any], out: _FidelityColl
             f"review:table_readability:{index}",
             task_type="table_semantics",
             title=TABLE_READABILITY_REASON,
-            detail=f"Page {table['page']}: {TABLE_READABILITY_REASON}. Adding headers cannot repair its cell text.",
+            detail=(
+                f"This is the table on page {table['page']}. Adding headers does not fix it: the text of its "
+                "cells has to be put right in the source document."
+            ),
             severity="high",
             blocking=True,
             metadata={"check": "table_readability", **table, "pages_to_check": [table["page"]]},
@@ -2509,7 +2507,7 @@ def _check_table_headers(inputs: _FidelityInputs, out: _FidelityCollector) -> No
             detail=(
                 f"Table {index} on page {page or 'unknown'} has {table['rows']} rows and "
                 f"{table['columns']} columns "
-                "but no TH header cells. A table summary does not identify its headers."
+                "but none of its cells are marked as headers, so a screen reader can't say what each cell is about."
             ),
             severity="high",
             blocking=True,
@@ -2534,21 +2532,21 @@ def _check_table_risk(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             risk_targets = table_risk["targets"]
             severity = "medium"
             detail = (
-                "Some detected tables look semantically risky for assistive technology. "
-                "Review header rows, row headers, and merged cells."
+                "Some tables are hard to mark up well. Check their header rows, header columns and "
+                "merged cells."
             )
 
             if table_risk["high_risk_tables"] > 0:
                 severity = "high"
                 detail = (
-                    "Complex tables with dense layouts, weak header signals, or merged cells need further structural "
-                    "processing to confirm accessible table semantics."
+                    "Some tables are dense, have merged cells, or have headers that are hard to tell from the "
+                    "rest. Check that a screen reader gives the right headers for each cell."
                 )
 
             out.add_task(
                 "review:table_semantics_risk",
                 task_type="table_semantics",
-                title="Review complex table semantics",
+                title="Check the harder tables",
                 detail=detail,
                 severity=severity,
                 blocking=False,
@@ -2627,10 +2625,10 @@ def _check_form_semantics(inputs: _FidelityInputs, out: _FidelityCollector) -> N
             out.add_task(
                 "review:form_semantics",
                 task_type="form_semantics",
-                title="Verify form field labels",
+                title="Check the names of the form fields",
                 detail=(
-                    "Some form fields are still missing accessible labels, have weak technical names, "
-                    "or are still failing validator checks. Review the affected fields before release."
+                    "Some form fields have no name, or one that says little. Check what a screen "
+                    "reader would say for each."
                 ),
                 severity="high" if form_risk["missing_labels"] > 0 else "medium",
                 blocking=False,
@@ -2696,10 +2694,10 @@ def _check_visual_meaning_gap(inputs: _FidelityInputs, out: _FidelityCollector) 
         out.add_task(
             "review:content_fidelity:visual_meaning_gap",
             task_type="content_fidelity",
-            title="Add semantics for meaning-bearing page visuals",
+            title="Check charts and pictures without a description",
             detail=(
-                "Some pages still look dominated by charts, screenshots, or diagrams in the rendered PDF, "
-                "but the accessible structure does not expose them as figures with descriptions."
+                "Some pages seem to be mostly charts, screenshots or diagrams, but the PDF has "
+                "no description of them."
             ),
             severity="high",
             blocking=False,
@@ -2767,10 +2765,10 @@ def _check_alt_text_provenance(inputs: _FidelityInputs, out: _FidelityCollector)
         out.add_task(
             "review:alt_text",
             task_type="alt_text",
-            title="Spot-check generated alt text",
+            title="Check the image descriptions",
             detail=(
-                "Some figure descriptions were auto-approved without human edits. "
-                "Spot-check them for accuracy before distribution."
+                "AI wrote some of these descriptions, and nobody has looked at them yet. Check "
+                "that they are right."
             ),
             severity="medium",
             blocking=False,
@@ -2865,13 +2863,13 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
             # The PDF/UA check says the same of these figures, but not where they are.
             broken_rule = out.tasks_by_key.pop(UNDESCRIBED_FIGURES_TASK, {}).get("metadata", {})
             detail = (
-                f"{len(undescribed_figures)} figure(s) have no description a screen reader "
-                "can announce. Add a description for each before distribution."
+                "A screen reader can't say what these images show. "
+                f"Images without a description: {len(undescribed_figures)}."
             )
             out.add_task(
                 UNDESCRIBED_FIGURES_TASK,
                 task_type="alt_text",
-                title="Describe figures that have no description",
+                title="Describe the images that have no description",
                 detail=detail,
                 severity="high",
                 blocking=True,
@@ -2896,9 +2894,8 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
                 task_type="alt_text",
                 title="Approved image descriptions are missing from the PDF",
                 detail=(
-                    f"{len(without_figure)} approved image description(s) could not be added to "
-                    "the PDF, so a screen reader will not announce them. Add them to these pages "
-                    "in a PDF editor before distribution."
+                    "Some approved image descriptions could not be added to the PDF, so a screen "
+                    "reader will not read them. Add them to these pages in a PDF editor."
                 ),
                 severity="high",
                 blocking=True,
@@ -2947,11 +2944,10 @@ def _check_link_text(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             out.add_task(
                 "review:link_text_quality",
                 task_type="annotation_description",
-                title="Review non-descriptive link text",
+                title="Check links that do not say where they go",
                 detail=(
-                    f"{len(poor_links)} link(s) use non-descriptive text such as "
-                    f'"{poor_links[0]["text"]}". Screen reader users rely on '
-                    "meaningful link labels to understand where links lead."
+                    f'Some links only say something like "{poor_links[0]["text"]}". People who use a '
+                    "screen reader often move from link to link, so each has to say where it goes."
                 ),
                 severity="medium",
                 blocking=False,
@@ -2996,11 +2992,10 @@ def _check_internal_links(inputs: _FidelityInputs, out: _FidelityCollector) -> N
             out.add_task(
                 "review:broken_internal_links",
                 task_type="annotation_description",
-                title="Fix broken internal links",
+                title="Fix links that go nowhere",
                 detail=(
-                    f"{len(broken_links)} internal link(s) point to destinations "
-                    "that could not be resolved. These links may not function "
-                    "for any user, including those using assistive technology."
+                    "Some links inside the PDF point to a place that does not exist, so they do "
+                    "not work for anyone."
                 ),
                 severity="medium",
                 blocking=False,
@@ -3095,10 +3090,10 @@ def _check_font_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollector) 
         out.add_task(
             "review:font_text_fidelity",
             task_type="font_text_fidelity",
-            title="Verify accessible text against visible text",
+            title="Check that the text is read as it looks",
             detail=(
-                "Font or Unicode mapping risk remains. Check that screen readers announce the same text "
-                "that sighted readers see."
+                "A font in this PDF may give a screen reader other letters than the page shows. "
+                "Copy a few lines into another program and compare them with the page."
             ),
             severity="high",
             blocking=False,

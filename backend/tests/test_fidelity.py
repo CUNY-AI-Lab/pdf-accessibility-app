@@ -648,7 +648,7 @@ def test_fidelity_uses_comparison_source_for_ocr_rescue(monkeypatch, tmp_path):
     assert any(
         task["task_type"] == "content_fidelity"
         and task["blocking"] is False
-        and task["title"] == "Spot-check OCR rescue text fidelity"
+        and task["metadata"].get("comparison_source") == "retag_input"
         for task in tasks
     )
 
@@ -1330,7 +1330,7 @@ def test_table_continued_on_the_next_page_counts_as_one_table(monkeypatch, tmp_p
 
     checks = {check["check"]: check for check in report["checks"]}
     assert checks["table_coverage"]["status"] == ("pass" if joined else "warning")
-    risk = next(task for task in tasks if task["title"] == "Review complex table semantics")
+    risk = next(task for task in tasks if "table_review_targets" in task["metadata"])
     reviewed = [target["table_review_id"] for target in risk["metadata"]["table_review_targets"]]
     assert reviewed == (["review-0"] if joined else ["review-0", "review-1"])
 
