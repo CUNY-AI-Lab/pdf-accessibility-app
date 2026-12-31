@@ -652,44 +652,6 @@ async def test_concurrent_runner_database_initialization_makes_every_table(tmp_p
         await asyncio.gather(*(engine.dispose() for engine, _ in databases))
 
 
-def test_local_docling_transition_contract():
-    allowed = {("ready", "original"), ("original", "repairing"), ("original", "succeeded"),
-               ("repairing", "repaired"), ("repairing", "failed"),
-               ("repaired", "succeeded"), ("repaired", "failed")}
-    _assert_transitions(docling_io.LocalDoclingPhase, allowed,
-        lambda s: docling_io.LocalDoclingConversion(phase=s), lambda a, t: a.transition(t))
-
-
-@pytest.mark.parametrize("original_ok,repair_ok,repaired_ok", [(True, False, False), (False, True, True),
-                                                              (False, False, False), (False, True, False)])
-def test_local_docling_original_then_at_most_one_repaired_conversion(original_ok, repair_ok, repaired_ok, tmp_path):
-    source, repaired = tmp_path / "source.pdf", tmp_path / "repaired.pdf"
-    calls = []
-    def convert(path):
-        calls.append(path)
-        if (path == source and original_ok) or (path == repaired and repaired_ok):
-            return {"converted": str(path)}
-        raise RuntimeError("conversion failed")
-    repairs = []
-    def repair(first, second):
-        repairs.append((first, second))
-        return repair_ok
-    conversion = docling_io.LocalDoclingConversion()
-    if original_ok or (repair_ok and repaired_ok):
-        result, path = conversion.run(convert, repair, source, repaired)
-        assert path == (source if original_ok else repaired)
-        assert result == {"converted": str(path)}
-        assert conversion.phase is docling_io.LocalDoclingPhase.SUCCEEDED
-    else:
-        with pytest.raises(RuntimeError):
-            conversion.run(convert, repair, source, repaired)
-        assert conversion.phase is docling_io.LocalDoclingPhase.FAILED
-    assert calls == ([source, repaired] if not original_ok and repair_ok else [source])
-    assert len(repairs) == (0 if original_ok else 1)
-    with pytest.raises(ValueError):
-        conversion.run(convert, repair, source, repaired)
-
-
 @pytest.mark.asyncio
 async def test_docling_concurrent_reuse_is_rejected_before_a_second_submission():
     entered = asyncio.Event()

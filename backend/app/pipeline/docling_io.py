@@ -33,10 +33,8 @@ import asyncio
 import contextvars
 import logging
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -338,60 +336,3 @@ class DoclingConversion:
         except Exception as exc:
             self.transition(DoclingPhase.FAILED)
             raise RuntimeError(f"Docling {self.phase.value} (task {self.task_id}): {exc}") from exc
-
-
-class LocalDoclingPhase(Enum):
-    READY = "ready"
-    ORIGINAL = "original"
-    REPAIRING = "repairing"
-    REPAIRED = "repaired"
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-
-
-_LOCAL_DOCLING_TRANSITIONS = {
-    LocalDoclingPhase.READY: {LocalDoclingPhase.ORIGINAL},
-    LocalDoclingPhase.ORIGINAL: {LocalDoclingPhase.REPAIRING, LocalDoclingPhase.SUCCEEDED},
-    LocalDoclingPhase.REPAIRING: {LocalDoclingPhase.REPAIRED, LocalDoclingPhase.FAILED},
-    LocalDoclingPhase.REPAIRED: {LocalDoclingPhase.SUCCEEDED, LocalDoclingPhase.FAILED},
-    LocalDoclingPhase.SUCCEEDED: set(),
-    LocalDoclingPhase.FAILED: set(),
-}
-
-
-@dataclass
-class LocalDoclingConversion:
-    phase: LocalDoclingPhase = LocalDoclingPhase.READY
-
-    def transition(self, target: LocalDoclingPhase) -> None:
-        if target not in _LOCAL_DOCLING_TRANSITIONS[self.phase]:
-            raise ValueError(f"Illegal local Docling transition: {self.phase.value} -> {target.value}")
-        self.phase = target
-
-    def run(
-        self, convert: Callable[[Path], Any], repair: Callable[[Path, Path], bool],
-        source: Path, repaired: Path,
-    ) -> tuple[Any, Path]:
-        self.transition(LocalDoclingPhase.ORIGINAL)
-        try:
-            result = convert(source)
-        except Exception:
-            self.transition(LocalDoclingPhase.REPAIRING)
-            try:
-                repair_succeeded = repair(source, repaired)
-            except Exception:
-                self.transition(LocalDoclingPhase.FAILED)
-                raise
-            if not repair_succeeded:
-                self.transition(LocalDoclingPhase.FAILED)
-                raise
-            self.transition(LocalDoclingPhase.REPAIRED)
-            try:
-                result = convert(repaired)
-            except Exception:
-                self.transition(LocalDoclingPhase.FAILED)
-                raise
-            self.transition(LocalDoclingPhase.SUCCEEDED)
-            return result, repaired
-        self.transition(LocalDoclingPhase.SUCCEEDED)
-        return result, source

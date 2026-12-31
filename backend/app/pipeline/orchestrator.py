@@ -955,8 +955,6 @@ async def _run_pipeline(
                 classified_language=classification.detected_language if ocr_text else None,
             )
             structure.document_json = apply_author_structure(structure.document_json, author_evidence)
-            if structure.processed_pdf_path:
-                working_pdf = structure.processed_pdf_path
 
             toc_intelligence_assist = {
                 "attempted": False,
