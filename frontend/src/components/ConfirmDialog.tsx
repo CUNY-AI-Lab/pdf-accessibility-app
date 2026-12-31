@@ -43,8 +43,9 @@ export default function ConfirmDialog({
   }, [open]);
 
   const handleClose = () => {
-    // The close event fires when the dialog is dismissed via Escape or .close()
-    if (open && !confirmPending) onCancel();
+    // The close event fires when the dialog is dismissed via Escape or .close(),
+    // but later: by then the dialog may be open again, for another question.
+    if (open && !dialogRef.current?.open && !confirmPending) onCancel();
   };
 
   return (
@@ -69,18 +70,19 @@ export default function ConfirmDialog({
         )}
       </div>
       <div className="flex justify-end gap-3 px-6 pb-6">
+        {/* Not `disabled` while waiting: that would drop focus out of the dialog. */}
         <button
           type="button"
-          onClick={onCancel}
-          disabled={confirmPending}
+          onClick={() => { if (!confirmPending) onCancel(); }}
+          aria-disabled={confirmPending}
           className="btn btn-secondary"
         >
           {cancelLabel}
         </button>
         <button
           type="button"
-          onClick={onConfirm}
-          disabled={confirmPending}
+          onClick={() => { if (!confirmPending) onConfirm(); }}
+          aria-disabled={confirmPending}
           className="btn btn-danger"
         >
           {confirmPending ? `${confirmLabel}...` : confirmLabel}

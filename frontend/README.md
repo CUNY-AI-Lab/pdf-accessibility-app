@@ -31,12 +31,13 @@ The UI is organized around three questions:
 2. what did the app change automatically?
 3. do I want to spot-check any visible items?
 
-That is why the frontend separates:
-- outcome summary
-- technical report
-- optional visible follow-up
+A finished page opens on the result and its downloads. Progress shows only while
+a PDF waits or runs. "Technical details" is folded away and holds the validator's
+findings and the comparison with the original. The reading order, table, form and
+font checks are shown on the review page when they found something to look at.
 
-The frontend intentionally does not surface PDF-structural mechanics. Reading order internals, table header indexing, font repair, widget cleanup, and similar pipeline decisions stay system-owned and off-screen.
+The pages say "PDF" for what a person uploads, "image" for a figure, and "Needs
+fixes" for `manual_remediation`.
 
 ## Session Behavior
 
@@ -83,7 +84,13 @@ Use `announce()` from `src/state/announcer.ts` for a change that people would
 otherwise only see. When an action removes or disables the focused control, move
 focus to the next useful one.
 
-Vite proxies API and health requests to the dev Worker at
+Call `useUnsavedWork(true)` while a page holds something a person would lose. It
+covers a closed tab, a sign-in that ends, and links and Back inside the app;
+`LeaveGuard` asks. Use `DownloadLink` for every download. It asks the API whether
+the file is there before the browser starts, because a browser saves an error
+under the PDF's name.
+
+Vite proxies API requests to the dev Worker at
 `http://127.0.0.1:8791/pdf-accessibility`. `VITE_DEV_PROXY_TARGET` overrides
 the Worker origin. Requests with `VITE_APP_BASE_PATH=/pdf-accessibility/`
 preserve that prefix; root-path development adds the Worker prefix. The
@@ -93,9 +100,11 @@ write requests, set the dev Worker's `CAIL_CANONICAL_ORIGIN` to the Vite origin.
 ## Current review surface
 
 The UI supports:
-- figure-semantics QA controls to keep a decision, undo a decision, or retry a figure decision
-- optional visible checks for generated alt text
-- optional visible checks for annotation and link descriptions
-- manual-remediation pages with current-PDF and report downloads
+- keeping, undoing, editing or asking again for an image's description, or marking the image as decorative
+- editing several descriptions and applying them together
+- marking issues as resolved, and reopening them
+- optional checks for annotation and link descriptions, reading order, tables, forms and fonts
+- downloads of the current PDF and report while a PDF needs fixes
+- checking a copy that a person repaired in another tool
 
 The frontend is intentionally not the source of truth for remediation logic. It renders output state and optional review context while the backend owns remediation, trust gating, and persistence.

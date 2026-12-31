@@ -22,8 +22,6 @@ export type StepName =
 export interface PipelineStep {
   step_name: string;
   status: string;
-  started_at?: string;
-  completed_at?: string;
   error?: string;
   result?: Record<string, unknown>;
 }
@@ -34,10 +32,9 @@ export interface Job {
   original_filename: string;
   status: string;
   classification?: "scanned" | "digital" | "mixed" | "ocr_scan";
-  ocr_language?: string;
   page_count?: number;
   file_size_bytes?: number;
-  /** How many files go before this one, while it waits. */
+  /** How many PDFs go before this one, while it waits. */
   ahead?: number | null;
   /** It waits, and nothing is running that could take it. */
   stalled?: boolean;
@@ -51,7 +48,6 @@ export interface Job {
   has_repair_check?: boolean;
   /** Held for issues that a person has since marked as resolved, every one. */
   issues_resolved?: boolean;
-  created_at: string;
   updated_at: string;
   steps: PipelineStep[];
 }
@@ -110,13 +106,16 @@ export interface ValidationReport {
   standard?: string;
   validator?: string;
   generated_at?: string;
-  baseline?: Record<string, unknown>;
   violations: ValidationViolation[];
   changes?: ValidationChange[];
   summary: Record<string, number>;
   remediation?: Record<string, unknown>;
   fidelity?: Record<string, unknown>;
   tagging?: Record<string, unknown>;
-  claims?: Record<string, unknown>;
 }
 
+/** What the check found in a copy a person fixed themselves. */
+export interface RepairCheck {
+  compliant: boolean;
+  page_count: number;
+}

@@ -31,6 +31,9 @@ JOB_TOKEN_HEADER = "x-pdf-job-token"
 CONVERSATION_HEADER = "x-pdf-conversation"
 TASK_KINDS = frozenset({"process", "review", "sync"})
 # Counterpart: worker/src/contract.ts.
+# Reviews added since undo, revise and edit. The Worker keeps one of these back
+# from a runner that does not name it.
+REVIEW_ACTIONS = ["batch_edit", "check_repair", "mark_decorative"]
 # R2 errors and dropped connections can last 15 s (issue #90). Five tries,
 # 2, 4, 8 and 16 s apart, ride out half a minute; the task deadline still wins.
 TRANSFER_ATTEMPTS = 5
@@ -166,7 +169,7 @@ class WorkerClient:
 
     async def claim(self, runner_id: str) -> Task | None:
         response = await self._client.post(
-            "/claim", json={"runner": runner_id, "review_actions": ["batch_edit", "check_repair"]},
+            "/claim", json={"runner": runner_id, "review_actions": REVIEW_ACTIONS},
         )
         if response.status_code == 204:
             return None

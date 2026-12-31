@@ -30,11 +30,10 @@ export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 const UPLOAD_RENEW_MS = 30_000;
 
 const DETAILS = {
-  notFound: "Job not found",
+  notFound: "PDF not found",
   inspection: "Current output is not available for inspection",
-  surface:
-    "In-app review is only available after the app reaches a complete or manual-remediation output.",
-  stale: "This figure decision is no longer pending review. Refresh to see the latest job state.",
+  surface: "This PDF can be reviewed once it has finished.",
+  stale: "This image was changed since the page was opened. Reload the page to see how it is now.",
   perPerson:
     `You already have ${LIMITS.activePerPerson} PDFs waiting or being worked on. Upload more as those finish.`,
   global: "The line is full right now. Try again after some PDFs finish.",
@@ -44,9 +43,10 @@ const DETAILS = {
 };
 
 const ACTION_REPLIES = {
-  undo: { status: "undone", message: "Undid the applied figure decision and restarted accessibility processing." },
-  revise: { status: "reopened", message: "Retried the figure decision and restarted accessibility processing." },
-  edit: { status: "edited", message: "Saved the edited figure description and restarted accessibility processing." },
+  undo: { status: "undone", message: "Put the image back as it was before. The PDF is being updated." },
+  revise: { status: "reopened", message: "Asked the AI again. The PDF is being updated." },
+  edit: { status: "edited", message: "Saved the description. The PDF is being updated." },
+  mark_decorative: { status: "edited", message: "Marked the image as decorative. The PDF is being updated." },
 };
 
 function outputReady(job: JobRecord): boolean {
@@ -62,7 +62,7 @@ export async function handleApi(request: Request, env: Env, path: string, person
 
   if (parts.length === 1) {
     if (method === "POST") return upload(request, env, person, now);
-    if (method === "GET") return listJobs(request, env, person);
+    if (method === "GET") return listJobs(env, person);
     return detail(405, "Method Not Allowed");
   }
   if (parts.length === 3 && parts[1] === "download" && parts[2] === "batch-report.html" && method === "GET") {
@@ -221,12 +221,9 @@ function signIn({ gatewayJwt, gatewayExpiresAt }: Person): SignIn {
   return { gatewayJwt, gatewayExpiresAt };
 }
 
-async function listJobs(request: Request, env: Env, person: Person): Promise<Response> {
-  const status = new URL(request.url).searchParams.get("status");
-  const records = (await jobBoard(env).listJobs(person.subject, signIn(person))).filter((job) => status === null || job.status === status);
-  const listed = await Promise.all(records.map((job) => jobResponse(env, job, false)));
-  // Asking for what needs fixes leaves out what a person has already been through.
-  const jobs = status === "manual_remediation" ? listed.filter((job) => job["issues_resolved"] !== true) : listed;
+async function listJobs(env: Env, person: Person): Promise<Response> {
+  const records = await jobBoard(env).listJobs(person.subject, signIn(person));
+  const jobs = await Promise.all(records.map((job) => jobResponse(env, job, false)));
   const signInEnding = credentialEligibility("process", person.gatewayJwt, person.gatewayExpiresAt, Date.now()) !== "queue_eligible";
   return json({ jobs, total: jobs.length, sign_in_ending: signInEnding });
 }
@@ -396,14 +393,16 @@ async function changeAction(
   verb: string,
   now: number,
 ): Promise<Response> {
-  if (!["keep", "undo", "revise", "edit"].includes(verb)) return detail(404, "Not Found");
+  if (!["keep", "undo", "revise", "edit", "mark-decorative"].includes(verb)) return detail(404, "Not Found");
   if (!outputReady(job)) return detail(409, DETAILS.surface);
   const change =
     findChange(await appliedChanges(env, job), changeId) ?? findChange(await figureChanges(env, job), changeId);
-  if (change === null) return detail(404, "Applied change not found");
+  if (change === null) return detail(404, DETAILS.stale);
   const board = jobBoard(env);
 
-  if (verb === "edit") {
+  // A person may settle an image themselves whether or not it waits for review.
+  const settles = verb === "edit" || verb === "mark-decorative";
+  if (settles) {
     if (change.review_status !== "pending_review" && change.review_status !== "kept") return detail(409, DETAILS.stale);
   } else if (change.review_status !== "pending_review") {
     return detail(409, DETAILS.stale);
@@ -411,15 +410,12 @@ async function changeAction(
 
   if (verb === "keep") {
     const updated = await board.setOverride(person.subject, job.id, "changes", changeId, now);
-    return json({ status: "kept", message: "Kept this figure decision.", job_status: updated?.status ?? job.status });
+    return json({ status: "kept", message: "Kept.", job_status: updated?.status ?? job.status });
   }
 
   let action: ReviewAction = { type: "undo", change_id: changeId };
-  if (verb === "revise" || verb === "edit") {
-    if (change.change_type !== "figure_semantics") {
-      return detail(400, `This change type cannot be ${verb === "edit" ? "edited" : "revised"} in the app.`);
-    }
-  }
+  if (verb !== "undo" && change.change_type !== "figure_semantics") return detail(400, "This change cannot be made in the app.");
+  if (verb === "mark-decorative") action = { type: "mark_decorative", change_id: changeId };
   if (verb === "revise") {
     const body = reviseRequestSchema.safeParse(await request.json().catch(() => null));
     if (!body.success) return detail(422, "Invalid request body");
@@ -430,7 +426,7 @@ async function changeAction(
     const body = editRequestSchema.safeParse(await request.json().catch(() => null));
     if (!body.success) return detail(422, "Invalid request body");
     const text = body.data.text.trim();
-    if (text === "") return detail(400, "Alt text cannot be empty.");
+    if (text === "") return detail(400, "Write what the image shows first.");
     action = { type: "edit", change_id: changeId, text };
   }
 

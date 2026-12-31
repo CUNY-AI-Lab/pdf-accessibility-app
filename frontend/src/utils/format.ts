@@ -1,3 +1,5 @@
+import type { Job } from "../types";
+
 /**
  * Returns the singular form if count is 1, otherwise the plural form.
  * If no explicit plural is provided, appends "s" to the singular.
@@ -8,6 +10,11 @@ export function pluralize(
   plural?: string,
 ): string {
   return count === 1 ? singular : (plural ?? `${singular}s`);
+}
+
+/** "1 PDF", "3 PDFs", "0 pages". */
+export function countOf(count: number, singular: string, plural?: string): string {
+  return `${count} ${pluralize(count, singular, plural)}`;
 }
 
 /**
@@ -24,9 +31,14 @@ export function formatCost(dollars: number): string {
   return dollars < 0.01 ? "less than $0.01" : `about $${dollars.toFixed(2)}`;
 }
 
-export function formatClassification(classification: string): string {
+function formatClassification(classification: string): string {
   if (classification === "ocr_scan") return "OCR scan";
   return classification.charAt(0).toUpperCase() + classification.slice(1);
+}
+
+/** The size, length and kind of a PDF, as far as they are known: "2.3 MB · 12 pages · Digital". */
+export function jobFacts({ file_size_bytes: size, page_count: pages, classification }: Job): string {
+  return [size && formatBytes(size), pages && countOf(pages, "page"), classification && formatClassification(classification)].filter(Boolean).join(" · ");
 }
 
 /**

@@ -2,24 +2,41 @@ import { useEffect, useRef } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import Announcer from "./Announcer";
 import ConnectionNotice from "./ConnectionNotice";
+import LeaveGuard from "./LeaveGuard";
 
 const NAV_LINK = "px-3 py-1.5 rounded-lg text-sm font-medium transition-colors no-underline";
 const navLinkClass = ({ isActive }: { isActive: boolean }) =>
-  `${NAV_LINK} ${isActive ? "bg-accent-light text-accent-deep" : "text-ink-muted hover:text-ink hover:bg-tint"}`;
+  `${NAV_LINK} ${isActive ? "bg-accent-light text-accent-deep forced-colors:underline" : "text-ink-muted hover:text-ink hover:bg-tint"}`;
+
+/** A file dropped outside the drop zone would replace the app with the browser's own PDF viewer. A file field takes one by itself. */
+function refuseStrayDrop(event: DragEvent) {
+  if (!event.dataTransfer?.types.includes("Files")) return;
+  if (event.target instanceof HTMLInputElement && event.target.type === "file") return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "none";
+}
 
 export default function Layout() {
   const { pathname } = useLocation();
   const main = useRef<HTMLElement>(null);
   const previousPath = useRef(pathname);
   useEffect(() => {
-    const title = pathname === "/" ? "Upload" : pathname === "/dashboard" ? "Dashboard" : pathname.endsWith("/review") ? "Review" : pathname.startsWith("/jobs/") ? "Job details" : "Page not found";
+    const title = pathname === "/" ? "Upload" : pathname === "/dashboard" ? "Dashboard" : pathname.endsWith("/review") ? "Review" : pathname.startsWith("/jobs/") ? "PDF" : "Page not found";
     document.title = `${title} · PDF Accessibility`;
     if (previousPath.current !== pathname) main.current?.focus();
     previousPath.current = pathname;
   }, [pathname]);
+  useEffect(() => {
+    window.addEventListener("dragover", refuseStrayDrop);
+    window.addEventListener("drop", refuseStrayDrop);
+    return () => {
+      window.removeEventListener("dragover", refuseStrayDrop);
+      window.removeEventListener("drop", refuseStrayDrop);
+    };
+  }, []);
   return (
     <div className="min-h-screen flex flex-col">
-      <a className="sr-only focus:not-sr-only" href="#main-content">Skip to main content</a>
+      <a className="btn btn-primary fixed left-4 top-4 z-60 not-focus:sr-only" href="#main-content">Skip to main content</a>
       <section aria-label="Beta notice" className="bg-accent-deep text-white text-center text-xs py-1.5 px-4">
         This tool is in beta. Check each PDF before you share it.
       </section>
@@ -31,7 +48,7 @@ export default function Layout() {
             <img
               src={`${import.meta.env.BASE_URL}cuny-ai-lab-logo.png`}
               alt="CUNY AI Lab"
-              className="h-7 sm:h-9 w-auto"
+              className="h-7 sm:h-9 w-auto forced-color-adjust-none forced-colors:bg-white"
             />
             <span className="sm:border-l border-line sm:pl-4 font-display text-base sm:text-lg leading-tight font-semibold text-heading">
               PDF Accessibility
@@ -45,7 +62,7 @@ export default function Layout() {
             <NavLink to="/dashboard" className={navLinkClass}>
               Dashboard
             </NavLink>
-            <a href="/" className={`${NAV_LINK} ml-2 border border-line text-ink hover:bg-tint`}>
+            <a href="/" className={`${NAV_LINK} sm:ml-2 border border-line text-ink hover:bg-tint`}>
               All Tools
             </a>
           </nav>
@@ -73,6 +90,7 @@ export default function Layout() {
           </a>
         </p>
       </footer>
+      <LeaveGuard />
       <Announcer />
     </div>
   );

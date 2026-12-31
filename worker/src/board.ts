@@ -670,16 +670,16 @@ export class JobBoard extends DurableObject<Env> {
     return updated === null ? null : toRecord(updated);
   }
 
-  /** Queue undo, revise, or edit; the job shows as processing until it finishes. */
+  /** Queue a review action; the job shows as processing until it finishes. */
   async queueReview(owner: string, id: string, action: ReviewAction, gatewayJwt: string, gatewayExpiresAt: number, now: number): Promise<QueueResult> {
     const row = this.owned(owner, id);
-    if (row === null) return { ok: false, status: 404, detail: "Job not found" };
-    if ((action.type === "batch_edit" || action.type === "check_repair") && new Date(row.updated_at).toISOString() !== action.updated_at) return { ok: false, status: 409, detail: "The output changed while you edited. Review the latest output." };
+    if (row === null) return { ok: false, status: 404, detail: "PDF not found" };
+    if ((action.type === "batch_edit" || action.type === "check_repair") && new Date(row.updated_at).toISOString() !== action.updated_at) return { ok: false, status: 409, detail: "This PDF changed while you were working on it. Reload the page to see how it is now." };
     if (!OUTPUT_READY_STATUSES.includes(row.status) || row.task_kind === "process" || row.task_kind === "review" || row.pending_review_json !== null) {
       return {
         ok: false,
         status: 409,
-        detail: "Accessibility processing is already running for this PDF. Refresh to see the latest status.",
+        detail: "This PDF is already being worked on. Try again when that has finished.",
       };
     }
     if (credentialEligibility("review", gatewayJwt, gatewayExpiresAt, now) !== "queue_eligible") return { ok: false, status: 401, detail: MESSAGES.signInTooShort };
@@ -692,7 +692,7 @@ export class JobBoard extends DurableObject<Env> {
       const stored = this.sql.exec(`SELECT u.id FROM uploads u JOIN upload_writes w ON u.id = w.id
         WHERE u.id = ? AND u.owner = ? AND u.state = 'stored' AND u.expires > ? AND w.prefix = ?`,
         action.upload_id, owner, now, prefix).toArray();
-      if (!stored.length) return { ok: false, status: 409, detail: "Repair upload expired" };
+      if (!stored.length) return { ok: false, status: 409, detail: "Your copy took too long to arrive. Send it again." };
       this.sql.exec("DELETE FROM uploads WHERE id = ?", action.upload_id);
       this.sql.exec("DELETE FROM upload_writes WHERE id = ?", action.upload_id);
     }
@@ -780,7 +780,8 @@ export class JobBoard extends DurableObject<Env> {
   /**
    * Give a runner the first task in the line that it can take. An upload
    * waits, and lets others by, while as many as may run are running, in all
-   * or for its owner.
+   * or for its owner. A review action added after the first three goes only to
+   * a runner that names it in `reviewActions` (backend/app/runner/client.py).
    */
   async claim(now: number, reviewActions: string[] = []): Promise<ClaimedTask | null> {
     this.sql.exec("UPDATE runner_contact SET asked_at = ? WHERE asked_at <= ?", now, now - MINUTE);
@@ -789,7 +790,7 @@ export class JobBoard extends DurableObject<Env> {
     for (;;) {
       const row = this.rows(
         `WITH ${LINE} SELECT queued.* FROM line JOIN jobs AS queued ON queued.id = line.id
-         WHERE (COALESCE(json_extract(queued.task_action_json, '$.type'), '') NOT IN ('batch_edit', 'check_repair')
+         WHERE (COALESCE(json_extract(queued.task_action_json, '$.type'), '') NOT IN ('batch_edit', 'check_repair', 'mark_decorative')
              OR json_extract(queued.task_action_json, '$.type') IN (SELECT value FROM json_each(?)))
            AND (? OR NOT EXISTS (SELECT 1 FROM json_each(queued.files_json) WHERE value = 'repair.pdf'))
            AND NOT (queued.task_kind = 'process' AND (

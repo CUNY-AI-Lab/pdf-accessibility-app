@@ -54,3 +54,18 @@ export function previewPagesForTask(task: ReviewTask): number[] {
 
   return Array.from(pages).sort((a, b) => a - b).slice(0, 3);
 }
+
+/** Two of the checks describe how they work. For those the page says what to do. */
+export function taskDetail(task: ReviewTask): string {
+  if (task.metadata.grounded_text_candidate) return "Compare these words with the page.";
+  if (task.task_type === "reading_order" && !task.blocking) return "The reading order may differ from the page. Listen to a page or two to check.";
+  return task.detail;
+}
+
+/** Words in the PDF that look unlike what is printed on the page. */
+export function suspiciousWords(task: ReviewTask): { page: number; stored: string; printed: string }[] {
+  const blocks = task.metadata.flagged_blocks;
+  if (!Array.isArray(blocks)) return [];
+  return blocks.flatMap(({ page, native_text_candidate: stored, ocr_text_candidate: printed }: Record<string, unknown>) =>
+    typeof page === "number" && typeof stored === "string" && typeof printed === "string" ? [{ page, stored, printed }] : []);
+}

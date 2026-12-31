@@ -29,7 +29,7 @@ function followUpNotes(task: ReviewTask): string[] {
     const brokenLinks = Array.isArray(task.metadata?.broken_links) ? task.metadata.broken_links.length : 0;
     return [
       poorLinks > 0
-        ? `${poorLinks} ${pluralize(poorLinks, "link")} ${pluralize(poorLinks, "uses", "use")} non-descriptive text.`
+        ? `${poorLinks} ${pluralize(poorLinks, "link")} ${pluralize(poorLinks, "uses", "use")} words that don't say where it goes.`
         : "",
       brokenLinks > 0
         ? `${brokenLinks} internal ${pluralize(brokenLinks, "link")} ${pluralize(brokenLinks, "is", "are")} broken.`
@@ -42,10 +42,10 @@ function followUpNotes(task: ReviewTask): string[] {
     const captionBackedAlt = metadataNumber(task, "caption_backed_alt");
     return [
       machineOnlyAlt > 0
-        ? `${machineOnlyAlt} generated figure ${pluralize(machineOnlyAlt, "description")} ${pluralize(machineOnlyAlt, "was", "were")} auto-approved without human edits.`
+        ? `${machineOnlyAlt} image ${pluralize(machineOnlyAlt, "description")} written by AI ${pluralize(machineOnlyAlt, "has", "have")} not been looked over by a person.`
         : "",
       captionBackedAlt > 0
-        ? `${captionBackedAlt} figure ${pluralize(captionBackedAlt, "description")} matched visible caption text.`
+        ? `${captionBackedAlt} image ${pluralize(captionBackedAlt, "description")} ${pluralize(captionBackedAlt, "matches", "match")} the caption on the page.`
         : "",
     ].filter((item) => item.length > 0);
   }
@@ -67,10 +67,10 @@ export default function ReviewTaskCard({ jobId, task }: ReviewTaskCardProps) {
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <span className="rounded-full bg-accent-light px-2 py-1 text-xs font-medium text-accent-deep">
-            Optional Check
+            Optional
           </span>
           <span className="rounded-full bg-tint px-2 py-1 text-xs text-ink-muted">
-            {task.source === "validation" ? "Validation" : "Content"}
+            {task.source === "validation" ? "Rules" : "Content"}
           </span>
         </div>
       </div>

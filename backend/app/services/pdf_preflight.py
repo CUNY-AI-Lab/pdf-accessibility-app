@@ -365,10 +365,10 @@ def _too_large(
     reasons: list[str], report: PdfUploadPreflightReport | None = None
 ) -> PdfUploadPreflightError:
     return PdfUploadPreflightError(
-        "This PDF is too large or image-heavy for self-service processing: "
+        "This PDF is too large, or its images are, for the app to work on: "
         + "; ".join(reasons)
-        + ". Split it into smaller sections, downsample scan images, "
-        "or contact the CUNY AI Lab for assisted remediation.",
+        + ". Split it into parts, or save it with smaller images, then upload it again. "
+        "The CUNY AI Lab can also help.",
         report=report,
     )
 
@@ -421,7 +421,11 @@ def preflight_pdf_upload(path: Path, *, settings: Any) -> PdfUploadPreflightRepo
     total_workload = max(report.total_image_pixels, report.total_workload_image_pixels)
 
     if report.page_count > max_pages:
-        reasons.append(f"{report.page_count} pages exceeds the {max_pages}-page limit")
+        raise PdfUploadPreflightError(
+            f"This PDF has {report.page_count} pages. The limit is {max_pages}. "
+            "Split it into parts and upload each one.",
+            report=report,
+        )
     if report.max_page_render_pixels > max_page_render_pixels:
         reasons.append(
             f"the largest page would render at {_megapixels(report.max_page_render_pixels)}, "
@@ -439,27 +443,24 @@ def preflight_pdf_upload(path: Path, *, settings: Any) -> PdfUploadPreflightRepo
         )
     if report.image_heavy_pages > max_image_heavy_pages:
         reasons.append(
-            f"{report.image_heavy_pages} image-heavy pages exceeds the "
-            f"{max_image_heavy_pages}-page self-service limit"
+            f"{report.image_heavy_pages} pages are large images, above the "
+            f"{max_image_heavy_pages}-page limit"
         )
     if (
         report.is_ocr_scan_like
         and report.total_image_pixels > max_ocr_scan_total_image_pixels
     ):
         reasons.append(
-            "this OCR/Paper Capture PDF embeds "
-            f"{_megapixels(report.total_image_pixels)} of scan image data, "
-            f"above the {_megapixels(max_ocr_scan_total_image_pixels)} "
-            "self-service limit"
+            f"its scanned pages hold {_megapixels(report.total_image_pixels)} of images, "
+            f"above the {_megapixels(max_ocr_scan_total_image_pixels)} limit"
         )
     if (
         report.is_ocr_scan_like
         and report.image_heavy_pages > max_ocr_scan_image_heavy_pages
     ):
         reasons.append(
-            f"this OCR/Paper Capture PDF has {report.image_heavy_pages} "
-            "image-heavy pages, above the "
-            f"{max_ocr_scan_image_heavy_pages}-page self-service limit"
+            f"{report.image_heavy_pages} of its pages are large scans, above the "
+            f"{max_ocr_scan_image_heavy_pages}-page limit"
         )
 
     if reasons:

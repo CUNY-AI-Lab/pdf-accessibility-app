@@ -8,7 +8,7 @@ import { MAX_UPLOAD_BYTES } from "../state/upload";
 import UploadPage from "./UploadPage";
 
 let host: HTMLDivElement, root: Root;
-const network = vi.fn(async (url: string) => url.endsWith("/health") ? Response.json({ status: "ok" }) : Response.json({ jobs: [{ id: "job-1" }] }));
+const network = vi.fn<(url: string) => Promise<Response>>(async () => Response.json({ jobs: [{ id: "job-1" }] }));
 const uploads = () => network.mock.calls.map(([url]) => url).filter((url) => url.includes("/api/jobs"));
 
 function pdf(name: string, size: number) {
@@ -36,17 +36,9 @@ function button(name: string): HTMLButtonElement {
 }
 /** Chooses files through the drop zone's file picker. */
 function pick(...files: File[]) {
-  let input: HTMLInputElement | undefined;
-  const original = document.createElement.bind(document);
-  const spy = vi.spyOn(document, "createElement").mockImplementation((tag, options) => {
-    const node = original(tag, options);
-    if (tag === "input") input = node as HTMLInputElement;
-    return node;
-  });
-  act(() => dropzone().click());
-  spy.mockRestore();
-  Object.defineProperty(input!, "files", { value: files });
-  act(() => input!.dispatchEvent(new Event("change")));
+  const input = host.querySelector("input")!;
+  Object.defineProperty(input, "files", { value: files, configurable: true });
+  act(() => { input.dispatchEvent(new Event("change", { bubbles: true })); });
 }
 function remove(name: string) {
   const control = button(`Remove ${name}`);
@@ -69,17 +61,18 @@ it("shows the upload limit on the drop zone", () => {
   expect(dropzone().textContent).toContain("100 MB");
 });
 
-it("refuses an oversized file before any upload request and sends only the files within the limit", async () => {
+it("refuses an oversized or Word file before any upload request and sends only the PDFs within the limit", async () => {
   render();
-  pick(pdf("big.pdf", MAX_UPLOAD_BYTES + 1));
-  expect(host.querySelector("[role=alert]")?.textContent).toContain("100 MB");
-  expect(button("Start Processing").disabled).toBe(true);
-  act(() => button("Start Processing").click());
-  expect(network).not.toHaveBeenCalled();
+  pick(pdf("big.pdf", MAX_UPLOAD_BYTES + 1), new File(["words"], "syllabus.docx"));
+  expect(host.textContent).toContain("Over the 100 MB limit");
+  expect(host.textContent).toContain("Not a PDF");
+  expect(button("Start processing").disabled).toBe(true);
+  act(() => button("Start processing").click());
+  expect(uploads()).toEqual([]);
 
   pick(pdf("small.pdf", 1024));
-  expect(button("Start Processing").disabled).toBe(false);
-  await act(async () => button("Start Processing").click());
+  expect(button("Start processing").disabled).toBe(false);
+  await act(async () => button("Start processing").click());
   expect(uploads()).toEqual(["/api/jobs?filename=small.pdf"]);
   expect(host.querySelector("[data-route=job]")).not.toBeNull();
 });
@@ -88,12 +81,23 @@ it("removes refused and selected files and moves focus to the next control", () 
   render();
   pick(pdf("a.pdf", 1024), pdf("big.pdf", MAX_UPLOAD_BYTES + 1), pdf("c.pdf", 1024));
   remove("big.pdf");
-  expect(host.querySelector("[role=alert]")).toBeNull();
+  expect(host.textContent).not.toContain("big.pdf");
   expect(document.activeElement).toBe(button("Remove c.pdf"));
   remove("c.pdf");
   expect(document.activeElement).toBe(button("Remove a.pdf"));
   remove("a.pdf");
   expect(host.querySelector("[aria-label^=Remove]")).toBeNull();
   expect(document.activeElement).toBe(dropzone());
-  expect(network).not.toHaveBeenCalled();
+  expect(uploads()).toEqual([]);
+});
+
+it("asks for a file again when it was changed after it was chosen, without trying to send it", async () => {
+  render();
+  const file = pdf("a.pdf", 1024);
+  // What a browser does with a file that is no longer as it was.
+  file.slice = () => Object.assign(new Blob(), { arrayBuffer: () => Promise.reject(new DOMException("gone", "NotReadableError")) });
+  pick(file);
+  await act(async () => button("Start processing").click());
+  expect(uploads()).toEqual([]);
+  expect(host.textContent).toContain("Choose it again");
 });

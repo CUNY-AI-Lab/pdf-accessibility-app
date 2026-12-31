@@ -1,5 +1,5 @@
 import type { ValidationChange, ValidationReport as ValidationReportType } from "../types";
-import { pluralize } from "../utils/format";
+import { countOf, pluralize } from "../utils/format";
 import { asBool, asNumber, asString } from "../utils/typeGuards";
 import { CheckIcon, WarningIcon } from "./Icons";
 
@@ -8,15 +8,24 @@ interface ValidationReportProps {
 }
 
 function statusLabel(status: ValidationChange["remediation_status"]): string {
-  if (status === "auto_remediated") return "Auto Remediated";
-  if (status === "manual_remediated") return "Manual Remediated";
-  return "Needs Remediation";
+  if (status === "auto_remediated") return "Fixed automatically";
+  if (status === "manual_remediated") return "Fixed by hand";
+  return "Needs fixes";
 }
 
 function statusTone(status: ValidationChange["remediation_status"]): string {
   if (status === "auto_remediated") return "bg-success-light text-success";
   if (status === "manual_remediated") return "bg-accent-light text-accent-deep";
   return "bg-warning-light text-warning";
+}
+
+/** The figures behind a check. What is nested deeper has no short form. */
+function plainMetrics(metrics: unknown): string {
+  const plain = (value: unknown): boolean => value !== null && (Array.isArray(value) ? value.length > 0 && value.every(plain) : typeof value !== "object");
+  return Object.entries(metrics && typeof metrics === "object" ? metrics : {})
+    .filter(([, value]) => plain(value))
+    .map(([key, value]) => `${key}=${Array.isArray(value) ? value.join(", ") : String(value)}`)
+    .join(" | ");
 }
 
 export default function ValidationReport({ report }: ValidationReportProps) {
@@ -97,13 +106,13 @@ export default function ValidationReport({ report }: ValidationReportProps) {
           <div>
             <h3 className="text-lg font-semibold">
               {report.compliant
-                ? "PDF/UA Compliant"
-                : "Issues Found"}
+                ? "Meets PDF/UA"
+                : "Issues found"}
             </h3>
             <p className="text-sm text-ink-muted">
               {report.violations.length === 0
-                ? "All validation checks passed."
-                : `${report.violations.length} ${pluralize(report.violations.length, "issue")} require attention.`}
+                ? "Every check passed."
+                : `${countOf(report.violations.length, "issue")} left to fix.`}
             </p>
           </div>
         </div>
@@ -112,23 +121,23 @@ export default function ValidationReport({ report }: ValidationReportProps) {
       {(baselineIssues !== null || postIssues !== null) && (
         <div className="card p-4">
           <h4 className="text-sm font-semibold text-ink mb-3">
-            Before/After Validation
+            Before and after
           </h4>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
             <div className="rounded-lg bg-tint px-3 py-2">
-              <p className="text-ink-muted text-xs">Baseline</p>
+              <p className="text-ink-muted text-xs">Before</p>
               <p className="text-ink mt-0.5">
                 {baselineIssues ?? "n/a"} {pluralize(baselineIssues ?? 0, "issue")}
               </p>
             </div>
             <div className="rounded-lg bg-tint px-3 py-2">
-              <p className="text-ink-muted text-xs">Remediated Output</p>
+              <p className="text-ink-muted text-xs">After</p>
               <p className="text-ink mt-0.5">
                 {postIssues ?? "n/a"} {pluralize(postIssues ?? 0, "issue")}
               </p>
             </div>
             <div className="rounded-lg bg-tint px-3 py-2">
-              <p className="text-ink-muted text-xs">Delta</p>
+              <p className="text-ink-muted text-xs">Difference</p>
               <p className="text-ink mt-0.5">
                 {autoFixedIssues !== null
                   ? `${autoFixedIssues} fixed automatically`
@@ -159,7 +168,7 @@ export default function ValidationReport({ report }: ValidationReportProps) {
       {(fidelityPassed !== null || fidelityChecks.length > 0) && (
         <div className="card p-4">
           <h4 className="text-sm font-semibold text-ink mb-3">
-            Quality Check
+            Comparison with the original
           </h4>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
             <div className="rounded-lg bg-tint px-3 py-2">
@@ -169,11 +178,11 @@ export default function ValidationReport({ report }: ValidationReportProps) {
                   ? "n/a"
                   : fidelityPassed
                     ? "Passed"
-                    : "Needs manual fixes"}
+                    : "Needs fixes"}
               </p>
             </div>
             <div className="rounded-lg bg-tint px-3 py-2">
-              <p className="text-ink-muted text-xs">Required Fixes</p>
+              <p className="text-ink-muted text-xs">Must be fixed</p>
               <p className="text-ink mt-0.5">{blockingTasks ?? "n/a"}</p>
             </div>
             <div className="rounded-lg bg-tint px-3 py-2">
@@ -187,10 +196,7 @@ export default function ValidationReport({ report }: ValidationReportProps) {
                 const status = asString(check.status) ?? "skip";
                 const message = asString(check.message) ?? "No detail available.";
                 const label = asString(check.check) ?? `check-${index}`;
-                const metrics =
-                  check.metrics && typeof check.metrics === "object"
-                    ? (check.metrics as Record<string, unknown>)
-                    : {};
+                const metrics = plainMetrics(check.metrics);
                 return (
                   <div
                     key={`${label}-${index}`}
@@ -218,13 +224,7 @@ export default function ValidationReport({ report }: ValidationReportProps) {
                       </span>
                     </div>
                     <p className="text-xs text-ink-muted mt-1">{message}</p>
-                    {Object.keys(metrics).length > 0 && (
-                      <p className="text-xs text-ink-muted mt-1 font-mono">
-                        {Object.entries(metrics)
-                          .map(([key, value]) => `${key}=${String(value)}`)
-                          .join(" | ")}
-                      </p>
-                    )}
+                    {metrics && <p className="text-xs text-ink-muted mt-1 font-mono wrap-anywhere">{metrics}</p>}
                   </div>
                 );
               })}
@@ -237,7 +237,7 @@ export default function ValidationReport({ report }: ValidationReportProps) {
         <div className="card overflow-hidden">
           <div className="px-4 py-3 border-b border-line bg-tint">
             <h4 className="text-sm font-semibold text-ink">
-              Issue History
+              What happened to each issue
             </h4>
           </div>
           <div className="divide-y divide-ink/5">
@@ -269,7 +269,7 @@ export default function ValidationReport({ report }: ValidationReportProps) {
                     {c.baseline_count} &rarr; {c.post_count}
                   </span>
                   {c.location && (
-                    <span className="text-xs text-ink-muted truncate">
+                    <span className="text-xs text-ink-muted wrap-anywhere">
                       {c.location}
                     </span>
                   )}
@@ -285,7 +285,7 @@ export default function ValidationReport({ report }: ValidationReportProps) {
         <div className="card overflow-hidden">
           <div className="px-4 py-3 border-b border-line bg-tint">
             <h4 className="text-sm font-semibold text-ink">
-              Validation Issues
+              Issues left
             </h4>
           </div>
           <div className="divide-y divide-ink/5">
@@ -322,11 +322,11 @@ export default function ValidationReport({ report }: ValidationReportProps) {
                     )}
                     {v.count > 1 && (
                       <span className="text-xs text-ink-muted">
-                        {v.count} occurrences
+                        {countOf(v.count, "time")}
                       </span>
                     )}
                     {v.location && (
-                      <span className="text-xs text-ink-muted truncate">
+                      <span className="text-xs text-ink-muted wrap-anywhere">
                         {v.location}
                       </span>
                     )}

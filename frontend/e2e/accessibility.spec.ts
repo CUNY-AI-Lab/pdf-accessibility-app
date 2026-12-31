@@ -1,15 +1,8 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
-import { type App, expect, steps, test } from "./app";
+import { type App, chooseFiles, expect, steps, test } from "./app";
 
-async function chooseFiles(page: Page, ...names: string[]) {
-  const picker = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: /Upload PDF/ }).press("Enter");
-  const buffer = Buffer.from("%PDF-1.7\n1 0 obj << /Type /Pages /Count 60 /Kids [] >> endobj");
-  await (await picker).setFiles(names.map((name) => ({ name, mimeType: "application/pdf", buffer })));
-}
-
-const resolve = (page: Page) => page.getByRole("button", { name: /^Mark as Resolved Check the table/ }).click();
+const resolve = (page: Page) => page.getByRole("button", { name: /^Mark as resolved Check the table/ }).click();
 
 const PAGES: { name: string; path: string; prepare?: (page: Page, app: App) => Promise<void> }[] = [
   { name: "upload", path: "/" },
@@ -26,7 +19,7 @@ const PAGES: { name: string; path: string; prepare?: (page: Page, app: App) => P
   { name: "finished job with details", path: "/jobs/finished", prepare: (page) => page.getByRole("button", { name: "Technical Details" }).click() },
   { name: "finished job with its changed numbers", path: "/jobs/finished", prepare: (page) => page.getByText(/^Numbers to check/).click() },
   { name: "held job with details", path: "/jobs/held", prepare: (page) => page.getByRole("button", { name: "Technical Details" }).click() },
-  { name: "review", path: "/jobs/finished/review", prepare: (page) => page.getByText("Retry with AI feedback").first().click() },
+  { name: "review", path: "/jobs/finished/review", prepare: (page) => page.getByText("Ask the AI again").first().click() },
   { name: "review of a held job", path: "/jobs/held/review" },
   { name: "review with every issue resolved", path: "/jobs/judged/review", prepare: async (page) => {
     await resolve(page);
@@ -34,10 +27,10 @@ const PAGES: { name: string; path: string; prepare?: (page: Page, app: App) => P
   } },
   { name: "job with every issue resolved", path: "/jobs/judged/review", prepare: async (page) => {
     await resolve(page);
-    await page.getByRole("link", { name: "Back to job" }).click();
+    await page.getByRole("link", { name: "Back to result" }).click();
     await expect(page.getByRole("heading", { name: "Every issue marked as resolved" })).toBeVisible();
   } },
-  { name: "dashboard with a reviewed document", path: "/dashboard", prepare: async (page, app) => {
+  { name: "dashboard with a reviewed PDF", path: "/dashboard", prepare: async (page, app) => {
     app.update("judged", { issues_resolved: true });
     await page.reload();
     await expect(page.getByText("Reviewed")).toBeVisible();
@@ -49,8 +42,20 @@ const PAGES: { name: string; path: string; prepare?: (page: Page, app: App) => P
     await expect(trouble === "down" ? page.getByText(/can't be reached/).first() : page.locator("[data-notice]")).toBeVisible();
     await expect(page.getByRole("button", { name: "Start Processing" })).toBeEnabled();
   } })),
-  { name: "review while editing", path: "/jobs/finished/review", prepare: (page) => page.getByRole("button", { name: /^Edit Figure 1/ }).click() },
+  { name: "review while editing", path: "/jobs/finished/review", prepare: (page) => page.getByRole("button", { name: /^Edit Image 1/ }).click() },
   { name: "review preview tab", path: "/jobs/finished/review", prepare: (page) => page.getByRole("tab", { name: /preview/ }).click() },
+  { name: "review with several drafts", path: "/jobs/held/review", prepare: async (page) => {
+    await page.getByRole("button", { name: "Edit several descriptions at once" }).click();
+    await page.getByRole("button", { name: /^Edit Image 1/ }).click();
+    await page.getByRole("button", { name: "Save draft" }).click();
+  } },
+  { name: "asking before leaving", path: "/", prepare: async (page) => {
+    await chooseFiles(page, "a.pdf", "syllabus.docx");
+    await page.getByRole("link", { name: "Dashboard" }).click();
+    await expect(page.getByRole("dialog")).toBeVisible();
+  } },
+  { name: "job with a repaired copy", path: "/jobs/repaired" },
+  { name: "review with a repaired copy", path: "/jobs/repaired/review" },
   { name: "review that is not ready", path: "/jobs/running/review" },
   { name: "unknown address", path: "/nowhere" },
 ];
@@ -74,7 +79,7 @@ for (const { name, path, prepare } of PAGES) {
   });
 }
 
-test("says what a document cost and what protection it lost, when that is known", async ({ app, page }) => {
+test("says what a PDF cost and what protection it lost, when that is known", async ({ app, page }) => {
   await app.open("/jobs/finished");
   await expect(page.getByText("Used about $1.42 of your model budget")).toBeVisible();
   await expect(page.getByText(/digital signature/)).toBeVisible();
@@ -124,7 +129,7 @@ test("says when a running job finishes, but not when it was already finished", a
   await expect(page.getByRole("status").filter({ hasText: /ready/ })).toHaveCount(0);
 });
 
-test("says when a document on the dashboard finishes", async ({ app }) => {
+test("says when a PDF on the dashboard finishes", async ({ app }) => {
   await app.open("/dashboard");
   app.update("running", { status: "failed", steps: steps(7) });
   await app.expectAnnounced(/running\.pdf: Failed/);
@@ -133,22 +138,38 @@ test("says when a document on the dashboard finishes", async ({ app }) => {
 test("choosing, removing, and failing to send files is announced and keeps focus", async ({ app, page }) => {
   await app.open("/");
   await chooseFiles(page, "a.pdf", "b.pdf");
-  await app.expectAnnounced(/2 files/);
+  await app.expectAnnounced(/2 PDFs/);
   await page.getByRole("button", { name: "Remove a.pdf" }).press("Enter");
   await app.expectAnnounced(/Removed a\.pdf/);
   app.refuse = "Uploads are paused.";
-  const start = page.getByRole("button", { name: /Start Processing/ });
+  const start = page.getByRole("button", { name: /Start processing/ });
   await start.press("Enter");
-  await expect(page.getByText(": Uploads are paused.")).toBeVisible();
+  await expect(page.getByRole("listitem").filter({ hasText: "b.pdf" })).toContainText("Uploads are paused.");
+  await app.expectAnnounced(/1 not sent/);
   await expect(start).toBeFocused();
 });
 
-test("deleting a document is announced and moves focus to the next one", async ({ app, page }) => {
+test("deleting a PDF is announced and moves focus to the next one", async ({ app, page }) => {
   await app.open("/dashboard");
   await page.getByRole("button", { name: "Delete held.pdf" }).press("Enter");
   await page.getByRole("dialog").getByRole("button", { name: "Delete" }).press("Enter");
   await app.expectAnnounced(/Deleted held\.pdf/);
   await expect(page.getByRole("link", { name: "running.pdf" })).toBeFocused();
+});
+
+test("a PDF that can't be deleted says so once, and focus stays in the dialog", async ({ app, page }) => {
+  await app.open("/dashboard");
+  await page.getByRole("button", { name: "Delete held.pdf" }).press("Enter");
+  const dialog = page.getByRole("dialog");
+  const confirm = dialog.getByRole("button", { name: "Delete" });
+  app.trouble = "down";
+  await confirm.press("Enter");
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(1);
+  await expect(confirm).toBeFocused();
+  app.trouble = null;
+  await confirm.press("Enter");
+  await app.expectAnnounced(/Deleted held\.pdf/);
 });
 
 test("the technical details button says whether it is open", async ({ app, page }) => {
@@ -161,17 +182,17 @@ test("the technical details button says whether it is open", async ({ app, page 
 
 test("review buttons name their figure, and focus stays on the work", async ({ app, page }) => {
   await app.open("/jobs/finished/review");
-  for (const action of ["Edit", "Keep", "Undo"]) {
-    for (const id of [1, 2]) await expect(page.getByRole("button", { name: `${action} Figure ${id} on page ${id}` })).toHaveCount(1);
+  for (const action of ["Edit", "Mark as decorative", "Keep", "Undo"]) {
+    for (const id of [1, 2]) await expect(page.getByRole("button", { name: `${action} Image ${id}` })).toHaveCount(1);
   }
 
-  const edit = page.getByRole("button", { name: "Edit Figure 1 on page 1" });
+  const edit = page.getByRole("button", { name: "Edit Image 1" });
   await edit.press("Enter");
   await expect(page.getByRole("textbox", { name: "Alt text" })).toBeFocused();
   await page.getByRole("button", { name: "Cancel", exact: true }).press("Enter");
   await expect(edit).toBeFocused();
 
-  const keep = page.getByRole("button", { name: "Keep Figure 1 on page 1" });
+  const keep = page.getByRole("button", { name: "Keep Image 1" });
   app.refuse = "The output changed.";
   await keep.press("Enter");
   await expect(page.getByRole("alert").first()).toContainText("The output changed.");
@@ -179,15 +200,15 @@ test("review buttons name their figure, and focus stays on the work", async ({ a
   app.refuse = null;
 
   await keep.press("Enter");
-  await app.expectAnnounced(/Kept: Figure 1/);
-  await expect(page.getByRole("heading", { name: "Figure 2 on page 2" })).toBeFocused();
-  await page.getByRole("button", { name: "Keep Figure 2 on page 2" }).press("Enter");
+  await app.expectAnnounced(/Kept: Image 1/);
+  await expect(page.getByRole("heading", { name: "Image 2" })).toBeFocused();
+  await page.getByRole("button", { name: "Keep Image 2" }).press("Enter");
   await expect(page.getByRole("heading", { name: "Review", exact: true })).toBeFocused();
 });
 
 test("a description that cannot be saved keeps its text and focus", async ({ app, page }) => {
   await app.open("/jobs/finished/review");
-  await page.getByRole("button", { name: "Edit Figure 2 on page 2" }).press("Enter");
+  await page.getByRole("button", { name: "Edit Image 2" }).press("Enter");
   await page.keyboard.type(" More.");
   app.refuse = "The output changed.";
   const save = page.getByRole("button", { name: "Save", exact: true });

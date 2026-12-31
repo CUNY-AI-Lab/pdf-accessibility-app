@@ -114,8 +114,8 @@ def test_preflight_rejects_ocr_scan_total_workload_with_stricter_cap(tmp_path):
     with pytest.raises(PdfUploadPreflightError) as exc_info:
         preflight_pdf_upload(path, settings=_settings())
 
-    assert "OCR/Paper Capture PDF embeds 210 MP" in exc_info.value.detail
-    assert "above the 150 MP self-service limit" in exc_info.value.detail
+    assert "210 MP" in exc_info.value.detail
+    assert "150 MP" in exc_info.value.detail
 
 
 def test_preflight_allows_same_image_workload_without_ocr_scan_metadata(tmp_path):

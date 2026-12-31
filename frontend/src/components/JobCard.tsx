@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { useDeleteConfirmation } from "../hooks/useDeleteConfirmation";
 import { announce } from "../state/announcer";
 import { jobProgress, knownJobStatus, OUTCOME_TITLES, waitingNote } from "../state/jobView";
-import { formatBytes, formatClassification, formatDate } from "../utils/format";
+import { formatDate, jobFacts } from "../utils/format";
 import ConfirmDialog from "./ConfirmDialog";
 import type { Job, JobStatus } from "../types";
 import { CheckIcon } from "./Icons";
@@ -25,7 +25,7 @@ const STATUS_CONFIG: Record<
     dot: "bg-accent animate-pulse",
   },
   manual_remediation: {
-    label: "Needs Fixes",
+    label: "Needs fixes",
     color: "text-warning",
     bg: "bg-warning-light",
     dot: "bg-warning",
@@ -50,27 +50,17 @@ const REVIEWED = { label: "Reviewed", color: "text-ink", bg: "bg-tint", dot: "bg
 interface JobCardProps {
   job: Job;
   linkRef?: Ref<HTMLAnchorElement>;
-  onDeleted?: () => void;
 }
 
-export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
+export default function JobCard({ job, linkRef }: JobCardProps) {
   const status = knownJobStatus(job.status);
   const config = job.issues_resolved ? REVIEWED : status === "unknown" ? { label: "Unknown status", color: "text-ink-muted", bg: "bg-tint", dot: "bg-ink-muted" } : STATUS_CONFIG[status];
-  const deletion = useDeleteConfirmation(job.id, () => {
-    announce(`Deleted ${job.original_filename}.`);
-    onDeleted?.();
-  });
+  const deletion = useDeleteConfirmation(job.id, () => announce(`Deleted ${job.original_filename}.`));
   const { completed: completedSteps, total, percent: progress } = jobProgress(job);
 
   const waiting = waitingNote(job);
   const isCompliant = job.validation_compliant ?? null;
   const linkTo = `/jobs/${job.id}`;
-
-  const handleDelete = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    deletion.show();
-  };
 
   return (
     <>
@@ -80,33 +70,17 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
         {/* Top row: filename + status */}
         <div className="flex items-start justify-between gap-3 mb-3">
           <div className="min-w-0 flex-1">
-            <h2 className="font-body text-sm tracking-normal truncate">
+            <h2 className="font-body text-sm tracking-normal wrap-anywhere">
               <Link ref={linkRef} to={linkTo} className="text-ink no-underline group-hover:text-accent after:absolute after:inset-0 after:rounded-2xl focus-visible:outline-none focus-visible:after:outline-3 focus-visible:after:outline-offset-2 focus-visible:after:outline-accent">
                 {job.original_filename}
               </Link>
             </h2>
-            <div className="flex items-center gap-2 mt-1 text-xs text-ink-muted">
-              {job.file_size_bytes && (
-                <span>{formatBytes(job.file_size_bytes)}</span>
-              )}
-              {job.page_count && (
-                <>
-                  <span className="opacity-30">&middot;</span>
-                  <span>{job.page_count} pages</span>
-                </>
-              )}
-              {job.classification && (
-                <>
-                  <span className="opacity-30">&middot;</span>
-                  <span>{formatClassification(job.classification)}</span>
-                </>
-              )}
-            </div>
+            <p className="mt-1 text-xs text-ink-muted">{jobFacts(job)}</p>
           </div>
 
           <span
             className={`
-              inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium
+              inline-flex shrink-0 items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium
               ${config.color} ${config.bg}
             `}
           >
@@ -120,7 +94,7 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
         {/* Progress bar */}
         {!waiting && (job.status === "processing" || job.status === "queued") && (
           <div className="mb-3">
-            <div className="h-2 bg-tint rounded-full overflow-hidden">
+            <div className="h-2 bg-tint rounded-full overflow-hidden forced-color-adjust-none">
               <div
                 className="h-full bg-accent rounded-full transition-colors"
                 style={{ width: `${Math.max(progress, 8)}%` }}
@@ -136,7 +110,7 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
         {job.status === "complete" && isCompliant === true && (
           <p className="text-xs text-success font-medium mb-3 flex items-center gap-1.5">
             <CheckIcon size={12} />
-            Passed PDF/UA validation
+            Passed the PDF/UA check
           </p>
         )}
         {job.status === "complete" && isCompliant === false && (
@@ -145,22 +119,16 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
           </p>
         )}
 
-        {job.status === "manual_remediation" && (
-          <p className={`text-xs font-medium mb-3 ${job.issues_resolved ? "text-ink-muted" : "text-warning"}`}>
-            {OUTCOME_TITLES[job.issues_resolved ? "resolved" : "needs_fixes"]}
-          </p>
+        {job.issues_resolved && (
+          <p className="text-xs font-medium mb-3 text-ink-muted">{OUTCOME_TITLES.resolved}</p>
+        )}
+        {job.has_repair_check && (
+          <p className="text-xs font-medium mb-3 text-ink-muted">Your repaired copy has been checked</p>
         )}
 
-        {/* Error message */}
         {job.error && (
-          <p className="text-xs text-error bg-error-light rounded-lg px-3 py-2 mb-3 line-clamp-2">
+          <p className="text-xs text-error bg-error-light rounded-lg px-3 py-2 mb-3 wrap-anywhere">
             {job.error}
-          </p>
-        )}
-
-        {deletion.error && (
-          <p className="text-xs text-error bg-error-light rounded-lg px-3 py-2 mb-3">
-            {deletion.error}
           </p>
         )}
 
@@ -172,7 +140,7 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={handleDelete}
+              onClick={deletion.show}
               className="relative -my-1.5 grid size-8 place-items-center rounded-lg text-ink-muted transition-colors hover:bg-error-light hover:text-error"
               aria-label={`Delete ${job.original_filename}`}
             >
@@ -189,10 +157,9 @@ export default function JobCard({ job, linkRef, onDeleted }: JobCardProps) {
       </article>
       <ConfirmDialog
         open={deletion.open}
-        title="Delete Job"
-        message={`Delete "${job.original_filename}"? This action cannot be undone.`}
+        title="Delete this PDF?"
+        message={`"${job.original_filename}" and everything made from it will be deleted. This can't be undone.`}
         confirmLabel="Delete"
-        cancelLabel="Cancel"
         confirmPending={deletion.pending}
         errorMessage={deletion.error}
         onConfirm={deletion.confirm}

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pikepdf
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models import AltTextEntry, AppliedChange, Base, Job, JobStep, ReviewRevision, ReviewTask
@@ -191,7 +191,7 @@ async def test_review_rerun_keeps_edits_other_pending_changes_and_old_output(ses
         assert [row.review_status for row in changes] == [
             "undone",
             "pending_review",
-            "pending_review",
+            "kept",
         ]
         assert {row.id for row in await list_figure_changes(db=db, job_id="j")} == {2, 3}
         assert json.loads(revision.edits_json)["alt_texts"][0]["edited_text"] == action["text"]
@@ -461,6 +461,12 @@ async def test_undo_edit_keeps_restored_figure_visible_without_reopening_history
         job, _ = await seed(db, tmp_path)
         await apply_review_action(
             job=job, db=db, action="edit", change_id=1, text="New description"
+        )
+        # Earlier runners put a person's own edit up for review.
+        await db.execute(
+            update(AppliedChange)
+            .where(AppliedChange.id == 3)
+            .values(reviewable=True, review_status="pending_review")
         )
         await apply_review_action(job=job, db=db, action="undo", change_id=3)
         current = await list_figure_changes(db=db, job_id="j")

@@ -220,5 +220,5 @@ async def test_successful_real_tagging_rerun_preserves_edited_and_unrelated_pend
     job, changes, *_ = await _run_ordering_flow(tmp_path, monkeypatch, review_edit=True)
     assert job.status == "complete"
     figures = [change for change in changes if change.change_type == "figure_semantics"]
-    assert [row.review_status for row in figures] == ["undone", "pending_review", "pending_review"]
+    assert [row.review_status for row in figures] == ["undone", "pending_review", "kept"]
     assert json.loads(figures[-1].after_json)["edited_text"] == "New description"
