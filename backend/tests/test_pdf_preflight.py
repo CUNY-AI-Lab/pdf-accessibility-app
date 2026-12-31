@@ -1,3 +1,4 @@
+import random
 from types import SimpleNamespace
 
 import pikepdf
@@ -233,6 +234,56 @@ def test_preflight_rejects_a_compressed_stream_that_expands_past_the_limit(tmp_p
     preflight_pdf_upload(path, settings=_settings(max_upload_decoded_stream_bytes=10_000_000))
 
 
+@pytest.mark.parametrize("hidden", ["compressed twice", "called an image", "called a huge image"])
+def test_preflight_rejects_a_stream_that_hides_how_far_it_expands(tmp_path, hidden):
+    import zlib
+
+    path = tmp_path / "bomb.pdf"
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page(page_size=(612, 792))
+    content = zlib.compress(b" " * 8_000_000)
+    if hidden == "compressed twice":
+        filters = pikepdf.Array([pikepdf.Name("/FlateDecode")] * 2)
+        page.obj["/Contents"] = pdf.make_stream(zlib.compress(content), Filter=filters)
+    else:
+        side = 10 if hidden == "called an image" else 100_000
+        page.obj["/Contents"] = pdf.make_stream(
+            content, Filter=pikepdf.Name("/FlateDecode"), Subtype=pikepdf.Name("/Image"), Width=side, Height=side
+        )
+    pdf.save(path, compress_streams=False, stream_decode_level=pikepdf.StreamDecodeLevel.none)
+    limits = {"max_upload_image_pixels": 500_000}
+    with pytest.raises(PdfUploadPreflightError, match="expands"):
+        preflight_pdf_upload(path, settings=_settings(max_upload_decoded_stream_bytes=1_000_000, **limits))
+    preflight_pdf_upload(path, settings=_settings(max_upload_decoded_stream_bytes=10_000_000, **limits))
+
+
+def test_preflight_ends_where_compressed_data_does(tmp_path):
+    import zlib
+
+    path = tmp_path / "stray.pdf"
+    pdf = pikepdf.Pdf.new()
+    # More than is decoded at a time, and a byte after it that belongs to nothing.
+    pdf.add_blank_page(page_size=(612, 792)).Contents = pdf.make_stream(
+        zlib.compress(b"q Q " * 500_000) + b"\n", Filter=pikepdf.Name("/FlateDecode")
+    )
+    pdf.save(path, compress_streams=False, stream_decode_level=pikepdf.StreamDecodeLevel.none)
+    assert preflight_pdf_upload(path, settings=_settings()).page_count == 1
+
+
+def test_preflight_leaves_images_to_their_pixel_limits(tmp_path):
+    path = tmp_path / "image.pdf"
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page(page_size=(612, 792))
+    image = pdf.make_stream(
+        bytes(1000 * 1000 * 3), Type=pikepdf.Name("/XObject"), Subtype=pikepdf.Name("/Image"),
+        Width=1000, Height=1000, BitsPerComponent=8, ColorSpace=pikepdf.Name("/DeviceRGB"),
+    )
+    page.obj["/Resources"] = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+    page.obj["/Contents"] = pdf.make_stream(b"/Im Do")
+    pdf.save(path, compress_streams=True)
+    preflight_pdf_upload(path, settings=_settings(max_upload_decoded_stream_bytes=1_000_000))
+
+
 def test_preflight_bounds_total_decompressed_stream_data(tmp_path):
     import zlib
 
@@ -333,7 +384,46 @@ def test_preflight_says_a_locked_pdf_needs_its_password(tmp_path):
     pdf.save(locked, encryption=pikepdf.Encryption(user="secret", owner="secret"))
     broken.write_bytes(b"not a PDF")
 
-    for path, said in ((locked, "password"), (broken, "not a readable PDF")):
+    for path, said in ((locked, "password"), (broken, "read this file as a PDF")):
         with pytest.raises(PdfUploadPreflightError, match=said) as refused:
             preflight_pdf_upload(path, settings=_settings())
         assert refused.value.status_code == 400
+
+
+def test_preflight_refuses_a_pdf_whose_pages_are_not_what_it_holds(tmp_path):
+    def saved(name, change):
+        pdf = pikepdf.Pdf.new()
+        pdf.add_blank_page(page_size=(612, 792))
+        change(pdf)
+        pdf.save(tmp_path / name)
+        return tmp_path / name
+
+    def attach(pdf):
+        pdf.attachments["chapter.pdf"] = b"%PDF-1.7"
+
+    def portfolio(pdf):
+        attach(pdf)
+        pdf.Root.Collection = pikepdf.Dictionary()
+
+    def adobe_only_form(pdf):
+        pdf.Root.NeedsRendering = True
+
+    assert preflight_pdf_upload(saved("attached.pdf", attach), settings=_settings()).page_count == 1
+    for name, change, said in (("portfolio.pdf", portfolio, "portfolio"), ("form.pdf", adobe_only_form, "form")):
+        with pytest.raises(PdfUploadPreflightError, match=said) as refused:
+            preflight_pdf_upload(saved(name, change), settings=_settings())
+        assert refused.value.status_code == 400
+
+
+@pytest.mark.parametrize("for_the_web", [False, True])
+def test_preflight_refuses_a_download_that_was_cut_off(tmp_path, for_the_web):
+    whole, cut = tmp_path / "whole.pdf", tmp_path / "cut.pdf"
+    pdf = pikepdf.Pdf.new()
+    for _ in range(9):
+        pdf.add_blank_page(page_size=(612, 792)).Contents = pdf.make_stream(random.Random(1).randbytes(4000))
+    pdf.save(whole, linearize=for_the_web)
+    preflight_pdf_upload(whole, settings=_settings())
+    data = whole.read_bytes()
+    cut.write_bytes(data[: len(data) // 2])
+    with pytest.raises(PdfUploadPreflightError, match="read this file as a PDF"):
+        preflight_pdf_upload(cut, settings=_settings())

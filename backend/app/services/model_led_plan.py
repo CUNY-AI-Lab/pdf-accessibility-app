@@ -142,7 +142,7 @@ TOGETHER_PAGES, TOGETHER_COLUMNS = 8, 4
 TOGETHER_WIDTH, TOGETHER_HEIGHT = 420, 600
 MAX_PAGES_ACROSS = 40
 # A heading in a page's reading: a line of its own, or one in a table cell.
-_HEADING = re.compile(r"^(#{1,6}) (.+)$|<h([1-6])>(.*?)</h\3>", re.MULTILINE)
+_HEADING = re.compile(r"^(#{1,6}) (.+)$|(?<!\\)<h([1-6])>(.*?)</h\3>", re.MULTILINE)
 
 CELL_HEADERS = (
     "column_header", "row_header", "is_header", "header_given", "author_header", "author_scope",
@@ -1995,6 +1995,8 @@ class RemediationPlan:
         # What the last compiled file says, page by page (zero-based).
         self.readings: list[str] = []
         self.silent: list[list[UnspokenLine]] = []
+        # How many pages have each of those lines, its number and all.
+        self._silent_on: Counter[str] = Counter()
         # The same before repeating lines are marked, which takes every page.
         self._unspoken: list[list[UnspokenLine]] = []
         self.annotations: list[dict[str, list[dict[str, Any]]]] = []
@@ -2304,24 +2306,46 @@ class RemediationPlan:
                     *(item for item in self.structure[key] if item.get("page") != page),
                     *snapshot[key],
                 ]
+        self._part_what_lost_its_beginning()
         self.revision += 1
+
+    def _part_what_lost_its_beginning(self) -> None:
+        """Make a text what it was before it was joined to one on an earlier
+        page, where a page that goes back takes the join with it."""
+        for elem in self.elements:
+            if "before_joining" in elem and self._parts_around(elem)[0] is None:
+                self._part_from_here(elem)
+                if self._parts(elem["continued_ref"]) == [elem]:
+                    del elem["continued_ref"]
 
     def document_snapshot(self) -> dict[str, Any]:
         """What is decided for the document and not for a page of it."""
         return copy.deepcopy({key: self.structure.get(key, _NOT_SET) for key in _DOCUMENT_KEYS})
 
+    def restore_document(self, snapshot: dict[str, Any]) -> None:
+        for key, was in snapshot.items():
+            if was == _NOT_SET:
+                self.structure.pop(key, None)
+            else:
+                self.structure[key] = copy.deepcopy(was)
+        self.revision += 1
+
     def change_since(self, pages: dict[int, dict[str, Any]], document: dict[str, Any]) -> Change:
-        """What has changed since these snapshots."""
+        """All that has changed since these snapshots, a reason alone too: what
+        isn't in it can't be taken back."""
         now = self.document_snapshot()
+        shots = {page: self.page_snapshot(page) for page in pages}
         return Change(
-            {page: (was, self.page_snapshot(page)) for page, was in pages.items() if self.differs(page, was)},
+            {page: (was, shots[page]) for page, was in pages.items() if was != shots[page]},
             {key: (was, now[key]) for key, was in document.items() if was != now[key]},
         )
 
     def take_back(self, change: Change) -> list[int]:
-        """Put everything back as it was before a change. Pages that others
+        """Put everything back as it was before a change. On pages that others
         have worked on since keep what they did: there, only the elements that
-        are still as the change left them go back. Returns those pages."""
+        are still as the change left them go back, and where it merged or
+        split some, only if all are, as half of that loses or doubles words.
+        Returns those pages."""
         shared = []
         for page, (was, became) in change.pages.items():
             if self.page_snapshot(page) == became:
@@ -2329,21 +2353,31 @@ class RemediationPlan:
                 continue
             shared.append(page)
             before, after = ({e["_id"]: e for e in shot["elements"]} for shot in (was, became))
-            for at, elem in enumerate(self.elements):
-                eid = elem["_id"]
-                if eid in before and elem == after.get(eid):
-                    self.elements[at] = copy.deepcopy(before[eid])
-                    self.figure_overrides.pop(eid, None)
-                    if eid in was["figures"]:
-                        self.figure_overrides[eid] = copy.deepcopy(was["figures"][eid])
-        for key, (was, became) in change.document.items():
-            if self.structure.get(key, _NOT_SET) != became:
+            now = dict(self.page_elements(page))
+            changed = {eid for eid in before.keys() | after.keys() if before.get(eid) != after.get(eid)}
+            made = {eid for eid in changed if now.get(eid) == after.get(eid)}
+            if before.keys() != after.keys() and made != changed:
                 continue
-            if was == _NOT_SET:
-                self.structure.pop(key, None)
-            else:
-                self.structure[key] = copy.deepcopy(was)
-        self.revision += 1
+            back = self.page_snapshot(page)
+            elements = [
+                before.get(e["_id"]) if e["_id"] in made else e for e in back["elements"]
+            ]
+            elements = [elem for elem in elements if elem is not None]
+            ids = list(before)
+            for at, eid in enumerate(ids):
+                if eid in made and eid not in now:
+                    # After what it came after, if that is still here.
+                    ahead = (i for i, elem in enumerate(elements) if elem["_id"] in ids[:at])
+                    elements.insert(max(ahead, default=-1) + 1, before[eid])
+            back["elements"] = elements
+            back["figures"] = {
+                **{eid: ov for eid, ov in back["figures"].items() if eid not in made},
+                **{eid: ov for eid, ov in was["figures"].items() if eid in made},
+            }
+            self.restore_page(page, back)
+        self.restore_document(
+            {key: was for key, (was, now) in change.document.items() if self.structure.get(key, _NOT_SET) == now}
+        )
         return shared
 
     def plan_digest(self, pages: Iterable[int] | None = None) -> str:
@@ -2488,8 +2522,10 @@ class RemediationPlan:
         for line in self.silent[page] if page < len(self.silent) else []:
             reason = self._why_silent(line)
             why = (
-                "page number"
+                "a number in the margin, as page numbers are"
                 if line.kind == "page_number"
+                else "repeats on other pages, each with a number of its own"
+                if line.kind == "running" and self._silent_on[line.text] == 1
                 else "repeats on other pages"
                 if line.kind == "running"
                 else "the header row of the table it continues, printed again: its headers "
@@ -2521,7 +2557,7 @@ class RemediationPlan:
             words = " ".join(str(elem.get("text") or "").split())
             if elem.get("type") == "artifact" and words and _squeezed(words) not in listed:
                 reason = elem.get("silent_because")
-                notes.append(f'- "{words}" (left silent on purpose{f": {reason}" if reason else ""})')
+                notes.append(f'- "{words}" ({f"left silent on purpose: {reason}" if reason else "not spoken"})')
         return "\n".join(notes)
 
     def _words_and_letters(self, text: str) -> tuple[str, str]:
@@ -3168,10 +3204,14 @@ class RemediationPlan:
             return
         parts = self._parts(rest["continued_ref"]) if rest.get("continued_ref") else [rest]
         for part in parts[next(i for i, part in enumerate(parts) if part is rest) :]:
-            if was := part.pop("before_joining", None):
-                for key in WHAT_IT_IS:
-                    part.pop(key, None)
-                part.update(was)
+            self._part_from_here(part)
+
+    @staticmethod
+    def _part_from_here(part: dict[str, Any]) -> None:
+        if was := part.pop("before_joining", None):
+            for key in WHAT_IT_IS:
+                part.pop(key, None)
+            part.update(was)
 
     def _joins(self, elem: dict[str, Any]) -> dict[str, bool]:
         """Which neighboring pages hold more of this element."""
@@ -4593,16 +4633,14 @@ class RemediationPlan:
             _set_boxes(made, own, letters_apart(cell.glyphs, own, (g for c in filled if c is not cell for g in c.glyphs)))
             cells.append(made)
         no_field = self._announce(page, zip(cells, (cell.fields for cell in table.cells), strict=True))
-        _share_passages(
-            [
-                passage
-                for member in members
-                for owner in (member, *(member.get("cells") or []))
-                if not str(owner.get("actual_text") or "").strip()
-                for passage in owner.get("passages") or []
-            ],
-            cells,
-        )
+        passages = [
+            passage
+            for member in members
+            for owner in (member, *(member.get("cells") or []))
+            if not str(owner.get("actual_text") or "").strip()
+            for passage in owner.get("passages") or []
+        ]
+        _share_passages(passages, cells)
         for made in cells:
             _share_in_pieces(made)
         written: list[dict[str, Any]] = []
@@ -4678,6 +4716,12 @@ class RemediationPlan:
                     ),
                 }
             )
+        # What was corrected or marked in them stays so, but for what is in the table now.
+        of_table = [box for made in cells for box in _boxes_of(made)]
+        _share_passages(
+            [p for p in passages if not any(_parts_in(p["boxes"], of_table))],
+            [elem for number in sorted(outside) for elem in outside[number]],
+        )
         outside[len(written)] += [
             self._drawn_element(page, piece)
             for number, piece in enumerate(only_drawn)
@@ -5775,6 +5819,29 @@ class RemediationPlan:
         page = next(iter(pages))
         keep_id, drop_ids = ids[0], set(ids[1:])
         merged = id_map[keep_id]
+        becomes = new_type if new_type in VALID_TYPES else None
+        if tables := [e["_id"] for e in targets if e.get("type") == "table" and e.get("cells")]:
+            if becomes in {None, "table"}:
+                return {
+                    "ok": False,
+                    "error": f"Element {tables[0]} is a table, whose words are in its cells. To put the others in "
+                    "it, or make one table of several, use write_table with all the ids. To speak them all as "
+                    "plain text, give the `type` that is.",
+                }
+        elif becomes == "table":
+            return {"ok": False, "error": "None of these has cells. Make a table of them with write_table."}
+        pictures = [e["_id"] for e in targets if e.get("type") == "figure"]
+        if pictures and (becomes or merged.get("type")) != "figure":
+            return {
+                "ok": False,
+                "error": f"Element {pictures[0]} is a picture, and would no longer be heard. Join text to a "
+                "picture by giving the picture first, or leave the picture out.",
+            }
+        unsaid = [
+            {"id": i, "alt_text": text}
+            for i in ids[1:]
+            if (text := str(self.figure_overrides.get(i, {}).get("text") or "").strip())
+        ]
         for elem in targets[1:]:
             self._join_overleaf(merged, elem)
         if not all(e["_id"] in self._as_printed or e.get("actual_text") for e in targets):
@@ -5790,7 +5857,15 @@ class RemediationPlan:
         self._set_level(merged, level)
         self.elements[:] = [e for e in self.elements if e["_id"] not in drop_ids]
         self._touched(page)
-        return {"ok": True, "merged_id": keep_id, "dropped_ids": sorted(drop_ids)}
+        return {"ok": True, "merged_id": keep_id, "dropped_ids": sorted(drop_ids)} | (
+            {
+                "no_longer_described": {
+                    "pictures": unsaid,
+                    "why": f"They are part of picture {keep_id} now, and only its alt_text is heard.",
+                }
+            }
+            if unsaid else {}
+        )
 
     def export_clean_plan(
         self, *, with_ids: bool = False
@@ -6024,6 +6099,7 @@ class RemediationPlan:
             self._unspoken, [[repeat(line) for line in lines] for lines in read_back.silent]
         )
         self.silent = with_running_lines(self._unspoken)
+        self._silent_on = Counter(text for lines in self.silent for text in {line.text for line in lines})
         self.annotations = updated(self.annotations, read_back.annotations)
         self.undescribed_on = (self.undescribed_on - made) | {
             f["page"] for f in read_back.figures if not f["alt"] and f["page"] is not None

@@ -292,7 +292,13 @@ _MARKED = "\ufdd1"
 # Before words on another page than those before them in the same paragraph,
 # heading or list item: the number of that page.
 _TURN = re.compile("\ufdd2(\\d+)\ufdd2")
-_OPEN_OR_CLOSED = re.compile(r"<(/?)(link|lang)\b[^>]*>")
+# Before each < that is printed, outside a cell, so that a page about HTML is
+# not read as the reader's own tags.
+_PRINTED = "\ufdd3"
+_PRINTED_TAG = re.compile(
+    rf"{_PRINTED}(?=</?(?:link|lang|ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued|new|list|contents)\b)"
+)
+_OPEN_OR_CLOSED = re.compile(rf"(?<!{_PRINTED})<(/?)(link|lang)\b[^>]*>")
 # In a table's cell: a page turned to, or a tag, and whether it ends one.
 _IN_CELL = re.compile(
     rf"{_TURN.pattern}|<(/?)(link|lang|ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td)\b[^>]*>"
@@ -390,7 +396,8 @@ def _cell_by_page(text: str, page: int) -> dict[int, str]:
 
 def _as_shown(text: str) -> str:
     """A page, or an element's part of it, as readers are given it."""
-    text = _PRINTED_MARK.sub(r"\1\\", _TURN.sub("", text)).replace(_MARKED, "")
+    text = _PRINTED_TAG.sub(r"\\", _TURN.sub("", text)).replace(_PRINTED, "")
+    text = _PRINTED_MARK.sub(r"\1\\", text).replace(_MARKED, "")
     return _BULLET.sub(r"\1", _tidied(text))
 
 
@@ -420,7 +427,8 @@ def screen_reader_page_markdown(
 ) -> tuple[list[str], list[set[int]], list[set[int]]]:
     """What a listener hears on each page, in order: headings as ``#`` lines,
     list items as ``-`` lines, tables as HTML and pictures as their description.
-    A dash or ``#`` printed at the start of a line has a backslash before it.
+    A dash or ``#`` printed at the start of a line has a backslash before it,
+    and so has a printed tag that is like one of these.
     A word broken at a line end keeps its hyphen, which may be its own.
     Where a table or text runs over, CONTINUES ends its part on one page; on the
     next a table opens with ``<table continued>``, a row that was cut with
@@ -572,7 +580,9 @@ def _screen_reader_text(
         def said(text: str) -> str:
             """Text the file speaks, which inside a cell is escaped: only the
             reader's own marks are HTML there, never characters or ActualText."""
-            return html.escape(text) if in_cell[0] else text
+            if in_cell[0]:
+                return html.escape(text)
+            return text.replace("<", f"{_PRINTED}<") if figure_descriptions else text
         # The languages being read, so that what is inside is marked once.
         marked: list[str] = [str(pdf.Root.get("/Lang") or "")]
 
@@ -748,7 +758,7 @@ def _screen_reader_text(
                 for annotation in link_annotations(node.get("/K")) if inside.strip() else []:
                     if links is not None:
                         own = html.unescape(inside) if in_cell[0] else inside
-                        links[annotation.objgen] = " ".join(_TURN.sub("", own).split())
+                        links[annotation.objgen] = " ".join(_TURN.sub("", own).replace(_PRINTED, "").split())
                     if link_owners is not None and within:
                         link_owners[annotation.objgen] = within[-1]
                 if words:
