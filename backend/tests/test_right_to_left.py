@@ -4,6 +4,7 @@ line, each word's letters from the left too and marked /ReversedChars."""
 import pikepdf
 import pytest
 
+from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.tagger import tag_pdf
 from app.services.html_export import export_html
 from app.services.structure_text import screen_reader_text
@@ -104,6 +105,30 @@ async def test_a_tables_columns_may_run_from_either_side(tmp_path, first, across
     else:
         assert result.table_readability == []
         assert "<tr>" + "".join(f"<th>{word}</th>" for word in ROWS[0]) + "</tr>" in heard
+
+
+async def test_letters_that_share_a_glyph_keep_their_order(tmp_path):
+    source, tagged = tmp_path / "source.pdf", tmp_path / "tagged.pdf"
+    _hebrew(source, whole_lines=True)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[0]
+        # One glyph, b, is lam and alef joined, as Arabic always writes them.
+        page.Resources.Font.F1.ToUnicode = pdf.make_stream(
+            b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+            b"3 beginbfchar\n<61> <062B>\n<62> <06440627>\n<63> <0629>\nendbfchar"
+        )
+        page.Contents = pdf.make_stream(b"BT /ReversedChars BMC /F1 10 Tf 72 700 Td (caba) Tj EMC ET")
+        pdf.save(source)
+    structure = {"elements": [{
+        "type": "paragraph", "page": 0, "text": "ثلاثة", "bbox": {"l": 70, "b": 690, "r": 120, "t": 712},
+    }]}
+
+    await tag_pdf(source, tagged, structure, language="ar")
+
+    assert screen_reader_text(tagged) == "ثلاثة"
+    assert ">ثلاثة<" in export_html(tagged)
+    with PdfiumText(tagged) as text:
+        assert [word for word, _ in text.words(0)] == ["ثلاثة"]
 
 
 async def test_the_web_page_is_laid_out_from_the_right(tmp_path):

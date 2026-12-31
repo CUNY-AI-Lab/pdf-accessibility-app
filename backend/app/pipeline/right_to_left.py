@@ -12,22 +12,18 @@ from __future__ import annotations
 
 import itertools
 import tempfile
-import unicodedata
 from collections.abc import Collection
 from pathlib import Path
 
 import pikepdf
 
+from app.pipeline.element_text import reads_right_to_left
 from app.pipeline.pdfium_text import PageText, StreamKey, read_page_text
 from app.services.structure_text import _form_paths
 
 # Tags for part of a line, whose order among its words is the line's own. A
 # table's cells and a list item's label keep theirs.
 _IN_A_LINE = {"/Span", "/Link", "/Quote", "/Em", "/Strong", "/Reference", "/Annot", "/Form", "/Code", "/Formula"}
-
-
-def reads_right_to_left(text: str) -> bool:
-    return any(unicodedata.bidirectional(character) in {"R", "AL"} for character in text)
 
 
 class _Lines:
