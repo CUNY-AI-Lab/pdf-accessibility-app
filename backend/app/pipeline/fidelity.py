@@ -17,6 +17,7 @@ from typing import Any
 
 import pikepdf
 from pdfminer.high_level import extract_text
+from pdfminer.layout import LAParams
 from PIL import Image
 from rapidfuzz.distance import Indel, Levenshtein
 
@@ -452,6 +453,9 @@ def _extract_pdf_text_sample(path: Path, *left_out: int) -> str:
                 for index in range(TEXT_SAMPLE_MAX_PAGES + len(left_out))
                 if index + 1 not in left_out
             ][:TEXT_SAMPLE_MAX_PAGES],
+            # By place on the page. Its usual order settles ties by memory
+            # address, so sideways text came out differently each time.
+            laparams=LAParams(boxes_flow=None),
         )
     return _normalize_text(text)[:TEXT_SAMPLE_MAX_CHARS]
 
