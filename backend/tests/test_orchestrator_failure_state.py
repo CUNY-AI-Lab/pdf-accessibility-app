@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models import Base, Job, JobStep
 from app.pipeline import orchestrator
+from app.pipeline.validator import ValidationResult
 from app.services.llm_client import ModelAccessRefused, job_model_access
 
 
@@ -30,7 +31,7 @@ async def test_tagging_failure_marks_active_step_failed(tmp_path, monkeypatch):
     output_pdf = tmp_path / "accessible_sample.pdf"
 
     async def _fake_validate_pdf(**_kwargs):
-        return SimpleNamespace(compliant=True, violations=[], raw_report={"report": {}})
+        return ValidationResult(compliant=True, raw_report={"report": {}})
 
     async def _fake_tag_pdf(**_kwargs):
         raise RuntimeError("tagger exploded")
@@ -109,7 +110,7 @@ async def test_refused_model_access_fails_the_job_before_tagging(tmp_path, monke
     tagged: list[object] = []
 
     async def _fake_validate_pdf(**_kwargs):
-        return SimpleNamespace(compliant=True, violations=[], raw_report={"report": {}})
+        return ValidationResult(compliant=True, raw_report={"report": {}})
 
     async def _fake_tag_pdf(**kwargs):
         tagged.append(kwargs)

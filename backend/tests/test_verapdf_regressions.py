@@ -412,6 +412,8 @@ def test_partial_embedding_improvement_is_kept_with_same_failed_rule():
     assert not is_better_validation(report(22), report(8))
     assert not is_better_validation(report(8, 3), report(22))
     assert not is_better_validation(report(22), report(22))
+    # A check that never finished found nothing, which is not the same as nothing wrong.
+    assert not is_better_validation(ValidationResult(False, error="timed out"), report(1))
 
 
 @pytest.mark.asyncio

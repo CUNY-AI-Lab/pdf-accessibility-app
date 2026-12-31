@@ -332,6 +332,28 @@ def test_a_busy_model_is_waited_out_and_is_not_a_refusal(monkeypatch):
     assert len(posts) == 1 + llm_client.BUSY_RETRIES
 
 
+async def test_a_person_with_money_left_is_not_told_that_it_is_used_up():
+    async def told(left: dict[str, str]) -> str:
+        client = LlmClient("https://worker.test/v1", "", "shared")
+        await client.client.aclose()
+        client.client = httpx.AsyncClient(
+            base_url=client.base_url,
+            transport=httpx.MockTransport(lambda request: httpx.Response(
+                429, headers={"x-should-retry": "false", **left}, json={"error": {"code": "quota_exceeded"}},
+            )),
+        )
+        with job_model_access(), pytest.raises(ModelAccessRefused) as refused:
+            await client.chat_completion([])
+        await client.close()
+        return refused.value.user_message
+
+    used_up = await told({"x-pdf-budget-left-usd": "0"})
+    money_left = await told({"x-pdf-budget-left-usd": "3.75"})
+    unknown = await told({})  # as from a Worker that doesn't say
+    assert "$3.75" in money_left
+    assert used_up not in (money_left, unknown)
+
+
 def test_one_person_out_of_budget_does_not_slow_the_others():
     def answer(request: httpx.Request) -> httpx.Response:
         if request.headers["authorization"] == "Bearer spent":

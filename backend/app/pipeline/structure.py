@@ -6,11 +6,9 @@ import base64
 import io
 import logging
 import re
-import subprocess
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
-from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
@@ -19,7 +17,6 @@ from app.config import get_settings
 from app.pdfium_guard import PDFIUM_LOCK
 from app.pipeline.docling_io import (
     DoclingConversion,
-    LocalDoclingConversion,
 )
 from app.pipeline.docling_io import (
     _docling_serve_request as _docling_serve_request,
@@ -34,9 +31,7 @@ from app.pipeline.language import (
 from app.pipeline.language import (
     normalize_lang_tag as _normalize_lang_tag,
 )
-from app.pipeline.page_orientation import SidewaysPage, elements_to_shown, upright_copy
-from app.pipeline.subprocess_utils import run_bounded
-from app.services.runtime_paths import enriched_subprocess_env, resolve_binary
+from app.pipeline.page_orientation import elements_to_shown, upright_copy
 from app.services.thread_work import owned_thread_work, to_thread
 
 logger = logging.getLogger(__name__)
@@ -76,7 +71,6 @@ class FigureInfo:
 class StructureResult:
     document_json: dict
     figures: list[FigureInfo] = field(default_factory=list)
-    processed_pdf_path: Path | None = None
     page_count: int = 0
     headings_count: int = 0
     tables_count: int = 0
@@ -1408,52 +1402,6 @@ def _infer_document_language(
     return {"language": ocr_languages[0], "reason": "primary_ocr_language", **evidence}
 
 
-def _repair_pdf_with_ghostscript(
-    input_path: Path, output_path: Path, timeout: int = 120
-) -> bool:
-    """Try to rewrite a damaged PDF into a parser-friendly file using Ghostscript."""
-    gs = resolve_binary("gs", explicit=get_settings().ghostscript_path)
-    if not gs:
-        return False
-
-    cmd = [
-        gs,
-        "-q",
-        "-dSAFER",
-        "-dBATCH",
-        "-dNOPAUSE",
-        "-sDEVICE=pdfwrite",
-        "-o",
-        str(output_path),
-        str(input_path),
-    ]
-    try:
-        proc = run_bounded(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=enriched_subprocess_env(),
-        )
-    except subprocess.TimeoutExpired:
-        logger.warning(
-            f"Ghostscript repair timed out after {timeout}s for {input_path.name}"
-        )
-        return False
-    except Exception as exc:
-        logger.warning(f"Ghostscript repair execution failed for {input_path.name}: {exc}")
-        return False
-
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
-        if err:
-            logger.warning(f"Ghostscript repair failed for {input_path.name}: {err[:300]}")
-        return False
-
-    return output_path.exists() and output_path.stat().st_size > 0
-
-
 def _picture_classification(picture: dict) -> str | None:
     """Retain Docling's existing prediction, without requesting another model."""
     predictions = ((picture.get("meta") or {}).get("classification") or {}).get("predictions") or []
@@ -1596,7 +1544,7 @@ async def _convert_via_docling_serve(
     """Send PDF to a docling-serve instance and return (doc_dict, figures).
 
     Uses the async conversion endpoint with polling.  The response contains
-    the same Docling ``export_to_dict()`` structure as the local converter.
+    Docling's ``export_to_dict()`` structure.
     Figure images are cropped from embedded page renders using bbox data.
     """
     import httpx
@@ -1629,7 +1577,7 @@ async def _convert_via_docling_serve(
                 "include_images": "true",
                 "images_scale": "2.0",
             })
-        result_data = await DoclingConversion().run(
+        result_data = await DoclingConversion.convert(
             client, base_url, timeout,
             headers=auth_headers,
             files={"files": (pdf_path.name, pdf_bytes, "application/pdf")},
@@ -1657,114 +1605,30 @@ async def extract_structure(
 ) -> StructureResult:
     """Extract document structure using Docling.
 
-    Use docling-serve when configured, otherwise local Docling. Docling reads
-    sideways pages turned upright, and its boxes are moved back into the
+    Docling runs in docling-serve. It reads sideways pages turned upright, and its boxes are moved back into the
     frame of the page as shown (see page_orientation). ``ocr_languages``
     (BCP-47, primary first) and the classify step's ``classified_language``
     are given when the text came from OCR; see _infer_document_language.
     """
     settings = get_settings()
-    use_docling_serve = bool(settings.docling_serve_url)
-    sideways: dict[int, SidewaysPage] = {}
+    if not settings.docling_serve_url:
+        raise RuntimeError("Set DOCLING_SERVE_URL to the docling-serve instance that reads the layout.")
     job_dir.mkdir(parents=True, exist_ok=True)
 
-    if use_docling_serve:
-        logger.info("Using docling-serve at %s for structure extraction", settings.docling_serve_url)
-        with TemporaryDirectory(dir=job_dir, prefix="docling-upright-") as directory:
-            async with owned_thread_work():
-                docling_input, sideways = await to_thread(upright_copy, pdf_path, Path(directory))
-                doc_dict, figures = await _convert_via_docling_serve(
-                    docling_input,
-                    job_dir,
-                    settings.docling_serve_url,
-                    settings.docling_serve_timeout,
-                    settings.docling_serve_ocr_engine,
-                    settings.docling_serve_token,
-                    include_figure_images,
-                    table_cell_matching=table_cell_matching,
-                )
-        processed_pdf_path = pdf_path
-    else:
-        def _convert(upright_dir: Path):
-            try:
-                base_models = import_module("docling.datamodel.base_models")
-                pipeline_options_module = import_module("docling.datamodel.pipeline_options")
-                document_converter = import_module("docling.document_converter")
-            except ImportError:
-                raise RuntimeError(
-                    "Local Docling is not installed. Either set DOCLING_SERVE_URL to use "
-                    "a remote docling-serve instance, or install with: "
-                    "uv sync --extra local-docling"
-                )
-
-            def _convert_one(path: Path):
-                # The repaired file, when Docling needs one, has pages of its own.
-                docling_input, pages = upright_copy(path, upright_dir)
-                sideways.clear()
-                sideways.update(pages)
-                pipeline_options = pipeline_options_module.PdfPipelineOptions(
-                    do_ocr=False,
-                    do_pdf_heading_hierarchy=True,
-                    generate_picture_images=include_figure_images,
-                    images_scale=2.0,
-                    do_picture_classification=True,
-                    do_table_structure=True,
-                    ocr_options=pipeline_options_module.RapidOcrOptions(backend="torch"),
-                )
-                pipeline_options.table_structure_options.do_cell_matching = (
-                    table_cell_matching
-                )
-                converter = document_converter.DocumentConverter(
-                    format_options={
-                        base_models.InputFormat.PDF: document_converter.PdfFormatOption(
-                            pipeline_options=pipeline_options,
-                        ),
-                    }
-                )
-                return converter.convert(str(docling_input))
-
-            conv_result, result_processed_pdf_path = LocalDoclingConversion().run(
-                _convert_one, _repair_pdf_with_ghostscript, pdf_path, job_dir / "repaired_input.pdf",
+    logger.info("Using docling-serve at %s for structure extraction", settings.docling_serve_url)
+    with TemporaryDirectory(dir=job_dir, prefix="docling-upright-") as directory:
+        async with owned_thread_work():
+            docling_input, sideways = await to_thread(upright_copy, pdf_path, Path(directory))
+            doc_dict, figures = await _convert_via_docling_serve(
+                docling_input,
+                job_dir,
+                settings.docling_serve_url,
+                settings.docling_serve_timeout,
+                settings.docling_serve_ocr_engine,
+                settings.docling_serve_token,
+                include_figure_images,
+                table_cell_matching=table_cell_matching,
             )
-
-            doc = conv_result.document
-            doc_dict = doc.export_to_dict()
-
-            # Extract and save figure images
-            figures = []
-            if include_figure_images:
-                figures_dir = job_dir / "figures"
-                figures_dir.mkdir(exist_ok=True)
-
-                dict_pictures = doc_dict.get("pictures", [])
-
-                for i, element in enumerate(doc.pictures if hasattr(doc, 'pictures') else []):
-                    try:
-                        img = element.get_image(conv_result)
-                        if img:
-                            fig_path = figures_dir / f"figure_{i}.png"
-                            img.save(str(fig_path), "PNG")
-                            caption = None
-                            if i < len(dict_pictures):
-                                caption = _get_caption_text(dict_pictures[i], doc_dict)
-                            figures.append(FigureInfo(
-                                index=i,
-                                path=fig_path,
-                                caption=caption,
-                                page=(element.prov[0].page_no - 1) if element.prov else None,
-                                bbox=_extract_bbox(element.prov) if getattr(element, "prov", None) else None,
-                                classification=_picture_classification(dict_pictures[i]) if i < len(dict_pictures) else None,
-                            ))
-                    except Exception as e:
-                        logger.warning(f"Failed to extract figure {i}: {e}")
-
-            return doc_dict, figures, result_processed_pdf_path
-
-        def convert_with_workspace():
-            with TemporaryDirectory(dir=job_dir, prefix="docling-upright-") as directory:
-                return _convert(Path(directory))
-
-        doc_dict, figures, processed_pdf_path = await to_thread(convert_with_workspace)
 
     # Normalize into elements array and infer heading levels
     elements = _normalize_docling_elements(doc_dict)
@@ -1773,19 +1637,18 @@ async def extract_structure(
         page = sideways.get(figure.page) if figure.page is not None else None
         if page is not None and isinstance(figure.bbox, dict):
             figure.bbox = page.to_shown(figure.bbox)
-    toc_source_pdf = processed_pdf_path or pdf_path
     _mark_toc_sequences(elements)
     elements = _expand_toc_item_tables(elements)
-    elements = await to_thread(_rebuild_toc_with_docling_parse, elements, toc_source_pdf)
+    elements = await to_thread(_rebuild_toc_with_docling_parse, elements, pdf_path)
     title = _extract_title_from_docling(doc_dict, elements)
     title_evidence = await to_thread(
-        select_document_title, toc_source_pdf, {"title": title, "elements": elements}, pdf_path.name,
+        select_document_title, pdf_path, {"title": title, "elements": elements}, pdf_path.name,
     )
     title = title_evidence["title"]
     language_evidence = _infer_document_language(
         elements, title, ocr_languages=ocr_languages, classified_language=classified_language
     )
-    native_toc = await to_thread(_extract_native_toc_from_pdf, toc_source_pdf)
+    native_toc = await to_thread(_extract_native_toc_from_pdf, pdf_path)
 
     page_count = len(doc_dict.get("pages", {}))
     figures_count = len(figures)
@@ -1808,7 +1671,6 @@ async def extract_structure(
     return StructureResult(
         document_json=structure,
         figures=figures,
-        processed_pdf_path=processed_pdf_path,
         page_count=page_count,
         headings_count=headings_count,
         tables_count=tables_count,

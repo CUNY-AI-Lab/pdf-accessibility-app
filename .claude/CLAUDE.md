@@ -38,7 +38,7 @@ Frontend proxies `/api` and `/health` to `http://localhost:8001` via Vite config
 ## Pipeline Steps
 1. Classify (scanned vs digital + language detection)
 2. OCR (OCRmyPDF, auto-detected language)
-3. Structure (Docling — docling-serve or local fallback)
+3. Structure (Docling, through docling-serve)
 4. Pages (a vision LLM works on each page with tools; the step is still named `alt_text`, see `docs/model-led-harness.md`)
 5. Tag (pikepdf PDF/UA)
 6. Validate (veraPDF)
@@ -52,10 +52,9 @@ Key checks: text drift, reading order, table coverage, form labels, font fidelit
 
 **Text drift** uses classification-aware comparison:
 - **Digital PDFs**: strict symmetric similarity via `rapidfuzz` (`Indel`, threshold 0.82)
-- **Mixed/Scanned PDFs**: asymmetric metrics via `rapidfuzz` — measures *containment*
-  (is original text preserved in output?) and *preservation* (were original characters
-  corrupted?) rather than penalizing OCR-added text. This avoids false positives when
-  OCR legitimately expands the text layer.
+- **Mixed/Scanned PDFs**: *preservation* via `rapidfuzz` (`Levenshtein`) — how much of
+  the original text is still there, wherever OCR added text. OCR legitimately expands
+  the text layer, so what it adds does not count against the file.
 
 Blocking fidelity tasks surface on the review page via `FidelityIssueCard` with
 task-type-specific metadata (similarity scores, page numbers, table counts, etc.)
@@ -89,4 +88,4 @@ it on port 8444 to the tailnet, which `worker/dev/e2e.mjs` uses.
   then `DOCLING_SERVE_URL=http://localhost:5001`
 - OCR engine: RapidOCR (set via `DOCLING_SERVE_OCR_ENGINE`)
 - API: async — POST `/v1/convert/file/async`, poll `/v1/status/poll/{id}`, GET `/v1/result/{id}`
-- Falls back to local Docling if `DOCLING_SERVE_URL` is not set
+- Structure extraction needs `DOCLING_SERVE_URL`; there is no local fallback

@@ -20,6 +20,7 @@ from app.pipeline import orchestrator
 from app.pipeline.alt_text import AltTextResult
 from app.pipeline.fidelity import assess_fidelity
 from app.pipeline.tagger import tag_pdf
+from app.pipeline.validator import ValidationResult
 from tests.test_tagger_scan_figures import DRAWING, ocrmypdf_scan, scan_elements
 
 PLACEHOLDERS = ["[Could not determine figure semantics]", "[Generation failed: timeout]", ""]
@@ -357,7 +358,7 @@ async def _tag_and_release(
     async def compliant(**_kwargs):
         # veraPDF is not installed in CI; a pass here shows fidelity holds the
         # document on its own.
-        return SimpleNamespace(compliant=True, violations=[], raw_report={"report": {"jobs": []}})
+        return ValidationResult(compliant=True, raw_report={"report": {"jobs": []}})
 
     monkeypatch.setattr(orchestrator, "validate_pdf", compliant)
     monkeypatch.setattr(orchestrator, "get_output_path", lambda _job_id, name: tmp_path / name)

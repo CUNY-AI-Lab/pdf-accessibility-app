@@ -24,7 +24,10 @@ Omit `-o` to write to stdout. The CLI rejects overwriting the input PDF.
 | L / LI / Lbl / LBody | `ol` or `ul` / `li` / `span` / `div` |
 | Table / THead / TBody / TFoot / TR / TH / TD | `table` / row groups / `tr` / `th` / `td` |
 | Table attributes | Row/Column scope becomes `row`/`col`; spans are retained; `/Headers` references generated HTML IDs |
-| Caption | `caption` inside Table; `p` elsewhere |
+| Caption | `caption` inside Table; `figcaption` inside Figure; `p` elsewhere |
+| Form field | Its name, kind and answer, as text |
+| Typed-on text and other marks on the page | Their contents, unless hidden |
+| Writing direction | `dir` on `html` from the document's language; `dir="auto"` where the language changes |
 | Figure | PNG data-URI `img`, with `/Alt` as `alt`; explicitly empty alternatives stay empty |
 | Formula | `/ActualText`, then `/Alt`, then marked-content text |
 | Link | `a` for HTTP(S), mailto, tel, or explicit local page destinations; otherwise text in a `span` |

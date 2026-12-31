@@ -104,8 +104,8 @@ flowchart LR
   each step, and uploads the views the routes serve, rendered by v1's response
   code. It keeps nothing between tasks. The files share the model's rate limit
   and the layout server: within a runner they take turns asking the model, a
-  busy model is waited out, and a layout server that restarts is sent its
-  files again.
+  busy model is waited out, a layout server that restarts is sent its files
+  again, and one that is down is waited for while the job has time.
 - **Model calls.** The runner's model endpoint is the Worker's relay for
   that task; the task's lease is its credential. The Worker forwards each
   call to the Gateway with the person's own leg, so spend lands on the
@@ -114,6 +114,9 @@ flowchart LR
   but for a budget or a time limit that runs out
   after some pages have passed: those are kept, and the job is held with the
   others named. There is no limit on the number of calls.
+  The Gateway gives one answer when the person's budget or the Lab's shared
+  limit is reached, so the Worker adds what the person had left
+  (`x-pdf-budget-left-usd`) for the message to say which it probably was.
   A request may name its conversation in `x-pdf-conversation`, which the
   Worker passes on as the Gateway's `X-CAIL-Session-Id`. The runner cannot
   send that one itself: Doorway strips every `x-cail-` header.

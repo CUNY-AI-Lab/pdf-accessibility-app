@@ -34,23 +34,6 @@ def change_to_response_payload(change: AppliedChange) -> dict[str, Any]:
     }
 
 
-async def list_pending_reviewable_changes(
-    *,
-    db: AsyncSession,
-    job_id: str,
-) -> list[AppliedChange]:
-    result = await db.execute(
-        select(AppliedChange)
-        .where(
-            AppliedChange.job_id == job_id,
-            AppliedChange.review_status == "pending_review",
-            AppliedChange.reviewable.is_(True),
-        )
-        .order_by(AppliedChange.created_at.asc())
-    )
-    return list(result.scalars().all())
-
-
 async def list_figure_changes(
     *,
     db: AsyncSession,

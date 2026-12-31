@@ -201,6 +201,16 @@ describe("the budget", () => {
   });
 });
 
+describe("a runner image from before the old pipeline was removed", () => {
+  it("is told to work as today's does", async () => {
+    await createdJobId(await upload());
+    const answer = await runner("/claim", { method: "POST", body: JSON.stringify({ runner: "put-back" }) });
+    // What such an image reads from a claim; without it, it runs its old pipeline.
+    const { task } = z.object({ task: z.object({ pipeline: z.string().default("standard") }) }).parse(await answer.json());
+    expect(task.pipeline).toBe("model_led");
+  });
+});
+
 describe("the job list", () => {
   it("lists a day of jobs whose step results together pass the RPC limit", async () => {
     const id = await createdJobId(await upload());
@@ -347,6 +357,20 @@ describe("the runner", () => {
     });
     expect(refused.status).toBe(429);
     expect(refused.headers.get("x-should-retry")).toBe("false");
+    // The limit was not this person's: they have money left.
+    expect(refused.headers.get("x-pdf-budget-left-usd")).toBe("3.75");
+  });
+
+  it("passes on a refusal for money when nobody can say what is left", async () => {
+    await createdJobId(await upload(await signedIn(bob)));
+    const task = await claim();
+    const refused = await runner(`/tasks/${task?.job_id}/v1/chat/completions`, {
+      method: "POST",
+      lease: task?.lease ?? "",
+      body: JSON.stringify({ model: "budget-spent", messages: [] }),
+    });
+    expect(refused.status).toBe(429);
+    expect(refused.headers.has("x-pdf-budget-left-usd")).toBe(false);
   });
 
   it("stops model calls when their time is over, and still takes the finished file", async () => {
