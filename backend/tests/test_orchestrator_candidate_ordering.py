@@ -22,6 +22,7 @@ from tests.test_orchestrator_release_decision import (
 
 async def _run_ordering_flow(
     tmp_path, monkeypatch, *, font_lane=False, font_map_rejection=None, review_edit=False, change_specs=None,
+    name="sample.pdf",
 ):
     input_pdf = tmp_path / "input.pdf"
     with pikepdf.new() as pdf:
@@ -127,7 +128,7 @@ async def _run_ordering_flow(
         async with async_sessionmaker(engine, expire_on_commit=False)() as db:
             structure = {"elements": [{"type": "paragraph", "text": "Body", "page": 0}]}
             job = Job(
-                id="job-1", filename="stored.pdf", original_filename="sample.pdf",
+                id="job-1", filename="stored.pdf", original_filename=name,
                 owner_session_hash="owner", input_path=str(input_pdf), status="manual_remediation" if review_edit else "processing",
                 classification="digital", structure_json=json.dumps(structure),
             )
@@ -159,8 +160,9 @@ async def _run_ordering_flow(
 
 @pytest.mark.asyncio
 async def test_the_selected_font_lane_output_is_compared_and_released(tmp_path, monkeypatch):
+    # A name as long as a file system takes leaves no room to add to it.
     job, _, tag_inputs, fidelity_sources, _, _ = await _run_ordering_flow(
-        tmp_path, monkeypatch, font_lane=True
+        tmp_path, monkeypatch, font_lane=True, name="課" * 83 + ".pdf",
     )
 
     assert job.status == "complete"

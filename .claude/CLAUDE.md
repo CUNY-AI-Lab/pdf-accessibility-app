@@ -52,10 +52,9 @@ Key checks: text drift, reading order, table coverage, form labels, font fidelit
 
 **Text drift** uses classification-aware comparison:
 - **Digital PDFs**: strict symmetric similarity via `rapidfuzz` (`Indel`, threshold 0.82)
-- **Mixed/Scanned PDFs**: asymmetric metrics via `rapidfuzz` — measures *containment*
-  (is original text preserved in output?) and *preservation* (were original characters
-  corrupted?) rather than penalizing OCR-added text. This avoids false positives when
-  OCR legitimately expands the text layer.
+- **Mixed/Scanned PDFs**: *preservation* via `rapidfuzz` (`Levenshtein`) — how much of
+  the original text is still there, wherever OCR added text. OCR legitimately expands
+  the text layer, so what it adds does not count against the file.
 
 Blocking fidelity tasks surface on the review page via `FidelityIssueCard` with
 task-type-specific metadata (similarity scores, page numbers, table counts, etc.)

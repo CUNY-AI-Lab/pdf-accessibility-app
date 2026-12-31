@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.models import Base, Job, JobStep, ReviewTask
 from app.pipeline import orchestrator
 from app.pipeline.tagger import TaggingResult
+from app.pipeline.validator import ValidationResult, Violation
 
 TAGGED = "accessible_job-1.pdf"
 FONT_MAP = "font_map_candidate.pdf"
@@ -98,7 +99,7 @@ async def _run_release(
             []
             if is_compliant
             else [
-                SimpleNamespace(
+                Violation(
                     rule_id="ISO 14289-1:2014-7.1-3",
                     description="Content is neither marked as Artifact nor tagged",
                     severity="error",
@@ -109,7 +110,7 @@ async def _run_release(
                 )
             ]
         )
-        return SimpleNamespace(
+        return ValidationResult(
             compliant=is_compliant,
             violations=violations,
             raw_report={"report": {"jobs": []}},

@@ -1,4 +1,6 @@
 import logging
+import random
+import shutil
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,7 @@ from app.pipeline.fidelity import (
     _table_semantics_risk,
     assess_fidelity,
 )
+from app.services.release_policy import apply_release_policy
 from tests.fixtures import TEST_SAMPLE_PDF
 from tests.pdf_fixtures import described_text, tagged_table, tagged_text_pages
 
@@ -645,7 +648,7 @@ def test_fidelity_uses_comparison_source_for_ocr_rescue(monkeypatch, tmp_path):
     assert any(
         task["task_type"] == "content_fidelity"
         and task["blocking"] is False
-        and task["title"] == "Spot-check OCR rescue text fidelity"
+        and task["metadata"].get("comparison_source") == "retag_input"
         for task in tasks
     )
 
@@ -1327,7 +1330,7 @@ def test_table_continued_on_the_next_page_counts_as_one_table(monkeypatch, tmp_p
 
     checks = {check["check"]: check for check in report["checks"]}
     assert checks["table_coverage"]["status"] == ("pass" if joined else "warning")
-    risk = next(task for task in tasks if task["title"] == "Review complex table semantics")
+    risk = next(task for task in tasks if "table_review_targets" in task["metadata"])
     reviewed = [target["table_review_id"] for target in risk["metadata"]["table_review_targets"]]
     assert reviewed == (["review-0"] if joined else ["review-0", "review-1"])
 
@@ -1510,12 +1513,12 @@ def _text_pdf(path: Path, lines: list[str] = _BODY_LINES) -> Path:
     return path
 
 
-def _assess_real(input_pdf: Path, output_pdf: Path, classification: str = "digital", **structure):
+def _assess_real(input_pdf: Path, output_pdf: Path, classification: str = "digital", alt_entries=(), **structure):
     return assess_fidelity(
         input_pdf=input_pdf,
         output_pdf=output_pdf,
         structure_json={"elements": [], **structure},
-        alt_entries=[],
+        alt_entries=list(alt_entries),
         validation_report=_validation_report(compliant=True, violations=[]),
         tagging_metrics={"tables_tagged": 0},
         classification=classification,
@@ -1524,6 +1527,23 @@ def _assess_real(input_pdf: Path, output_pdf: Path, classification: str = "digit
 
 def _check(report: dict, name: str) -> dict:
     return next(check for check in report["checks"] if check["check"] == name)
+
+
+@pytest.mark.parametrize("kept", [True, False])
+@pytest.mark.parametrize("letters", ["abcdefgh", "\u0430\u0431\u0432\u0433\u0434\u0435\u0436\u0437"], ids=["Latin", "Cyrillic"])
+def test_text_is_compared_in_any_alphabet_and_wherever_text_was_added(monkeypatch, tmp_path, letters, kept):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    chosen = random.Random(1)
+    first, second = (" ".join("".join(chosen.choices(letters, k=6)) for _ in range(80)) for _ in range(2))
+    # The text of a scanned page, found between two that had their text already.
+    read = " ".join("".join(chosen.choices(letters, k=6)) for _ in range(160))
+    after = f"{first} {read} {second if kept else read}"
+    texts = iter([f"{first} {second}", after])
+    monkeypatch.setattr(fidelity, "_pdf_text_sample", lambda *_a: (fidelity._normalize_text(next(texts, after)), None))
+    other = tmp_path / "out.pdf"
+    shutil.copy(path, other)
+    report, _ = _assess_real(path, other, classification="mixed")
+    assert _check(report, "text_drift")["status"] == ("pass" if kept else "warning")
 
 
 def test_output_that_keeps_its_text_passes(tmp_path):
@@ -1801,6 +1821,63 @@ def test_an_unfinished_review_says_what_was_not_reviewed(tmp_path, unreviewed, t
     assert ("Uploading the PDF again" in task["detail"]) is bool(unreviewed)
 
 
+def test_a_validator_that_gave_no_answer_is_not_a_failed_standard(tmp_path):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    report, tasks = assess_fidelity(
+        input_pdf=path, output_pdf=path, structure_json={"elements": []}, alt_entries=[],
+        validation_report=_validation_report(compliant=False, violations=[]) | {"error": "veraPDF timed out"},
+        tagging_metrics={"tables_tagged": 0}, classification="digital",
+    )
+    apply_release_policy(report, tasks, compliant=False)
+    assert report["passed"] is False
+    held = [task for task in tasks if task["blocking"]]
+    assert [task["metadata"]["check"] for task in held] == ["compliance"]
+    assert "unknown" in held[0]["detail"] and "not compliant" not in held[0]["detail"]
+
+
+def _left(**problem) -> dict:
+    return {"review": "unresolved", "unresolved": [{"page": 1, "quote": "", "fix": "", "models": ["reader"], **problem}]}
+
+
+@pytest.mark.parametrize(
+    ("quote", "edited", "held"),
+    [
+        ("A boat", {}, True),
+        ("A boat", {0: "Twelve circles"}, False),
+        ("A boat", {1: "Twelve circles"}, True),
+        # Marked decorative.
+        ("A boat", {0: "decorative"}, False),
+        # Which picture it is about is not known.
+        ("", {0: "Twelve circles"}, True),
+        ("", {0: "Twelve circles", 1: "A square"}, False),
+    ],
+)
+def test_a_picture_problem_ends_when_a_person_decides_about_the_picture(tmp_path, quote, edited, held):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    report, tasks = _assess_real(
+        path, path,
+        elements=[{"type": "figure", "figure_index": index, "page": 0} for index in range(2)],
+        alt_entries=[
+            {"figure_index": index, "generated_text": text, "edited_text": edited.get(index), "status": "approved"}
+            for index, text in enumerate(["A boat on a lake.", "A square."])
+        ],
+        model_led_harness_audit=_left(kind="picture", quote=quote, problem="It shows circles, not a boat."),
+    )
+    assert _check(report, "independent_review")["status"] == ("fail" if held else "pass")
+    assert any(task["metadata"].get("check") == "independent_review" for task in tasks) is held
+
+
+def test_a_problem_the_app_found_is_told_without_the_models_instructions(tmp_path):
+    path = tagged_text_pages(tmp_path / "text.pdf")
+    found = {"kind": "missing_text", "quote": "Room 12", "problem": "Never spoken: line 7.", "fix": "Use add_element."}
+    details = []
+    for models in (["check"], ["reader"]):
+        _, tasks = _assess_real(path, path, model_led_harness_audit=_left(**found, models=models))
+        details.append(next(t["detail"] for t in tasks if t["metadata"].get("check") == "independent_review"))
+    assert "Room 12" in details[0] and "add_element" not in details[0] and "line 7" not in details[0]
+    assert "line 7" in details[1]
+
+
 def test_a_review_the_budget_stopped_says_which_pages_are_not_finished(tmp_path):
     path = tagged_text_pages(tmp_path / "text.pdf")
     audit = {"review": "incomplete", "unreviewed_pages": [3], "stopped": "Your budget is used up."}
@@ -1886,6 +1963,31 @@ def test_figure_or_formula_without_alt_exempts_only_its_interior(tmp_path, descr
     assert check["metrics"]["eligible_words"] == 50
     if role == "Figure":
         assert _check(report, "figure_descriptions")["status"] == "fail"
+
+
+@pytest.mark.parametrize("described", [False, True])
+def test_a_figure_without_a_description_is_one_issue(tmp_path, described):
+    path = described_text(tmp_path / "figure.pdf", description="A bridge" if described else "")
+    broken = {
+        "rule_id": "ISO 14289-1:2014-7.3-1",
+        "severity": "error",
+        "description": "Figure tags shall include an alternative representation or replacement text",
+    }
+    _, tasks = assess_fidelity(
+        input_pdf=path,
+        output_pdf=path,
+        structure_json={"elements": []},
+        alt_entries=[],
+        validation_report=_validation_report(compliant=False, violations=[broken]),
+        tagging_metrics={"tables_tagged": 0},
+        classification="digital",
+    )
+
+    # Where the PDF/UA check finds one that the app does not, its word is kept.
+    [task] = [task for task in tasks if task["task_type"] == "alt_text"]
+    assert task["blocking"]
+    assert task["metadata"]["rules"] == [broken["rule_id"]]
+    assert ("undescribed_figures" in task["metadata"]) is not described
 
 
 def test_described_figure_does_not_exempt_artifact_body(tmp_path):

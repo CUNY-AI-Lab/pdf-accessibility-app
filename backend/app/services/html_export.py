@@ -12,6 +12,8 @@ import base64
 import html
 import math
 import re
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
@@ -43,14 +45,14 @@ MAX_TOTAL_IMAGE_BYTES = 8 * 1024 * 1024  # Base64 data, including its URI prefix
 
 CSS = """
 body { max-width: 72ch; margin: 2rem auto; padding: 0 1rem;
-       font: 1.125rem/1.6 system-ui, sans-serif; color: #171717; background: white; }
+       font: 1.125rem/1.6 system-ui, sans-serif; color: #171717; background: white;
+       overflow-wrap: anywhere; }
 table { border-collapse: collapse; margin: 1rem 0; }
 th, td { border: 1px solid #666; padding: .4rem .65rem; text-align: start; }
 caption { font-weight: bold; text-align: start; }
 img { max-width: 100%; height: auto; }
 figure { margin: 1rem 0; }
-code { white-space: pre-wrap; overflow-wrap: anywhere; }
-a { overflow-wrap: anywhere; }
+code { white-space: pre-wrap; }
 .pdf-labels { list-style: none; padding-inline-start: 1.5rem; }
 .image-placeholder { display: inline-block; padding: .5rem; border: 1px solid #666; }
 aside { border-inline-start: .25rem solid #666; padding-inline-start: 1rem; }
@@ -65,6 +67,15 @@ class _Element:
     lang: str
     id: str
     children: list[_Element | str] = field(default_factory=list)
+
+
+def _direction(parts: list[_Element | str]) -> str:
+    """The way most of its letters run."""
+    runs: Counter[str] = Counter()
+    for part in [*parts, *(child for element in _elements(parts) for child in element.children)]:
+        if isinstance(part, str):
+            runs.update(map(unicodedata.bidirectional, part))
+    return "rtl" if runs["R"] + runs["AL"] > runs["L"] else "ltr"
 
 
 def _elements(parts: list[_Element | str]):
@@ -351,7 +362,7 @@ class _Export:
         role, node = elem.role, elem.node
         attrs = {"id": elem.id}
         if elem.lang != lang:
-            attrs["lang"] = elem.lang
+            attrs |= {"lang": elem.lang, "dir": "auto"}
         if role == "Figure":
             return self.figure(elem, attrs, parent)
         tag = {"P": "p", "LI": "li", "LBody": "div", "Lbl": "span",
@@ -440,7 +451,7 @@ def export_html(tagged_pdf: Path) -> str:
         if not exporter.has_h1:
             body = _tag("h1", {"class": "document-title"}, html.escape(title)) + "\n" + body
     return (
-        '<!doctype html>\n<html' + _attrs({"lang": lang}) + '>\n<head>\n<meta charset="utf-8">\n'
+        '<!doctype html>\n<html' + _attrs({"lang": lang, "dir": _direction(parts)}) + '>\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
         "img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n"

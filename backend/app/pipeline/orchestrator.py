@@ -429,6 +429,8 @@ def _build_validation_payload(
 
     return {
         "compliant": selected_validation.compliant,
+        # Why the validator gave no answer, if it did not.
+        "error": selected_validation.error,
         "profile": settings.verapdf_flavour,
         "standard": "PDF/UA",
         "validator": validator_name,
