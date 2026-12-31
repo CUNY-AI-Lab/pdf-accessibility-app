@@ -8,6 +8,7 @@ independent streams, including when reused through an enclosing form.
 
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -80,3 +81,35 @@ def unique_form_instances(source: Path, only_pages: Collection[int] | None = Non
                 yield path
         else:
             yield source
+
+
+def share_equal_forms(pdf: pikepdf.Pdf) -> None:
+    """Let the places that draw the same thing draw one form again, once the document is tagged.
+
+    A background that every page draws is one form in the source, and
+    ``unique_form_instances`` gave each page its own. Those that hold no
+    tagged content came out alike.
+    """
+    first: dict[tuple[bytes, bytes], pikepdf.Object] = {}
+    seen: set[tuple[int, int]] = set()
+
+    def visit(owner: pikepdf.Object) -> None:
+        resources = owner.get("/Resources")
+        xobjects = resources.get("/XObject") if isinstance(resources, pikepdf.Dictionary) else None
+        if not isinstance(xobjects, pikepdf.Dictionary) or (xobjects.is_indirect and xobjects.objgen in seen):
+            return
+        seen.add(xobjects.objgen)
+        for name, form in list(xobjects.items()):
+            if not isinstance(form, pikepdf.Stream) or form.get("/Subtype") != "/Form":
+                continue
+            if form.objgen not in seen:
+                seen.add(form.objgen)
+                # Those inside it first, so that two that draw them are alike too.
+                visit(form)
+            if "/StructParents" in form:
+                continue
+            content = sha256(form.read_raw_bytes()).digest()
+            xobjects[name] = first.setdefault((content, form.stream_dict.unparse()), form)
+
+    for page in pdf.pages:
+        visit(page.obj)

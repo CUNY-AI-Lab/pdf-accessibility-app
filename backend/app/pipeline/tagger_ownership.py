@@ -5,7 +5,7 @@ import math
 import re
 import unicodedata
 from collections import Counter, defaultdict
-from itertools import accumulate, pairwise
+from itertools import accumulate, groupby, pairwise
 from typing import Any
 
 import pikepdf
@@ -405,6 +405,14 @@ def _written_words(word: list[MeasuredGlyph]) -> list[list[MeasuredGlyph]]:
     return written
 
 
+def _parted_by_links(word: list[MeasuredGlyph], links: list[ContentTarget]) -> list[list[MeasuredGlyph]]:
+    """A word at the marks inside it, as in "9,42" or, where a space was left
+    out, "policy.It", when a link ends or begins at one."""
+    parts = [list(part) for _, part in groupby(word, key=lambda glyph: bool(regex.fullmatch(r"\w+", glyph.text)))]
+    over = [_link_over(union_bbox(glyph.bbox for glyph in part), links) for part in parts]
+    return parts if len({link and link.link_key for link in over}) > 1 else [word]
+
+
 def _parted_by_cells(
     word: list[MeasuredGlyph], cells: list[ContentTarget]
 ) -> list[list[MeasuredGlyph]]:
@@ -557,9 +565,10 @@ def _give_links_their_words(
 
     A link's box is the file's own record of what it covers. A word is in the
     link that holds its middle, so a box that stops short of a letter, or runs
-    over one of the next word, does not cut the word. Only where that leaves a
-    link in the word with none, as in "9,42" with a link on each number, or
-    "197,335mt" with one on the unit, is the word shared by letter. A link
+    over one of the next word, does not cut the word, but it can end at a mark
+    inside one (see _parted_by_links). Only where that leaves a link in the word
+    with none, as in "197,335mt" with one on the unit, is the word shared by
+    letter. A link
     has one place in the tags, so it is in the element, cell or item with most
     of its letters, and any words of another stay there as text. Silent text
     stays silent.
@@ -575,7 +584,7 @@ def _give_links_their_words(
     for number, drawn in enumerate(words):
         if not any(_link_over(glyph.bbox, links) for glyph in drawn):
             continue
-        for word in _written_words(drawn):
+        for word in (part for written in _written_words(drawn) for part in _parted_by_links(written, links)):
             box = union_bbox(glyph.bbox for glyph in word)
             over = [_link_over(glyph.bbox, links) for glyph in word]
             whole.append((number, word, over, _link_over(box, links) if box else None))

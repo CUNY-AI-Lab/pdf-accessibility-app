@@ -64,7 +64,7 @@ result they had.
 Logs keep) and prints the totals:
 
 ```bash
-bun dev/outcomes.ts --days 7 --price-in 0.53 --price-out 2.66
+bun dev/outcomes.ts --days 7 --price-in 0.30 --price-out 1.00
 ```
 
 It needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. The Gateway

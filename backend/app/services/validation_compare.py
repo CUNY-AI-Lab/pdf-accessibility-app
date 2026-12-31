@@ -13,6 +13,9 @@ def warning_count(report) -> int:
 
 def is_better_validation(candidate, current) -> bool:
     """Return whether the candidate validation result is better than current."""
+    # A check that did not finish lists no errors, and says nothing of the PDF.
+    if candidate.error:
+        return False
     if candidate.compliant and not current.compliant:
         return True
 

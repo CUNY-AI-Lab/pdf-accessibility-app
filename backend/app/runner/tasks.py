@@ -23,6 +23,7 @@ from sqlalchemy import select
 
 from app.config import Settings, task_settings
 from app.models import AppliedChange, Job, JobStep, ReviewTask
+from app.pipeline.docling_io import job_ends
 from app.pipeline.orchestrator import run_pipeline, run_tagging_and_validation
 from app.pipeline.step_work import describe_failure
 from app.pipeline.steps import PIPELINE_STEPS
@@ -226,6 +227,7 @@ async def _forward_progress(
 async def _perform(
     client: WorkerClient, task: Task, settings: Settings, sink: ProgressSink
 ) -> Outcome:
+    job_ends.set(task.deadline_ms / 1000)
     with job_model_access(client.model_endpoint(task)):
         if task.kind == "process":
             return await _process(client, task, settings, sink)

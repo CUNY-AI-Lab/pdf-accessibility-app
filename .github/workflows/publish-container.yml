@@ -4,6 +4,8 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
+  checks: read
   contents: read
   packages: write
 
@@ -16,6 +18,16 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
+      - name: Wait for this commit's CI, and stop unless it passed
+        run: |
+          set -euo pipefail
+          run="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 1 --json databaseId --jq '.[].databaseId')"
+          test -n "$run" || { printf 'CI has not run for %s\n' "$GITHUB_SHA" >&2; exit 1; }
+          gh run watch "$run" --exit-status
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+
       - name: Check out source
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

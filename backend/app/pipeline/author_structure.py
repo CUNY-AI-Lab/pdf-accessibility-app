@@ -166,6 +166,25 @@ def _matches(author, target, *, figure=False):
     return bool(text) and text == _fingerprint(target.get('text', ''))
 
 
+def _direct_unsaid_headers(cells: list[dict]) -> None:
+    """Say what each header with no direction heads, as HTML does for a th with
+    no scope: its columns if its rows hold no data cell, otherwise its rows if
+    its columns hold none.
+    https://html.spec.whatwg.org/multipage/tables.html#header-and-data-cell-semantics"""
+
+    def covers(cell: dict, along: str) -> set[int]:
+        first = cell.get(along, 0)
+        return set(range(first, first + max(1, cell.get(f'{along}_span') or 1)))
+
+    data = [cell for cell in cells if not cell.get('is_header')]
+    data_rows = {row for cell in data for row in covers(cell, 'row')}
+    data_cols = {col for cell in data for col in covers(cell, 'col')}
+    for cell in cells:
+        if cell.get('is_header') and not (cell.get('author_scope') or cell.get('row_header') or cell.get('column_header')):
+            cell['column_header'] = not covers(cell, 'row') & data_rows
+            cell['row_header'] = not cell['column_header'] and not covers(cell, 'col') & data_cols
+
+
 def apply_author_structure(structure: dict, evidence: dict) -> dict:
     """Return a copy with one-to-one matches only, keeping an auditable ledger."""
     result = copy.deepcopy(structure)
@@ -198,8 +217,11 @@ def apply_author_structure(structure: dict, evidence: dict) -> dict:
         carried = None
         if kind == 'cell' and author['is_header']:
             target.update(is_header=True, author_scope=author['author_scope'], author_header=True)
-            target['row_header'] = author['author_scope'] == 'Row'
-            target['column_header'] = author['author_scope'] == 'Column'
+            # A file often marks a header without saying what it heads. What
+            # the layout found then stands.
+            if author['author_scope']:
+                target['row_header'] = author['author_scope'] == 'Row'
+                target['column_header'] = author['author_scope'] == 'Column'
             carried = 'TH'
         elif kind == 'figure':
             for field in ('author_alt', 'author_actual_text'):
@@ -214,5 +236,8 @@ def apply_author_structure(structure: dict, evidence: dict) -> dict:
         if carried:
             audit.append({'kind': carried, 'page': target.get('page', targets[i][1]['page']),
                           'row': target.get('row'), 'col': target.get('col'), 'text': target.get('text'), 'bbox': target.get('bbox')})
+    for element in result.get('elements', []):
+        if element.get('type') == 'table':
+            _direct_unsaid_headers(element.get('cells', []))
     result["author_structure_audit"] = [json.loads(item) for item in dict.fromkeys(json.dumps(e, sort_keys=True) for e in audit)]
     return result

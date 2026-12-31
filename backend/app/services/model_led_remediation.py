@@ -62,12 +62,15 @@ from app.services.model_led_review import (
     SILENT_SECONDS,
     SPOKEN_FORM,
     THINKING_SECONDS,
+    WORD_KINDS,
     Opinion,
     Problem,
+    ReviewUnreadable,
     alike,
     arbitrate,
     chat,
     merge_problems,
+    overlapping,
     page_digest,
     review_with,
     same_problem,
@@ -104,6 +107,12 @@ PICTURES_IN_A_REQUEST = 32
 EMPTY_REPLIES = 3
 # A request that is wrong as it stands, or too large.
 REFUSED_AS_SENT = {400, 413}
+# What an answer says when it did something else than was asked, or less. Whoever
+# finished in the same reply has not seen it.
+TO_LOOK_AT = (
+    "errors", "changed_nothing", "not_in_the_file", "still_spoken", "nothing_replaced", "not_joined",
+    "level_in_the_file", "no_longer_heard", "no_longer_described", "still_heard", "no_such_fields",
+)
 # Calls that need no answer before the next step. The others show something, or
 # make an element whose id a later call may need.
 COMPLETE_IN_ONE_TURN = {
@@ -310,8 +319,6 @@ class FixerRun:
 # Pages one fixer looks after together, or (None,) for the document as a whole.
 Section = tuple[Place, ...]
 
-# Reports about what the letters on the page are.
-WORD_KINDS = frozenset({"wrong_words", "missing_text", "math"})
 # Reports about how a page is put together, which its makeup shows.
 MAKEUP_KINDS = frozenset({"order", "heading", "list", "table"})
 # Those that, from the document's reader too, are about the one page they name.
@@ -326,6 +333,8 @@ class Best:
     # Reviews still to pass, then problems.
     score: tuple[int, int]
     pages: dict[int, dict[str, Any]]
+    # The title, language and bookmarks, for the document as a whole.
+    document: dict[str, Any]
     rounds_since: int = 0
 
 
@@ -447,6 +456,8 @@ class Reviewers:
         self.settled: list[Problem] = []
         # What a person checks, unless a fixer of the pages around it can fix it.
         self.left: list[Left] = []
+        # Readers whose answers about a place, as it was then, could not be read.
+        self._unreadable: set[tuple[Place, str, int]] = set()
         # Every problem a fixer has been given.
         self.worked_on: list[Problem] = []
         # What has been decided, by page, so it is not reported again.
@@ -458,6 +469,10 @@ class Reviewers:
         the same page again with every turn, and so do the readers after it."""
         return f"{self._session}-{'document' if place is None else place}"
 
+    @property
+    def answered(self) -> bool:
+        return bool(self._found or self._unreadable)
+
     def last_read(self) -> dict[str, int]:
         """How many pages have been read, and the problems each had at its last reading."""
         return {
@@ -467,7 +482,9 @@ class Reviewers:
 
     def closed(self, problem: Problem) -> bool:
         """Whether a problem has been decided, or left for a person."""
-        return any(same_problem(problem, s) for s in [*self.settled, *(left.problem for left in self.left)])
+        return any(same_problem(problem, s) for s in self.settled) or any(
+            overlapping(problem, left.problem) for left in self.left
+        )
 
     def seen_before(self, problem: Problem, seen: Iterable[Problem]) -> bool:
         """Whether something like it was reported or decided before, so that
@@ -772,6 +789,8 @@ class Reviewers:
     async def _read(self, reader: int, place: Place) -> None:
         client = self.clients[reader]
         digests = {found: self._digest(place, found=found) for found in (True, False)}
+        if (place, digests[True], reader) in self._unreadable:
+            return
         around = self._surroundings(place)
         # While pages are still being fixed, what one looks like now is no report on it.
         whole = place is None and bool(self._makeup())
@@ -779,31 +798,28 @@ class Reviewers:
         before = self._found.get((place, reader))
         if before is not None and reader > 0:
             found = await self.still_wrong(before)
-        elif place is None:
-            changed = [*map(_text, self.changed(None))]
-            contents = [
-                [*await self.document_content(part), *changed] for part in await self.page_parts()
-            ]
-            readings = await at_once(
-                *(
-                    review_with(
-                        client,
-                        DOCUMENT_REVIEW_PROMPT,
-                        content,
-                        pages=None,
-                        effort=self.effort,
-                        conversation=self.conversation(None),
-                    )
-                    for content in contents
-                )
-            )
-            found = (
-                None
-                if any(reading is None for reading in readings)
-                else merge_problems(p for reading in readings for p in reading or [])
-            )
         else:
-            found = await review_with(
+            try:
+                found = await self._ask(client, reader, place)
+            except ReviewUnreadable:
+                self._unreadable.add((place, digests[True], reader))
+                return
+        if found and before is None and reader > 0:
+            # The first reader saw nothing wrong here. In December 2026 trials
+            # four in five such reports were mistaken, and each would have cost
+            # a round of fixing and reading.
+            await self.confirm(found)
+        if found and pages:
+            found = self._hand_on(reader, found, pages)
+        if found is not None:
+            self._verdicts[(place, digests[bool(found)], reader)] = found
+            self._around[(place, digests[bool(found)], reader)] = around
+            self._found[(place, reader)] = found
+
+    async def _ask(self, client: LlmClient, reader: int, place: Place) -> list[Problem] | None:
+        """What a reader finds here, or None when the service gave no answer."""
+        if place is not None:
+            return await review_with(
                 client,
                 PAGE_REVIEW_PROMPT,
                 [
@@ -817,17 +833,24 @@ class Reviewers:
                 effort=self.effort,
                 conversation=self.conversation(place),
             )
-        if found and before is None and reader > 0:
-            # The first reader saw nothing wrong here. In December 2026 trials
-            # four in five such reports were mistaken, and each would have cost
-            # a round of fixing and reading.
-            await self.confirm(found)
-        if found and pages:
-            found = self._hand_on(reader, found, pages)
-        if found is not None:
-            self._verdicts[(place, digests[bool(found)], reader)] = found
-            self._around[(place, digests[bool(found)], reader)] = around
-            self._found[(place, reader)] = found
+        changed = [*map(_text, self.changed(None))]
+        contents = [[*await self.document_content(part), *changed] for part in await self.page_parts()]
+        readings = await at_once(
+            *(
+                review_with(
+                    client,
+                    DOCUMENT_REVIEW_PROMPT,
+                    content,
+                    pages=None,
+                    effort=self.effort,
+                    conversation=self.conversation(None),
+                )
+                for content in contents
+            )
+        )
+        if any(reading is None for reading in readings):
+            return None
+        return merge_problems(p for reading in readings for p in reading or [])
 
     async def still_wrong(self, before: list[Problem]) -> list[Problem]:
         """Which of these problems are left now that the file has changed."""
@@ -860,10 +883,12 @@ class Reviewers:
                 replace(p, models=set(p.models))
                 for verdict in self.verdicts(place).values()
                 for p in verdict
+                # Before any is joined to one that has been decided.
+                if not self.closed(p)
             )
             checks = found.get(place, [])
             for problem in raised:
-                if self.closed(problem) or any(same_problem(problem, c) for c in checks):
+                if any(overlapping(problem, c) for c in checks):
                     continue
                 found.setdefault(place, []).append(problem)
         number = 0
@@ -922,8 +947,8 @@ class Reviewers:
         if opinion.real:
             self.confirmed.append((problem, asked_about))
             if earlier and opinion.undoes:
-                # A settled report also silences reports of its kind on its
-                # words, this one among them, so those are kept from coming
+                # A settled report also silences others that are the same,
+                # this one among them, so those are kept from coming
                 # back by the decision, which every later reader is shown.
                 self.settled += [was for was in earlier if not same_problem(was, problem)]
                 overruled = "; ".join(dict.fromkeys(was.fix or was.problem for was in earlier))
@@ -1164,6 +1189,10 @@ class Fixers:
             )
         return blocks
 
+    @property
+    def answered(self) -> bool:
+        return any(run.turns for run in self.runs)
+
     async def fix(
         self, places: Section, problems: Sequence[Problem] = (), attempts: Sequence[str] = ()
     ) -> FixerRun:
@@ -1288,9 +1317,9 @@ class Fixers:
             images: list[dict[str, Any]] = []
             repeats = 0
             finished: str | None = None
-            worked = True
+            worked, warned = True, False
             upheld = False
-            before = self.plan.revision
+            before, edits = self.plan.revision, self.plan.edits_count
             mine = sorted(scope) if scope is not None else range(self.plan.page_count)
             shown = {page: (self.plan.page_snapshot(page), self.plan.reading(page)) for page in mine}
             document = self.plan.document_snapshot()
@@ -1318,6 +1347,7 @@ class Fixers:
                     result, pictures = await self._call(name, raw, scope, disputable)
                     images += pictures
                 worked = worked and bool(result.get("ok", True))
+                warned = warned or any(result.get(key) for key in TO_LOOK_AT)
                 upheld = upheld or bool(result.get("still_a_problem"))
                 messages.append(
                     {"role": "tool", "tool_call_id": call["id"], "content": _json(result)}
@@ -1325,7 +1355,8 @@ class Fixers:
             if repeats == len(calls):
                 run.ended = "repeating"
                 return
-            if self.plan.revision != before:
+            # A reason to stay silent changes nothing in the file, but undo takes it back.
+            if (self.plan.revision, self.plan.edits_count) != (before, edits):
                 change = self.plan.change_since({page: was for page, (was, _) in shown.items()}, document)
                 if change and not undoing:
                     made.append(change)
@@ -1333,7 +1364,8 @@ class Fixers:
                     if page in unfinished:
                         others.setdefault(page, unfinished[page])
                 # What the file says after the changes, not before them.
-                await self.plan.read_back()
+                if self.plan.revision != before:
+                    await self.plan.read_back()
                 # Making the file can add to a page, such as a line that is now
                 # without an element. That goes back too, unless the page has
                 # a fixer who may have changed it in the meantime.
@@ -1349,7 +1381,7 @@ class Fixers:
                 if told not in was
             ]
             names = {call["function"]["name"] for call in calls}
-            if worked and not left and (
+            if worked and not warned and not left and (
                 finished is not None
                 # Whoever changes things without asking to see more is done:
                 # the reviewers look next, and what they find comes back. With
@@ -1373,7 +1405,10 @@ class Fixers:
                     ),
                 ]
             if finished is not None:
-                reason = "\n".join(left) if left else "Some of your calls failed."
+                reason = "\n".join(left) or (
+                    "Not everything you asked for was done: see the answers to your calls. If nothing is left "
+                    "to do, call `finish` by itself."
+                )
                 news = [*news, _text(f"This is not finished yet. {reason}")]
             if news:
                 messages.append({"role": "user", "content": news})
@@ -1590,7 +1625,7 @@ async def remediate_with_harness(
         await at_once(*(reviewers.review(section) for section in [*sections, whole]))
         tell("complete", "Every page has been checked")
     except ModelAccessRefused as refusal:
-        if not refusal.used_up:
+        if not refusal.ended:
             raise
         used_up = refusal
     finally:
@@ -1607,13 +1642,27 @@ async def remediate_with_harness(
         # What was changed last has not been read back.
         await plan.handle_compile_and_verify()
         go_on_without_models()
-        limit = "The time limit was reached" if used_up.out_of_time else "The model budget is used up"
-        tell("complete", f"{limit}. Keeping the pages that are finished")
+        why = (
+            "The time limit was reached" if used_up.out_of_time
+            else "The model budget is used up" if used_up.status_code == 429
+            else "The access to models has ended"
+        )
+        tell("complete", f"{why}. Keeping the pages that are finished")
 
     structure, _, alt_results = plan.export_clean_plan()
     audit = _audit(plan, reviewers, fixers, work.rounds, used_up)
     structure["model_led_harness_audit"] = audit
     return HarnessRemediationResult(structure_json=structure, alt_texts=alt_results, audit=audit)
+
+
+class ServiceDown(Exception):
+    """Models answered nothing about this PDF, in all the tries every request gets."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The AI service that works on each page did not answer, so nothing was done to this PDF. "
+            "Upload it again later."
+        )
 
 
 class _Work:
@@ -1663,6 +1712,8 @@ class _Work:
         rounds = 0
         while True:
             await self._read(section, first_reader_only)
+            if not (self.fixers.answered or reviewers.answered):
+                raise ServiceDown
             if read_once is not None:
                 read_once.set()
             problems = _listed(reviewers.problems(section))
@@ -1682,6 +1733,7 @@ class _Work:
                 best = Best(
                     score,
                     {p: plan.page_snapshot(p) for p in section if p is not None},
+                    plan.document_snapshot() if None in section else {},
                     0 if best is None else best.rounds_since,
                 )
             if improved or not back:
@@ -1695,6 +1747,7 @@ class _Work:
             if best.rounds_since >= STUCK_ROUNDS:
                 for page, snapshot in best.pages.items():
                     plan.restore_page(page, snapshot)
+                plan.restore_document(best.document)
                 await self._read(section, first_reader_only)
                 self.stuck[section] = attempts
                 return
@@ -1744,12 +1797,12 @@ class _Work:
         said = [f"A fixer who could change only page {page + 1} said of {left.problem.id}: {left.reason}" for left in taken]
         if unsolved:
             said += [f"A fixer who could change only page {page + 1}: {tried}" for tried in self.stuck[(page,)]]
-        run = await self.fixers.fix(section, problems, said)
+        await self.fixers.fix(section, problems, said)
         await self.settle(section)
         # What the file's own checks find, they show by themselves.
         for problem in await reviewers.still_wrong([p for p in problems if CHECKS not in p.models]):
             why = next((left.reason for left in taken if left.problem is problem), "Several tries did not put it right.")
-            reviewers.leave(problem, run.summary or why)
+            reviewers.leave(problem, why)
         if not reviewers.problems((page,)):
             self.stuck.pop((page,), None)
 

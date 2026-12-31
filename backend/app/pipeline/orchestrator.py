@@ -429,6 +429,8 @@ def _build_validation_payload(
 
     return {
         "compliant": selected_validation.compliant,
+        # Why the validator gave no answer, if it did not.
+        "error": selected_validation.error,
         "profile": settings.verapdf_flavour,
         "standard": "PDF/UA",
         "validator": validator_name,
@@ -531,15 +533,14 @@ def _merge_review_task_metadata(
     return review_tasks
 
 
-def _alt_text_entry_state(alt, *, caption: str | None) -> tuple[str, str]:
+def _alt_text_entry_state(alt) -> tuple[str, str]:
     """Return the (status, text) to store for one figure's generated alt text.
 
     An empty or placeholder description is never approved: the figure keeps
-    no alt text and stays "pending_review" until a person describes it, unless
-    its visible caption can stand in.
+    no alt text and stays "pending_review" until a person describes it. Its
+    caption is heard by itself, and does not say what the picture shows.
     """
     generated_text = (alt.generated_text or "").strip()
-    caption_fallback = (caption or "").strip()
 
     if generated_text.lower() == "decorative":
         return "rejected", ""
@@ -547,8 +548,6 @@ def _alt_text_entry_state(alt, *, caption: str | None) -> tuple[str, str]:
         return "rejected", generated_text
     if usable_description(generated_text):
         return "approved", generated_text
-    if usable_description(caption_fallback):
-        return "approved", caption_fallback
     return "pending_review", ""
 
 
@@ -562,7 +561,7 @@ def _record_figure_decisions(
         fig = figures_by_index.get(alt.figure_index)
         if fig is None:
             continue
-        status, generated_text = _alt_text_entry_state(alt, caption=fig.caption)
+        status, generated_text = _alt_text_entry_state(alt)
         outcomes[status] += 1
         db.add(
             AltTextEntry(
@@ -804,7 +803,7 @@ async def _run_pipeline(
             ):
                 preserved = await _preserve_author_candidate(
                     job=job, settings=settings, evidence=author_evidence,
-                    output_path=get_output_path(job_id, f"accessible_{job.original_filename}"),
+                    output_path=get_output_path(job_id, f"accessible_{job_id}.pdf"),
                     repair=not signed,
                 )
                 if preserved is not None:
@@ -955,8 +954,6 @@ async def _run_pipeline(
                 classified_language=classification.detected_language if ocr_text else None,
             )
             structure.document_json = apply_author_structure(structure.document_json, author_evidence)
-            if structure.processed_pdf_path:
-                working_pdf = structure.processed_pdf_path
 
             toc_intelligence_assist = {
                 "attempted": False,
@@ -982,7 +979,7 @@ async def _run_pipeline(
                             )
                         except Exception as exc:
                             logger.warning(
-                                f"TOC intelligence assist failed for {job.original_filename}: {exc}"
+                                f"TOC intelligence assist failed for job {job_id}: {exc}"
                             )
                             toc_intelligence_assist = {
                                 "attempted": True,
@@ -1958,7 +1955,7 @@ async def _run_tagging_and_validation(
         )
         candidate = await evaluate(
             input_path=working_pdf,
-            output_path=get_output_path(job_id, f"accessible_{job.original_filename}"),
+            output_path=get_output_path(job_id, f"accessible_{job_id}.pdf"),
             structure_json=structure_json,
             fidelity_source_pdf=Path(job.input_path),
             applied_change_specs=pre_applied_change_specs or [],

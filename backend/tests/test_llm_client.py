@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 from types import SimpleNamespace
 
@@ -331,6 +332,28 @@ def test_a_busy_model_is_waited_out_and_is_not_a_refusal(monkeypatch):
     assert len(posts) == 1 + llm_client.BUSY_RETRIES
 
 
+async def test_a_person_with_money_left_is_not_told_that_it_is_used_up():
+    async def told(left: dict[str, str]) -> str:
+        client = LlmClient("https://worker.test/v1", "", "shared")
+        await client.client.aclose()
+        client.client = httpx.AsyncClient(
+            base_url=client.base_url,
+            transport=httpx.MockTransport(lambda request: httpx.Response(
+                429, headers={"x-should-retry": "false", **left}, json={"error": {"code": "quota_exceeded"}},
+            )),
+        )
+        with job_model_access(), pytest.raises(ModelAccessRefused) as refused:
+            await client.chat_completion([])
+        await client.close()
+        return refused.value.user_message
+
+    used_up = await told({"x-pdf-budget-left-usd": "0"})
+    money_left = await told({"x-pdf-budget-left-usd": "3.75"})
+    unknown = await told({})  # as from a Worker that doesn't say
+    assert "$3.75" in money_left
+    assert used_up not in (money_left, unknown)
+
+
 def test_one_person_out_of_budget_does_not_slow_the_others():
     def answer(request: httpx.Request) -> httpx.Response:
         if request.headers["authorization"] == "Bearer spent":
@@ -485,6 +508,76 @@ async def test_an_answer_that_has_begun_may_take_longer_than_the_time_to_think()
         ("call-0", "write_table", {"html": "<table>"}), ("call-1", "finish", {}),
     ]
     assert answer["usage"]["completion_tokens"] == 9 and usage.completion_tokens == 9
+
+
+@pytest.mark.asyncio
+async def test_streamed_answers_share_one_connection():
+    opened = 0
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal opened
+        opened += 1
+        with contextlib.suppress(asyncio.IncompleteReadError, ConnectionError):
+            while True:
+                head = (await reader.readuntil(b"\r\n\r\n")).decode().lower()
+                await reader.readexactly(int(head.split("content-length:")[1].split("\r\n")[0]))
+                writer.write(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
+                for event in (json.dumps(_delta(ended="stop", content="OK")), "[DONE]"):
+                    line = f"data: {event}\n\n".encode()
+                    writer.write(f"{len(line):x}\r\n".encode() + line + b"\r\n")
+                await writer.drain()
+                await asyncio.sleep(0)
+                writer.write(b"0\r\n\r\n")
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = LlmClient(f"http://127.0.0.1:{port}/v1", "", "writer", thinking_seconds=5)
+    for _ in range(3):
+        answer = await client.chat_completion([{"role": "user", "content": "Write them"}])
+        assert answer["choices"][0]["message"]["content"] == "OK"
+    await client.close()
+    server.close()
+    assert opened == 1
+
+
+@pytest.mark.asyncio
+async def test_an_answer_is_kept_when_the_connection_drops_after_it():
+    class Dropped(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield f"data: {json.dumps(_delta(ended='stop', content='OK'))}\n\ndata: [DONE]\n\n".encode()
+            raise httpx.ReadError("dropped")
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Dropped(), request=request)
+
+    client = LlmClient("https://gw.example/v1", "", "writer", max_retries=0, thinking_seconds=5)
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="https://gw.example/v1")
+    whole = await client.chat_completion([{"role": "user", "content": "Write them"}])
+    await client.close()
+    assert whole["choices"][0]["message"]["content"] == "OK"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("told", "sent"), [({"x-should-retry": "false"}, 2), ({"x-should-retry": "true"}, 6), ({}, 6)])
+async def test_a_request_a_model_may_have_run_is_repeated_once(monkeypatch, told, sent):
+    asked = 0
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        nonlocal asked
+        asked += 1
+        return httpx.Response(504, headers=told, json={"error": {"code": "upstream_timeout"}})
+
+    async def no_sleep(_delay):
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", no_sleep)
+    client = LlmClient("https://gw.example/v1", "", "writer", max_retries=5)
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer), base_url="https://gw.example/v1")
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.chat_completion([{"role": "user", "content": "Write them"}])
+    await client.close()
+    assert asked == sent
 
 
 @pytest.mark.asyncio

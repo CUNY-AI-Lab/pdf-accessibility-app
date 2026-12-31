@@ -11,6 +11,8 @@ Each request has at most max_retries + 1 attempts and capped backoff. Connection
 failures and selected HTTP statuses retry; uncertain read timeouts do not, nor
 do streamed answers that break off. A model too busy to take a request has not
 failed it: that is waited out, up to BUSY_RETRIES times, on top of the attempts.
+Where the Gateway says not to repeat a request, a model may have run and been
+paid for, so it is repeated once and no more.
 Access is checked before dispatch, after semaphore acquisition and on response.
 A new job scope owns a new access latch; nested scopes share the outer latch.
 """
@@ -245,19 +247,24 @@ class ModelAccessRefused(Exception):
     401 means the credential was not accepted, 403 that the person's access no
     longer covers model use, and a 429 marked ``x-should-retry: false`` that the
     person's budget or the Lab's ceiling is used up, or, from the Worker, that
-    the time for models to work on this PDF is over.
+    the time for models to work on this PDF is over. ``budget_left`` is what the
+    person had left in dollars, if known, as the Gateway doesn't say whose limit it was.
     """
 
-    def __init__(self, status_code: int, code: str, provider_message: str):
+    def __init__(
+        self, status_code: int, code: str, provider_message: str, budget_left: float | None = None
+    ):
+        self.budget_left = budget_left
         self.status_code = status_code
         self.code = code
         self.provider_message = provider_message
         super().__init__(self.user_message)
 
     @property
-    def used_up(self) -> bool:
-        """Whether models were available until a limit was reached."""
-        return self.status_code == 429
+    def ended(self) -> bool:
+        """Whether models could be used until then, and what they did is worth
+        keeping. Otherwise the PDF is no longer this runner's to work on."""
+        return self.code not in {"lease_lost", "runner_auth"}
 
     @property
     def out_of_time(self) -> bool:
@@ -289,9 +296,20 @@ class ModelAccessRefused(Exception):
                 "Your CUNY AI Lab access no longer covers model use, so this PDF "
                 "could not be finished."
             )
+        if self.budget_left is not None and round(self.budget_left, 2) == 0:
+            return (
+                "Your CUNY AI Lab model budget is used up for now, so this PDF could "
+                "not be finished. Upload it again after your budget resets."
+            )
+        # The count of what someone has spent runs behind, so money left makes
+        # the Lab's limit likely, and not certain.
+        left = "" if self.budget_left is None else (
+            f" At the last count you had about ${self.budget_left:.2f} of your own budget left."
+        )
         return (
-            "Your CUNY AI Lab model budget is used up for now, so this PDF could "
-            "not be finished. Upload it again after your budget resets."
+            "A CUNY AI Lab spending limit was reached, so this PDF could not be finished. It is "
+            f"either your own budget or the limit everyone in the Lab shares.{left} "
+            "Upload the PDF again later."
         )
 
 
@@ -442,7 +460,11 @@ def _refusal_from(response: httpx.Response) -> ModelAccessRefused | None:
     except ValueError:
         error = None
     code = str(error.get("code") or error.get("type") or "") if isinstance(error, dict) else ""
-    return ModelAccessRefused(status, code or str(status), _error_message(response))
+    try:
+        budget_left = float(response.headers["x-pdf-budget-left-usd"])  # worker/src/runner-api.ts
+    except (KeyError, ValueError):
+        budget_left = None
+    return ModelAccessRefused(status, code or str(status), _error_message(response), budget_left)
 
 
 def _model_left_catalog(response: httpx.Response) -> bool:
@@ -459,6 +481,15 @@ def _model_left_catalog(response: httpx.Response) -> bool:
         return False
     error = payload.get("error") if isinstance(payload, dict) else None
     return isinstance(error, dict) and error.get("code") == "model_not_found"
+
+
+def _may_have_run(exc: BaseException) -> bool:
+    """Whether the Gateway says a model may have run, and been paid for, though
+    no answer came, as after an upstream timeout."""
+    return (
+        isinstance(exc, httpx.HTTPStatusError)
+        and exc.response.headers.get("x-should-retry", "").lower() == "false"
+    )
 
 
 def _is_retryable(exc: BaseException) -> bool:
@@ -578,6 +609,16 @@ class StillThinking(Exception):
     """A model used up its time to think with nothing of its answer begun."""
 
 
+async def _read_to_the_end(lines: AsyncIterator[str]) -> None:
+    """Leaving a stream before it ends closes its connection, and the next request
+    has to open another."""
+    try:
+        async for _ in lines:
+            pass
+    except httpx.TransportError:
+        pass  # The answer was whole already.
+
+
 async def _read_stream(response: httpx.Response, thinking_seconds: float) -> dict[str, Any]:
     """An answer read as it is written, as the API gives it when it isn't
     streamed. Only the thinking before it has a time limit."""
@@ -585,10 +626,12 @@ async def _read_stream(response: httpx.Response, thinking_seconds: float) -> dic
     calls: dict[int, dict[str, Any]] = {}
     ended, usage = None, None
     until = time.monotonic() + thinking_seconds
-    async for line in response.aiter_lines():
+    lines = response.aiter_lines()
+    async for line in lines:
         if not line.startswith("data:"):
             continue
         if (data := line.removeprefix("data:").strip()) == "[DONE]":
+            await _read_to_the_end(lines)
             break
         event = json.loads(data)
         if error := event.get("error"):
@@ -692,6 +735,7 @@ class LlmClient:
             prepared = await self.prepare_request(messages, **kwargs)
             messages = prepared.pop("messages")
             prepared.pop("model")
+            repeated_though_paid = False
             while True:
                 _raise_if_refused()
                 attempt.transition(RequestState.REQUESTING)
@@ -707,6 +751,10 @@ class LlmClient:
                         attempt.was_turned_away()
                     elif not _is_retryable(exc) or attempt.attempts >= attempt.max_attempts:
                         raise
+                    if _may_have_run(exc):
+                        if repeated_though_paid:
+                            raise
+                        repeated_though_paid = True
                     attempt.transition(RequestState.BACKOFF)
                     delay = _retry_delay_seconds(
                         exc,

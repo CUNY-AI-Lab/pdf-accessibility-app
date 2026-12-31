@@ -20,7 +20,7 @@ from app.pipeline.element_text import readable as readable
 from app.pipeline.fonts.resources import TAGGER_RESOURCES as TAGGER_RESOURCES
 from app.pipeline.fonts.resources import _has_embedded_font as _has_embedded_font
 from app.pipeline.fonts.resources import _iter_pdf_fonts as _iter_pdf_fonts
-from app.pipeline.form_xobjects import unique_form_instances
+from app.pipeline.form_xobjects import share_equal_forms, unique_form_instances
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import WORD_MARGIN as WORD_MARGIN
 from app.pipeline.page_glyphs import MeasuredGlyph as MeasuredGlyph
@@ -30,6 +30,7 @@ from app.pipeline.page_glyphs import union_bbox as union_bbox
 from app.pipeline.pdf_repair import add_missing_icc_components as add_missing_icc_components
 from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.reading_order import choose_order as choose_order
+from app.pipeline.right_to_left import list_lines_as_read, reads_right_to_left
 from app.pipeline.tagger_annotations import (
     _build_docling_parse_page_hyperlinks as _build_docling_parse_page_hyperlinks,
 )
@@ -874,6 +875,7 @@ async def tag_pdf(
             links_tagged = 0
             annotations_tagged = 0
             decorative_figures_artifacted = 0
+            right_to_left: set[int] = set()
 
             for page_index, page in enumerate(pdf.pages):
                 if page_index not in chosen:
@@ -900,6 +902,8 @@ async def tag_pdf(
                 field_places: dict[tuple[float, ...], FieldPlace] = {}
                 nonsemantic_page = page_index in nonsemantic_pages
                 has_words = any(op.glyphs for ops in page_glyphs.ops.values() for op in ops)
+                if any(reads_right_to_left(op.text) for ops in page_glyphs.ops.values() for op in ops):
+                    right_to_left.add(page_index)
                 has_semantics = any(
                     elem.get("type") in {"figure", "artifact"}
                     or elem.get("text")
@@ -1176,6 +1180,9 @@ async def tag_pdf(
                 elif entry["kind"] == "language" and str(pdf.Root.get("/Lang")) == entry["value"]:
                     author_structure_audit.append(entry)
             _apply_harness_pdf_overrides(pdf, structure_json)
+            if right_to_left:
+                list_lines_as_read(pdf, right_to_left)
+            share_equal_forms(pdf)
             _save_pdf_for_viewer_compatibility(pdf, output_path, linearize=only_pages is None)
 
         total_tags = tags_added + builder.struct_elems_created

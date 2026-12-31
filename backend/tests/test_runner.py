@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -25,11 +26,11 @@ from app.runner.client import (
     WorkerClient,
 )
 from app.runner.state import (
+    data_root,
     database_path,
     input_path,
     open_job_database,
     pack_state,
-    remove_job_files,
     unpack_state,
 )
 from app.runner.views import preview_pages_for_task
@@ -394,7 +395,7 @@ async def _saved_state(settings, *, actual_text=None) -> bytes:
     archive = pack_state(settings, JOB_ID, settings.upload_dir.parent / "saved.tar.gz")
     body = archive.read_bytes()
     archive.unlink()
-    remove_job_files(settings, JOB_ID)
+    shutil.rmtree(data_root(settings))
     return body
 
 
@@ -1351,7 +1352,7 @@ async def test_attempt_paths_and_archives_work_in_both_runner_layouts(tmp_path):
     import sqlite3
 
     from app.config import task_settings
-    from app.runner.state import attempt_settings, data_root
+    from app.runner.state import attempt_settings
 
     base = _settings(tmp_path)
     legacy = await _saved_state(base)
@@ -1379,7 +1380,7 @@ async def test_attempt_paths_and_archives_work_in_both_runner_layouts(tmp_path):
         row = db.execute("SELECT input_path, output_path FROM jobs").fetchone()
         assert all(str(data_root(base)) in path for path in row)
         assert all(Path(path).exists() for path in row)
-    remove_job_files(first, JOB_ID)
+    shutil.rmtree(data_root(first))
     assert input_path(second, JOB_ID).exists()
 
 
@@ -1583,7 +1584,7 @@ async def test_three_reviews_bound_archived_copies_and_failed_review_restores_la
     import sqlite3
     from pathlib import Path
 
-    from app.runner.state import attempt_settings, data_root
+    from app.runner.state import attempt_settings
     from app.services.review_revisions import preserve_output
 
     settings = _settings(tmp_path)
@@ -1647,7 +1648,7 @@ async def test_review_compensation_restores_prior_bytes_in_a_different_attempt(
     from pathlib import Path
 
     from app.models import ReviewRevision
-    from app.runner.state import attempt_settings, data_root
+    from app.runner.state import attempt_settings
     from app.services.job_state import clear_terminal_artifacts
     from app.services.review_revisions import preserve_output
 

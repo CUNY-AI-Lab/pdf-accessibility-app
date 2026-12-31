@@ -141,6 +141,10 @@ async def _linked(tmp_path, line: str, *linked: str, raised: str = "") -> tuple[
         ("the SAW/SARC update", ["SAW"], "the <link>SAW</link>/SARC update"),
         ("as others found 9,42 before", ["9", "42"],
          "as others found <link>9</link>,<link>42</link> before"),
+        ("the policy on integrity.It is fine", ["policy on integrity"],
+         "the <link>policy on integrity</link>.It is fine"),
+        ("write to a.b@example.org.Then wait", ["a.b@example.org"],
+         "write to <link>a.b@example.org</link>.Then wait"),
         ("a cohort of 197,335mt in fall", ["mt"], "a cohort of 197,335<link>mt</link> in fall"),
     ],
 )

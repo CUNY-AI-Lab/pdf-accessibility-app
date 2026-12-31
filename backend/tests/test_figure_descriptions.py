@@ -20,6 +20,7 @@ from app.pipeline import orchestrator
 from app.pipeline.alt_text import AltTextResult
 from app.pipeline.fidelity import assess_fidelity
 from app.pipeline.tagger import tag_pdf
+from app.pipeline.validator import ValidationResult
 from tests.test_tagger_scan_figures import DRAWING, ocrmypdf_scan, scan_elements
 
 PLACEHOLDERS = ["[Could not determine figure semantics]", "[Generation failed: timeout]", ""]
@@ -138,26 +139,25 @@ def _figure_alts(pdf_path: Path) -> list[str | None]:
 def test_placeholder_alt_is_never_approved(placeholder):
     alt = SimpleNamespace(generated_text=placeholder, status="approved")
 
-    status, text = orchestrator._alt_text_entry_state(alt, caption=None)
+    status, text = orchestrator._alt_text_entry_state(alt)
 
     assert (status, text) == ("pending_review", "")
 
 
 @pytest.mark.parametrize(
-    ("generated", "caption", "expected"),
+    ("generated", "expected"),
     [
-        ("[Could not determine figure semantics]", "Map of campus", ("approved", "Map of campus")),
-        ("A bar chart of enrollment by year", None, ("approved", "A bar chart of enrollment by year")),
-        ("decorative", None, ("rejected", "")),
+        ("A bar chart of enrollment by year", ("approved", "A bar chart of enrollment by year")),
+        ("decorative", ("rejected", "")),
     ],
 )
-def test_described_and_decorative_figures_keep_their_decision(generated, caption, expected):
+def test_described_and_decorative_figures_keep_their_decision(generated, expected):
     alt = SimpleNamespace(
         generated_text=generated,
         status="rejected" if generated == "decorative" else "approved",
     )
 
-    assert orchestrator._alt_text_entry_state(alt, caption=caption) == expected
+    assert orchestrator._alt_text_entry_state(alt) == expected
 
 
 def test_step_result_accounts_for_every_figure():
@@ -358,7 +358,7 @@ async def _tag_and_release(
     async def compliant(**_kwargs):
         # veraPDF is not installed in CI; a pass here shows fidelity holds the
         # document on its own.
-        return SimpleNamespace(compliant=True, violations=[], raw_report={"report": {"jobs": []}})
+        return ValidationResult(compliant=True, raw_report={"report": {"jobs": []}})
 
     monkeypatch.setattr(orchestrator, "validate_pdf", compliant)
     monkeypatch.setattr(orchestrator, "get_output_path", lambda _job_id, name: tmp_path / name)
