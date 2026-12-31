@@ -58,7 +58,7 @@ Main files:
 - [app/services/llm_client.py](app/services/llm_client.py)
 - [app/services/intelligence_llm_utils.py](app/services/intelligence_llm_utils.py)
 
-The same backend settings drive both the real app and the benchmark scripts. If `DOCLING_SERVE_URL` is set, the structure step uses that server; otherwise it falls back to local Docling.
+The same backend settings drive both the real app and the benchmark scripts. The structure step uses the server at `DOCLING_SERVE_URL`.
 
 On Apple Silicon, the recommended local setup is `docling-serve` with `DOCLING_DEVICE=mps`. That accelerates structure extraction, but the tagging/writer step in [app/pipeline/tagger.py](app/pipeline/tagger.py) remains CPU-bound.
 

@@ -90,8 +90,7 @@ refuses `RUNNER_TOKEN` three times in a row or hasn't answered for
 restarts it.
 
 The image expects `DOCLING_SERVE_URL` to point to a remote `docling-serve`.
-Set `WITH_LOCAL_DOCLING=true` before building to include local Docling and
-preload its models. Evaluation containers override the command with a Python
+Evaluation containers override the command with a Python
 script and disable the runner health check.
 
 Tesseract language packs included: English, Spanish, French, German, Chinese (Simplified and Traditional), Russian, Arabic, Korean, Bengali, Polish, Hebrew, Yiddish, Haitian Creole, Hindi, Italian, Portuguese, and Japanese. Add others by extending the Dockerfile.
@@ -135,8 +134,7 @@ Configure the app via `.env`. Key variables:
 | `MAX_UPLOAD_OCR_SCAN_IMAGE_HEAVY_PAGES` | Image-heavy page cap for OCR/Paper Capture PDFs | `75` |
 | `OCRMYPDF_JOBS` | OCRmyPDF worker count per PDF; keep low on shared hosts | `1` |
 | `OCRMYPDF_MAX_IMAGE_MPIXELS` | OCRmyPDF image decompression ceiling per image | `75` |
-| `WITH_LOCAL_DOCLING` | Include local Docling in Docker builds | `false` |
-| `DOCLING_SERVE_URL` | Remote `docling-serve` URL (falls back to local Docling when unset) | — |
+| `DOCLING_SERVE_URL` | The `docling-serve` that reads the layout; required | — |
 | `DOCLING_SERVE_TOKEN` | Shared Docling API key. The runner sends `X-Api-Key` and supports bearer-authenticated proxies | — |
 | `OCR_LANGUAGE` | Fallback Tesseract language code | `eng` |
 | `VERAPDF_PATH` | Path to the veraPDF binary | `verapdf` |
@@ -144,13 +142,13 @@ Configure the app via `.env`. Key variables:
 
 ### Structure extraction with `docling-serve`
 
-Structure extraction is the slowest pipeline step. Running a persistent `docling-serve` process eliminates cold starts and enables GPU acceleration. Start it with:
+The structure step runs in a separate `docling-serve` process. Start it with:
 
 ```bash
-DOCLING_DEVICE=mps docling-serve run --host 0.0.0.0 --port 5001
+DOCLING_DEVICE=mps docling-serve run --host 127.0.0.1 --port 5001
 ```
 
-Then set `DOCLING_SERVE_URL=http://localhost:5001` in `.env`. Without `DOCLING_SERVE_URL`, the app falls back to local Docling on CPU.
+Then set `DOCLING_SERVE_URL=http://localhost:5001` in `.env`.
 
 ### OCR language detection
 
