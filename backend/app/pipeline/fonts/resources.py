@@ -31,23 +31,6 @@ def _resolve_dictionary(obj):
         return None
 
 
-def _walk_pdf_resource_graph(
-    pdf,
-    *,
-    resolve_dictionary,
-    walk_resources,
-    walk_appearance_object,
-) -> None:
-    """Compatibility entry point for callers with resource/appearance callbacks."""
-    for kind, obj, _ in _iter_pdf_resource_roots(
-        pdf, DEFAULT_RESOURCES, resolve_dictionary=resolve_dictionary
-    ):
-        if kind == "resources":
-            walk_resources(obj)
-        else:
-            walk_appearance_object(obj)
-
-
 def _is_pdf_mapping(obj) -> bool:
     return obj is not None and hasattr(obj, "get") and hasattr(obj, "keys")
 

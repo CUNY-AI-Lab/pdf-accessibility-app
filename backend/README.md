@@ -62,13 +62,6 @@ The same backend settings drive both the real app and the benchmark scripts. The
 
 On Apple Silicon, the recommended local setup is `docling-serve` with `DOCLING_DEVICE=mps`. That accelerates structure extraction, but the tagging/writer step in [app/pipeline/tagger.py](app/pipeline/tagger.py) remains CPU-bound.
 
-Runtime check:
-
-```bash
-cd backend
-PYTHONPATH=. uv run python scripts/runtime_diagnostics.py
-```
-
 ## External binaries
 
 The backend depends on system binaries for OCR, previews, and validation:
@@ -106,7 +99,7 @@ uv run --frozen python -m app.runner
 It needs `RUNNER_WORKER_URL` and `RUNNER_TOKEN`, claims work over outbound
 HTTP, and renders the views the Worker serves. The Worker owns sign-in, API
 routes, job scheduling, storage, and retention. Each runner task opens its own
-SQLite database; `app.database.prepare_schema` is shared schema preparation.
+SQLite database.
 
 Use the pinned uv shim for dependency changes, ignoring workstation-wide uv
 configuration. For example:

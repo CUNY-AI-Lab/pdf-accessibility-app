@@ -22,19 +22,12 @@ import { credentialEligibility } from "./credential";
 import { type Env, jobBoard } from "./env";
 import { attachment, detail, json, noContent, safeFilename } from "./http";
 import type { Person } from "./identity";
+import { readBudget } from "./quota";
 import { appliedChanges, figureChanges, fileKey, jobResponse, readView, reviewTasks } from "./views";
 
 export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 /** How often an upload in progress renews its reservation; well inside the reservation period. */
 const UPLOAD_RENEW_MS = 30_000;
-
-const QUOTA_READ_MS = 5_000;
-/** What this app uses of the Gateway's GET /v1/quota, in millionths of a dollar. */
-const quotaSchema = z.object({
-  unit: z.literal("microdollar"),
-  limit: z.number().nonnegative(),
-  estimated_remaining: z.number().nonnegative(),
-});
 
 const DETAILS = {
   notFound: "Job not found",
@@ -240,23 +233,13 @@ async function listJobs(request: Request, env: Env, person: Person): Promise<Res
 
 /**
  * What is left of the person's model budget, and the pages their PDFs still
- * have to spend it on. For showing only: the Gateway decides what may run. Its
- * figure can lag, and when there is none the page says nothing about money.
+ * have to spend it on. Without a figure the page says nothing about money.
  */
 async function budget(env: Env, person: Person): Promise<Response> {
-  const read = async () => {
-    const response = await env.GATEWAY.fetch(
-      new Request(`${env.CAIL_API_BASE}/v1/quota`, {
-        headers: { "x-cail-identity-jwt": person.gatewayJwt },
-        signal: AbortSignal.timeout(QUOTA_READ_MS),
-      }),
-    );
-    return response.ok ? quotaSchema.parse(await response.json()) : null;
-  };
-  const [quota, pages] = await Promise.all([read().catch(() => null), jobBoard(env).pagesUnderWay(person.subject)]);
+  const [left, pages] = await Promise.all([readBudget(env, person.gatewayJwt), jobBoard(env).pagesUnderWay(person.subject)]);
   return json({
-    limit_usd: quota === null ? null : quota.limit / 1e6,
-    remaining_usd: quota === null ? null : quota.estimated_remaining / 1e6,
+    limit_usd: left?.limitUsd ?? null,
+    remaining_usd: left?.remainingUsd ?? null,
     pages_under_way: pages,
   });
 }

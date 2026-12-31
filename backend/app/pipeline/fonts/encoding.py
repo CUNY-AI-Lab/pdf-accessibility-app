@@ -213,15 +213,6 @@ def _encoding_differences_names(differences) -> dict[int, str]:
     return names
 
 
-def _encoding_differences_map(differences) -> dict[int, str]:
-    mapping: dict[int, str] = {}
-    for code, name in _encoding_differences_names(differences).items():
-        text = _glyph_name_to_unicode(name)
-        if text:
-            mapping[code] = text
-    return mapping
-
-
 def _standard_encoding_over_winansi(
     encoding, *, implicit_standard: bool, shown_codes: set[int] | None = None
 ):

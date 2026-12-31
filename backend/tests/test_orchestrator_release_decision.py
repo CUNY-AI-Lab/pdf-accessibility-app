@@ -20,7 +20,7 @@ from app.models import Base, Job, JobStep, ReviewTask
 from app.pipeline import orchestrator
 from app.pipeline.tagger import TaggingResult
 
-TAGGED = "accessible_sample.pdf"
+TAGGED = "accessible_job-1.pdf"
 FONT_MAP = "font_map_candidate.pdf"
 
 

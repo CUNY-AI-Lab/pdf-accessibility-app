@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import socket
+import struct
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -32,6 +34,8 @@ class App:
         self.budget: float | None = 5.0
         self.outcomes: dict[str, str] = {}
         self.answers: list[tuple[int, dict] | None] = []  # For the next uploads; None drops the reply.
+        self.breaks: list[str] = []  # How the next downloads break off half way.
+        self.opened = threading.Event()  # The script has the start of an answer.
         self.finishing = True
 
     def list(self) -> dict:
@@ -46,7 +50,8 @@ class App:
 
     def add(self, query: dict, size: int) -> dict:
         job = {
-            "id": f"job-{len(self.jobs)}", "original_filename": query["filename"][0], "status": "queued",
+            # As the Worker's safeFilename (worker/src/http.ts) keeps it.
+            "id": f"job-{len(self.jobs)}", "original_filename": query["filename"][0].split("\\")[-1].strip(), "status": "queued",
             "file_size_bytes": size, "has_html": False, "error": None,
         }
         self.jobs.append(job)
@@ -66,6 +71,20 @@ def handler(app: App) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
+        def break_off(self, body: bytes, how: str) -> None:
+            """Half of the answer, then the connection closes or is reset."""
+            app.opened.clear()
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body[: len(body) // 2])
+            self.wfile.flush()
+            assert app.opened.wait(5)
+            if how == "reset":
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                self.connection.close()
+            self.close_connection = True
+
         def do_GET(self) -> None:
             app.keys.add(self.headers.get("authorization"))
             path = self.path.removeprefix(BASE)
@@ -74,7 +93,10 @@ def handler(app: App) -> type[BaseHTTPRequestHandler]:
             elif path == "/budget":
                 self.reply(200, json.dumps({"remaining_usd": app.budget}).encode())
             elif path.startswith("/jobs/") and "/download" in path:
-                self.reply(200, path.encode())
+                if app.breaks:
+                    self.break_off(path.encode(), app.breaks.pop(0))
+                else:
+                    self.reply(200, path.encode())
             else:
                 self.reply(404, b'{"detail": "Not Found"}')
 
@@ -160,6 +182,35 @@ def test_an_upload_whose_answer_was_lost_is_not_sent_again(app, folder):
     assert code == 0
     assert len(app.uploads) == 2
     assert (out / "a.pdf").read_text() == "/jobs/job-0/download"
+
+
+@pytest.mark.parametrize("name", [" week 1.pdf", "week 1\\notes.pdf"])
+def test_nor_is_one_whose_name_the_app_lists_differently(app, tmp_path, name):
+    folder = tmp_path / "pdfs"
+    folder.mkdir()
+    (folder / name).write_bytes(b"%PDF a")
+    app.answers = [None]
+    code, out = run(folder)
+    assert code == 0
+    assert len(app.uploads) == 1
+    assert (out / name).read_text() == "/jobs/job-0/download"
+
+
+@pytest.mark.parametrize("how", ["closed", "reset"])
+def test_a_download_that_breaks_off_is_fetched_again(app, folder, monkeypatch, how):
+    open_answer = pdf_batch.Service.open
+
+    def opened(*args):
+        answer = open_answer(*args)
+        app.opened.set()
+        return answer
+
+    monkeypatch.setattr(pdf_batch.Service, "open", opened)
+    app.breaks = [how]
+    code, out = run(folder)
+    assert code == 0
+    assert (out / "a.pdf").read_text() == "/jobs/job-0/download"
+    assert len(app.uploads) == 2
 
 
 def test_no_more_are_in_line_than_asked(app, folder):

@@ -16,11 +16,11 @@ import hashlib
 import http.client
 import json
 import os
-import shutil
 import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -112,6 +112,17 @@ class Service:
         except (OSError, ValueError, http.client.HTTPException) as error:
             raise Unreachable(str(error)) from None
 
+    @staticmethod
+    def blocks(response) -> Iterator[bytes]:
+        """The whole answer in pieces. One that ends early is an error, not a short file."""
+        try:
+            while block := response.read(1 << 20):
+                yield block
+        except (OSError, http.client.HTTPException) as error:
+            raise Unreachable(str(error)) from None
+        if response.length:  # What is still to come of the promised length.
+            raise Unreachable("the download was cut off")
+
     def upload(self, file: Path) -> dict:
         size = file.stat().st_size
         try:
@@ -126,14 +137,18 @@ class Service:
         partial = target.with_name(target.name + ".partial")
         try:
             with self.open(path) as response, partial.open("wb") as out:
-                shutil.copyfileobj(response, out)
-        except http.client.HTTPException as error:
-            raise Unreachable(str(error)) from None
+                for block in self.blocks(response):
+                    out.write(block)
         except Refused as error:
             if error.status in (429, 503):
                 raise Unreachable(str(error)) from None
             raise
         partial.replace(target)
+
+
+def listed_name(name: str) -> str:
+    """A file's name as the app lists it (safeFilename in worker/src/http.ts)."""
+    return name.replace("\\", "/").rsplit("/", 1)[-1].strip()
 
 
 def digest(file: Path) -> str:
@@ -225,7 +240,7 @@ class Batch:
                 continue
             for job_id, job in jobs.items():
                 new = job_id not in ours and job_id not in before
-                same = (job["original_filename"], job["file_size_bytes"]) == (Path(name).name, entry["size"])
+                same = (job["original_filename"], job["file_size_bytes"]) == (listed_name(Path(name).name), entry["size"])
                 if new and same:
                     entry["id"] = job_id
                     ours.add(job_id)

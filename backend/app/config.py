@@ -101,10 +101,8 @@ class Settings(BaseSettings):
     subprocess_timeout_ocr: int = 900  # 15 min — large scanned PDFs
     subprocess_timeout_ghostscript: int = 120  # 2 min
     subprocess_timeout_validation: int = 600  # 10 min — veraPDF on large docs
-    subprocess_timeout_preview: int = 30  # single page render
 
     # Upload limits
-    max_upload_size_bytes: int = 100 * 1024 * 1024  # 100 MB
     max_upload_pages: int = 300
     # Previews render at their display width, so a poster-size page needs no
     # more memory than a letter page there.

@@ -11,7 +11,6 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from app import database
 from app.pipeline import docling_io, ocr, ocr_vlm_plugin, table_model
 from app.pipeline.docling_io import DoclingConversion, DoclingPhase, DoclingSubmissionUnknown
 from app.services import intelligence_llm_utils as structured
@@ -485,11 +484,6 @@ def test_table_circuit_transition_contract():
         table_model.TableServiceCircuit().transition(table_model.TableServiceState.UNAVAILABLE_FOR_DOCUMENT)
 
 
-def test_schema_ledger_transition_contract():
-    _assert_transitions(database.MigrationState, {("pending", "applied")}, lambda s: s,
-                        database.guard_migration_transition)
-
-
 @pytest.mark.parametrize("status", [429, 500, 502, 503, 504, 400, 422])
 @pytest.mark.asyncio
 async def test_table_http_status_policy(monkeypatch, status):
@@ -575,42 +569,6 @@ async def test_docling_deadline_includes_fetch(monkeypatch):
     assert conversion.phase is DoclingPhase.TIMED_OUT
 
 
-@pytest.mark.asyncio
-async def test_schema_migration_failure_is_rolled_back_and_replayed(tmp_path):
-    from sqlalchemy import text
-    from sqlalchemy.ext.asyncio import create_async_engine
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'ledger.db'}")
-    # Ensure the data table and ledger exist before the failing transaction.
-    async with engine.begin() as connection:
-        await connection.execute(text("CREATE TABLE evidence (id INTEGER PRIMARY KEY)"))
-        await connection.run_sync(database._create_schema_migrations_table)
-    calls = []
-    def apply(connection):
-        def migrate():
-            calls.append(1)
-            connection.execute(text("INSERT INTO evidence VALUES (1)"))
-            if len(calls) == 1:
-                raise RuntimeError("migration interrupted")
-        database._run_migrations(connection, [("test-migration", migrate)])
-    try:
-        with pytest.raises(RuntimeError):
-            async with engine.begin() as connection:
-                await connection.run_sync(apply)
-        async with engine.begin() as connection:
-            assert (await connection.execute(text("SELECT COUNT(*) FROM evidence"))).scalar_one() == 0
-            assert (await connection.execute(text("SELECT COUNT(*) FROM schema_migrations"))).scalar_one() == 0
-            # Unknown future IDs are preserved and don't block a known migration.
-            await connection.execute(text("INSERT INTO schema_migrations VALUES ('future-id', 'legacy-time')"))
-            await connection.run_sync(apply)
-            await connection.run_sync(apply)
-            with pytest.raises(ValueError):
-                await connection.run_sync(database._record_migration, "test-migration")
-            assert set((await connection.execute(text("SELECT id FROM schema_migrations"))).scalars()) == {"future-id", "test-migration"}
-        assert len(calls) == 2
-    finally:
-        await engine.dispose()
-
-
 def test_ocr_deadline_spans_backoff_and_regeneration(monkeypatch, tmp_path):
     from PIL import Image
     now = [0.0]
@@ -676,10 +634,11 @@ async def test_docling_pending_started_success_are_read_from_the_same_task(monke
 
 
 @pytest.mark.asyncio
-async def test_concurrent_runner_database_initialization_uses_independent_ledgers(tmp_path):
+async def test_concurrent_runner_database_initialization_makes_every_table(tmp_path):
     from sqlalchemy import text
 
     from app.config import Settings
+    from app.models import Base
     from app.runner.state import open_job_database
     settings = Settings(_env_file=None, llm_strict_validation=False,
         upload_dir=tmp_path / "uploads", processing_dir=tmp_path / "processing", output_dir=tmp_path / "output")
@@ -687,8 +646,8 @@ async def test_concurrent_runner_database_initialization_uses_independent_ledger
     try:
         for engine, _ in databases:
             async with engine.begin() as connection:
-                ids = set((await connection.execute(text("SELECT id FROM schema_migrations"))).scalars())
-                assert len(ids) == 4
+                made = set((await connection.execute(text("SELECT name FROM sqlite_master"))).scalars())
+                assert set(Base.metadata.tables) <= made
     finally:
         await asyncio.gather(*(engine.dispose() for engine, _ in databases))
 
