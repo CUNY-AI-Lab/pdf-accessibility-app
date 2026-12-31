@@ -146,6 +146,17 @@ def field_value(annotation: pikepdf.Dictionary) -> str:
     return _normalize_text(", ".join(shown.get(one, one) for one in given))
 
 
+def field_state(annotation: pikepdf.Dictionary, kind: str) -> str:
+    """What a screen reader says of a field, of a kind from spoken_field, that
+    holds no words: that a box is checked or not, or that nothing is typed or
+    chosen."""
+    if kind in {"checkbox", "radio button"}:
+        return "not checked" if annotation.get("/AS", "/Off") == "/Off" else "checked"
+    if kind in {"text field", "combo box", "list box"} and not field_value(annotation):
+        return "blank"
+    return ""
+
+
 def is_technical_field_name(value: str) -> bool:
     text = _normalize_text(value)
     if not text:

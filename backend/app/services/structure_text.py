@@ -31,7 +31,7 @@ import pikepdf
 
 from app.pipeline.page_glyphs import MeasuredGlyph, PdfGlyphReader, StreamKey, word_ends_between
 from app.pipeline.pdfium_text import PageText, read_page_text
-from app.services.form_fields import spoken_field
+from app.services.form_fields import field_state, field_value, spoken_field
 from app.services.pdf_inspection import inspection_pdf
 from app.services.pdf_objects import pdf_integer, pdf_name, pdf_page_key
 
@@ -738,7 +738,8 @@ def _screen_reader_text(
             if node.get("/Type") == "/OBJR":
                 if figure_descriptions and (field := spoken_field(annotation := node.get("/Obj"))):
                     apart = " " if in_cell[0] or block_page else "\n\n"
-                    named = ", ".join(filter(None, field)).replace("[", "(").replace("]", ")")
+                    holds = field_state(annotation, field[1]) or field_value(annotation)
+                    named = ", ".join(filter(None, (*field, holds))).replace("[", "(").replace("]", ")")
                     emit(f"{apart}[Field {field_number(page, annotation)}: {said(named)}]{apart}", page, out)
                 return
             role = _standard_role(node, role_map)

@@ -68,6 +68,44 @@ async def test_a_line_is_read_from_its_right_end(tmp_path, whole_lines, link):
     assert not within
 
 
+ROWS = [["ספר", "מחבר", "שנה"], ["אהבה", "כהן", "תשע"], ["זיכרון", "לוי", "שבע"]]
+
+
+@pytest.mark.parametrize("first", ["right", "left"])
+@pytest.mark.parametrize("across", [False, True])
+async def test_a_tables_columns_may_run_from_either_side(tmp_path, first, across):
+    source, tagged = tmp_path / "source.pdf", tmp_path / "tagged.pdf"
+    _hebrew(source, whole_lines=True)
+    drawn, cells = [], []
+    for row, words in enumerate(ROWS):
+        for col, word in enumerate(words):
+            x, y = 72 + 120 * (2 - col if first == "right" else col), 700 - 30 * row
+            drawn.append(b"BT /ReversedChars BMC /F1 10 Tf %d %d Td (%s) Tj EMC ET" % (x, y, _shown(word)))
+            cells.append({
+                # Read across the text, the table's columns are the grid's rows.
+                "row": col if across else row, "col": row if across else col,
+                "text": word, "row_span": 1, "col_span": 1,
+                "is_header": row == 0, "column_header": row == 0, "row_header": False,
+                "bbox": {"l": x - 1, "b": y - 3, "r": x + 60, "t": y + 11},
+            })
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Contents = pdf.make_stream(b"\n".join(drawn))
+        pdf.save(source)
+    table = {
+        "type": "table", "page": 0, "num_rows": 3, "num_cols": 3, "cells": cells,
+        "bbox": {"l": 70, "b": 600, "r": 400, "t": 715},
+    }
+
+    result = await tag_pdf(source, tagged, {"elements": [table]}, language="he")
+
+    heard = screen_reader_text(tagged, markdown=True)
+    if across:
+        assert [found["cause"] for found in result.table_readability] == ["grid_across_text"]
+    else:
+        assert result.table_readability == []
+        assert "<tr>" + "".join(f"<th>{word}</th>" for word in ROWS[0]) + "</tr>" in heard
+
+
 async def test_the_web_page_is_laid_out_from_the_right(tmp_path):
     source, tagged = tmp_path / "source.pdf", tmp_path / "tagged.pdf"
     await tag_pdf(source, tagged, _hebrew(source, whole_lines=False), language="he")
