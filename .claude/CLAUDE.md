@@ -38,7 +38,7 @@ Frontend proxies `/api` and `/health` to `http://localhost:8001` via Vite config
 ## Pipeline Steps
 1. Classify (scanned vs digital + language detection)
 2. OCR (OCRmyPDF, auto-detected language)
-3. Structure (Docling — docling-serve or local fallback)
+3. Structure (Docling, through docling-serve)
 4. Pages (a vision LLM works on each page with tools; the step is still named `alt_text`, see `docs/model-led-harness.md`)
 5. Tag (pikepdf PDF/UA)
 6. Validate (veraPDF)
@@ -88,4 +88,4 @@ it on port 8444 to the tailnet, which `worker/dev/e2e.mjs` uses.
   then `DOCLING_SERVE_URL=http://localhost:5001`
 - OCR engine: RapidOCR (set via `DOCLING_SERVE_OCR_ENGINE`)
 - API: async — POST `/v1/convert/file/async`, poll `/v1/status/poll/{id}`, GET `/v1/result/{id}`
-- Falls back to local Docling if `DOCLING_SERVE_URL` is not set
+- Structure extraction needs `DOCLING_SERVE_URL`; there is no local fallback

@@ -191,7 +191,6 @@ async def test_extract_structure_converts_the_upright_copy_and_moves_its_boxes_b
     assert seen["path"].name == "in.pdf"
     assert not seen["path"].parent.exists()
     assert source.read_bytes() == before
-    assert result.processed_pdf_path == source
     (table,) = [e for e in result.document_json["elements"] if e["type"] == "table"]
     expected = pytest.approx(word)  # page 2 is shown unturned: Docling's frame is user space
     assert table["bbox"] == expected

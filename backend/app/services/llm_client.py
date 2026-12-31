@@ -245,10 +245,14 @@ class ModelAccessRefused(Exception):
     401 means the credential was not accepted, 403 that the person's access no
     longer covers model use, and a 429 marked ``x-should-retry: false`` that the
     person's budget or the Lab's ceiling is used up, or, from the Worker, that
-    the time for models to work on this PDF is over.
+    the time for models to work on this PDF is over. ``budget_left`` is what the
+    person had left in dollars, if known, as the Gateway doesn't say whose limit it was.
     """
 
-    def __init__(self, status_code: int, code: str, provider_message: str):
+    def __init__(
+        self, status_code: int, code: str, provider_message: str, budget_left: float | None = None
+    ):
+        self.budget_left = budget_left
         self.status_code = status_code
         self.code = code
         self.provider_message = provider_message
@@ -284,9 +288,20 @@ class ModelAccessRefused(Exception):
                 "Your CUNY AI Lab access no longer covers model use, so this PDF "
                 "could not be finished."
             )
+        if self.budget_left is not None and round(self.budget_left, 2) == 0:
+            return (
+                "Your CUNY AI Lab model budget is used up for now, so this PDF could "
+                "not be finished. Upload it again after your budget resets."
+            )
+        # The count of what someone has spent runs behind, so money left makes
+        # the Lab's limit likely, and not certain.
+        left = "" if self.budget_left is None else (
+            f" At the last count you had about ${self.budget_left:.2f} of your own budget left."
+        )
         return (
-            "Your CUNY AI Lab model budget is used up for now, so this PDF could "
-            "not be finished. Upload it again after your budget resets."
+            "A CUNY AI Lab spending limit was reached, so this PDF could not be finished. It is "
+            f"either your own budget or the limit everyone in the Lab shares.{left} "
+            "Upload the PDF again later."
         )
 
 
@@ -437,7 +452,11 @@ def _refusal_from(response: httpx.Response) -> ModelAccessRefused | None:
     except ValueError:
         error = None
     code = str(error.get("code") or error.get("type") or "") if isinstance(error, dict) else ""
-    return ModelAccessRefused(status, code or str(status), _error_message(response))
+    try:
+        budget_left = float(response.headers["x-pdf-budget-left-usd"])  # worker/src/runner-api.ts
+    except (KeyError, ValueError):
+        budget_left = None
+    return ModelAccessRefused(status, code or str(status), _error_message(response), budget_left)
 
 
 def _model_left_catalog(response: httpx.Response) -> bool:

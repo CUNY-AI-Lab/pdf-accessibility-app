@@ -253,6 +253,11 @@ export type ClaimedTask = {
   overrides: Overrides;
   overrides_version: number;
   attempt_id?: string;
+  /**
+   * For runner images from before #173, in case one is put back: they had an
+   * older way of working too, and fall back to it unless told otherwise.
+   */
+  pipeline: "model_led";
 };
 
 export interface Lease {
@@ -849,6 +854,7 @@ export class JobBoard extends DurableObject<Env> {
         overrides,
         overrides_version: row.overrides_version,
         attempt_id: leaseHash,
+        pipeline: "model_led",
           };
     }
   }

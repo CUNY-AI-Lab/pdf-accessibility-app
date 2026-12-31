@@ -16,7 +16,7 @@
  * reported and sets a failing exit status, never dropped silently.
  *
  *   bun dev/outcomes.ts [--since 2026-10-28T00:00:00Z | --days 7] [--until ...]
- *     [--price-in 0.53 --price-out 2.66] [--json]
+ *     [--price-in 0.30 --price-out 1.00] [--json]
  *
  * Needs CLOUDFLARE_API_TOKEN (Workers Observability read) and
  * CLOUDFLARE_ACCOUNT_ID. The Gateway does not report a cost per call. The

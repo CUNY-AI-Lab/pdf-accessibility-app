@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.config import Settings
-from app.database import prepare_schema
+from app.models import Base
 
 
 def data_root(settings: Settings) -> Path:
@@ -57,21 +57,14 @@ def job_paths(settings: Settings, job_id: str) -> list[Path]:
     ]
 
 
-def remove_job_files(settings: Settings, job_id: str) -> None:
-    for path in job_paths(settings, job_id):
-        if path.is_dir():
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            path.unlink(missing_ok=True)
-
-
 async def open_job_database(
     settings: Settings, job_id: str
 ) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
     path = database_path(settings, job_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
-    await prepare_schema(engine)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
     return engine, async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 

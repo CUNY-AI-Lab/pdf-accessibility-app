@@ -58,6 +58,9 @@ Check growth with `docker stats --no-stream docling-serve` a day after a
 restart and again after a week. Right after the 1.35.0 restart on 2026-10-28
 it held 2.4 GB with no compile workers, and the host had 49 GB available.
 
+While docling-serve is down, files that need it wait for it, and go on when it
+answers. A file waits as long as its job has time, about four hours.
+
 The container mounts no cache volume: the image carries the models its own
 version expects. On 2026-10-28 the old `docling-cache` volume, mounted over
 the model directory, hid 1.35.0's models behind 1.12's, and the server
@@ -82,17 +85,19 @@ Compose starts three copies of the runner, each working on two files. They
 share the data volume; every attempt has its own locked folder in it. To work
 on more or fewer files at once, change `replicas` in `compose.yml`. The host
 has 24 processors and 125 GB of memory, and each copy may use 8 GB. The
-Worker lets five model-led files run at once, three of them for one person
-(`modelLedAtOnce` and `modelLedPerPerson` in `worker/src/board.ts`); keep
-`replicas` × 2 above the first so quick uploads and review changes always
-have room.
+Worker lets five uploads run at once, three of them for one person
+(`uploadsAtOnce` and `uploadsPerPerson` in `worker/src/board.ts`); keep
+`replicas` × 2 above the first so review changes always have room.
 
 The image is the app's GHCR image (`Publish container` workflow), published
-for a commit on main. To update, run the same `up -d` with the new tag; a
+for a commit on main once its CI has passed. To update, run the same `up -d` with the new tag; a
 runner shutting down gives running tasks 40 seconds (`RUNNER_DRAIN_SECONDS`)
 to finish, then releases the rest for immediate retry without using one of
 their attempts. If it cannot reach the Worker, the lease expires after three
-minutes.
+minutes. Either way those files start again from the beginning, and their
+owners pay for the model's work again, so update when no file is being worked
+on if you can. To go back, run `up -d` with the earlier tag; the Worker can
+stay as it is.
 
 The runner removes each job's working files after its task and keeps nothing
 between tasks.

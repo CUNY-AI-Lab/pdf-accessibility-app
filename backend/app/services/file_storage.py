@@ -20,6 +20,8 @@ def create_job_dir(job_id: str) -> Path:
 
 
 def get_output_path(job_id: str, filename: str) -> Path:
+    """Where to write a file made for this job. Logs and error messages repeat its
+    name, so it has the job's ID, as the input does, and not the upload's name."""
     settings = get_settings()
     output_dir = settings.output_dir / job_id
     output_dir.mkdir(parents=True, exist_ok=True)
