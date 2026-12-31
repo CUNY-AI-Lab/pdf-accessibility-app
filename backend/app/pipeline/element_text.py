@@ -52,6 +52,10 @@ def readable(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
 
+def reads_right_to_left(text: str) -> bool:
+    return any(unicodedata.bidirectional(character) in {"R", "AL"} for character in text)
+
+
 def accented(letter: str, accent: str) -> str | None:
     """The letter with this accent on it, if there is such a letter."""
     composed = unicodedata.normalize("NFC", DOTLESS.get(letter, letter) + SPACING_ACCENTS[accent])

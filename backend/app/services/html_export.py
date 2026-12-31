@@ -23,7 +23,7 @@ import pikepdf
 
 from app.pipeline.page_glyphs import PdfGlyphReader
 from app.pipeline.pdfium_text import Box, PdfiumText, read_page_text
-from app.services.form_fields import HIDDEN, field_value, spoken_field
+from app.services.form_fields import HIDDEN, field_state, field_value, spoken_field
 from app.services.pdf_objects import author_text, pdf_integer, pdf_page_key
 from app.services.structure_text import (
     BLOCK_ROLES,
@@ -118,10 +118,8 @@ def _annotation_text(annotation) -> str:
         return author_text(annotation.get("/Contents"))
     name, kind = spoken_field(annotation) or ("", "")
     value = field_value(annotation)
-    if kind in {"checkbox", "radio button"}:
-        kind += ", not checked" if annotation.get("/AS", "/Off") == "/Off" else ", checked"
-    elif kind in {"text field", "combo box", "list box"} and not value:
-        kind += ", blank"
+    if state := field_state(annotation, kind):
+        kind += f", {state}"
     return f"{name} ({kind})" + (f": {value}" if value else "")
 
 

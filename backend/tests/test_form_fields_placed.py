@@ -64,13 +64,38 @@ def _paragraph(text: str, left: float, bottom: float, right: float, top: float, 
 
 def _heard(plan: RemediationPlan) -> str:
     """The page as read, with each field as its name in brackets."""
-    named = re.sub(r"\[Field \d+: ([^,\]]+), (?:text field|checkbox)\]", r"[\1]", plan.reading(0))
+    named = re.sub(r"\[Field \d+: ([^,\]]+), (?:text field|checkbox), (?:blank|not checked)\]", r"[\1]", plan.reading(0))
     return " ".join(named.split())
 
 
 # Courier's letters are each 6 points wide at this size.
 LINE = "City ____ State ____ Zip"
 BLANKS = {"State": [168, 696, 192, 710], "City": [102, 696, 126, 710]}
+
+
+async def test_what_a_field_holds_is_said_with_it(tmp_path: Path) -> None:
+    lines = {"Name": 700, "Campus": 660, "Notes": 620, "Enrolled": 580, "Retired": 540}
+    path = _form(
+        tmp_path / "in.pdf",
+        [(name, 72, y) for name, y in lines.items()],
+        {name: [160, y - 4, 260, y + 10] for name, y in lines.items()},
+    )
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        name, campus, _notes, enrolled, retired = pdf.pages[0].Annots
+        name.V = pikepdf.String("Grace [Hopper]")
+        campus.FT, campus.Ff, campus.V = pikepdf.Name.Ch, 1 << 17, pikepdf.String("hc")
+        campus.Opt = pikepdf.Array([pikepdf.Array([pikepdf.String("hc"), pikepdf.String("Hunter")])])
+        enrolled.FT, enrolled.V, enrolled.AS = pikepdf.Name.Btn, pikepdf.Name.Yes, pikepdf.Name.Yes
+        retired.FT, retired.AS = pikepdf.Name.Btn, pikepdf.Name.Off
+        pdf.save(path)
+    plan = await _compiled(path, [_paragraph(name, 72, y - 4, 130, y + 10) for name, y in lines.items()])
+    assert re.findall(r"\[Field \d+: ([^\]]*)\]", plan.reading(0)) == [
+        "Name, text field, Grace (Hopper)",
+        "Campus, combo box, Hunter",
+        "Notes, text field, blank",
+        "Enrolled, checkbox, checked",
+        "Retired, checkbox, not checked",
+    ]
 
 
 async def test_each_field_on_a_line_comes_after_its_own_label(tmp_path: Path) -> None:

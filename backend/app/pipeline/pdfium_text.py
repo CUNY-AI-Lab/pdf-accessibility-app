@@ -18,6 +18,7 @@ import ctypes
 import math
 import re
 import tempfile
+import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable
 from contextlib import closing
@@ -31,7 +32,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
 from app.pdfium_guard import PDFIUM_LOCK
-from app.pipeline.element_text import SPACING_ACCENTS, accented
+from app.pipeline.element_text import SPACING_ACCENTS, accented, reads_right_to_left
 from app.pipeline.page_glyphs import StreamKey, is_in_passage
 from app.pipeline.page_orientation import INVISIBLE_MODES
 from app.services.pdf_inspection import inspection_pdf, inspection_pdfium
@@ -561,6 +562,7 @@ def _textpage_words(textpage: pdfium.PdfTextPage) -> tuple[PageText, list[Word]]
             )
         else:
             words.append(Word(index, index + 1, box, letter_point(textpage, index), letter_turn(textpage, index)))
+    _order_letters_in_a_glyph(textpage, result.chars)
     result.reads_as = _accented_letters(textpage, result.chars)
     return result, words
 
@@ -596,6 +598,25 @@ def dropped_spaces(textpage: pdfium.PdfTextPage) -> set[int]:
             spaced.add(index)
         previous = number
     return spaced
+
+
+def _order_letters_in_a_glyph(textpage: pdfium.PdfTextPage, chars: list[str]) -> None:
+    """Put the letters that one glyph stands for in the order the font gives.
+    pdfium turns a right-to-left line round a character at a time, and so
+    these too: Arabic's lam-alef comes out as alef, lam."""
+
+    def glyph(index: int) -> tuple:
+        drawn_by = _address(pdfium_c.FPDFText_GetTextObject(textpage.raw, index))
+        return drawn_by, letter_point(textpage, index), textpage.get_charbox(index)
+
+    turned = [unicodedata.bidirectional(char) in {"R", "AL", "NSM"} for char in chars]
+    start = 0
+    for end in range(1, len(chars) + 1):
+        if end < len(chars) and turned[end - 1] and turned[end] and glyph(end - 1) == glyph(end):
+            continue
+        if reads_right_to_left("".join(chars[start:end])):
+            chars[start:end] = reversed(chars[start:end])
+        start = end
 
 
 def _accented_letters(textpage: pdfium.PdfTextPage, chars: list[str]) -> dict[int, str]:
@@ -651,6 +672,7 @@ def _textpage_text(
             continue
         for reference in streams.get(_address(text_object), ()):
             result.marked[reference].append(index)
+    _order_letters_in_a_glyph(textpage, result.chars)
     return result
 
 

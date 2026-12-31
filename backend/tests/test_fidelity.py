@@ -346,6 +346,22 @@ def test_extract_pdf_text_sample_suppresses_pdfminer_fontbbox_warning(monkeypatc
     assert any("Different pdfminer warning that should remain visible" in message for message in messages)
 
 
+def test_the_text_compared_is_the_same_wherever_memory_puts_it(monkeypatch, tmp_path):
+    import pikepdf
+    from pdfminer import layout
+
+    source = _text_pdf(tmp_path / "sideways.pdf")
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Rotate = 90
+        pdf.save(source)
+
+    first = fidelity._extract_pdf_text_sample(source)
+    monkeypatch.setattr(layout, "id", lambda item: -id(item), raising=False)
+
+    assert first
+    assert fidelity._extract_pdf_text_sample(source) == first
+
+
 def test_link_text_quality_ignores_generated_link_fallbacks(tmp_path):
     import pikepdf
 
