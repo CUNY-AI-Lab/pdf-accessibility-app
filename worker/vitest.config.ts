@@ -30,7 +30,7 @@ export default defineConfig({
           PDF_RELAY_MODELS: "qwen3-vl,budget-spent",
           TEST_PRIVATE_JWKS: JSON.stringify({ "ML-DSA-87": mlDsa.privateJwk, RS256: rsa.privateJwk }),
         },
-        serviceBindings: { GATEWAY: { name: "cail-pdf-accessibility", entrypoint: "GatewayDouble" } },
+        serviceBindings: { GATEWAY: { name: "cail-pdf-accessibility", entrypoint: "GatewayDouble" }, PDF_NOTICES: { name: "cail-pdf-accessibility", entrypoint: "NoticesDouble" } },
       },
     }),
   ],

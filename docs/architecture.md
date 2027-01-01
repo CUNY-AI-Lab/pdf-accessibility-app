@@ -106,6 +106,14 @@ flowchart LR
   and the layout server: within a runner they take turns asking the model, a
   busy model is waited out, a layout server that restarts is sent its files
   again, and one that is down is waited for while the job has time.
+- **The email.** A person can ask, when they upload, for an email when the
+  PDFs are done; nobody gets one otherwise. The sweep writes one for all the
+  PDFs they asked about when the last one ends, or sooner when a sign-in that
+  ran out has put some on hold or a finished one has used half its time here.
+  The Worker knows no addresses. It sends Admission the person's subject with
+  counts and times, never a file name, and Admission writes to the address it
+  holds (`worker/src/notices.ts`). An email that Admission can't take yet is
+  tried again until its PDFs are gone.
 - **Model calls.** The runner's model endpoint is the Worker's relay for
   that task; the task's lease is its credential. The Worker forwards each
   call to the Gateway with the person's own leg, so spend lands on the

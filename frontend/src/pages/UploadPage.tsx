@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Link, useNavigate } from "react-router-dom";
-import { useBudget, useCreateJobs } from "../api/jobs";
+import { useBudget, useCreateJobs, useOptions } from "../api/jobs";
 import FileDropzone, { type FileDropzoneHandle } from "../components/FileDropzone";
 import { ArrowRightIcon, XIcon } from "../components/Icons";
 import { useMachine } from "../hooks/useMachine";
@@ -38,6 +38,8 @@ export default function UploadPage() {
   const notice = busy || !counted ? null : budgetNotice(budget, unsent.map(({ id }) => pageCounts.get(id) ?? null));
   const warning = notice?.level === "warning" ? notice.text : null;
   useEffect(() => { if (warning) announce(warning); }, [warning]);
+  const emailOffered = useOptions()?.email_when_done === true;
+  const [email, setEmail] = useState(false);
 
   // Someone who leaves partway was asked first; nothing more is sent, and they stay where they went.
   const left = useRef(false);
@@ -71,7 +73,7 @@ export default function UploadPage() {
     announce(`Sending ${countOf(length, "PDF")}.`);
     const result = await runUploadBatch(
       read, send,
-      (file) => createJobs.mutateAsync({ file, pages: pageCounts.get(uploadKey(file)) }),
+      (file) => createJobs.mutateAsync({ file, pages: pageCounts.get(uploadKey(file)), email }),
       crypto.randomUUID(),
       () => left.current,
     );
@@ -124,6 +126,30 @@ export default function UploadPage() {
                 <strong>{unsent.length} not sent yet. </strong>
                 {stopped}
               </p>
+            )}
+
+            {emailOffered && (
+              <div className="mb-4 flex items-start gap-3">
+                <input
+                  id="email-when-done"
+                  type="checkbox"
+                  checked={email}
+                  onChange={(event) => setEmail(event.target.checked)}
+                  disabled={busy}
+                  aria-describedby="email-when-done-help"
+                  className="mt-0.5 size-5 shrink-0 accent-accent"
+                />
+                <div>
+                  <label htmlFor="email-when-done" className="text-sm font-semibold">
+                    Email me when they're done
+                  </label>
+                  <p id="email-when-done-help" className="text-sm text-ink-muted">
+                    We'll send one email for all of them to the address you use for the CUNY AI Lab,
+                    or write sooner if you need to sign in again. You can close this page once your
+                    PDFs are sent.
+                  </p>
+                </div>
+              </div>
             )}
 
             {/* Before the list, so nobody has to go through every file to reach it. */}

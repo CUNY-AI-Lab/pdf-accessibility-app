@@ -114,6 +114,23 @@ test("warns about the budget before an upload, and still sends the files", async
   expect((await sent).url()).toContain("pages=60");
 });
 
+test("asks for an email only when the person ticks the box", async ({ app, page }) => {
+  const send = async () => {
+    const sent = page.waitForRequest((request) => request.method() === "POST" && request.url().includes("/api/jobs"));
+    await page.getByRole("button", { name: "Start processing" }).click();
+    return new URL((await sent).url()).searchParams.get("email");
+  };
+  const box = page.getByRole("checkbox", { name: "Email me when they're done" });
+  await app.open("/");
+  await chooseFiles(page, "a.pdf");
+  await expect(box).not.toBeChecked();
+  expect(await send()).toBeNull();
+  await app.open("/");
+  await chooseFiles(page, "a.pdf");
+  await box.check();
+  expect(await send()).toBe("1");
+});
+
 test("says when a running job finishes, but not when it was already finished", async ({ app, page }) => {
   await app.open("/jobs/running");
   const progress = page.getByRole("listitem");

@@ -108,6 +108,7 @@ export class App {
       if (this.trouble === "down") return route.abort();
       if (this.trouble === "signed_out") return json({ error: { code: "session_invalid", message: "Your sign-in has expired or is no longer valid. Sign in again.", launch: "/launch/pdf-accessibility" } }, 401);
       if (url.pathname.endsWith("/api/budget")) return json(this.budget);
+      if (url.pathname.endsWith("/api/options")) return json({ email_when_done: true });
       if (method !== "GET" && this.refuse) return json({ detail: this.refuse }, 409);
       if (method !== "GET" && this.trouble === "sign_in_ending") return json({ detail: "Your sign-in ends too soon for this PDF to finish." }, 401);
       if (!id && method === "POST") {

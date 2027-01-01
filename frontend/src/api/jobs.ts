@@ -80,6 +80,11 @@ export function useBudget(enabled: boolean) {
   return useQuery({ queryKey: ["budget"], queryFn: () => apiFetch<Budget>("/budget"), enabled, retry: false, staleTime: 60_000 }).data;
 }
 
+/** What this installation of the app offers. */
+export function useOptions() {
+  return useQuery({ queryKey: ["options"], queryFn: () => apiFetch<{ email_when_done: boolean }>("/options"), retry: false, staleTime: Infinity }).data;
+}
+
 export type ReviewData = {
   repair?: RepairCheck | null;
   tasks: ReviewTask[];
@@ -153,8 +158,8 @@ export function useCheckRepair(jobId: string) {
 export function useCreateJobs() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ file, pages }: { file: File; pages?: number | null }) =>
-      sendPdf<{ jobs: Job[] }>(`/jobs?filename=${encodeURIComponent(file.name)}${pages ? `&pages=${pages}` : ""}`, file),
+    mutationFn: ({ file, pages, email }: { file: File; pages?: number | null; email: boolean }) =>
+      sendPdf<{ jobs: Job[] }>(`/jobs?filename=${encodeURIComponent(file.name)}${pages ? `&pages=${pages}` : ""}${email ? "&email=1" : ""}`, file),
     onSettled: () => Promise.all([
       queryClient.invalidateQueries({ queryKey: ["jobs"] }),
       queryClient.invalidateQueries({ queryKey: ["budget"] }),
