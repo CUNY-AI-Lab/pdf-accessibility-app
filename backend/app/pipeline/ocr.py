@@ -49,6 +49,14 @@ class OcrResult:
     output_path: Path
     skipped: bool = False
     message: str = ""
+    # Why it failed, in a word: "timed_out" or OCRmyPDF's exit code.
+    code: str = ""
+
+
+class OcrFailed(RuntimeError):
+    def __init__(self, message: str, code: str):
+        super().__init__(message)
+        self.code = code
 
 
 def build_ocrmypdf_args(
@@ -267,7 +275,7 @@ async def _run_ocr_process(
                 raise refuse_model_access(refusal)
             msg = f"OCR timed out after {timeout_seconds}s"
             logger.error(msg)
-            return OcrResult(success=False, output_path=input_path, message=msg)
+            return OcrResult(success=False, output_path=input_path, message=msg, code="timed_out")
 
         if refusal := OcrJobAccess(access_dir).refusal:
             raise refuse_model_access(refusal)
@@ -305,7 +313,9 @@ async def _run_ocr_process(
                 f"{stderr_text or stdout_text}"
             )
             logger.error(msg)
-            return OcrResult(success=False, output_path=input_path, message=msg)
+            return OcrResult(
+                success=False, output_path=input_path, message=msg, code=f"exit_{proc.returncode}"
+            )
 
         if proc.returncode == 0:
             logger.info(f"OCR complete: {output_path.name}")
@@ -322,6 +332,8 @@ async def _run_ocr_process(
         else:
             msg = f"OCR failed (exit {proc.returncode}): {stderr_text or stdout_text}"
             logger.error(msg)
-            return OcrResult(success=False, output_path=input_path, message=msg)
+            return OcrResult(
+                success=False, output_path=input_path, message=msg, code=f"exit_{proc.returncode}"
+            )
 
     raise AssertionError("OCR retry loop must return a result")

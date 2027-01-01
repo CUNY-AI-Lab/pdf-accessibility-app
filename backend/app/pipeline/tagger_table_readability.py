@@ -1,6 +1,7 @@
 """Reject semantic repairs when measured table text is not reliably ordered."""
 
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import replace
 
@@ -48,14 +49,24 @@ def _order_disagreement(text: str, geometry: str) -> tuple[int, dict | None]:
     }
 
 
-def _grid_order(table: dict, boxes: dict[tuple[int, int], dict[str, float]]) -> tuple[int, int]:
+def _mostly_right_to_left(glyphs: list[MeasuredGlyph]) -> bool:
+    """Whether more of the letters are Hebrew, Arabic or the like than not."""
+    letters = Counter(unicodedata.bidirectional(c) for g in glyphs for c in g.text)
+    return letters["R"] + letters["AL"] > letters["L"]
+
+
+def _grid_order(
+    table: dict, boxes: dict[tuple[int, int], dict[str, float]], right_to_left: bool = False
+) -> tuple[int, int]:
     """Pairs of neighboring grid cells whose drawn text lies apart along the
     grid's axis, and how many of those lie in the opposite order: a cell of
     the next row above one in the row before, or a cell of the next column
     left of one in the column before, where their rows meet. Boxes are in
     the text's own frame, so a grid read in another frame (rows that run
     across the lines of text) inverts about half its pairs, and a grid read
-    in this one inverts none."""
+    in this one inverts none. A table in a right-to-left script can have its
+    first column at either side, so its columns count as inverted only where
+    they do not all run one way."""
     by_row, by_col = defaultdict(list), defaultdict(list)
     for cell in table.get("cells", []):
         row, col = cell.get("row", 0), cell.get("col", 0)
@@ -65,6 +76,7 @@ def _grid_order(table: dict, boxes: dict[tuple[int, int], dict[str, float]]) -> 
             by_row[row].append((row, last_row, col, last_col, box))
             by_col[col].append((row, last_row, col, last_col, box))
     compared = inverted = 0
+    columns = leftward = 0
     for row, last_row, _, last_col, box in (span for spans in by_row.values() for span in spans):
         for *_, other in by_row.get(last_row + 1, []):
             if other["t"] < box["b"] or box["t"] < other["b"]:
@@ -76,9 +88,11 @@ def _grid_order(table: dict, boxes: dict[tuple[int, int], dict[str, float]]) -> 
                 and row <= other_last_row
                 and (other["l"] > box["r"] or box["l"] > other["r"])
             ):
-                compared += 1
-                inverted += box["l"] > other["r"]
-    return compared, inverted
+                columns += 1
+                leftward += box["l"] > other["r"]
+    if right_to_left:
+        leftward = min(leftward, columns - leftward)
+    return compared + columns, inverted + leftward
 
 
 def _mark_unreadable_tables(
@@ -154,7 +168,9 @@ def _mark_unreadable_tables(
         compared = inverted = 0
         if drawn and not mixed:
             compared, inverted = _grid_order(
-                table, {key: union_bbox(g.bbox for g in gs) for key, gs in turned.items()}
+                table,
+                {key: union_bbox(g.bbox for g in gs) for key, gs in turned.items()},
+                _mostly_right_to_left(drawn),
             )
         across = compared >= 8 and inverted * 4 >= compared
         if mixed or across or (disorder and disordered_words >= matched_words / 2):

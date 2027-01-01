@@ -1,43 +1,56 @@
 import { useEffect, useRef } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import Announcer from "./Announcer";
+import ConnectionNotice from "./ConnectionNotice";
+import LeaveGuard from "./LeaveGuard";
 
+const NAV_LINK = "px-3 py-1.5 rounded-lg text-sm font-medium transition-colors no-underline";
 const navLinkClass = ({ isActive }: { isActive: boolean }) =>
-  `px-3 py-1.5 rounded-lg text-sm font-medium transition-all duration-200 no-underline ${
-    isActive
-      ? "bg-accent-light text-accent"
-      : "text-ink-muted hover:text-ink hover:bg-paper-warm"
-  }`;
+  `${NAV_LINK} ${isActive ? "bg-accent-light text-accent-deep forced-colors:underline" : "text-ink-muted hover:text-ink hover:bg-tint"}`;
+
+/** A file dropped outside the drop zone would replace the app with the browser's own PDF viewer. A file field takes one by itself. */
+function refuseStrayDrop(event: DragEvent) {
+  if (!event.dataTransfer?.types.includes("Files")) return;
+  if (event.target instanceof HTMLInputElement && event.target.type === "file") return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "none";
+}
 
 export default function Layout() {
   const { pathname } = useLocation();
   const main = useRef<HTMLElement>(null);
   const previousPath = useRef(pathname);
   useEffect(() => {
-    const title = pathname === "/" ? "Upload" : pathname === "/dashboard" ? "Dashboard" : pathname.endsWith("/review") ? "Review" : pathname.startsWith("/jobs/") ? "Job details" : "Page not found";
+    const title = pathname === "/" ? "Upload" : pathname === "/dashboard" ? "Dashboard" : pathname.endsWith("/review") ? "Review" : pathname.startsWith("/jobs/") ? "PDF" : "Page not found";
     document.title = `${title} · PDF Accessibility`;
     if (previousPath.current !== pathname) main.current?.focus();
     previousPath.current = pathname;
   }, [pathname]);
+  useEffect(() => {
+    window.addEventListener("dragover", refuseStrayDrop);
+    window.addEventListener("drop", refuseStrayDrop);
+    return () => {
+      window.removeEventListener("dragover", refuseStrayDrop);
+      window.removeEventListener("drop", refuseStrayDrop);
+    };
+  }, []);
   return (
     <div className="min-h-screen flex flex-col">
-      <a className="sr-only focus:not-sr-only" href="#main-content">Skip to main content</a>
-      {/* Beta banner */}
-      <section aria-label="Beta notice" className="bg-amber-100 text-amber-900 text-center text-sm py-1.5 px-4 font-medium">
-        This tool is currently in beta. Results may vary — please review output carefully.
+      <a className="btn btn-primary fixed left-4 top-4 z-60 not-focus:sr-only" href="#main-content">Skip to main content</a>
+      <section aria-label="Beta notice" className="bg-accent-deep text-white text-center text-xs py-1.5 px-4">
+        This tool is in beta. Check each PDF before you share it.
       </section>
 
-      {/* Header. It wraps, and scrolls with the page, when zoomed in or on a phone. */}
-      <header className="border-b border-ink/8 bg-cream/80 backdrop-blur-sm sm:sticky sm:top-0 z-50">
-        <div className="max-w-6xl mx-auto px-6 py-2 min-h-16 flex flex-wrap items-center justify-between gap-y-1">
-          <Link to="/" className="flex items-center gap-3 no-underline group shrink-0">
+      {/* It wraps, and scrolls with the page, when zoomed in or on a phone. */}
+      <header className="border-b border-line bg-surface sm:sticky sm:top-0 z-50">
+        <div className="max-w-6xl mx-auto px-6 py-3 flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+          <Link to="/" className="flex flex-wrap items-center gap-x-4 gap-y-1 no-underline">
             <img
               src={`${import.meta.env.BASE_URL}cuny-ai-lab-logo.png`}
               alt="CUNY AI Lab"
-              className="h-7 w-auto transition-opacity duration-200 group-hover:opacity-80"
+              className="h-7 sm:h-9 w-auto forced-color-adjust-none forced-colors:bg-white"
             />
-            <div className="hidden sm:block w-px h-6 bg-ink/10" />
-            <span className="hidden sm:inline font-display text-base font-semibold tracking-tight text-ink">
+            <span className="sm:border-l border-line sm:pl-4 font-display text-base sm:text-lg leading-tight font-semibold text-heading">
               PDF Accessibility
             </span>
           </Link>
@@ -49,11 +62,12 @@ export default function Layout() {
             <NavLink to="/dashboard" className={navLinkClass}>
               Dashboard
             </NavLink>
-            <a href="/" className={navLinkClass({ isActive: false })}>
+            <a href="/" className={`${NAV_LINK} sm:ml-2 border border-line text-ink hover:bg-tint`}>
               All Tools
             </a>
           </nav>
         </div>
+        <ConnectionNotice />
       </header>
 
       {/* Main content */}
@@ -63,23 +77,20 @@ export default function Layout() {
         </div>
       </main>
 
-      {/* Footer */}
-      <footer className="border-t border-ink/5 py-6">
-        <div className="max-w-6xl mx-auto px-6 flex items-center justify-between text-xs text-ink-muted">
-          <span>
-            PDF Accessibility Tool ·{" "}
-            <a
-              href="https://tools.ailab.gc.cuny.edu/help/projects/support/issues/new?topic=pdf"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline hover:text-ink"
-            >
-              Report a problem
-            </a>
-          </span>
-          <span className="font-mono">v0.1.0</span>
-        </div>
+      <footer className="border-t border-line bg-surface py-5">
+        <p className="max-w-6xl mx-auto px-6 text-sm text-ink-muted">
+          Something wrong?{" "}
+          <a
+            href="https://tools.ailab.gc.cuny.edu/help/projects/support/issues/new?topic=pdf"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="link"
+          >
+            Report a problem
+          </a>
+        </p>
       </footer>
+      <LeaveGuard />
       <Announcer />
     </div>
   );

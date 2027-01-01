@@ -10,9 +10,8 @@ import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models import Base, Job, JobStep
-from app.pipeline import alt_text, orchestrator, tagger
+from app.pipeline import orchestrator, tagger
 from app.pipeline.author_structure import apply_author_structure, read_author_structure
-from app.pipeline.structure import FigureInfo
 from app.pipeline.validator import ValidationResult
 from app.services.structure_text import screen_reader_text
 from tests.test_orchestrator_release_decision import _RecordingJobManager
@@ -53,6 +52,41 @@ async def test_author_headers_survive_stripping_and_override_inferred_scope(tmp_
     assert not any(e['kind'] == 'TH' for e in apply_author_structure(partial, evidence)['author_structure_audit'])
 
 
+@pytest.mark.parametrize('layout', ['found', 'missed'])
+@pytest.mark.parametrize(('headers', 'expected'), [
+    # The top row names the columns, the first cell's included.
+    ({(0, 0), (0, 1)}, {(0, 0): 'Column', (0, 1): 'Column'}),
+    # Every row begins with its name, under a row of column names.
+    ({(0, 0), (0, 1), (1, 0), (2, 0)}, {(0, 0): 'Column', (0, 1): 'Column', (1, 0): 'Row', (2, 0): 'Row'}),
+    # A list of names and values has no column names.
+    ({(0, 0), (1, 0), (2, 0)}, {(0, 0): 'Row', (1, 0): 'Row', (2, 0): 'Row'}),
+])
+async def test_author_headers_that_do_not_say_what_they_head(tmp_path, layout, headers, expected):
+    source, author, output = [tmp_path / f'{n}.pdf' for n in ('source', 'author', 'output')]
+    rows = [['Code', 'Amount'], ['A17', '42'], ['B92', '67']]
+    structure = _fixture(source, rows, headers=expected)
+    await tagger.tag_pdf(source, author, structure)
+    with pikepdf.open(author, allow_overwriting_input=True) as pdf:
+        (table,) = _tables(pdf.Root.StructTreeRoot)
+        for row in table.K:
+            for cell in row.K:
+                if cell.S == '/TH':
+                    del cell.A['/Scope']
+        pdf.save(author)
+    evidence = read_author_structure(author)
+    docling = copy.deepcopy(structure)
+    if layout == 'missed':
+        for cell in docling['elements'][0]['cells']:
+            cell.update(is_header=False, column_header=False, row_header=False)
+    await tagger.tag_pdf(source, output, apply_author_structure(docling, evidence))
+    with pikepdf.open(output) as pdf:
+        (table,) = _tables(pdf.Root.StructTreeRoot)
+        said = {(r, c): str(cell.A.Scope)[1:] for r, row in enumerate(table.K)
+                for c, cell in enumerate(row.K) if cell.S == '/TH'}
+    assert set(said) == headers
+    assert said == expected
+
+
 def figure_author(path, *, alt='The author describes a gray square.', actual=''):
     _build_source_alt_figure_pdf(path)
     with pikepdf.open(path, allow_overwriting_input=True) as pdf:
@@ -82,31 +116,6 @@ async def test_author_figure_geometry_description_and_placeholder(tmp_path, monk
     other = copy.deepcopy(structure)
     other['elements'][0]['bbox'] = dict(l=100, b=100, r=150, t=150)
     assert not apply_author_structure(other, evidence)['elements'][0].get('author_alt')
-    if not placeholder:
-        async def no_model(**kwargs):
-            pytest.fail('Author description should avoid the model')
-        monkeypatch.setattr(alt_text, 'generate_figures_intelligence', no_model)
-        results = await alt_text.generate_alt_text(
-            [FigureInfo(0, tmp_path / 'missing.png', page=0)], SimpleNamespace(model=None),
-            structure=enriched,
-        )
-        assert results[0].generated_text == description
-        assert results[0].status == 'approved'
-    if kind == 'file_name':
-        # A file name is no description: the figure is described as usual.
-        image = tmp_path / 'figure.png'
-        image.write_bytes(b'png')
-        asked = []
-        async def model(**kwargs):
-            asked.extend(figure.index for figure in kwargs['figures'])
-            return [{'suggested_action': 'set_alt_text', 'confidence': 'high',
-                     'alt_text': 'A gray square on a white page.'}]
-        monkeypatch.setattr(alt_text, 'generate_figures_intelligence', model)
-        results = await alt_text.generate_alt_text(
-            [FigureInfo(0, image, page=0)], SimpleNamespace(model=None), structure=enriched,
-        )
-        assert asked == [0]
-        assert results[0].generated_text == 'A gray square on a white page.'
     await tagger.tag_pdf(source, output, enriched)
     with pikepdf.open(output) as pdf:
         figure = _first_struct_elem(pdf.Root.StructTreeRoot, 'Figure')
@@ -163,7 +172,7 @@ async def test_passing_original_bypasses_extraction_and_falls_back_if_repairs_fa
     original_bytes = source.read_bytes()
     async def classify(path):
         return SimpleNamespace(type='digital', total_pages=1, detected_language='en', confidence=1,
-                               pages_with_text=0, image_heavy_pages=0, total_image_pixels=1, ocr_scan_like=False)
+                               pages_with_text=0, image_heavy_pages=0, total_image_pixels=1, ocr_scan_like=False, misread_pages={})
     async def validate(*, pdf_path, **kwargs):
         return ValidationResult(compliant=Path(pdf_path) == source or repair_passes, raw_report={})
     def fidelity(**kwargs):
@@ -196,7 +205,9 @@ async def test_passing_original_bypasses_extraction_and_falls_back_if_repairs_fa
         for step in ('classify', 'ocr', 'structure', 'alt_text', 'tagging', 'validation', 'fidelity'):
             db.add(JobStep(job_id='job', step_name=step))
         await db.commit()
-    settings = SimpleNamespace(ocr_language='eng', verapdf_path='verapdf', verapdf_flavour='ua1', subprocess_timeout_validation=30)
+    settings = SimpleNamespace(
+        ocr_language='eng', verapdf_path='verapdf', verapdf_flavour='ua1', subprocess_timeout_validation=30, upload_dir=tmp_path,
+    )
     await orchestrator._run_pipeline('job', maker, settings, _RecordingJobManager())
     async with maker() as db:
         job = await db.get(Job, 'job')

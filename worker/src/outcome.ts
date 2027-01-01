@@ -7,7 +7,9 @@
  * document. `dev/outcomes.ts` reads these events back.
  */
 import { z } from "zod";
-import { PIPELINE_STEPS, RERUN_STEPS, type ReviewTask, reviewTasksSchema, type Step } from "./contract";
+import {
+  type FailureDetail, failureDetailSchema, PIPELINE_STEPS, RERUN_STEPS, type ReviewTask, reviewTasksSchema, type Step,
+} from "./contract";
 
 export const JOB_FINISHED = "job_finished";
 
@@ -46,6 +48,11 @@ const usageSchema = z.object({
   cost_usd: z.number(),
 });
 const classifyResultSchema = z.object({ type: z.string() });
+/** What a failed step keeps (backend orchestrator._fail_job), besides its model use. */
+const failedResultSchema = z.object({ failure: failureDetailSchema });
+/** How far a step had come: counts by name. */
+const foundSchema = z.record(z.string().regex(/^[a-z_]{1,40}$/), z.number());
+const progressResultSchema = z.object({ found: foundSchema });
 const fidelityResultSchema = z.object({ blocking_tasks: z.number(), advisory_tasks: z.number() });
 
 const modelUsageSchema = z.object({
@@ -74,6 +81,11 @@ export const jobFinishedSchema = z.object({
    */
   failure: failureSchema,
   failed_step: z.string().nullable(),
+  /** The kind of error, and the calls in the runner that led to it. Null when the Worker ended the job. */
+  reason: z.string().nullable(),
+  where: z.string().nullable(),
+  /** How far the failed step had come. */
+  found: foundSchema,
   classification: z.string().nullable(),
   pages: z.number().nullable(),
   /** From the upload (process) or the review request (review) to the end. */
@@ -106,6 +118,9 @@ export const jobFinishedSchema = z.object({
 export const storedJobFinishedSchema = jobFinishedSchema.extend({
   failure: failureSchema.default(null),
   failed_step: z.string().nullable().default(null),
+  reason: z.string().nullable().default(null),
+  where: z.string().nullable().default(null),
+  found: foundSchema.default({}),
   classification: z.string().nullable().default(null),
   pages: z.number().nullable().default(null),
   steps: z.record(z.string(), stepTimingSchema.extend({ seconds: z.number().nullable().default(null) })).default({}),
@@ -128,6 +143,8 @@ export interface FinishedTask {
   since: number;
   status: string;
   failure: FailureReason | null;
+  /** What the runner said led to it, when no step says so itself. */
+  detail: FailureDetail | null;
   classification: string | null;
   pages: number | null;
   validationCompliant: boolean | null;
@@ -190,6 +207,9 @@ export function jobFinished(task: FinishedTask, now: number): JobFinished {
   }
   const fidelity = result(steps, "fidelity", fidelityResultSchema);
   const failed = task.status === "failed";
+  const stopped = failed ? failedStep(task.stepsBefore.filter((step) => ran.includes(step.step_name))) : null;
+  const kept = stopped === null ? null : result(steps, stopped, failedResultSchema);
+  const detail = failed ? (kept?.failure ?? task.detail) : null;
   return {
     event: JOB_FINISHED,
     job: task.jobId,
@@ -197,7 +217,10 @@ export function jobFinished(task: FinishedTask, now: number): JobFinished {
     attempt: task.attempt,
     status: task.status,
     failure: task.failure,
-    failed_step: failed ? failedStep(task.stepsBefore.filter((step) => ran.includes(step.step_name))) : null,
+    failed_step: stopped,
+    reason: detail?.reason ?? null,
+    where: detail?.where ?? null,
+    found: stopped === null ? {} : (result(steps, stopped, progressResultSchema)?.found ?? {}),
     classification: task.classification ?? result(task.steps, "classify", classifyResultSchema)?.type ?? null,
     pages: task.pages,
     seconds: Math.round((now - task.since) / 1000),

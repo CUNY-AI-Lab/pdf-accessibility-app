@@ -7,6 +7,7 @@ import re
 import unicodedata
 from bisect import bisect_right
 from collections import Counter
+from collections.abc import Collection
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -16,9 +17,9 @@ from typing import Any
 
 import pikepdf
 from pdfminer.high_level import extract_text
+from pdfminer.layout import LAParams
 from PIL import Image
 from rapidfuzz.distance import Indel, Levenshtein
-from rapidfuzz.fuzz import partial_ratio
 
 from app.pipeline.fonts.unembedded import describe_unembedded_font
 from app.pipeline.ocr import FORCED_OCR_PAGES_KEY, REREAD_PAGES_KEY
@@ -37,9 +38,6 @@ from app.services.pdf_objects import author_text, pdf_integer, pdf_text
 from app.services.pdf_operator_context import extract_operator_text_context
 from app.services.pdf_preview import render_page_png_bytes
 from app.services.release_policy import apply_release_policy
-from app.services.semantic_pretag_policy import (
-    widget_targets_for_rationalization as _widget_targets_for_rationalization,
-)
 from app.services.structure_text import _standard_role, screen_reader_coverage_text
 from app.services.visual_figure_rationalization import (
     collect_missing_visual_figure_targets as _collect_missing_visual_figure_targets,
@@ -139,19 +137,12 @@ class FidelityThresholds:
 
     # --- OCR-document text drift (asymmetric) ----------------------------
     # OCR legitimately expands the text layer by pulling text from images, so
-    # we measure containment (original text preserved in output) rather than
-    # symmetric similarity. Values are rapidfuzz partial_ratio 0–100.
-    # Below 85 means >15% of original text is corrupted or missing — hard fail.
-    ocr_containment_fail: float = 85
-    # Between 85–92 is a warn: real drift but possibly benign (ligature splits,
-    # footnote renumbering); user spot-check is appropriate.
-    ocr_containment_warn: float = 92
-    # Character-level preservation (1 − Levenshtein/len). 90% is the minimum
-    # before we assume the OCR engine corrupted source glyphs.
+    # we measure how much of the original text is preserved (1 − its replaced
+    # and deleted characters / its length) rather than symmetric similarity.
+    # 90% is the minimum before we assume the OCR engine corrupted source glyphs.
     ocr_preservation_fail: float = 0.90
     ocr_preservation_warn: float = 0.95
-    # Losing >30% of chars overall is a fail even if containment passes
-    # (e.g. OCR dropped a whole region that partial_ratio didn't penalize).
+    # Losing >30% of chars overall is a fail.
     ocr_length_ratio_fail_low: float = 0.70
 
     # --- OCR-rescue spot-check (retag_input vs. output) ------------------
@@ -220,7 +211,7 @@ STRUCTURE_FRAGMENT_LIMIT = FIDELITY_THRESHOLDS.structure_fragment_limit
 STRUCTURE_FRAGMENT_MIN_LEN = FIDELITY_THRESHOLDS.structure_fragment_min_len
 GROUNDED_TEXT_TARGET_LIMIT = FIDELITY_THRESHOLDS.grounded_text_target_limit
 
-NORMALIZE_RE = re.compile(r"[^a-z0-9]+")
+NOT_WORDS = re.compile(r"[\W_]+")
 TABLE_KEYWORDS = ("table", "thead", "tbody", "tfoot", "tr", "th", "td")
 FONT_SUBSET_RE = re.compile(r"^[A-Z]{6}\+")
 USED_GLYPH_FONT_RE = re.compile(r"usedGlyphs\[\d+\]\(([^ )]+)")
@@ -244,8 +235,9 @@ def _suppress_pdfminer_fontbbox_warning():
 
 
 def _normalize_text(value: str | None) -> str:
-    raw = str(value or "").lower()
-    return " ".join(NORMALIZE_RE.sub(" ", raw).split())
+    """Its letters and digits, of any alphabet, in words."""
+    letters = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return " ".join(NOT_WORDS.sub(" ", letters).split())
 
 
 def _normalize_dense_text(value: str | None) -> str:
@@ -461,6 +453,9 @@ def _extract_pdf_text_sample(path: Path, *left_out: int) -> str:
                 for index in range(TEXT_SAMPLE_MAX_PAGES + len(left_out))
                 if index + 1 not in left_out
             ][:TEXT_SAMPLE_MAX_PAGES],
+            # By place on the page. Its usual order settles ties by memory
+            # address, so sideways text came out differently each time.
+            laparams=LAParams(boxes_flow=None),
         )
     return _normalize_text(text)[:TEXT_SAMPLE_MAX_CHARS]
 
@@ -603,10 +598,14 @@ def _table_review_targets(
 
 
 def _table_semantics_risk(
-    structure_json: dict[str, Any], *, continued: frozenset[str] = frozenset()
+    structure_json: dict[str, Any],
+    *,
+    continued: frozenset[str] = frozenset(),
+    checked_pages: Collection[int] = (),
 ) -> dict[str, Any]:
     """Tables whose review ids are in ``continued`` were tagged as rows of
-    the table they continue on the page before, and are judged with it."""
+    the table they continue on the page before, and are judged with it. Those
+    on ``checked_pages`` (1-based) were judged from their pictures already."""
     elements = structure_json.get("elements", [])
     if not isinstance(elements, list):
         return {
@@ -633,7 +632,7 @@ def _table_semantics_risk(
 
         page_raw = element.get("page")
         page = int(page_raw) + 1 if isinstance(page_raw, int) and page_raw >= 0 else None
-        if page is None:
+        if page is None or page in checked_pages:
             continue
 
         num_rows = int(element.get("num_rows", 0) or 0)
@@ -671,30 +670,21 @@ def _table_semantics_risk(
         weak_header_signal = header_cell_count == 0 or (num_cols >= 4 and len(header_rows) == 0)
         multi_level_headers = len(header_rows) > 1 or len(row_header_columns) > 1
         sparse_text = nonempty_cells < max(4, len(cells) * 0.35)
-        llm_confirmed = (
-            bool(element.get("table_llm_confirmed", False))
-            and (str(element.get("table_llm_confidence") or "").strip() == "high")
-            and (
-                str(element.get("table_llm_action") or "").strip()
-                in {"confirm_current_headers", "set_table_headers"}
-            )
-        )
-
         risk_score = 0.0
         reasons: list[str] = []
-        if spans_present and not llm_confirmed:
+        if spans_present:
             risk_score += 1.0
             reasons.append("merged cells or spans present")
-        if dense_matrix and not llm_confirmed:
+        if dense_matrix:
             risk_score += 1.0
             reasons.append("large table matrix")
-        if very_dense_matrix and not llm_confirmed:
+        if very_dense_matrix:
             risk_score += 1.0
             reasons.append("very dense table")
-        if weak_header_signal and not llm_confirmed:
+        if weak_header_signal:
             risk_score += 1.5
             reasons.append("weak header signal")
-        if multi_level_headers and not llm_confirmed:
+        if multi_level_headers:
             risk_score += 1.0
             reasons.append("multi-level header pattern")
         if sparse_text:
@@ -720,7 +710,6 @@ def _table_semantics_risk(
                 "risk_reasons": reasons,
                 "header_rows": sorted(header_rows),
                 "row_header_columns": sorted(row_header_columns),
-                "llm_confirmed": llm_confirmed,
                 "text_excerpt": _normalize_text(element.get("text"))[:240],
             }
         )
@@ -855,13 +844,17 @@ def _reading_order_metrics(fragments: list[str], output_text: str) -> dict[str, 
 
 
 def _grounded_text_risk(
-    output_pdf: Path, structure_json: dict[str, Any], ocr_language: str | None = None
+    output_pdf: Path,
+    structure_json: dict[str, Any],
+    ocr_language: str | None = None,
+    checked_pages: Collection[int] = (),
 ) -> dict[str, Any]:
     return collect_grounded_text_candidates(
         output_pdf,
         structure_json,
         target_limit=GROUNDED_TEXT_TARGET_LIMIT,
         ocr_language=ocr_language,
+        checked_pages=checked_pages,
     )
 
 
@@ -1101,14 +1094,15 @@ def _task_for_violation(violation: dict[str, Any]) -> tuple[str, str, str]:
     ):
         return (
             "form_semantics",
-            "Verify form field labels",
-            "Some form fields still need human follow-up for accessible labeling.",
+            "Check the names of the form fields",
+            "Some form fields have no name for a screen reader to say.",
         )
     if category == "fonts" or FONT_RULE_FRAGMENT in rule_id:
         return (
             "font_text_fidelity",
-            "Verify font-to-text mapping",
-            "Remaining font and Unicode errors can change what assistive technology reads.",
+            "Check the fonts",
+            "Some fonts are not in the PDF, or do not say which letters they hold, so a screen reader "
+            "may say something else than the page shows.",
         )
     if (
         category == "figures"
@@ -1119,25 +1113,25 @@ def _task_for_violation(violation: dict[str, Any]) -> tuple[str, str, str]:
     ):
         return (
             "alt_text",
-            "Verify figure descriptions",
-            "Some figure descriptions still need a human spot-check for accuracy.",
+            "Check the image descriptions",
+            "Some images have no description.",
         )
     if category in {"annotations", "links"}:
         return (
             "annotation_description",
-            "Verify annotations and link descriptions",
-            "Annotations or links still need human review for accessible naming and structure.",
+            "Check the links and comments",
+            "Some links or comments have no description for a screen reader to say.",
         )
     if category == "tables" or any(keyword in description for keyword in TABLE_KEYWORDS):
         return (
             "table_semantics",
-            "Verify table semantics",
-            "Table structure still needs structural follow-up for headers and reading order.",
+            "Check the tables",
+            "Some tables are not marked up as the standard asks.",
         )
     return (
         "reading_order",
-        "Verify reading order and structure",
-        "Remaining structural issues may affect the document reading experience.",
+        "Check the reading order and structure",
+        "Some of the PDF's tags are not as the standard asks, which can change how it is read aloud.",
     )
 
 
@@ -1361,8 +1355,8 @@ class _FidelityCollector:
             task_type="content_fidelity",
             title=title,
             detail=(
-                "An automatic check could not read the remediated PDF, so its result is unknown. "
-                "Check this part of the document by hand before distribution."
+                "An automatic check could not read the finished PDF, so its result is unknown. "
+                "Check this part of the PDF by hand."
             ),
             severity="high",
             blocking=True,
@@ -1545,6 +1539,11 @@ def _font_pages(fonts: list[dict[str, Any]]) -> list[int]:
     })
 
 
+# "Figure tags shall include an alternative representation or replacement text."
+FIGURE_NEEDS_DESCRIPTION_RULE = "ISO 14289-1:2014-7.3-1"
+UNDESCRIBED_FIGURES_TASK = "review:alt_text:undescribed"
+
+
 def _check_compliance(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     if inputs.unresolved_errors:
         out.checks.append(
@@ -1564,6 +1563,8 @@ def _check_compliance(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
         for violation in inputs.unresolved_errors:
             task_type, title, detail = _task_for_violation(violation)
             key = f"review:{task_type}"
+            if violation.get("rule_id") == FIGURE_NEEDS_DESCRIPTION_RULE:
+                key = UNDESCRIBED_FIGURES_TASK
             entry = grouped.setdefault(
                 key,
                 {
@@ -1583,7 +1584,7 @@ def _check_compliance(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
         unembedded = _unembedded_fonts(inputs)
         for key, entry in grouped.items():
             title = entry["title"]
-            detail = f"{entry['detail']} Remaining occurrences: {entry['count']}."
+            detail = f"{entry['detail']} Times found: {entry['count']}."
             metadata: dict[str, Any] = {"rules": entry["rules"], "count": entry["count"]}
             if entry["task_type"] == "font_text_fidelity" and unembedded:
                 # No font lane embedded a program for these fonts, so the
@@ -1596,7 +1597,7 @@ def _check_compliance(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                     if len(unembedded) == 1
                     else f"These fonts are not embedded in the PDF: {fonts}. Embed them in the "
                     "source PDF, then upload the PDF again. "
-                ) + f"Remaining font errors: {entry['count']}."
+                ) + f"Times found: {entry['count']}."
                 metadata["unembedded_fonts"] = unembedded
                 metadata["pages_to_check"] = _font_pages(unembedded)
             out.add_task(
@@ -1609,6 +1610,8 @@ def _check_compliance(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 source="validation",
                 metadata=metadata,
             )
+    elif error := inputs.validation_report.get("error"):
+        out.add_check_error("compliance", "The PDF/UA check could not finish", str(error))
     else:
         out.checks.append(
             {
@@ -1645,10 +1648,10 @@ def _check_ocr_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> Non
             out.add_task(
                 "review:content_fidelity",
                 task_type="content_fidelity",
-                title="Verify OCR text coverage",
+                title="Check the text read from the scan",
                 detail=(
-                    "The scanned PDF appears to contain visible page content, but OCR and structure extraction "
-                    "produced little or no usable text. Review the OCR result or rescan the source document."
+                    "The pages show print, but little or no text could be read from them. Check "
+                    "the result, or scan the document again."
                 ),
                 severity="high",
                 blocking=False,
@@ -1666,10 +1669,10 @@ def _check_ocr_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> Non
             out.add_task(
                 "review:content_fidelity",
                 task_type="content_fidelity",
-                title="Spot-check OCR text coverage",
+                title="Check the text read from the scan",
                 detail=(
-                    "The scanned PDF produced very little extractable text. Check whether the output text "
-                    "matches the visible content before distribution."
+                    "Very little text could be read from the scan. Check that it matches what "
+                    "the pages show."
                 ),
                 severity="medium",
                 blocking=False,
@@ -1728,10 +1731,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 out.add_task(
                     "review:content_fidelity:ocr_rescue",
                     task_type="content_fidelity",
-                    title="Spot-check OCR rescue text fidelity",
+                    title="Check the text that was read again",
                     detail=(
-                        "OCR rescue replaced the original extractable text layer. "
-                        "Spot-check a few pages against the visible document before distribution."
+                        "The text stored in your PDF could not be used, so the app read the "
+                        "pages again from their picture. Compare a few pages."
                     ),
                     severity="medium",
                     blocking=False,
@@ -1747,53 +1750,46 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
         if is_ocr_document:
             # For scanned/mixed PDFs, use asymmetric metrics: OCR legitimately
             # adds text from images, so we measure whether the *original* text
-            # is preserved (containment + preservation) rather than whether the
+            # is preserved, wherever text was added, rather than whether the
             # texts match symmetrically.
-            containment = partial_ratio(inputs.source_text, inputs.kept_text)
             preservation = _compute_preservation(inputs.source_text, inputs.kept_text)
 
             if (
-                containment < FIDELITY_THRESHOLDS.ocr_containment_fail
-                or preservation < FIDELITY_THRESHOLDS.ocr_preservation_fail
+                preservation < FIDELITY_THRESHOLDS.ocr_preservation_fail
                 or length_ratio < FIDELITY_THRESHOLDS.ocr_length_ratio_fail_low
             ):
                 status = "warning"
                 out.add_task(
                     "review:content_fidelity",
                     task_type="content_fidelity",
-                    title="Verify extracted text fidelity",
+                    title="Check that no text was lost or changed",
                     detail=(
-                        "The original text may not be fully preserved in the remediated PDF. "
-                        "Check for corrupted or missing text in pages that had an existing text layer."
+                        "Much of the finished PDF's text differs from the text of yours. Check "
+                        "for missing or wrong words."
                     ),
                     severity="high",
                     blocking=False,
                     metadata={
                         "similarity": round(similarity, 4),
                         "length_ratio": round(length_ratio, 4),
-                        "containment": round(containment, 1),
                         "preservation": round(preservation, 4),
                     },
                 )
-            elif (
-                containment < FIDELITY_THRESHOLDS.ocr_containment_warn
-                or preservation < FIDELITY_THRESHOLDS.ocr_preservation_warn
-            ):
+            elif preservation < FIDELITY_THRESHOLDS.ocr_preservation_warn:
                 status = "warning"
                 out.add_task(
                     "review:content_fidelity",
                     task_type="content_fidelity",
-                    title="Spot-check extracted text fidelity",
+                    title="Check that no text was lost or changed",
                     detail=(
-                        "Minor differences detected between source and remediated text. "
-                        "A manual spot-check of pages with existing text is recommended."
+                        "Some of the finished PDF's text differs from the text of yours. Look "
+                        "over a few pages."
                     ),
                     severity="medium",
                     blocking=False,
                     metadata={
                         "similarity": round(similarity, 4),
                         "length_ratio": round(length_ratio, 4),
-                        "containment": round(containment, 1),
                         "preservation": round(preservation, 4),
                     },
                 )
@@ -1803,13 +1799,12 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                     "check": "text_drift",
                     "status": status,
                     "message": (
-                        f"OCR document ({inputs.classification}): measured text containment and preservation "
+                        f"OCR document ({inputs.classification}): measured how much of the original text is kept "
                         f"instead of symmetric similarity."
                     ),
                     "metrics": {
                         "similarity": round(similarity, 4),
                         "length_ratio": round(length_ratio, 4),
-                        "containment": round(containment, 1),
                         "preservation": round(preservation, 4),
                         "source_chars": len(inputs.source_text),
                         "output_chars": len(inputs.kept_text),
@@ -1841,10 +1836,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 out.add_task(
                     "review:content_fidelity",
                     task_type="content_fidelity",
-                    title="Verify extracted text fidelity",
+                    title="Check that no text was lost or changed",
                     detail=(
-                        "The remediated PDF text differs substantially from the source text sample. "
-                        "Check for OCR drift, Unicode remaps, or missing content."
+                        "Much of the finished PDF's text differs from the text of yours. Check "
+                        "for missing or wrong words."
                     ),
                     severity="high",
                     blocking=False,
@@ -1862,10 +1857,10 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
                 out.add_task(
                     "review:content_fidelity",
                     task_type="content_fidelity",
-                    title="Spot-check extracted text fidelity",
+                    title="Check that no text was lost or changed",
                     detail=(
-                        "The remediated PDF text sample differs moderately from the source. "
-                        "A manual spot-check is recommended."
+                        "Some of the finished PDF's text differs from the text of yours. Look "
+                        "over a few pages."
                     ),
                     severity="medium",
                     blocking=False,
@@ -1910,11 +1905,8 @@ def _check_text_drift(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
         out.add_task(
             "review:content_fidelity:text_missing",
             task_type="content_fidelity",
-            title="Verify the remediated PDF still has its text",
-            detail=(
-                "The source PDF has a text layer, but little or no text could be extracted from "
-                "the remediated PDF. Check that its text is still present and readable."
-            ),
+            title="Check that the text is still there",
+            detail="Your PDF has text, but little or none could be read back from the finished one.",
             severity="high",
             blocking=False,
             metadata={
@@ -1974,8 +1966,19 @@ def _passed_review(inputs: _FidelityInputs, page: int) -> bool:
         return False
     audit = inputs.structure_json["model_led_harness_audit"]
     return page not in (audit.get("unreviewed_pages") or []) and not any(
-        problem.get("page") == page for problem in audit.get("unresolved") or []
+        problem.get("page") == page for problem in _problems_left(inputs)
     )
+
+
+def _passed_pages(inputs: _FidelityInputs) -> frozenset[int]:
+    """The pages (1-based) that passed the models' review."""
+    elements = inputs.structure_json.get("elements")
+    pages = {
+        element["page"] + 1
+        for element in (elements if isinstance(elements, list) else [])
+        if isinstance(element, dict) and isinstance(element.get("page"), int)
+    }
+    return frozenset(page for page in pages if _passed_review(inputs, page))
 
 
 def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
@@ -2132,10 +2135,10 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
         out.add_task(
             "review:tagged_text_coverage",
             task_type="content_fidelity",
-            title="Restore text missing from the tags" if blocking else "Spot-check tagged text coverage",
+            title="Text that a screen reader does not read" if blocking else "Check for text that a screen reader skips",
             detail=(
-                "Some text-layer words are missing from the screen-reader reading. "
-                f"Review artifacts and untagged content on pages {', '.join(map(str, warning_pages))}."
+                "Some words on the page have no tag, or are marked as decoration. See "
+                f"pages {', '.join(map(str, warning_pages))}."
             ),
             severity="high" if blocking else "medium",
             blocking=blocking,
@@ -2152,17 +2155,15 @@ def _check_tagged_text_coverage(inputs: _FidelityInputs, out: _FidelityCollector
 
 
 def _check_grounded_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
-    grounded_text = _grounded_text_risk(inputs.output_pdf, inputs.structure_json, inputs.ocr_language)
+    grounded_text = _grounded_text_risk(
+        inputs.output_pdf, inputs.structure_json, inputs.ocr_language, _passed_pages(inputs)
+    )
     if grounded_text["target_count"] > 0:
         out.add_task(
             "review:content_fidelity:grounded_text",
             task_type="content_fidelity",
-            title="Review suspicious extracted text",
-            detail=(
-                "Suspicious text blocks were found, and OCR on the same crop disagrees with the "
-                "extracted accessible text. A grounded semantic review is needed before treating this "
-                "as a release blocker."
-            ),
+            title="Check words that may be misread",
+            detail="A screen reader may say these words differently from how they look on the page.",
             severity="medium",
             blocking=False,
             metadata={
@@ -2245,6 +2246,12 @@ def _check_forced_ocr_text(inputs: _FidelityInputs, out: _FidelityCollector) -> 
     )
 
 
+READ_IN_ANOTHER_ORDER = (
+    "A screen reader reads some of the text in another order than the app first found it in. "
+    "Check that it makes sense when read aloud."
+)
+
+
 def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     fragments = _collect_structural_fragments(inputs.structure_json)
     sample = out.tagged_text_sample or inputs.output_text
@@ -2275,10 +2282,8 @@ def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> No
             out.add_task(
                 "review:reading_order",
                 task_type="reading_order",
-                title="Verify reading order",
-                detail=(
-                    f"Docling text order differs from {source} text order."
-                ),
+                title="Check the reading order",
+                detail=READ_IN_ANOTHER_ORDER,
                 severity="high",
                 blocking=False,
                 metadata=order_metrics,
@@ -2291,11 +2296,8 @@ def _check_reading_order(inputs: _FidelityInputs, out: _FidelityCollector) -> No
             out.add_task(
                 "review:reading_order",
                 task_type="reading_order",
-                title="Spot-check reading order",
-                detail=(
-                    "The structural text order signal is weaker than expected. "
-                    "A manual reading-order spot-check is recommended."
-                ),
+                title="Check the reading order",
+                detail=READ_IN_ANOTHER_ORDER,
                 severity="medium",
                 blocking=False,
                 metadata=order_metrics,
@@ -2328,10 +2330,10 @@ def _check_figure_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> 
             out.add_task(
                 "review:figure_semantics",
                 task_type="figure_semantics",
-                title="Verify figure semantics",
+                title="Check that no image was missed",
                 detail=(
-                    "Not all detected figures were exposed as figure structure in the final PDF. "
-                    "Spot-check figure tags and descriptions."
+                    "The app found more images than the finished PDF marks as images. Check that "
+                    "each one that matters has a description."
                 ),
                 severity="high" if coverage < 0.75 else "medium",
                 blocking=False,
@@ -2387,10 +2389,10 @@ def _check_table_coverage(inputs: _FidelityInputs, out: _FidelityCollector) -> N
             out.add_task(
                 "review:table_semantics",
                 task_type="table_semantics",
-                title="Verify table semantics",
+                title="Check the tables",
                 detail=(
-                    "Not all detected tables were tagged in the final PDF. "
-                    "Manual review is required for table headers and structure."
+                    "The app found more tables than the finished PDF marks as tables. Check that "
+                    "none was missed, and that each has its headers."
                 ),
                 severity="high" if coverage < 0.75 else "medium",
                 blocking=False,
@@ -2441,7 +2443,10 @@ def _check_table_readability(tagging_metrics: dict[str, Any], out: _FidelityColl
             f"review:table_readability:{index}",
             task_type="table_semantics",
             title=TABLE_READABILITY_REASON,
-            detail=f"Page {table['page']}: {TABLE_READABILITY_REASON}. Adding headers cannot repair its cell text.",
+            detail=(
+                f"This is the table on page {table['page']}. Adding headers does not fix it: the text of its "
+                "cells has to be put right in the source document."
+            ),
             severity="high",
             blocking=True,
             metadata={"check": "table_readability", **table, "pages_to_check": [table["page"]]},
@@ -2460,6 +2465,31 @@ def _reviewed(inputs: _FidelityInputs) -> bool:
     """Whether models compared every page with what is spoken for it."""
     audit = inputs.structure_json.get("model_led_harness_audit")
     return isinstance(audit, dict) and audit.get("review") not in {None, "off"}
+
+
+def _problems_left(inputs: _FidelityInputs) -> list[dict[str, Any]]:
+    """What the review ended without putting right, and no person has since."""
+    audit = inputs.structure_json["model_led_harness_audit"]
+    return [problem for problem in audit.get("unresolved") or [] if not _decided_by_a_person(inputs, problem)]
+
+
+def _decided_by_a_person(inputs: _FidelityInputs, problem: dict[str, Any]) -> bool:
+    """Whether the problem is with a picture that a person has described or
+    marked decorative since: the one whose description it quotes, or else
+    every picture on its page."""
+    if problem.get("kind") != "picture":
+        return False
+    on_page = [
+        entry for entry in inputs.alt_entries
+        if inputs.figure_pages.get(entry["figure_index"]) == problem.get("page")
+    ]
+    quote = _normalize_text(problem.get("quote"))
+    quoted = [
+        entry for entry in on_page
+        if (described := _normalize_text(entry.get("generated_text"))) and quote
+        and (quote in described or described in quote)
+    ]
+    return bool(on_page) and all(_normalize_text(entry.get("edited_text")) for entry in quoted or on_page)
 
 
 def _check_table_headers(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
@@ -2481,7 +2511,7 @@ def _check_table_headers(inputs: _FidelityInputs, out: _FidelityCollector) -> No
             detail=(
                 f"Table {index} on page {page or 'unknown'} has {table['rows']} rows and "
                 f"{table['columns']} columns "
-                "but no TH header cells. A table summary does not identify its headers."
+                "but none of its cells are marked as headers, so a screen reader can't say what each cell is about."
             ),
             severity="high",
             blocking=True,
@@ -2499,26 +2529,28 @@ def _check_table_headers(inputs: _FidelityInputs, out: _FidelityCollector) -> No
 
 def _check_table_risk(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     if inputs.table_count > 0:
-        table_risk = _table_semantics_risk(inputs.structure_json, continued=inputs.continued_tables)
+        table_risk = _table_semantics_risk(
+            inputs.structure_json, continued=inputs.continued_tables, checked_pages=_passed_pages(inputs)
+        )
         if table_risk["complex_tables"] > 0:
             risk_targets = table_risk["targets"]
             severity = "medium"
             detail = (
-                "Some detected tables look semantically risky for assistive technology. "
-                "Review header rows, row headers, and merged cells."
+                "Some tables are hard to mark up well. Check their header rows, header columns and "
+                "merged cells."
             )
 
             if table_risk["high_risk_tables"] > 0:
                 severity = "high"
                 detail = (
-                    "Complex tables with dense layouts, weak header signals, or merged cells need further structural "
-                    "processing to confirm accessible table semantics."
+                    "Some tables are dense, have merged cells, or have headers that are hard to tell from the "
+                    "rest. Check that a screen reader gives the right headers for each cell."
                 )
 
             out.add_task(
                 "review:table_semantics_risk",
                 task_type="table_semantics",
-                title="Review complex table semantics",
+                title="Check the harder tables",
                 detail=detail,
                 severity=severity,
                 blocking=False,
@@ -2597,10 +2629,10 @@ def _check_form_semantics(inputs: _FidelityInputs, out: _FidelityCollector) -> N
             out.add_task(
                 "review:form_semantics",
                 task_type="form_semantics",
-                title="Verify form field labels",
+                title="Check the names of the form fields",
                 detail=(
-                    "Some form fields are still missing accessible labels, have weak technical names, "
-                    "or are still failing validator checks. Review the affected fields before release."
+                    "Some form fields have no name, or one that says little. Check what a screen "
+                    "reader would say for each."
                 ),
                 severity="high" if form_risk["missing_labels"] > 0 else "medium",
                 blocking=False,
@@ -2650,57 +2682,6 @@ def _check_form_semantics(inputs: _FidelityInputs, out: _FidelityCollector) -> N
         )
 
 
-def _check_static_widget_artifacts(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
-    suspicious_widgets = _widget_targets_for_rationalization(
-        working_pdf=inputs.output_pdf,
-        structure_json=inputs.structure_json,
-    )
-    if suspicious_widgets:
-        out.add_task(
-            "review:form_semantics:static_widgets",
-            task_type="form_semantics",
-            title="Remove static widget artifacts",
-            detail=(
-                "The output still contains text widgets that look like duplicated static content, "
-                "page chrome, or screenshot overlay text rather than real interactive controls."
-            ),
-            severity="high",
-            blocking=False,
-            metadata={
-                "candidate_count": len(suspicious_widgets),
-                "pages_to_check": sorted(
-                    {
-                        int(target["page"])
-                        for target in suspicious_widgets
-                        if isinstance(target.get("page"), int)
-                    }
-                ),
-                "field_review_targets": suspicious_widgets[:12],
-            },
-        )
-        out.checks.append(
-            {
-                "check": "static_widget_artifacts",
-                "status": "warning",
-                "message": "Detected text widgets that still appear to be static duplicate content.",
-                "metrics": {
-                    "candidate_count": len(suspicious_widgets),
-                },
-            }
-        )
-    else:
-        out.checks.append(
-            {
-                "check": "static_widget_artifacts",
-                "status": "pass",
-                "message": "No suspicious static text widgets were detected in the output PDF.",
-                "metrics": {
-                    "candidate_count": 0,
-                },
-            }
-        )
-
-
 def _check_visual_meaning_gap(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     try:
         missing_visual_figures = _collect_missing_visual_figure_targets(
@@ -2717,10 +2698,10 @@ def _check_visual_meaning_gap(inputs: _FidelityInputs, out: _FidelityCollector) 
         out.add_task(
             "review:content_fidelity:visual_meaning_gap",
             task_type="content_fidelity",
-            title="Add semantics for meaning-bearing page visuals",
+            title="Check charts and pictures without a description",
             detail=(
-                "Some pages still look dominated by charts, screenshots, or diagrams in the rendered PDF, "
-                "but the accessible structure does not expose them as figures with descriptions."
+                "Some pages seem to be mostly charts, screenshots or diagrams, but the PDF has "
+                "no description of them."
             ),
             severity="high",
             blocking=False,
@@ -2788,10 +2769,10 @@ def _check_alt_text_provenance(inputs: _FidelityInputs, out: _FidelityCollector)
         out.add_task(
             "review:alt_text",
             task_type="alt_text",
-            title="Spot-check generated alt text",
+            title="Check the image descriptions",
             detail=(
-                "Some figure descriptions were auto-approved without human edits. "
-                "Spot-check them for accuracy before distribution."
+                "AI wrote some of these descriptions, and nobody has looked at them yet. Check "
+                "that they are right."
             ),
             severity="medium",
             blocking=False,
@@ -2872,11 +2853,6 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
             {
                 "figure_index": entry["figure_index"],
                 "page": inputs.figure_pages.get(entry["figure_index"]),
-                **(
-                    {"model_service_failure": entry["service_failure"]}
-                    if isinstance(entry.get("service_failure"), dict)
-                    else {}
-                ),
             }
             for entry in inputs.alt_entries
             if isinstance(entry, dict)
@@ -2887,32 +2863,24 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
                 or is_placeholder_alt_text(entry.get("edited_text") or entry.get("generated_text"))
             )
         ]
-        # Figures left undescribed because the model service did not answer;
-        # a later run can describe them, so the person is told to upload again.
-        model_unavailable = sum("model_service_failure" in item for item in waiting_figures)
         if undescribed_figures:
+            # The PDF/UA check says the same of these figures, but not where they are.
+            broken_rule = out.tasks_by_key.pop(UNDESCRIBED_FIGURES_TASK, {}).get("metadata", {})
             detail = (
-                f"{len(undescribed_figures)} figure(s) have no description a screen reader "
-                "can announce. Add a description for each before distribution."
+                "A screen reader can't say what these images show. "
+                f"Images without a description: {len(undescribed_figures)}."
             )
-            if model_unavailable:
-                detail = (
-                    f"{len(undescribed_figures)} figure(s) have no description a screen reader "
-                    f"can announce. The model service was unavailable for {model_unavailable} "
-                    "of them, so uploading the PDF again should describe those. Add a "
-                    "description for any figure still without one before distribution."
-                )
             out.add_task(
-                "review:alt_text:undescribed",
+                UNDESCRIBED_FIGURES_TASK,
                 task_type="alt_text",
-                title="Describe figures that have no description",
+                title="Describe the images that have no description",
                 detail=detail,
                 severity="high",
                 blocking=True,
-                metadata={
+                metadata=broken_rule
+                | {
                     "check": "figure_descriptions",
                     "undescribed_figures": len(undescribed_figures),
-                    "figures_model_unavailable": model_unavailable,
                     "pages_to_check": sorted(
                         {
                             int(item["page"])
@@ -2930,9 +2898,8 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
                 task_type="alt_text",
                 title="Approved image descriptions are missing from the PDF",
                 detail=(
-                    f"{len(without_figure)} approved image description(s) could not be added to "
-                    "the PDF, so a screen reader will not announce them. Add them to these pages "
-                    "in a PDF editor before distribution."
+                    "Some approved image descriptions could not be added to the PDF, so a screen "
+                    "reader will not read them. Add them to these pages in a PDF editor."
                 ),
                 severity="high",
                 blocking=True,
@@ -2956,7 +2923,6 @@ def _check_figure_descriptions(inputs: _FidelityInputs, out: _FidelityCollector)
                     "undescribed_figures": len(undescribed_figures),
                     "descriptions_without_figure": len(without_figure),
                     "figures_awaiting_description": len(waiting_figures),
-                    "figures_model_unavailable": model_unavailable,
                 },
             }
         )
@@ -2982,11 +2948,10 @@ def _check_link_text(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
             out.add_task(
                 "review:link_text_quality",
                 task_type="annotation_description",
-                title="Review non-descriptive link text",
+                title="Check links that do not say where they go",
                 detail=(
-                    f"{len(poor_links)} link(s) use non-descriptive text such as "
-                    f'"{poor_links[0]["text"]}". Screen reader users rely on '
-                    "meaningful link labels to understand where links lead."
+                    f'Some links only say something like "{poor_links[0]["text"]}". People who use a '
+                    "screen reader often move from link to link, so each has to say where it goes."
                 ),
                 severity="medium",
                 blocking=False,
@@ -3031,11 +2996,10 @@ def _check_internal_links(inputs: _FidelityInputs, out: _FidelityCollector) -> N
             out.add_task(
                 "review:broken_internal_links",
                 task_type="annotation_description",
-                title="Fix broken internal links",
+                title="Fix links that go nowhere",
                 detail=(
-                    f"{len(broken_links)} internal link(s) point to destinations "
-                    "that could not be resolved. These links may not function "
-                    "for any user, including those using assistive technology."
+                    "Some links inside the PDF point to a place that does not exist, so they do "
+                    "not work for anyone."
                 ),
                 severity="medium",
                 blocking=False,
@@ -3130,10 +3094,10 @@ def _check_font_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollector) 
         out.add_task(
             "review:font_text_fidelity",
             task_type="font_text_fidelity",
-            title="Verify accessible text against visible text",
+            title="Check that the text is read as it looks",
             detail=(
-                "Font or Unicode mapping risk remains. Check that screen readers announce the same text "
-                "that sighted readers see."
+                "A font in this PDF may give a screen reader other letters than the page shows. "
+                "Copy a few lines into another program and compare them with the page."
             ),
             severity="high",
             blocking=False,
@@ -3179,16 +3143,36 @@ def _check_font_text_fidelity(inputs: _FidelityInputs, out: _FidelityCollector) 
         )
 
 
+# What the app's own checks of the finished file find. Their full wording tells a
+# model which of its tools to use.
+_FOUND_BY_CHECKS = {
+    "missing_text": "Screen readers do not say something that is printed on this page.",
+    "picture": "Screen readers do not say the description of a picture on this page.",
+    "wrong_words": "The file does not say which characters some of the text on this page stands for, "
+    "so screen readers skip them or say something else.",
+    "appearance": "This page no longer looks the same as in the original PDF.",
+}
+
+
+def _said_of(problem: dict[str, Any]) -> list[str | None]:
+    """A problem and what would put it right, for a person."""
+    plainly = _FOUND_BY_CHECKS.get(str(problem.get("kind")))
+    if plainly and problem.get("models") == ["check"]:
+        return [plainly]
+    return [problem.get("problem"), problem.get("fix")]
+
+
 def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) -> None:
     """Hold a document whose model-led review (model_led_remediation) did not
     end with every page passing."""
     if not _reviewed(inputs):
         return
     audit = inputs.structure_json["model_led_harness_audit"]
-    unresolved = audit.get("unresolved") or []
+    unresolved = _problems_left(inputs)
     unreviewed = audit.get("unreviewed_pages") or []
     for number, problem in enumerate(unresolved):
         page = problem.get("page")
+        what, *remedy = _said_of(problem)
         out.add_task(
             f"review:independent_review:{number}",
             task_type="content_fidelity",
@@ -3196,9 +3180,9 @@ def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) 
             detail=" ".join(
                 part
                 for part in (
-                    problem.get("problem"),
+                    what,
                     f"The words: \u201c{problem['quote']}\u201d." if problem.get("quote") else "",
-                    problem.get("fix"),
+                    *remedy,
                     f"Not fixed automatically: {problem['cannot_fix']}" if problem.get("cannot_fix") else "",
                 )
                 if part
@@ -3234,7 +3218,7 @@ def _check_independent_review(inputs: _FidelityInputs, out: _FidelityCollector) 
             severity="high",
             metadata={"check": "independent_review", "pages_to_check": unreviewed},
         )
-    passed = audit["review"] == "passed"
+    passed = audit["review"] == "passed" or (audit["review"] == "unresolved" and not unresolved)
     out.checks.append(
         {
             "check": "independent_review",
@@ -3292,7 +3276,6 @@ def assess_fidelity(
     _check_table_headers(inputs, out)
     _check_table_risk(inputs, out)
     _check_form_semantics(inputs, out)
-    _check_static_widget_artifacts(inputs, out)
     _check_visual_meaning_gap(inputs, out)
     _check_alt_text_provenance(inputs, out)
     _check_figure_descriptions(inputs, out)

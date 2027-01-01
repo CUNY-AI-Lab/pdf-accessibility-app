@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models import AppliedChange, Base, Job
 from app.services import review_actions as review
+from app.services.llm_client import ModelAccessRefused, job_model_access
 
 
 @pytest.mark.asyncio
@@ -49,7 +50,6 @@ async def test_revise_applied_change_rejects_non_figure_changes():
 
         await db.refresh(change)
         assert exc_info.value.code == 400
-        assert exc_info.value.detail == "This change type cannot be revised in the app."
         assert change.review_status == "pending_review"
 
     await engine.dispose()
@@ -139,10 +139,6 @@ async def test_undo_applied_change_rejects_failed_jobs():
 
         await db.refresh(change)
         assert exc_info.value.code == 409
-        assert (
-            exc_info.value.detail
-            == "In-app review is only available after the app reaches a complete or manual-remediation output."
-        )
         assert change.review_status == "pending_review"
 
     await engine.dispose()
@@ -164,7 +160,7 @@ def _figure_reply(request):
     })
 
 
-async def _revise_figure(tmp_path, monkeypatch, handler):
+async def _revise_figure(tmp_path, monkeypatch, handler, refused=review.ReviewRefusal):
     """Run the review page's "Ask the model again" on one undescribed figure,
     with the real model client behind a fake relay."""
     import httpx
@@ -214,14 +210,14 @@ async def _revise_figure(tmp_path, monkeypatch, handler):
         )
         db.add(change)
         await db.commit()
-        with pytest.raises(review.ReviewRefusal) as refused:
+        with pytest.raises(refused) as raised:
             await review.apply_review_action(
                 action="revise", job=job, change_id=change.id, db=db,
             )
         await db.refresh(change)
         await db.refresh(entry)
     await engine.dispose()
-    return refused.value, change, entry
+    return raised.value, change, entry
 
 
 @pytest.mark.asyncio
@@ -266,3 +262,31 @@ async def test_revise_keeps_its_outcome_when_the_model_answers_without_a_fix(tmp
     assert refusal.service_failure is None
     assert change.review_status == "pending_review"
     assert entry.status == "pending_review"
+
+
+@pytest.mark.parametrize(
+    "code,refused",
+    [("quota_exceeded", review.ReviewRefusal), ("lease_lost", ModelAccessRefused)],
+)
+async def test_revise_without_model_access_is_refused_unless_the_runner_was(
+    tmp_path, monkeypatch, code, refused
+):
+    """A used-up budget is something to tell the person. A lost lease is not theirs to hear."""
+    import httpx
+
+    def refuse(request):
+        if code == "lease_lost":
+            return httpx.Response(409, headers={"x-pdf-runner-error": code}, request=request)
+        return httpx.Response(
+            429, headers={"x-should-retry": "false"}, json={"error": {"code": code}}, request=request,
+        )
+
+    with job_model_access():  # as the runner does (runner/tasks.py)
+        refusal, change, entry = await _revise_figure(tmp_path, monkeypatch, refuse, refused)
+
+    assert isinstance(refusal, refused)
+    if code == "quota_exceeded":
+        # The whole-PDF message says to upload it again, which is wrong for one image.
+        assert refusal.detail != ModelAccessRefused(429, code, "").user_message
+    assert change.review_status == "pending_review"
+    assert (entry.status, entry.edited_text) == ("pending_review", None)

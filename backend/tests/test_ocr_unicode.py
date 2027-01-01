@@ -14,14 +14,6 @@ from fontTools.ttLib.tables._c_m_a_p import cmap_format_6
 
 from app.pipeline.fonts import ocr_unicode
 from app.pipeline.fonts.encoding import _parse_tounicode_map
-from app.pipeline.fonts.lanes import _font_remediation_lanes
-from app.pipeline.fonts.rules import (
-    FONT_LANE_EMBED,
-    FONT_LANE_OCR_REDO,
-    FONT_LANE_OCR_TOUNICODE,
-    FONT_LANE_REPAIR_TOUNICODE,
-)
-from app.pipeline.validator import Violation
 
 NOTO = Path(ocrmypdf.__file__).parent / "data" / "NotoSans-Regular.ttf"
 LINES = ["Archive minutes 1968", "minutes of the Archive", "1968 Archive minutes"]
@@ -186,23 +178,3 @@ def test_tesseract_recovers_a_print_driver_font(tmp_path):
     assert stats["codes_unresolved"] == 0
     mapping = _mapping(output)
     assert {ch: mapping[code] for ch, code in codes.items()} == {ch: ch for ch in codes}
-
-
-def test_ocr_mapping_lane_runs_before_reocr_and_on_digital_documents():
-    def violation(rule: str) -> Violation:
-        return Violation(rule_id=rule, description="", severity="error")
-
-    settings = ocr_unicode.get_settings()
-    features = {"pages": 10, "has_forms": False, "unembedded_fonts": 0}
-    digital, _ = _font_remediation_lanes(
-        [violation("ISO 14289-1:2014-7.21.7-1")], classification="digital", pdf_features=features, settings=settings,
-    )
-    scanned, _ = _font_remediation_lanes(
-        [violation("ISO 14289-1:2014-7.21.7-1")], classification="scanned", pdf_features=features, settings=settings,
-    )
-    notdef_only, _ = _font_remediation_lanes(
-        [violation("ISO 14289-1:2014-7.21.8-1")], classification="digital", pdf_features=features, settings=settings,
-    )
-    assert digital == [FONT_LANE_REPAIR_TOUNICODE, FONT_LANE_EMBED, FONT_LANE_OCR_TOUNICODE]
-    assert scanned.index(FONT_LANE_OCR_TOUNICODE) < scanned.index(FONT_LANE_OCR_REDO)
-    assert FONT_LANE_OCR_TOUNICODE not in notdef_only

@@ -5,7 +5,7 @@ import math
 import re
 import unicodedata
 from collections import Counter, defaultdict
-from itertools import accumulate, pairwise
+from itertools import accumulate, groupby, pairwise
 from typing import Any
 
 import pikepdf
@@ -165,6 +165,8 @@ def _owner_of(
         else:
             share = 1.0 if target_box["l"] <= box["l"] <= target_box["r"] else 0.0
         area = _bbox_area(target_box)
+        if target.cell is not None and not is_in_passage(target.cell, at):
+            continue
         if target.passage is not None:
             # A passage's box is drawn around its own words, line by line. A large
             # first letter's hangs over the line below, whose words are not its.
@@ -228,7 +230,7 @@ def _measured_words(
         for glyph in measured[idx].glyphs:
             if glyph.again:
                 continue
-            last, cell = cell, _owner_of(glyph.bbox, written, glyph.turn) if written else None
+            last, cell = cell, _owner_of(glyph.bbox, written, glyph.turn, glyph.at) if written else None
             if not glyph.text.strip():
                 spaces.append((glyph, len(words) - 1))
                 previous = None
@@ -403,6 +405,14 @@ def _written_words(word: list[MeasuredGlyph]) -> list[list[MeasuredGlyph]]:
     return written
 
 
+def _parted_by_links(word: list[MeasuredGlyph], links: list[ContentTarget]) -> list[list[MeasuredGlyph]]:
+    """A word at the marks inside it, as in "9,42" or, where a space was left
+    out, "policy.It", when a link ends or begins at one."""
+    parts = [list(part) for _, part in groupby(word, key=lambda glyph: bool(regex.fullmatch(r"\w+", glyph.text)))]
+    over = [_link_over(union_bbox(glyph.bbox for glyph in part), links) for part in parts]
+    return parts if len({link and link.link_key for link in over}) > 1 else [word]
+
+
 def _parted_by_cells(
     word: list[MeasuredGlyph], cells: list[ContentTarget]
 ) -> list[list[MeasuredGlyph]]:
@@ -411,7 +421,7 @@ def _parted_by_cells(
     parts = [word[start:end] for start, end in beside_leaders([glyph.text for glyph in word])]
     if len(parts) == 1:
         return parts
-    owners = [_owner_of(union_bbox(glyph.bbox for glyph in part), cells, word[0].turn) for part in parts]
+    owners = [_owner_of(union_bbox(glyph.bbox for glyph in part), cells, word[0].turn, part[0].at) for part in parts]
     held = {(owner.elem_idx, owner.cell_key) for owner in owners if owner is not None}
     return parts if len(held) > 1 else [word]
 
@@ -555,9 +565,10 @@ def _give_links_their_words(
 
     A link's box is the file's own record of what it covers. A word is in the
     link that holds its middle, so a box that stops short of a letter, or runs
-    over one of the next word, does not cut the word. Only where that leaves a
-    link in the word with none, as in "9,42" with a link on each number, or
-    "197,335mt" with one on the unit, is the word shared by letter. A link
+    over one of the next word, does not cut the word, but it can end at a mark
+    inside one (see _parted_by_links). Only where that leaves a link in the word
+    with none, as in "197,335mt" with one on the unit, is the word shared by
+    letter. A link
     has one place in the tags, so it is in the element, cell or item with most
     of its letters, and any words of another stay there as text. Silent text
     stays silent.
@@ -573,7 +584,7 @@ def _give_links_their_words(
     for number, drawn in enumerate(words):
         if not any(_link_over(glyph.bbox, links) for glyph in drawn):
             continue
-        for word in _written_words(drawn):
+        for word in (part for written in _written_words(drawn) for part in _parted_by_links(written, links)):
             box = union_bbox(glyph.bbox for glyph in word)
             over = [_link_over(glyph.bbox, links) for glyph in word]
             whole.append((number, word, over, _link_over(box, links) if box else None))

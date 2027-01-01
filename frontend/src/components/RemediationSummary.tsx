@@ -1,20 +1,32 @@
 import type { ValidationReport } from "../types";
-import { formatCost, formatList, pluralize } from "../utils/format";
+import { countOf, formatCost, formatList, pluralize } from "../utils/format";
+import type { Protection } from "../utils/steps";
 import { asBool, asNumber } from "../utils/typeGuards";
+import { changedNumbers } from "../utils/changedNumbers";
+import ChangedNumbers from "./ChangedNumbers";
 
-type IconName = "wrench" | "scan" | "layout" | "image" | "eye-off" | "bookmark" | "link" | "file-text" | "coins";
+type IconName = "wrench" | "scan" | "layout" | "image" | "eye-off" | "bookmark" | "link" | "file-text" | "coins" | "unlock";
 
 interface RemediationSummaryProps {
   report: ValidationReport;
   classification?: "scanned" | "digital" | "mixed" | "ocr_scan";
   /** What the models charged, in dollars. */
   cost?: number | null;
+  /** Protection the upload had and the result does not. */
+  removed?: Protection[];
 }
+
+const REMOVED: Record<Protection, string> = {
+  signature:
+    "Removed the digital signature, because it does not hold once a file is changed. Keep your original if you need a signed copy",
+  restrictions: "Removed the limits on printing, copying or editing the file",
+};
 
 export default function RemediationSummary({
   report,
   classification,
   cost = null,
+  removed = [],
 }: RemediationSummaryProps) {
   const remediation =
     report.remediation && typeof report.remediation === "object"
@@ -54,25 +66,25 @@ export default function RemediationSummary({
       icon: "scan",
       text:
         classification === "scanned"
-          ? "Extracted text from scanned pages using OCR"
+          ? "Read the text on scanned pages"
           : classification === "mixed"
-            ? "Extracted text from scanned sections using OCR"
-            : "Used the existing OCR text layer from scanned pages",
+            ? "Read the text on the pages that are scans"
+            : "Used the text that was already stored with the scanned pages",
     });
   }
 
-  // Structure tagging — combine headings, tables, lists into one line
+  // Combine headings, tables, lists into one line
   const headings = asNumber(tagging.headings_tagged);
   const tables = asNumber(tagging.tables_tagged);
   const lists = asNumber(tagging.lists_tagged);
   const structureParts: string[] = [];
-  if (headings && headings > 0) structureParts.push(`${headings} ${pluralize(headings, "heading")}`);
-  if (tables && tables > 0) structureParts.push(`${tables} ${pluralize(tables, "table")}`);
-  if (lists && lists > 0) structureParts.push(`${lists} ${pluralize(lists, "list")}`);
+  if (headings && headings > 0) structureParts.push(countOf(headings, "heading"));
+  if (tables && tables > 0) structureParts.push(countOf(tables, "table"));
+  if (lists && lists > 0) structureParts.push(countOf(lists, "list"));
   if (structureParts.length > 0) {
     lines.push({
       icon: "layout",
-      text: `Tagged ${formatList(structureParts)} for document structure`,
+      text: `Tagged ${formatList(structureParts)}`,
     });
   }
 
@@ -81,7 +93,7 @@ export default function RemediationSummary({
   if (figures && figures > 0) {
     lines.push({
       icon: "image",
-      text: `Described ${figures} ${pluralize(figures, "image")} with alt text`,
+      text: `Described ${countOf(figures, "image")}`,
     });
   }
 
@@ -90,7 +102,7 @@ export default function RemediationSummary({
   if (decorative && decorative > 0) {
     lines.push({
       icon: "eye-off",
-      text: `Marked ${decorative} decorative ${pluralize(decorative, "image")} as artifacts`,
+      text: `Set ${countOf(decorative, "decorative image")} to be skipped`,
     });
   }
 
@@ -99,7 +111,7 @@ export default function RemediationSummary({
   if (bookmarks && bookmarks > 0) {
     lines.push({
       icon: "bookmark",
-      text: `Added ${bookmarks} ${pluralize(bookmarks, "bookmark")} for navigation`,
+      text: `Added ${countOf(bookmarks, "bookmark")}`,
     });
   }
 
@@ -108,7 +120,7 @@ export default function RemediationSummary({
   if (links && links > 0) {
     lines.push({
       icon: "link",
-      text: `Tagged ${links} ${pluralize(links, "link")}`,
+      text: `Tagged ${countOf(links, "link")}`,
     });
   }
 
@@ -121,8 +133,12 @@ export default function RemediationSummary({
     if (langSet) parts.push("language");
     lines.push({
       icon: "file-text",
-      text: `Set document ${formatList(parts)}`,
+      text: `Set the ${formatList(parts)} of the PDF`,
     });
+  }
+
+  for (const protection of removed) {
+    lines.push({ icon: "unlock", text: REMOVED[protection] });
   }
 
   if (cost !== null) {
@@ -140,6 +156,7 @@ export default function RemediationSummary({
           (item) => typeof item?.text === "string" && typeof item?.reason === "string",
         )
       : [];
+  const numbers = changedNumbers(harness?.changed_numbers);
   const harnessHeadings =
     harness && Array.isArray(harness.headings)
       ? (harness.headings as Array<{ level?: unknown; text?: unknown }>).filter(
@@ -153,17 +170,17 @@ export default function RemediationSummary({
         )
       : [];
 
-  if (lines.length === 0 && !everyPagePassed && leftSilent.length === 0) return null;
+  if (lines.length === 0 && !everyPagePassed && leftSilent.length === 0 && numbers.length === 0) return null;
 
   return (
-    <div className="rounded-xl border border-ink/6 bg-cream p-5 animate-slide-up">
+    <div className="card p-5">
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <h3 className="font-display text-lg text-ink">
+        <h3 className="text-lg">
           What we did
         </h3>
         {everyPagePassed && (
-          <span className="text-xs font-medium text-success bg-success/10 px-2.5 py-0.5 rounded-full">
-            Every page reviewed
+          <span className="text-xs font-medium text-success bg-success-light px-2.5 py-0.5 rounded-full">
+            Every page checked by AI
           </span>
         )}
       </div>
@@ -171,7 +188,7 @@ export default function RemediationSummary({
         <ul className="space-y-2.5">
           {lines.map((line) => (
             <li key={line.text} className="flex items-start gap-3">
-              <span className="w-7 h-7 rounded-lg bg-paper-warm text-ink-muted flex items-center justify-center shrink-0 mt-0.5">
+              <span className="w-7 h-7 rounded-lg bg-tint text-ink-muted flex items-center justify-center shrink-0 mt-0.5">
                 <LineIcon name={line.icon} />
               </span>
               <span className="text-sm text-ink leading-relaxed">{line.text}</span>
@@ -179,19 +196,17 @@ export default function RemediationSummary({
           ))}
         </ul>
       )}
+      {numbers.length > 0 && <ChangedNumbers items={numbers} />}
       {(harnessHeadings.length > 0 || harnessFigures.length > 0 || leftSilent.length > 0) && (
-        <details className="mt-4 pt-3 border-t border-ink/8">
+        <details className="mt-4 pt-3 border-t border-line">
           <summary className="text-xs font-semibold text-ink cursor-pointer select-none">
-            What a screen reader hears ({harnessHeadings.length} {pluralize(harnessHeadings.length, "heading")}
-            {harnessFigures.length > 0
-              ? `, ${harnessFigures.length} ${pluralize(harnessFigures.length, "described image")}`
-              : ""}
-            )
+            What a screen reader hears ({countOf(harnessHeadings.length, "heading")}
+            {harnessFigures.length > 0 && `, ${countOf(harnessFigures.length, "described image")}`})
           </summary>
           <div className="mt-3 space-y-3 text-xs text-ink">
             {harnessHeadings.length > 0 && (
               <div>
-                <p className="font-semibold text-ink-muted uppercase tracking-wide mb-1.5">
+                <p className="font-semibold text-ink-muted mb-1.5">
                   Heading outline
                 </p>
                 <ol className="space-y-1">
@@ -209,7 +224,7 @@ export default function RemediationSummary({
             )}
             {harnessFigures.length > 0 && (
               <div>
-                <p className="font-semibold text-ink-muted uppercase tracking-wide mb-1.5">
+                <p className="font-semibold text-ink-muted mb-1.5">
                   Image descriptions
                 </p>
                 <ul className="space-y-1 list-disc pl-4">
@@ -221,7 +236,7 @@ export default function RemediationSummary({
             )}
             {leftSilent.length > 0 && (
               <div>
-                <p className="font-semibold text-ink-muted uppercase tracking-wide mb-1.5">
+                <p className="font-semibold text-ink-muted mb-1.5">
                   Text it skips on purpose
                 </p>
                 <ul className="space-y-1 list-disc pl-4">
@@ -317,6 +332,13 @@ function LineIcon({ name }: { name: IconName }) {
         <svg aria-hidden="true" {...props}>
           <circle cx="8" cy="8" r="6" />
           <path d="M18.09 10.37A6 6 0 1 1 10.34 18" />
+        </svg>
+      );
+    case "unlock":
+      return (
+        <svg aria-hidden="true" {...props}>
+          <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+          <path d="M7 11V7a5 5 0 0 1 9.9-1" />
         </svg>
       );
     default:

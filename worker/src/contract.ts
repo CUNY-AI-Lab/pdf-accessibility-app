@@ -12,15 +12,6 @@ export const jsonValue: z.ZodType<JsonValue> = z.lazy(() =>
 );
 const jsonRecord = z.record(z.string(), jsonValue);
 
-/**
- * The two ways the runner can work on a PDF. In `model_led` a vision model
- * fixes each page with tools and checks how it reads. Counterpart:
- * backend/app/runner/client.py.
- */
-export const PIPELINES = ["standard", "model_led"] as const;
-export const pipelineSchema = z.enum(PIPELINES);
-export type Pipeline = z.infer<typeof pipelineSchema>;
-
 export const PIPELINE_STEPS = ["classify", "ocr", "structure", "alt_text", "tagging", "validation", "fidelity"];
 export const RERUN_STEPS = ["tagging", "validation", "fidelity"];
 export const OUTPUT_READY_STATUSES = ["complete", "manual_remediation"];
@@ -66,6 +57,19 @@ export const progressEventSchema = z.object({
 });
 export type ProgressEvent = z.infer<typeof progressEventSchema>;
 
+/**
+ * Why a task or a step failed (backend pipeline/step_work.describe_failure):
+ * the kind of error, what caused it, and the calls that led to it. It goes to the log, so
+ * anything that could be a sentence, and so quote a document, does not fit.
+ */
+export const failureDetailSchema = z.object({
+  reason: z.string().regex(/^[\w.:<-]{1,200}$/),
+  where: z.string().regex(/^[\w.:> ]{0,1000}$/),
+});
+export type FailureDetail = z.infer<typeof failureDetailSchema>;
+/** A detail that does not fit must not keep the failure itself from being recorded. */
+const reportedFailure = failureDetailSchema.nullish().catch(null);
+
 export const completeRequestSchema = z.union([
   z.object({ review_refused: z.string().max(2000), overrides_version: z.number().int().min(0) }),
   z.object({
@@ -75,16 +79,19 @@ export const completeRequestSchema = z.union([
     files: z.array(z.string()),
     has_state: z.boolean(),
     review_restored: z.literal(true).optional(),
+    /** With review_restored: why the change failed, and its steps. `job` has the result it left alone. */
+    failure: reportedFailure,
+    failed_steps: stepsSchema.nullish(),
     overrides_version: z.number().int().min(0),
   }),
 ]);
 export type CompleteRequest = z.infer<typeof completeRequestSchema>;
 
-export const failRequestSchema = z.object({ error: z.string().min(1).max(2000) });
+export const failRequestSchema = z.object({ error: z.string().min(1).max(2000), failure: reportedFailure });
 
 export const overridesSchema = z.object({
   changes: z.record(z.string(), z.literal("kept")),
-  tasks: z.record(z.string(), z.literal("resolved")),
+  tasks: z.record(z.string(), z.enum(["resolved", "pending_review"])),
 });
 export type Overrides = z.infer<typeof overridesSchema>;
 
@@ -135,7 +142,7 @@ export const batchEditSchema = z.object({
   edits: z.array(z.object({ change_id: z.number().int().positive(), text: z.string().trim().min(1).max(4000) })).min(1).max(256),
 });
 export const reviewActionSchema = z.union([batchEditSchema, z.object({ type: z.literal("check_repair"), upload_id: z.string().uuid(), updated_at: z.string().datetime() }), z.object({
-  type: z.enum(["undo", "revise", "edit"]),
+  type: z.enum(["undo", "revise", "edit", "mark_decorative"]),
   change_id: z.number().int().min(1),
   feedback: z.string().optional(),
   text: z.string().optional(),

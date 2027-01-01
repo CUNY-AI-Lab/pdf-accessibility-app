@@ -1,5 +1,6 @@
 import re
 import unicodedata
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -109,8 +110,11 @@ def collect_grounded_text_candidates(
     *,
     target_limit: int | None = None,
     ocr_language: str | None = None,
+    checked_pages: Collection[int] = (),
 ) -> dict[str, Any]:
-    """``ocr_language`` is the job's Tesseract language spec for the crop OCR."""
+    """``ocr_language`` is the job's Tesseract language spec for the crop OCR.
+    ``checked_pages`` (1-based) are left out: their words were compared with
+    their pictures already."""
     from app.services.document_intelligence import build_document_model
     from app.services.text_grounding import extract_ocr_text_from_bbox
 
@@ -119,14 +123,10 @@ def collect_grounded_text_candidates(
     encoding_problem_count = 0
 
     for page in document.pages:
+        if page.page_number in checked_pages:
+            continue
         for index, block in enumerate(page.blocks):
             if block.role == "artifact" or block.bbox is None:
-                continue
-            if (
-                block.resolved_text
-                and str(block.resolution_source or "").startswith("pretag_")
-                and not block.semantic_blocking
-            ):
                 continue
             visible_text = normalize_visible_text(block.native_text_candidate or block.text)
             if len(visible_text) < 6:
@@ -181,7 +181,6 @@ def collect_grounded_text_candidates(
 
             accessible_text = normalize_visible_text(
                 block.resolved_text
-                or block.semantic_text_hint
                 or block.native_text_candidate
                 or block.text
             )

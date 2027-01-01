@@ -37,17 +37,34 @@ its download link.
 
 When a process or review task ends, the JobBoard logs one `job_finished`
 event to Workers Observability (`src/outcome.ts`): the final status
-(`complete`, `manual_remediation`, `failed`) and why a job failed, its
+(`complete`, `manual_remediation`, `failed`), the
 classification and pages, each step's seconds, the review tasks by type and
 how many block, blocking tasks the review screen does not show, the release
 gate checks that failed or could not run, and the model use the steps
 report. It takes these from the runner's job view and the review tasks and
 report it uploads, and holds no file name, person, error message, or text
-from the document. `dev/outcomes.ts` reads the events for a window (up to
-the seven days Workers Logs keep) and prints the totals:
+from the document.
+
+For a failure the event also has:
+
+- `failure`: who ended the job (the pipeline, the runner, or the Worker for a
+  deadline, a lost runner or an ending sign-in)
+- `failed_step`: the step it was in
+- `reason`: the kind of error and what caused it, such as
+  `ModelAccessRefused:quota_exceeded` or `RuntimeError<HTTPStatusError:503`
+- `where`: the calls in the runner that led to it; the runner's own log has
+  the traceback under the same job ID
+- `found`: how far the step had come, in counts
+
+Its model use is what had been used by then. A change to a finished PDF
+that could not be applied is logged as failed, though the person keeps the
+result they had.
+
+`dev/outcomes.ts` reads the events for a window (up to the seven days Workers
+Logs keep) and prints the totals:
 
 ```bash
-bun dev/outcomes.ts --days 7 --price-in 0.53 --price-out 2.66
+bun dev/outcomes.ts --days 7 --price-in 0.30 --price-out 1.00
 ```
 
 It needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. The Gateway

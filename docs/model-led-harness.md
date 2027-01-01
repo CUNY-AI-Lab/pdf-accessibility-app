@@ -1,18 +1,13 @@
 # Model-led remediation
 
-In this version a model decides how each page should be read aloud and changes the tags with
-tools. Code still writes the PDF, and the result is read twice against the page's picture
-before a page passes.
+A model decides how each page should be read aloud and changes the tags with tools. Code still
+writes the PDF, and the result is read twice against the page's picture before a page passes.
 
-Uploads don't use it unless they ask. One upload can ask for it (`?pipeline=model_led`) while
-the Worker's `MODEL_LED_JOBS` is `on`, as it is in production for a trial. The upload page offers that to anyone who opens it with
-`?version=new`, and goes on offering it in that browser until opened with `?version=current`.
-The Worker hands out three such jobs at a time (`modelLedAtOnce`), so half of the six places
-stay free for everyone else. `USE_MODEL_LED_HARNESS=true` turns it on for every job of a runner.
+This covers figures, tables, reading order, headings, title and bookmarks. Text recognition,
+layout, tagging, the PDF/UA check and the fidelity checks are separate steps.
 
-It replaces the app's separate model steps for figures, tables, reading order, headings, title
-and bookmarks. Text recognition, layout, tagging, the PDF/UA check and the fidelity checks stay
-as they are.
+The Worker hands out five PDFs at a time (`uploadsAtOnce`), so one of the six places stays free
+for review changes, and three at a time for one person (`uploadsPerPerson`).
 
 ## How a document goes through
 
@@ -46,10 +41,24 @@ as they are.
    page is told which of its text is printed in the same place on other pages. In the same way, pages
    of one long list of names can come out as 180 paragraphs on one and a single paragraph on the
    next. Once every page is done, the document's reviewer is told how many of each kind of thing each
-   page has, and reports a page that is spoken otherwise than the ones like it. A fixer can look at
+   page has, and what was wrong with how a page was put together before it was fixed. Where pages alike
+   are spoken in different ways it reports the ones a listener is served worse by, even if that is most
+   of them. Told only to go by most, it had the one page of three that was right made like the other
+   two, and it and that page's reviewer went on undoing each other. What it says of the order, a list
+   or a table of one page goes to that page's fixer, who has the page's words in front of it, and
+   pages are worked on side by side. Whoever looks after the whole document sees each page small; given
+   five pages with their columns mixed in December 2026, it left all five for a person. A fixer can look at
    any page, and change only its own. A table that runs
    over pages has one header row, the one it began with, and one header column, as a fixer of any
    of its pages last said.
+   `undo` takes back what a fixer's last reply changed, and again the one before. On a page that another
+   fixer has worked on since, only what is still as that reply left it goes back. `bulk_update_elements`
+   needs a type or words to go by. In a December 2026 trial the document's fixer gave it only a range of
+   pages, silenced 42 of 45, saw it at once and could not put them back; making them again cost almost as
+   much as the whole file had. A fixer of the whole document is also told, as a page's is, of words that
+   its changes to a page left unspoken.
+   A reviewer is told that a reason for silence is only what the fixer gave. In that trial one passed a page
+   that said nothing but its heading, because the reason said the words were in other elements.
    After a change, a fixer is shown only what is different, as lines gone and lines new, and can ask
    for the whole page with `inspect_pages`. All that it was shown stays in the conversation and is
    paid for again with every turn. In December 2026 trials sending a changed page whole took about
@@ -70,8 +79,13 @@ work on the rest. What is still wrong after that is named for a person.
 
 A reviewer can be wrong. A problem that outlives a fix gets a fresh look, from a reviewer that is
 only asked whether it is real. A fixer can also dispute a problem, which asks for the same look.
-If fixing it would undo an earlier fix to the same words, that look decides between the two, and
-the decision stands for the rest of the job. A report about spelling or missing words is judged
+If fixing it would undo an earlier fix to the same words, or to how the same page is put together,
+that look decides between the two, and
+the decision stands for the rest of the job. A decision made about the whole document counts for the
+page it named. A report of the same kind that quotes the same words about another page gets the same look,
+because what is printed on every page is what reports on quite different things quote: in a December 2026
+trial, 15 pages with two columns heard mixed were dropped, unseen by anyone, because a running header they
+all quoted had been decided to be no problem. A report about spelling or missing words is judged
 with a close-up and the file's own letters, because a model reads past an author's misspelling.
 
 ## What the models can't do
@@ -104,6 +118,17 @@ with a close-up and the file's own letters, because a model reads past an author
   cell. Printed words the fixer left out are never dropped: one between two words of a cell stays
   there, and the fixer is told it is still spoken; for any other, nothing changes until the fixer
   writes it or sends the same table again. `replace_words` is what makes words silent.
+  In a scan the file's text is only what a machine read from the picture, so there a cell says what
+  the fixer wrote. The table is made at once, and the fixer is told which words that changed. Where
+  it wrote nothing in place of a word that was read, that one cell keeps what it had until the fixer
+  answers for it. Words the machine misread are matched to the most similar word written near them.
+  A cell with several paragraphs or items says what was written for each of them.
+  A cell it read nothing in is heard for the part of the picture where its row and column put it.
+  Where it drew one cell's words over the next cell's, a box can't tell them apart, so each cell keeps
+  the points its own letters are drawn at.
+  Several tables can be written in one call, in the order they are read, whether they are printed one
+  below the other or side by side.
+  A title printed with a table is an element of its own, of type `caption`.
   A list inside a cell is written with `<ul>` and `<li>`, and becomes a real list in that cell,
   as does a list inside its items. A heading in a cell is written with `<h1>` to `<h6>`,
   separate paragraphs with `<p>`, and a table printed inside the cell with a `<table>` of its
@@ -201,12 +226,29 @@ with a close-up and the file's own letters, because a model reads past an author
   runs over a line. So is a link with no words beside one that has them. A link in a footer that
   stays silent is still announced, once, by its label: every link has to stay in reach.
 
+## After the reviewers finish
+
+The finished plan is tagged, checked by veraPDF and compared with the upload. What a listener hears
+stays as the reviewers left it (`app/services/settled_plan.py`):
+
+- No model is asked about the plan's words, tables or reading order again. The advisory notes on
+  suspicious words and complex tables cover only pages that didn't pass the review.
+  A model can still be asked which character a font fails to name, and its answer is treated as a
+  font repair.
+- A font repair is kept only when every page still sounds the same: words, order, headings, lists,
+  table headers, links and descriptions. Text recognition isn't run again, since it would replace the
+  words that were checked. In 171 files from earlier tests, 48 needed a font repair, and all 49
+  repairs that were kept left the reading as it was (December 2026).
+- Problems the reviewers left open stay with the plan, so the file is held for a person.
+- When a person changes a description, tagging starts from the same copy of the file the models
+  worked on, which may have characters repaired that the upload lacks.
+
+A file that would need a different repair to meet PDF/UA is held.
+
 ## Settings
 
 | Setting | Default | What it does |
 |---|---|---|
-| `MODEL_LED_JOBS` (Worker) | off when unset; `on` in production | `on` lets an upload ask for this version |
-| `USE_MODEL_LED_HARNESS` | `false` | Turns this version on for every job |
 | `LLM_MODEL` | `inkling-2-small` | The fixer |
 | `LLM_HARNESS_REVIEW_MODELS` | `inkling-2-small,inkling-2-small` | Who reads each page, in turn. A model named twice reads twice |
 | `LLM_HARNESS_JUDGE_MODEL` | empty | Who decides whether a reported problem is real. Empty: a reader that did not report it |
@@ -265,10 +307,10 @@ and cost the same (December 2026).
 - `app/services/table_writing.py`: finding the words of a written-out table on the page
 - `app/services/page_letters.py`: the file's own letters where some words are quoted
 - `app/services/model_led_review.py`: the accessibility rules both sides share, and the review prompts
+- `app/services/settled_plan.py`: what may still change once they are done
 - `tests/test_model_led_remediation.py`: what must stay true, tested without a model
 
 ## Testing it
 
 `scripts/eval_harness_corpus.py` runs this step alone on documents whose layout is already saved.
-`scripts/pipeline_bench.py` runs the whole pipeline and uses this version when
-`USE_MODEL_LED_HARNESS=true`.
+`scripts/pipeline_bench.py` runs the whole pipeline.

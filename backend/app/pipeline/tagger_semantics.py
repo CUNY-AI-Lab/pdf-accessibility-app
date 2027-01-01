@@ -21,8 +21,6 @@ from app.pipeline.tagger_geometry import (
 def _element_accessible_text(elem: dict) -> str:
     return str(
         elem.get("actual_text")
-        or elem.get("resolved_text")
-        or elem.get("semantic_text_hint")
         or elem.get("glyph_text")
         or readable(str(elem.get("text") or ""))
     ).strip()
@@ -48,7 +46,7 @@ def _elements_in_user_space(elements: list[dict], frames: list[PageFrame]) -> li
             for owner in [element, *(element.get("cells") or [])]:
                 if isinstance(owner.get("bbox"), dict):
                     owner["bbox"] = frame.to_user_space(owner["bbox"])
-                for part in (*(owner.get("passages") or []), *(owner.get("items") or [])):
+                for part in (owner, *(owner.get("passages") or []), *(owner.get("items") or [])):
                     for kind in ("boxes", "letters", "other_letters"):
                         if kind in part:
                             part[kind] = [frame.to_user_space(box) for box in part[kind]]
@@ -63,7 +61,7 @@ def _elements_in_user_space(elements: list[dict], frames: list[PageFrame]) -> li
 
 
 def _items_in_user_space(items: list[dict], frame: PageFrame) -> list[dict]:
-    """docling-parse's lines, words, links, or widgets, their boxes moved from
+    """docling-parse's lines, words or links, their boxes moved from
     Docling's page frame into PDF user space."""
     return [
         {**item, "bbox": frame.to_user_space(item["bbox"])}
@@ -110,7 +108,7 @@ def _attach_glyph_text(
                 for cell in elem.get("cells") or []:
                     if isinstance(cell, dict) and (box := _table_cell_bbox(elem, cell)):
                         text = readable(pdfium_text.in_boxes(page_index, [box]))
-                        if accounts_for(text, str(cell.get("text") or "")):
+                        if not cell.get("other_letters") and accounts_for(text, str(cell.get("text") or "")):
                             cell["glyph_text"] = text
                         _speak_as_read(
                             cell, pdfium_text.respelled_words(page_index, [box, *(cell.get("extra_bboxes") or [])])
@@ -146,7 +144,7 @@ def _element_actual_text(elem: dict) -> str | None:
     structure or AI steps made deliberately (a letter-spaced heading read as
     a word). Otherwise the glyphs, tagged to the element, are what a screen
     reader reads, as the Tagged PDF Best Practice Guide asks."""
-    text = elem.get("actual_text") or elem.get("resolved_text") or elem.get("semantic_text_hint")
+    text = elem.get("actual_text")
     return str(text).strip() or None if text else None
 
 

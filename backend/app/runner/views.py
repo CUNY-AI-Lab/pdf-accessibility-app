@@ -109,9 +109,7 @@ def _add_preview_highlights(tasks: list[dict], path: Path) -> None:
                 continue
             with closing(document[number - 1]) as page:
                 frame = PageFrame.of(page)
-            width, height = frame.right - frame.left, frame.top - frame.bottom
-            if frame.rotation in (90, 270):
-                width, height = height, width
+            width, height = frame.width, frame.height
             if min(width, height) <= 0:
                 continue
             for metadata, box, user_space in entries:
@@ -127,10 +125,18 @@ def _json_file(name: str, value: Any) -> RenderedFile:
     return RenderedFile(name, json.dumps(value).encode(), "application/json")
 
 
-async def render_views(db: AsyncSession, job_id: str) -> RenderedViews:
-    job = (
+async def _job_with_steps(db: AsyncSession, job_id: str) -> Job:
+    return (
         await db.execute(select(Job).options(selectinload(Job.steps)).where(Job.id == job_id))
     ).scalar_one()
+
+
+async def render_steps(db: AsyncSession, job_id: str) -> list[dict[str, Any]]:
+    return job_to_response(await _job_with_steps(db, job_id)).model_dump(mode="json")["steps"]
+
+
+async def render_views(db: AsyncSession, job_id: str) -> RenderedViews:
+    job = await _job_with_steps(db, job_id)
     rendered = RenderedViews(job=job_to_response(job).model_dump(mode="json"))
     if job.status not in OUTPUT_READY_STATUSES:
         return rendered

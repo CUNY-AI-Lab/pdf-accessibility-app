@@ -23,12 +23,10 @@ class FontRemediation:
     selected_lane: str | None = None
     selected_lanes: list[str] = field(default_factory=list)
     error: str | None = None
-    ocr_message: str = ""
-    ocr_skipped: bool = False
     selected_preprocessed_path: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        """Keep the twenty stored keys and the existing conditional path key."""
+        """Keep the stored keys and the existing conditional path key."""
         return {
             item.name: getattr(self, item.name)
             for item in fields(self)

@@ -1,9 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { canCancelDelete, deleteTransition, type DeleteConfirmation, type DeleteEvent } from "./deleteConfirmation";
 import { editorTransition, type EditorState } from "./editor";
 import { imageTransition, initialImage } from "./image";
-import { toastRegistry, toastTransition, type ToastState } from "./toast";
-import { acceptPickedFiles, dropzoneMode, dropzoneTransition } from "./dropzone";
+import { dropzoneMode, dropzoneTransition } from "./dropzone";
 import { responseOutcome } from "./request";
 
 const draft: EditorState = { status: "drafting", target: 1, draft: "description", revision: "1" };
@@ -75,53 +74,18 @@ describe("image events", () => {
   });
 });
 
-describe("toast lifetime", () => {
-  it("replacement and dismiss cannot let an old timer hide a newer toast", () => {
-    let state: ToastState = { status: "hidden" };
-    state = toastTransition(state, { type: "show", id: 1, message: "one" });
-    state = toastTransition(state, { type: "show", id: 2, message: "two" });
-    expect(toastTransition(state, { type: "expire", id: 1 })).toBe(state);
-    state = toastTransition(state, { type: "dismiss" });
-    expect(state.status).toBe("hidden");
-    state = toastTransition(state, { type: "show", id: 3, message: "three" });
-    expect(toastTransition(state, { type: "expire", id: 2 })).toBe(state);
-    expect(toastTransition(state, { type: "expire", id: 3 }).status).toBe("hidden");
-  });
-  it("unregisters only its own callback on provider teardown", () => {
-    const registry = toastRegistry();
-    const first = vi.fn(), second = vi.fn();
-    const cleanFirst = registry.register(first);
-    const cleanSecond = registry.register(second);
-    cleanFirst();
-    registry.show("current");
-    expect(second).toHaveBeenCalledWith("current");
-    expect(first).not.toHaveBeenCalled();
-    cleanSecond();
-    const fallback = vi.spyOn(console, "error").mockImplementation(() => {});
-    registry.show("unmounted");
-    expect(second).toHaveBeenCalledTimes(1);
-    expect(fallback).toHaveBeenCalled();
-    fallback.mockRestore();
-  });
-});
-
 describe("request and dropzone modes", () => {
   it("only accepts a Doorway launch redirect on authentication failure", () => {
     expect(responseOutcome(200, "", null).status).toBe("success");
-    expect(responseOutcome(401, "ended", "/launch/pdf")).toEqual({ status: "redirect", launch: "/launch/pdf" });
+    expect(responseOutcome(401, "ended", "/launch/pdf")).toEqual({ status: "sign_in", launch: "/launch/pdf" });
+    expect(responseOutcome(401, "too soon", undefined)).toEqual({ status: "sign_in_ending" });
     for (const [status, launch] of [[403, "/launch/pdf"], [401, "https://other.test/launch/pdf"], [401, null]] as const) expect(responseOutcome(status, "error", launch)).toEqual({ status: "failed", detail: "error" });
   });
-  it("projects disabled state over dragging and rechecks a late picker result", () => {
+  it("projects disabled state over dragging", () => {
     expect(dropzoneTransition("idle", "enter")).toBe("dragging");
     expect(dropzoneTransition("dragging", "leave")).toBe("idle");
     expect(dropzoneTransition("dragging", "drop")).toBe("idle");
     expect(dropzoneMode("dragging", true)).toBe("disabled");
-    const picked = [new File([""], "a.pdf"), new File([""], "bad.txt")];
-    const onFiles = vi.fn();
-    acceptPickedFiles(picked, true, onFiles);
-    expect(onFiles).not.toHaveBeenCalled();
-    acceptPickedFiles(picked, false, onFiles);
-    expect(onFiles).toHaveBeenCalledWith([picked[0]]);
   });
 });
 

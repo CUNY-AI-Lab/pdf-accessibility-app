@@ -1,8 +1,9 @@
 """Semantic, offline HTML from the final PDF's reviewed structure tree.
 
 No extraction model or source JSON is used. Figure alternatives are attributes,
-so (like structure_text) body text does not include them. Two intentional text
-additions are a missing document H1 and a Formula's Alt when ActualText is absent.
+so (like structure_text) body text does not include them. Intentional text
+additions are a missing document H1, a Formula's Alt when ActualText is absent,
+and what annotations hold: form answers, typed-on text, and a picture link's name.
 """
 
 from __future__ import annotations
@@ -11,6 +12,8 @@ import base64
 import html
 import math
 import re
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
@@ -20,7 +23,8 @@ import pikepdf
 
 from app.pipeline.page_glyphs import PdfGlyphReader
 from app.pipeline.pdfium_text import Box, PdfiumText, read_page_text
-from app.services.pdf_objects import pdf_integer, pdf_page_key
+from app.services.form_fields import HIDDEN, field_state, field_value, spoken_field
+from app.services.pdf_objects import author_text, pdf_integer, pdf_page_key
 from app.services.structure_text import (
     BLOCK_ROLES,
     HEADING_LEVELS,
@@ -32,18 +36,23 @@ from app.services.structure_text import (
 
 FIGURE_PPI = 150
 MAX_FIGURE_SIDE = 1600
+# Said for a picture whose tag has no description at all: it still needs one.
+NO_DESCRIPTION = "Image with no description"
+# Roles written as elements that can hold paragraphs and figures.
+HOLDS_BLOCKS = {"", "Document", "Part", "Sect", "Div", "TD", "TH", "LI", "LBody", "BlockQuote", "Note"}
 MAX_FIGURE_BYTES = 2 * 1024 * 1024
 MAX_TOTAL_IMAGE_BYTES = 8 * 1024 * 1024  # Base64 data, including its URI prefix.
 
 CSS = """
 body { max-width: 72ch; margin: 2rem auto; padding: 0 1rem;
-       font: 1.125rem/1.6 system-ui, sans-serif; color: #171717; background: white; }
+       font: 1.125rem/1.6 system-ui, sans-serif; color: #171717; background: white;
+       overflow-wrap: anywhere; }
 table { border-collapse: collapse; margin: 1rem 0; }
 th, td { border: 1px solid #666; padding: .4rem .65rem; text-align: start; }
 caption { font-weight: bold; text-align: start; }
 img { max-width: 100%; height: auto; }
-code { white-space: pre-wrap; overflow-wrap: anywhere; }
-a { overflow-wrap: anywhere; }
+figure { margin: 1rem 0; }
+code { white-space: pre-wrap; }
 .pdf-labels { list-style: none; padding-inline-start: 1.5rem; }
 .image-placeholder { display: inline-block; padding: .5rem; border: 1px solid #666; }
 aside { border-inline-start: .25rem solid #666; padding-inline-start: 1rem; }
@@ -58,6 +67,15 @@ class _Element:
     lang: str
     id: str
     children: list[_Element | str] = field(default_factory=list)
+
+
+def _direction(parts: list[_Element | str]) -> str:
+    """The way most of its letters run."""
+    runs: Counter[str] = Counter()
+    for part in [*parts, *(child for element in _elements(parts) for child in element.children)]:
+        if isinstance(part, str):
+            runs.update(map(unicodedata.bidirectional, part))
+    return "rtl" if runs["R"] + runs["AL"] > runs["L"] else "ltr"
 
 
 def _elements(parts: list[_Element | str]):
@@ -90,6 +108,19 @@ def _attributes(pdf: pikepdf.Pdf, node: pikepdf.Dictionary) -> dict:
             add(class_map.get(str(name)))
     add(node.get("/A"))
     return result
+
+
+def _annotation_text(annotation) -> str:
+    """What a form field or a mark on the page says, unless it is hidden."""
+    if not isinstance(annotation, pikepdf.Dictionary) or pdf_integer(annotation.get("/F"), 0) & HIDDEN:
+        return ""
+    if annotation.get("/Subtype") != "/Widget":
+        return author_text(annotation.get("/Contents"))
+    name, kind = spoken_field(annotation) or ("", "")
+    value = field_value(annotation)
+    if state := field_state(annotation, kind):
+        kind += f", {state}"
+    return f"{name} ({kind})" + (f": {value}" if value else "")
 
 
 def _marked_ref(node, page, page_index):
@@ -126,8 +157,15 @@ class _Export:
         if ref is not None:
             number, stream, mcid = ref
             return [self.reader.read(number, stream, mcid) or ""] if number is not None and mcid >= 0 else []
-        if not isinstance(node, pikepdf.Dictionary) or node.get("/Type") == "/OBJR":
+        if not isinstance(node, pikepdf.Dictionary):
             return []
+        if node.get("/Type") == "/OBJR":
+            annotation = node.get("/Obj")
+            # A link is known by its words, if it has any.
+            if isinstance(annotation, pikepdf.Dictionary) and annotation.get("/Subtype") == "/Link":
+                return []
+            said = _annotation_text(annotation)
+            return [f" {said} "] if said else []
         role = _standard_role(node, self.root.get("/RoleMap"))
         if role == "Artifact":
             return []
@@ -143,8 +181,18 @@ class _Export:
         elif role == "Formula" and "/Alt" in node:
             elem.children = [str(node.Alt)]
             self.reader.last_read = None
-        elif role != "Figure":
+        elif role == "Figure":
+            before = self.reader.last_read
+            inside = self.read(node.get("/K"), page, lang)
+            self.reader.last_read = before
+            # The description stands for what the picture itself says.
+            elem.children = (
+                [part for part in _elements(inside) if part.role == "Caption"] if author_text(node.get("/Alt")) else inside
+            )
+        else:
             elem.children = self.read(node.get("/K"), page, lang)
+            if role in {"Form", "Annot"} and not elem.children:
+                return []
         # MCRs may be the only place a page is recorded.
         if elem.page is None:
             elem.page = next((child.page for child in _elements(elem.children) if child.page is not None), None)
@@ -154,6 +202,14 @@ class _Export:
             self.reader.last_read = None
             return [elem, "\n"]
         return [elem]
+
+    def link_name(self, node) -> str:
+        """The name of a link with no words of its own, such as one on a picture."""
+        if isinstance(node, pikepdf.Array):
+            return next((name for kid in node if (name := self.link_name(kid))), "")
+        if isinstance(node, pikepdf.Dictionary) and node.get("/Type") == "/OBJR":
+            return _annotation_text(node.get("/Obj"))
+        return ""
 
     def first_page(self, node) -> int | None:
         if isinstance(node, pikepdf.Array):
@@ -217,12 +273,13 @@ class _Export:
             return self.figure_boxes(node.get("/K"), page)
         return []
 
-    def figure(self, elem: _Element, attrs: dict[str, str]) -> str:
+    def figure(self, elem: _Element, attrs: dict[str, str], parent: str) -> str:
         # ActualText overrides Alt; show that replacement once, adjacent to a
         # decorative rendering, rather than announcing it twice as alt and text.
         actual = "/ActualText" in elem.node
-        alt = "" if actual else str(elem.node.get("/Alt") or "")
-        image_attrs = {} if actual else attrs
+        alt = "" if actual else author_text(elem.node.get("/Alt", pikepdf.String(NO_DESCRIPTION)))
+        beside = _text(elem.children).strip()
+        image_attrs = {} if beside else attrs
         reason = "figure region unavailable"
         src = None
         if self.image_bytes >= MAX_TOTAL_IMAGE_BYTES:
@@ -259,7 +316,11 @@ class _Export:
             result = f'<!-- Image omitted: {reason}. -->' + _tag("span", placeholder, "")
         else:
             result = "<img" + _attrs({**image_attrs, "src": src, "alt": alt}) + ">"
-        return _tag("span", attrs, result + html.escape(_text(elem.children))) if actual else result
+        if not beside:
+            return result
+        if actual or parent not in HOLDS_BLOCKS:
+            return _tag("span", attrs, f"{result} {html.escape(beside)}")
+        return _tag("figure", attrs, result + _tag("figcaption", {}, self.render(elem.children, elem.lang, "Div")))
 
     def render_region(self, number: int, box: Box) -> bytes | None:
         if not all(math.isfinite(value) for value in box):
@@ -299,9 +360,9 @@ class _Export:
         role, node = elem.role, elem.node
         attrs = {"id": elem.id}
         if elem.lang != lang:
-            attrs["lang"] = elem.lang
+            attrs |= {"lang": elem.lang, "dir": "auto"}
         if role == "Figure":
-            return self.figure(elem, attrs)
+            return self.figure(elem, attrs, parent)
         tag = {"P": "p", "LI": "li", "LBody": "div", "Lbl": "span",
                "Note": "aside", "BlockQuote": "blockquote", "Code": "code",
                "Document": "div", "Part": "div", "Sect": "section", "Div": "div",
@@ -310,6 +371,8 @@ class _Export:
             tag = f"h{HEADING_LEVELS[role]}"
         if role == "Caption":
             tag = "caption" if parent == "Table" else "p"
+        if role in {"Form", "Annot"} and parent in HOLDS_BLOCKS:
+            tag = "p"
         if role == "L":
             labels = []
             for item in elem.children:
@@ -328,6 +391,8 @@ class _Export:
                 attrs.update({"class": "pdf-labels", "role": "list"})
         if role == "Link" and (href := self.href(node.get("/K"))):
             tag, attrs["href"] = "a", href
+            if not _text(elem.children).strip() and not any(part.role == "Figure" for part in _elements(elem.children)):
+                elem = replace(elem, children=[self.link_name(node.get("/K"))])
         if role in {"TH", "TD"}:
             attributes = _attributes(self.pdf, node)
             scope = {"/Row": "row", "/Column": "col"}.get(str(attributes.get("/Scope")))
@@ -384,7 +449,7 @@ def export_html(tagged_pdf: Path) -> str:
         if not exporter.has_h1:
             body = _tag("h1", {"class": "document-title"}, html.escape(title)) + "\n" + body
     return (
-        '<!doctype html>\n<html' + _attrs({"lang": lang}) + '>\n<head>\n<meta charset="utf-8">\n'
+        '<!doctype html>\n<html' + _attrs({"lang": lang, "dir": _direction(parts)}) + '>\n<head>\n<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
         "img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n"

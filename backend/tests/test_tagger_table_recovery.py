@@ -10,13 +10,14 @@ import pytest
 from app.pipeline import tagger
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import PdfGlyphReader, union_bbox
-from app.pipeline.tagger_table_intelligence import _model_table_layout
+from app.pipeline.tagger_layout_tables import _said_layout_plan
 from app.pipeline.tagger_table_structure import _continued_table, _mark_table_continuation
 from app.pipeline.tagger_tables import _infer_table_headers
 from app.services.structure_text import CONTINUES, screen_reader_page_markdown, screen_reader_text
-from app.services.table_decisions import queue_table_decisions
 from tests.pdf_fixtures import rendered
-from tests.test_tagger_tables import _assert_table, _fixture, _tables, _tag
+from tests.test_tagger_tables import LAYOUT, _assert_table, _fixture, _tables, _tag, give_headers
+
+ROWS = [["Alpha", "one", "first"], ["Beta", "two", "second"], ["Gamma", "three", "third"]]
 
 
 def signature(path):
@@ -252,37 +253,24 @@ async def test_two_column_labels_are_row_headers(tmp_path, kind):
     )
 
 
-@pytest.mark.parametrize("confidence,keys", [("low", 3), ("medium", 3), ("low", 2)])
-async def test_key_value_table_stays_a_table_against_a_low_confidence_layout(
-    tmp_path, confidence, keys
-):
-    """The model calls a key-value table a layout grid. At low confidence a
-    table whose labels nearly all end in a colon keeps them as row headers;
-    otherwise the layout applies."""
-    card = [
-        [label if r < keys else label.rstrip(":"), value]
-        for r, (label, value) in enumerate(SOURCE_CARD)
-    ]
-    rows = [[textwrap.fill(t, 27) for t in r] for r in card]
-    source, output = tmp_path / "input.pdf", tmp_path / "output.pdf"
-    structure = _fixture(source, rows, row_height=90)
-    structure["elements"][0]["review_id"] = "review-0"
-    decision = dict(
-        table_review_id="review-0",
-        suggested_action="reclassify_region",
-        resolved_kind="layout_grid",
-        confidence=confidence,
-    )
-    structure, _ = queue_table_decisions(structure, [decision])
-    result = await tagger.tag_pdf(source, output, structure, [], language="en")
-    statuses = [d["status"] for d in result.table_intelligence_audit]
-    if confidence == "low" and keys == 3:
-        _assert_table(output, rows, {(r, 0): "Row" for r in range(len(rows))})
-        assert statuses == ["kept_table"]
-    else:
-        with pikepdf.open(output) as pdf:
-            assert not list(_tables(pdf.Root.StructTreeRoot))
-        assert statuses == ["applied_layout"]
+@pytest.mark.parametrize("form", [False, True])
+async def test_a_table_said_to_be_a_layout_is_read_as_text(tmp_path, form):
+    """Unless it has header cells: then it is a table."""
+    source, before, after = [tmp_path / f"{name}.pdf" for name in ("input", "before", "after")]
+    structure = _fixture(source, ROWS, form=form)
+    await tagger.tag_pdf(source, before, structure, [], language="en")
+    structure["elements"][0]["table_llm_decisions"] = LAYOUT
+    await tagger.tag_pdf(source, after, structure, [], language="en")
+    assert signature(before) == signature(after)
+    assert rendered(before) == rendered(after)
+    with pikepdf.open(after) as pdf:
+        assert not list(_tables(pdf.Root.StructTreeRoot))
+    heard = screen_reader_text(after, markdown=True)
+    assert all(" ".join(row) in heard for row in ROWS)
+
+    give_headers(structure["elements"][0], rows=[0])
+    await tagger.tag_pdf(source, after, structure, [], language="en")
+    assert "<th>Alpha</th>" in screen_reader_text(after, markdown=True)
 
 
 @pytest.mark.parametrize(
@@ -397,14 +385,10 @@ def part(rows, *, page, top, flagged=(), shift=0.0, **extra):
     )
 
 
-HEADERS = dict(suggested_action="set_table_headers", header_rows=[0], row_header_columns=[0])
-
-
 @pytest.mark.parametrize(
     "change",
     [
-        "model",
-        "extractor",
+        "given",
         "external",
         "footer",
         "continued",
@@ -428,16 +412,9 @@ def test_continuation_needs_last_and_first_blocks_with_the_same_columns(change):
     """A table continues on the next page only when it ends the page, the
     next page starts with a table of the same columns, and the first gets a
     header row the second does not replace."""
-    decisions = [] if change in {"extractor", "external", "none", "row_headers"} else [HEADERS]
-    if change == "row_headers":
-        decisions = [dict(HEADERS, header_rows=[])]
-    first = part(
-        STEPS,
-        page=0,
-        top=100,
-        flagged=(0,) if change == "extractor" else (),
-        table_llm_decisions=decisions,
-    )
+    first = part(STEPS, page=0, top=100)
+    if change not in {"external", "none"}:
+        give_headers(first, rows=[] if change == "row_headers" else [0], cols=[0])
     if change == "external":
         first["_external_table_headers"] = [dict(text="No."), dict(text="Step")]
     if change == "layout":
@@ -488,7 +465,7 @@ def test_continuation_needs_last_and_first_blocks_with_the_same_columns(change):
             )
         )
     found = _continued_table(previous, current, (LETTER, LETTER))
-    joined = {"model", "extractor", "external", "footer", "continued", "repeat", "repeat_flagged"}
+    joined = {"given", "external", "footer", "continued", "repeat", "repeat_flagged"}
     if change not in joined:
         assert found is None
         return
@@ -510,7 +487,7 @@ def test_continuation_needs_last_and_first_blocks_with_the_same_columns(change):
 
 
 def test_inferred_header_row_keeps_the_next_page_table_its_own():
-    first = part(STEPS, page=0, top=100, table_llm_decisions=[HEADERS])
+    first = give_headers(part(STEPS, page=0, top=100), rows=[0], cols=[0])
     second = part(MORE, page=1, top=720)
     found = _continued_table([first], [second], (LETTER, LETTER))
     assert found == (first, second)
@@ -521,8 +498,9 @@ def test_inferred_header_row_keeps_the_next_page_table_its_own():
     assert "_continues_table" not in second
 
 
-async def two_pages(tmp_path, first, second, decisions, *, form=False):
-    """A table at the foot of page one and the next page's table at its head."""
+async def two_pages(tmp_path, first, second, *, form=False, headed=True):
+    """A table at the foot of page one, which a fixer may have given headers,
+    and the next page's table at its head."""
     pdf, elements = pikepdf.new(), []
     for page, rows in enumerate((first, second)):
         piece_path = tmp_path / f"p{page}.pdf"
@@ -541,37 +519,20 @@ async def two_pages(tmp_path, first, second, decisions, *, form=False):
         elements.append(element)
     source = tmp_path / "input.pdf"
     pdf.save(source)
-    structure, _ = queue_table_decisions(dict(title="Steps", elements=elements), decisions)
-    return source, structure
+    if headed:
+        give_headers(elements[0], rows=[0], cols=[0])
+    return source, dict(title="Steps", elements=elements)
 
 
-@pytest.mark.parametrize("second", ["form_region", "layout_grid", "headers", "repeat", "none"])
+@pytest.mark.parametrize("second", ["layout", "repeat", "none"])
 @pytest.mark.parametrize("form", [False, True])
-async def test_continued_rows_join_the_table_and_take_its_model_headers(tmp_path, second, form):
-    """The model gave headers to the table on page one; its rows on page two
-    are tagged under the same Table, whatever the model said of them alone."""
-    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
-    if second in {"form_region", "layout_grid"}:
-        decisions.append(
-            dict(
-                table_review_id="review-1",
-                page=2,
-                confidence="low",
-                suggested_action="reclassify_region",
-                resolved_kind=second,
-            )
-        )
-    elif second == "headers":
-        decisions.append(
-            dict(
-                table_review_id="review-1",
-                page=2,
-                suggested_action="set_table_headers",
-                header_rows=[0],
-            )
-        )
+async def test_continued_rows_join_the_table_and_take_its_headers(tmp_path, second, form):
+    """A fixer gave headers to the table on page one; its rows on page two are
+    tagged under the same Table, even if they were said to be a layout."""
     rows = [STEPS[0], *MORE] if second == "repeat" else MORE
-    source, structure = await two_pages(tmp_path, STEPS, rows, decisions, form=form)
+    source, structure = await two_pages(tmp_path, STEPS, rows, form=form)
+    if second == "layout":
+        structure["elements"][1]["table_llm_decisions"] = LAYOUT
     output = tmp_path / "output.pdf"
     original = copy.deepcopy(structure)
     result = await tagger.tag_pdf(source, output, structure, [], language="en")
@@ -582,7 +543,7 @@ async def test_continued_rows_join_the_table_and_take_its_model_headers(tmp_path
         assert len(table.K) == 5
         header = table.K[0]
         assert [str(c.S) for c in header.K] == ["/TH", "/TH"]
-        assert all(c.A.Scope == "/Column" for c in header.K)
+        assert header.K[1].A.Scope == "/Column"
         for index, row in enumerate(table.K):
             assert row.P == table
             assert {mcr.Pg.objgen for cell in row.K for mcr in cell.K} == {
@@ -593,9 +554,6 @@ async def test_continued_rows_join_the_table_and_take_its_model_headers(tmp_path
                 assert label.S == "/TH" and label.A.Scope == "/Row"
                 assert value.S == "/TD"
                 assert set(value.A.Headers) == {header.K[1].ID, label.ID}
-    statuses = [d["status"] for d in result.table_intelligence_audit]
-    assert statuses[0] == "applied_headers"
-    assert all(status == "joined_previous_table" for status in statuses[1:])
     assert result.tables_joined == [
         dict(
             page=2,
@@ -627,13 +585,9 @@ async def test_continued_rows_join_the_table_and_take_its_model_headers(tmp_path
         assert "/MCID" in shown["3"][1]
 
 
-LAYOUT = dict(suggested_action="reclassify_region", resolved_kind="text_block", confidence="low")
-
-
 @pytest.mark.parametrize("page", [0, 1])
 async def test_both_pages_of_a_table_are_made_to_read_either(tmp_path, page):
-    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
-    source, structure = await two_pages(tmp_path, STEPS, MORE, decisions)
+    source, structure = await two_pages(tmp_path, STEPS, MORE)
     whole, part = tmp_path / "whole.pdf", tmp_path / "part.pdf"
     await tagger.tag_pdf(source, whole, structure, [], language="en")
     result = await tagger.tag_pdf(source, part, structure, [], language="en", only_pages={page})
@@ -642,8 +596,7 @@ async def test_both_pages_of_a_table_are_made_to_read_either(tmp_path, page):
 
 
 async def test_a_continued_part_keeps_its_own_language(tmp_path):
-    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
-    source, structure = await two_pages(tmp_path, STEPS, MORE, decisions)
+    source, structure = await two_pages(tmp_path, STEPS, MORE)
     structure["elements"][1]["lang"] = "es"
     output = tmp_path / "output.pdf"
     await tagger.tag_pdf(source, output, structure, [], language="en")
@@ -656,15 +609,15 @@ async def test_a_continued_part_keeps_its_own_language(tmp_path):
 
 
 @pytest.mark.parametrize("change", ["layout", "headers", "lower", "shift", "own_layout"])
-def test_continuation_follows_the_layout_the_model_made_of_the_table(change):
-    """The model made the table on page one a text block. The table that
-    starts the next page with the same columns is the same text block,
+def test_continuation_follows_a_table_said_to_be_a_layout(change):
+    """The table on page one was said to be a layout. The table that starts
+    the next page with the same columns is the same layout,
     unless it has header cells of its own or does not line up."""
-    first = part(STEPS, page=0, top=100, table_llm_decisions=[LAYOUT])
+    first = part(STEPS, page=0, top=100, table_llm_decisions=LAYOUT)
     first["_layout_table"] = (
         {"reason": "bullet label column", "order": "row", "blocks": []}
         if change == "own_layout"
-        else _model_table_layout(first)
+        else _said_layout_plan(first)
     )
     second = part(
         MORE,
@@ -678,29 +631,17 @@ def test_continuation_follows_the_layout_the_model_made_of_the_table(change):
         assert found is None
         return
     assert found == (first, second)
-    layout = _model_table_layout(second, first)
-    assert layout["model_kind"] == "text_block" and layout["continues_page"] == 1
+    layout = _said_layout_plan(second, first)
     assert layout["blocks"] == [{"role": "P", "groups": [[(0, 0), (0, 1)], [(1, 0), (1, 1)]]}]
     # Its rows are not joined to the first table's: neither is a Table.
     assert not _mark_table_continuation(*found, [dict(second, _layout_table=layout)])
 
 
-@pytest.mark.parametrize("own", ["none", "headers"])
-async def test_continued_part_takes_the_layout_the_model_made_of_the_table(tmp_path, own):
-    """A table at the foot of page one that the model made a text block
-    continues at the head of page two; page two's part is read as the same
-    text block, whatever the model said of it alone."""
-    decisions = [dict(LAYOUT, table_review_id="review-0", page=1)]
-    if own == "headers":
-        decisions.append(
-            dict(
-                table_review_id="review-1",
-                page=2,
-                suggested_action="set_table_headers",
-                header_rows=[0],
-            )
-        )
-    source, structure = await two_pages(tmp_path, STEPS, MORE, decisions)
+async def test_continued_part_is_read_as_the_layout_the_table_was_said_to_be(tmp_path):
+    """A table at the foot of page one that only places text continues at the
+    head of page two; page two's part is read as text too."""
+    source, structure = await two_pages(tmp_path, STEPS, MORE, headed=False)
+    structure["elements"][0]["table_llm_decisions"] = LAYOUT
     output = tmp_path / "output.pdf"
     result = await tagger.tag_pdf(source, output, structure, [], language="en")
     assert rendered(source) == rendered(output)
@@ -710,10 +651,6 @@ async def test_continued_part_takes_the_layout_the_model_made_of_the_table(tmp_p
     assert "<table>" not in heard
     for number, step in [*STEPS[1:], *MORE]:
         assert f"{number} {step}" in heard
-    assert [(d["table_review_id"], d["status"]) for d in result.table_intelligence_audit] == [
-        ("review-0", "applied_layout"),
-        *([("review-1", "follows_previous_table")] if own == "headers" else []),
-    ]
     assert result.tables_joined == []
 
 
@@ -797,41 +734,11 @@ def test_name_code_pairs_label_their_codes_only_when_pairing_is_clear(change):
             assert list(structs[row, col + 1].A.Headers) == [structs[row, col].ID]
 
 
-@pytest.mark.parametrize(
-    "decision,confidence",
-    [("form_region", "low"), ("layout_grid", "low"), ("layout_grid", "medium"), (None, None)],
-)
-async def test_name_code_legend_keeps_its_row_headers_against_a_weak_reclassification(
-    tmp_path, decision, confidence
-):
-    """Whatever the model says at low confidence, a recognised name | code
-    legend is a table whose names are row headers; a confident layout call
-    still applies."""
+async def test_name_code_legend_gets_row_headers(tmp_path):
     rows = [r[:4] for r in LEGEND[:3]]
     source, output = tmp_path / "input.pdf", tmp_path / "output.pdf"
-    structure = _fixture(source, rows)
-    structure["elements"][0]["review_id"] = "review-0"
-    if decision:
-        structure, _ = queue_table_decisions(
-            structure,
-            [
-                dict(
-                    table_review_id="review-0",
-                    suggested_action="reclassify_region",
-                    resolved_kind=decision,
-                    confidence=confidence,
-                )
-            ],
-        )
-    result = await tagger.tag_pdf(source, output, structure, [], language="en")
-    statuses = [d["status"] for d in result.table_intelligence_audit]
-    if confidence == "medium":
-        with pikepdf.open(output) as pdf:
-            assert not list(_tables(pdf.Root.StructTreeRoot))
-        assert statuses == ["applied_layout"]
-        return
+    await tagger.tag_pdf(source, output, _fixture(source, rows), [], language="en")
     _assert_table(output, rows, {(r, c): "Row" for r in range(3) for c in (0, 2)})
-    assert statuses == (["kept_table"] if decision else [])
 
 
 async def test_a_header_row_printed_again_where_a_table_goes_on_is_not_missing(tmp_path):
@@ -841,8 +748,7 @@ async def test_a_header_row_printed_again_where_a_table_goes_on_is_not_missing(t
     from app.config import get_settings
     from app.services.model_led_plan import RemediationPlan
 
-    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
-    source, structure = await two_pages(tmp_path, STEPS, [STEPS[0], *MORE], decisions)
+    source, structure = await two_pages(tmp_path, STEPS, [STEPS[0], *MORE])
     plan = RemediationPlan(source, structure, source.name, get_settings())
     await plan.handle_compile_and_verify(adopt=True)
     assert plan.reading(1).startswith("<table continued>")
@@ -862,9 +768,8 @@ async def test_a_header_with_a_blank_cell_printed_again_is_still_a_repeat(tmp_pa
     from app.config import get_settings
     from app.services.model_led_plan import RemediationPlan
 
-    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
     top = [*STEPS[0][:-1], ""]
-    source, structure = await two_pages(tmp_path, [top, *STEPS[1:]], [top, *MORE], decisions)
+    source, structure = await two_pages(tmp_path, [top, *STEPS[1:]], [top, *MORE])
     for elem in structure["elements"]:
         # The layout step leaves a blank cell out. A fixer's table has it.
         elem["cells"] = [cell for cell in elem.get("cells", []) if cell["text"]]
@@ -884,8 +789,7 @@ async def test_a_fixer_says_whether_a_table_goes_on_from_the_page_before(tmp_pat
     from app.config import get_settings
     from app.services.model_led_plan import RemediationPlan
 
-    decisions = [dict(HEADERS, table_review_id="review-0", page=1, confidence="low")]
-    source, structure = await two_pages(tmp_path, STEPS, MORE, decisions)
+    source, structure = await two_pages(tmp_path, STEPS, MORE)
     plan = RemediationPlan(source, structure, source.name, get_settings())
     await plan.handle_compile_and_verify(adopt=True)
     assert plan.reading(1).startswith("<table continued>")

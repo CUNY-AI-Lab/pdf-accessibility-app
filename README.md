@@ -2,15 +2,15 @@
 
 An automated PDF remediation tool from the [CUNY AI Lab](https://ailab.gc.cuny.edu/) that converts uploaded PDFs into accessible, PDF/UA-1 compliant documents.
 
-Upload a PDF and the app classifies it, runs OCR if needed, extracts structure, generates alt text, writes PDF/UA tags, and validates the result against veraPDF. Documents that can't be fully remediated automatically are flagged for manual review.
+Upload a PDF and the app reads its text and layout, has an AI model check and correct every page against a picture of it, writes PDF/UA tags, and checks the result with veraPDF. A document that still has problems is marked for a person to look at.
 
 ## Features
 
 - **Automatic classification** of digital, mixed, and scanned PDFs
 - **OCR with language auto-detection** via OCRmyPDF and Tesseract
-- **Structure extraction** via [Docling](https://github.com/docling-project/docling), with optional remote `docling-serve` for GPU acceleration
-- **LLM-generated alt text** for figures, with decorative-image detection
-- **LLM-assisted semantic tagging** for tables, forms, reading order, and grounded text
+- **A first draft of the structure** from [Docling](https://github.com/docling-project/docling), which finds headings, lists, tables, and figures
+- **A model that works on every page**: it compares a picture of the page with what a screen reader would say, and corrects reading order, headings, lists, tables, forms, misread text, and descriptions of figures
+- **Two separate readings of each page** by a model, and a review of the whole document; pages with problems go back to be fixed
 - **Deterministic PDF/UA tag writing** via [pikepdf](https://github.com/pikepdf/pikepdf)
 - **Compliance gating** with [veraPDF](https://verapdf.org/) PDF/UA-1 validation
 - **Fidelity checks** for text drift, reading order, table coverage, and form labels
@@ -90,8 +90,7 @@ refuses `RUNNER_TOKEN` three times in a row or hasn't answered for
 restarts it.
 
 The image expects `DOCLING_SERVE_URL` to point to a remote `docling-serve`.
-Set `WITH_LOCAL_DOCLING=true` before building to include local Docling and
-preload its models. Evaluation containers override the command with a Python
+Evaluation containers override the command with a Python
 script and disable the runner health check.
 
 Tesseract language packs included: English, Spanish, French, German, Chinese (Simplified and Traditional), Russian, Arabic, Korean, Bengali, Polish, Hebrew, Yiddish, Haitian Creole, Hindi, Italian, Portuguese, and Japanese. Add others by extending the Dockerfile.
@@ -125,20 +124,16 @@ Configure the app via `.env`. Key variables:
 | `LLM_MODEL` | Open-weight vision model on the Gateway | `inkling-2-small` |
 | `LLM_JSON_SCHEMA` | Ask for a strict JSON schema (`response_format: json_schema`). Set `true` only for a model the Gateway lists with `json` in `GET /v1/models`; otherwise requests ask for `json_object` and state the schema in the prompt | `false` |
 | `LLM_MAX_REQUEST_BYTES` | Maximum complete encoded vision request body; oversized page/crop images are recompressed or downscaled before transport | `15728640` (15 MiB; the Worker's relay and the Gateway take 16) |
-| `ALT_TEXT_MAX_CONCURRENCY` | Max concurrent alt-text requests per PDF | `8` |
-| `ALT_TEXT_GLOBAL_MAX_CONCURRENCY` | Process-wide cap for alt-text requests | `12` |
-| `MAX_UPLOAD_SIZE_BYTES` | Maximum raw upload size accepted by the app | `104857600` |
 | `MAX_UPLOAD_PAGES` | Maximum pages accepted for self-service processing | `300` |
 | `MAX_UPLOAD_PAGE_RENDER_PIXELS` | Maximum estimated pixels for one page rendered at `UPLOAD_PREFLIGHT_RENDER_DPI` | `300000000` |
-| `MAX_UPLOAD_IMAGE_PIXELS` | Maximum embedded image pixels on one page | `75000000` |
-| `MAX_UPLOAD_TOTAL_IMAGE_PIXELS` | Maximum embedded image pixels across the PDF | `1000000000` |
+| `MAX_UPLOAD_IMAGE_PIXELS` | Maximum pixels in the images one page draws | `75000000` |
+| `MAX_UPLOAD_TOTAL_IMAGE_PIXELS` | Maximum image pixels across the PDF, added up page by page | `1000000000` |
 | `MAX_UPLOAD_IMAGE_HEAVY_PAGES` | Maximum pages with at least `UPLOAD_IMAGE_HEAVY_PAGE_MIN_PIXELS` image pixels | `75` |
 | `MAX_UPLOAD_OCR_SCAN_TOTAL_IMAGE_PIXELS` | Embedded scan-image pixel cap for OCR/Paper Capture PDFs | `1000000000` |
 | `MAX_UPLOAD_OCR_SCAN_IMAGE_HEAVY_PAGES` | Image-heavy page cap for OCR/Paper Capture PDFs | `75` |
 | `OCRMYPDF_JOBS` | OCRmyPDF worker count per PDF; keep low on shared hosts | `1` |
 | `OCRMYPDF_MAX_IMAGE_MPIXELS` | OCRmyPDF image decompression ceiling per image | `75` |
-| `WITH_LOCAL_DOCLING` | Include local Docling in Docker builds | `false` |
-| `DOCLING_SERVE_URL` | Remote `docling-serve` URL (falls back to local Docling when unset) | — |
+| `DOCLING_SERVE_URL` | The `docling-serve` that reads the layout; required | — |
 | `DOCLING_SERVE_TOKEN` | Shared Docling API key. The runner sends `X-Api-Key` and supports bearer-authenticated proxies | — |
 | `OCR_LANGUAGE` | Fallback Tesseract language code | `eng` |
 | `VERAPDF_PATH` | Path to the veraPDF binary | `verapdf` |
@@ -146,13 +141,13 @@ Configure the app via `.env`. Key variables:
 
 ### Structure extraction with `docling-serve`
 
-Structure extraction is the slowest pipeline step. Running a persistent `docling-serve` process eliminates cold starts and enables GPU acceleration. Start it with:
+The structure step runs in a separate `docling-serve` process. Start it with:
 
 ```bash
-DOCLING_DEVICE=mps docling-serve run --host 0.0.0.0 --port 5001
+DOCLING_DEVICE=mps docling-serve run --host 127.0.0.1 --port 5001
 ```
 
-Then set `DOCLING_SERVE_URL=http://localhost:5001` in `.env`. Without `DOCLING_SERVE_URL`, the app falls back to local Docling on CPU.
+Then set `DOCLING_SERVE_URL=http://localhost:5001` in `.env`.
 
 ### OCR language detection
 
@@ -166,9 +161,9 @@ Each upload runs through seven steps:
 
 1. **Classify** — Determine whether the PDF is digital, mixed, or scanned
 2. **OCR** — Add a searchable text layer to scanned pages
-3. **Structure** — Extract document structure via Docling, with LLM-assisted TOC enhancement
-4. **Alt Text** — Generate alt text for figures and reclassify misidentified elements
-5. **Tag** — Resolve ambiguous semantics (tables, forms, reading order) via LLM, then write PDF/UA tags deterministically
+3. **Structure** — Get a first draft of the document's structure from Docling
+4. **Pages** — A vision model corrects each page, and two more readings check it against its picture ([how it works](docs/model-led-harness.md)). The code still calls this step `alt_text`
+5. **Tag** — Write the PDF/UA tags; no model takes part
 6. **Validate** — Check PDF/UA-1 compliance with veraPDF
 7. **Fidelity** — Verify output faithfulness (text drift, reading order, table coverage, form labels)
 
@@ -179,7 +174,7 @@ backend/
   app/
     runner/           Worker task claims, pipeline execution, and view publication
     pipeline/         Classify, OCR, structure, tag, validate, fidelity
-    services/         Semantic adjudication, storage, LLM client
+    services/         The model's work on each page, storage, LLM client
     models.py         SQLAlchemy ORM models
     config.py         App settings
   tests/
@@ -213,19 +208,12 @@ Pyright and pytest; frontend lint/tests/build; Worker checks):
 ./scripts/check.sh
 ```
 
-Verify the effective runtime (LLM provider, Docling target, installed binaries) with:
-
-```bash
-cd backend
-PYTHONPATH=. uv run python scripts/runtime_diagnostics.py
-```
-
 The Worker's `/pdf-accessibility/health` checks Worker liveness. The runner's
-container health check checks its heartbeat file; runtime diagnostics above
-inspect local PDF dependencies.
+container health check checks its heartbeat file.
 
 ## Documentation
 
+- [Sending PDFs from a script](docs/api.md)
 - [Architecture](docs/architecture.md)
 - [Benchmarks](docs/benchmarks.md)
 - [Accessibility Coverage](ACCESSIBILITY_COVERAGE.md)

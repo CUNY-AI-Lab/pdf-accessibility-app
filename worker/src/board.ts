@@ -16,12 +16,12 @@ import {
   ACTIVE_STATUSES,
   type CompleteRequest,
   completeRequestSchema,
+  type FailureDetail,
   type JobView,
   jobStatusSchema,
   type Overrides,
   OUTPUT_READY_STATUSES,
   overridesSchema,
-  type Pipeline,
   PIPELINE_STEPS,
   type ProgressEvent,
   progressEventSchema,
@@ -45,8 +45,13 @@ export const LIMITS = {
   /** Files one person, and everyone together, may have waiting or being worked on. */
   activePerPerson: 50,
   activeGlobal: 500,
-  /** The runners hold six files. An hour-long model-led one never takes the last places. */
-  modelLedAtOnce: 3,
+  /**
+   * The runners hold six files. A PDF can take an hour or more, so new ones
+   * leave a place for review changes, and one person's leave places for
+   * everyone else's.
+   */
+  uploadsAtOnce: 5,
+  uploadsPerPerson: 3,
   attempts: 2,
   leaseMs: 3 * MINUTE,
   /** How long models may work on one PDF. After that the runner keeps what is finished. */
@@ -73,6 +78,7 @@ export const LIMITS = {
 export const MESSAGES = {
   signInEnding:
     "Your sign-in ends before this PDF could finish. Sign in again and upload the PDF again.",
+  signInTooShort: "Your sign-in ends too soon for this change to finish. Sign out, sign in again, then make the change.",
   waitedTooLong:
     "Your sign-in ended before this PDF's turn came, and it could not be kept any longer. Upload the PDF again.",
   interrupted: "Processing was interrupted twice. Upload the PDF again.",
@@ -139,7 +145,6 @@ const jobRowSchema = z.object({
   next_rev: z.number().nullable(),
   gateway_jwt: z.string().nullable(),
   gateway_exp: z.number().nullable(),
-  pipeline: z.string(),
 });
 type JobRow = z.infer<typeof jobRowSchema>;
 /** The columns a job record is made from. */
@@ -158,15 +163,16 @@ const recordRowSchema = jobRowSchema.pick({
   rev: true,
   files_json: true,
   overrides_json: true,
+  overrides_version: true,
   task_kind: true,
+  task_state: true,
   pending_review_json: true,
-  pipeline: true,
 });
 type RecordRow = z.infer<typeof recordRowSchema>;
 
 const priorSchema = z.object({ status: z.string(), steps: stepsSchema });
 /**
- * Keep and resolve, stored as the overrides version each was recorded at. A
+ * Keep, resolve and reopen, stored as the overrides version each was recorded at. A
  * task's views include every override up to the version it was claimed with;
  * when it completes those give way to the views, and only newer ones stay
  * layered on top.
@@ -174,6 +180,8 @@ const priorSchema = z.object({ status: z.string(), steps: stepsSchema });
 const storedOverridesSchema = z.object({
   changes: z.record(z.string(), z.number()),
   tasks: z.record(z.string(), z.number()),
+  /** Apart from `tasks`, so that an earlier Worker still reads the row. */
+  reopened: z.record(z.string(), z.number()).default({}),
 });
 type StoredOverrides = z.infer<typeof storedOverridesSchema>;
 const pendingReviewSchema = z.object({
@@ -211,12 +219,14 @@ export interface JobRecord {
   rev: number;
   files: string[];
   overrides: Overrides;
-  /** Which way of working the upload asked for. */
-  pipeline: string;
+  /** Someone has kept, resolved or reopened something here. */
+  decided: boolean;
   /** A task is queued or running for the job. */
   busy: boolean;
   /** How many tasks go before this waiting PDF; null once its turn has come. */
   ahead: number | null;
+  /** Its task waits and no runner is at work, so its turn can't come for now. */
+  stalled: boolean;
 }
 
 export interface NewJob {
@@ -224,10 +234,10 @@ export interface NewJob {
   owner: string;
   originalFilename: string;
   fileSizeBytes: number;
-  pipeline?: Pipeline;
   /** The browser's own count, for the budget warning only. */
   pages?: number | null;
-  emailWhenDone?: boolean;
+  /** Whether the person asked for an email when it is done. */
+  emailWhenDone: boolean;
   gatewayJwt: string;
   gatewayExpiresAt: number;
   now: number;
@@ -248,8 +258,11 @@ export type ClaimedTask = {
   overrides: Overrides;
   overrides_version: number;
   attempt_id?: string;
-  /** Older runners ignore it and work the standard way. */
-  pipeline: string;
+  /**
+   * For runner images from before #173, in case one is put back: they had an
+   * older way of working too, and fall back to it unless told otherwise.
+   */
+  pipeline: "model_led";
 };
 
 export interface Lease {
@@ -323,6 +336,15 @@ function parseSteps(raw: string): Step[] {
   return stepsSchema.parse(JSON.parse(raw));
 }
 
+/** The steps of a job that is being ended. A record that can't be read must not stop that, so it starts from none done. */
+function stepsToEnd(raw: string): Step[] {
+  try {
+    return parseSteps(raw);
+  } catch {
+    return pendingSteps();
+  }
+}
+
 function parseStoredOverrides(raw: string): StoredOverrides {
   return storedOverridesSchema.parse(JSON.parse(raw));
 }
@@ -331,21 +353,32 @@ function parseOverrides(raw: string): Overrides {
   const stored = parseStoredOverrides(raw);
   return overridesSchema.parse({
     changes: Object.fromEntries(Object.keys(stored.changes).map((id) => [id, "kept"])),
-    tasks: Object.fromEntries(Object.keys(stored.tasks).map((id) => [id, "resolved"])),
+    tasks: Object.fromEntries([
+      ...Object.keys(stored.tasks).map((id) => [id, "resolved"]),
+      ...Object.keys(stored.reopened).map((id) => [id, "pending_review"]),
+    ]),
   });
 }
 
 function overridesAfter(stored: StoredOverrides, version: number): StoredOverrides {
   const newer = (entries: { [id: string]: number }) =>
     Object.fromEntries(Object.entries(entries).filter(([, recorded]) => recorded > version));
-  return { changes: newer(stored.changes), tasks: newer(stored.tasks) };
+  return { changes: newer(stored.changes), tasks: newer(stored.tasks), reopened: newer(stored.reopened) };
+}
+
+/**
+ * When the job last changed, once a task has touched it. A re-render only
+ * redraws what a person already decided, so nobody's open drafts go stale.
+ */
+function changedAt(row: JobRow, now: number): number {
+  return row.task_kind === "sync" ? row.updated_at : now;
 }
 
 function iso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-function toRecord(row: RecordRow, ahead = new Map<string, number>()): JobRecord {
+function toRecord(row: RecordRow, ahead = new Map<string, number>(), runnerAtWork = true): JobRecord {
   const view = row.job_json === null ? null : jobViewJsonSchema.parse(row.job_json);
   const text = (key: string): string | null => {
     const value = view?.[key];
@@ -369,9 +402,10 @@ function toRecord(row: RecordRow, ahead = new Map<string, number>()): JobRecord 
     rev: row.rev,
     files: filesSchema.parse(JSON.parse(row.files_json)),
     overrides: parseOverrides(row.overrides_json),
-    pipeline: row.pipeline,
+    decided: row.overrides_version > 0,
     busy: row.task_kind !== null || row.pending_review_json !== null,
     ahead: row.status === "queued" ? (ahead.get(row.id) ?? null) : null,
+    stalled: !runnerAtWork && row.task_state === "queued" && ACTIVE_STATUSES.includes(row.status),
   };
 }
 
@@ -452,12 +486,14 @@ export class JobBoard extends DurableObject<Env> {
       this.sql.exec("UPDATE upload_writes SET expires = ? WHERE id NOT IN (SELECT id FROM uploads)", Date.now() + LIMITS.modelsMaxMs + LIMITS.finishMaxMs);
     }
     if (!this.sql.exec("PRAGMA table_info(uploads)").toArray().some(column => column["name"] === "owner")) this.sql.exec("ALTER TABLE uploads ADD COLUMN owner TEXT");
-    if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "pipeline")) this.sql.exec("ALTER TABLE jobs ADD COLUMN pipeline TEXT NOT NULL DEFAULT 'standard'");
     if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "pages_expected")) this.sql.exec("ALTER TABLE jobs ADD COLUMN pages_expected INTEGER");
     // 'wanted' until the person's email reports this PDF; 'paused' once one said it is on hold.
     if (!this.sql.exec("PRAGMA table_info(jobs)").toArray().some(column => column["name"] === "mail")) this.sql.exec("ALTER TABLE jobs ADD COLUMN mail TEXT");
     // Emails written but not yet accepted by Admission.
     this.sql.exec("CREATE TABLE IF NOT EXISTS notices (id TEXT PRIMARY KEY, notice_json TEXT NOT NULL, next_at INTEGER NOT NULL, expires INTEGER NOT NULL)");
+    // One row: when a runner last asked for work, to the minute.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS runner_contact (id INTEGER PRIMARY KEY CHECK (id = 1), asked_at INTEGER NOT NULL)");
+    this.sql.exec("INSERT OR IGNORE INTO runner_contact VALUES (1, ?)", Date.now());
     this.sql.exec("CREATE INDEX IF NOT EXISTS jobs_owner ON jobs (owner, created_at)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS jobs_queue ON jobs (task_state, task_queued_at)");
   }
@@ -519,8 +555,8 @@ export class JobBoard extends DurableObject<Env> {
     if (!admission.ok) return { admission, record: null };
     this.sql.exec(
       `INSERT INTO jobs (id, owner, original_filename, file_size_bytes, status, created_at, updated_at,
-        steps_json, task_kind, task_state, task_queued_at, gateway_jwt, gateway_exp, pipeline, pages_expected, mail)
-       VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, 'process', 'queued', ?, ?, ?, ?, ?, ?)`,
+        steps_json, task_kind, task_state, task_queued_at, gateway_jwt, gateway_exp, pages_expected, mail)
+       VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, 'process', 'queued', ?, ?, ?, ?, ?)`,
       job.id,
       job.owner,
       job.originalFilename,
@@ -531,15 +567,14 @@ export class JobBoard extends DurableObject<Env> {
       now,
       job.gatewayJwt,
       job.gatewayExpiresAt,
-      job.pipeline ?? "standard",
       job.pages ?? null,
-      job.emailWhenDone === true ? "wanted" : null,
+      job.emailWhenDone ? "wanted" : null,
     );
     this.sql.exec("UPDATE uploads SET state = 'admitted' WHERE id = ?", job.id);
     this.sql.exec("DELETE FROM uploads WHERE id = ?", job.id);
     this.sql.exec("DELETE FROM upload_writes WHERE id = ?", job.id);
     const row = this.row(job.id);
-    return { admission, record: row === null ? null : toRecord(row, this.ahead(job.owner)) };
+    return { admission, record: row === null ? null : toRecord(row, this.ahead(job.owner), this.runnerAtWork(now)) };
   }
 
   /**
@@ -550,30 +585,31 @@ export class JobBoard extends DurableObject<Env> {
   listJobs(owner: string, signIn?: SignIn): JobRecord[] {
     if (signIn !== undefined) this.renewSignIn(owner, signIn);
     const ahead = this.ahead(owner);
+    const runnerAtWork = this.runnerAtWork(Date.now());
     return this.sql
       .exec(
         `SELECT id, owner, original_filename, file_size_bytes, status, error, notice, created_at, updated_at,
-                job_json, rev, files_json, overrides_json, task_kind, pending_review_json, pipeline,
+                job_json, rev, files_json, overrides_json, overrides_version, task_kind, task_state, pending_review_json,
                 (SELECT json_group_array(json_set(value, '$.result', NULL) ORDER BY key)
                    FROM json_each(jobs.steps_json)) AS steps_json
            FROM jobs WHERE owner = ? ORDER BY created_at DESC`,
         owner,
       )
       .toArray()
-      .map((row) => toRecord(recordRowSchema.parse(row), ahead));
+      .map((row) => toRecord(recordRowSchema.parse(row), ahead, runnerAtWork));
   }
 
   getJob(owner: string, id: string, signIn?: SignIn): JobRecord | null {
     if (signIn !== undefined) this.renewSignIn(owner, signIn);
     const row = this.owned(owner, id);
-    return row === null ? null : toRecord(row, this.ahead(owner));
+    return row === null ? null : toRecord(row, this.ahead(owner), this.runnerAtWork(Date.now()));
   }
 
-  /** Pages in a person's model-led PDFs that are waiting or being worked on, and so not yet all in their spending. */
+  /** Pages in a person's PDFs that are waiting or being worked on, and so not yet all in their spending. */
   pagesUnderWay(owner: string): number {
     return this.sql.exec<{ pages: number }>(
       `SELECT COALESCE(SUM(pages_expected), 0) AS pages FROM jobs
-         WHERE owner = ? AND task_kind = 'process' AND task_state IN ('queued', 'claimed') AND pipeline = 'model_led'`,
+         WHERE owner = ? AND task_kind = 'process' AND task_state IN ('queued', 'claimed')`,
       owner,
     ).one().pages;
   }
@@ -582,6 +618,18 @@ export class JobBoard extends DurableObject<Env> {
   private ahead(owner: string): Map<string, number> {
     const places = this.sql.exec<{ id: string; place: number }>(`WITH ${LINE} SELECT id, place FROM line WHERE owner = ?`, Date.now() + LIMITS.claimMinimumMs, owner).toArray();
     return new Map(places.map(({ id, place }) => [id, place - 1]));
+  }
+
+  /**
+   * Whether any runner is at work: within the time of a lease, one asked for
+   * work or renewed a task it holds. A runner with its hands full doesn't ask.
+   */
+  private runnerAtWork(now: number): boolean {
+    return this.sql.exec<{ found: number }>(
+      `SELECT EXISTS (SELECT 1 FROM runner_contact WHERE asked_at > ?)
+           OR EXISTS (SELECT 1 FROM jobs WHERE task_state = 'claimed' AND lease_expires > ?) AS found`,
+      now - LIMITS.leaseMs, now,
+    ).one().found === 1;
   }
 
   /**
@@ -610,14 +658,15 @@ export class JobBoard extends DurableObject<Env> {
     return true;
   }
 
-  /** Record keep or resolve, and queue a re-render of the views and report. */
-  async setOverride(owner: string, id: string, kind: "changes" | "tasks", itemId: number, now: number): Promise<JobRecord | null> {
+  /** Record keep, resolve or reopen, and queue a re-render of the views and report. */
+  async setOverride(owner: string, id: string, kind: "changes" | "tasks" | "reopened", itemId: number, now: number): Promise<JobRecord | null> {
     const row = this.owned(owner, id);
     if (row === null) return null;
     const overrides = parseStoredOverrides(row.overrides_json);
     const version = row.overrides_version + 1;
-    if (kind === "changes") overrides.changes[String(itemId)] = version;
-    else overrides.tasks[String(itemId)] = version;
+    if (kind === "tasks") delete overrides.reopened[String(itemId)];
+    if (kind === "reopened") delete overrides.tasks[String(itemId)];
+    overrides[kind][String(itemId)] = version;
     this.sql.exec(
       "UPDATE jobs SET overrides_json = ?, overrides_version = ?, updated_at = ? WHERE id = ?",
       JSON.stringify(overrides),
@@ -631,19 +680,19 @@ export class JobBoard extends DurableObject<Env> {
     return updated === null ? null : toRecord(updated);
   }
 
-  /** Queue undo, revise, or edit; the job shows as processing until it finishes. */
+  /** Queue a review action; the job shows as processing until it finishes. */
   async queueReview(owner: string, id: string, action: ReviewAction, gatewayJwt: string, gatewayExpiresAt: number, now: number): Promise<QueueResult> {
     const row = this.owned(owner, id);
-    if (row === null) return { ok: false, status: 404, detail: "Job not found" };
-    if ((action.type === "batch_edit" || action.type === "check_repair") && new Date(row.updated_at).toISOString() !== action.updated_at) return { ok: false, status: 409, detail: "The output changed while you edited. Review the latest output." };
+    if (row === null) return { ok: false, status: 404, detail: "PDF not found" };
+    if ((action.type === "batch_edit" || action.type === "check_repair") && new Date(row.updated_at).toISOString() !== action.updated_at) return { ok: false, status: 409, detail: "This PDF changed while you were working on it. Reload the page to see how it is now." };
     if (!OUTPUT_READY_STATUSES.includes(row.status) || row.task_kind === "process" || row.task_kind === "review" || row.pending_review_json !== null) {
       return {
         ok: false,
         status: 409,
-        detail: "Accessibility processing is already running for this PDF. Refresh to see the latest status.",
+        detail: "This PDF is already being worked on. Try again when that has finished.",
       };
     }
-    if (credentialEligibility("review", gatewayJwt, gatewayExpiresAt, now) !== "queue_eligible") return { ok: false, status: 401, detail: MESSAGES.signInEnding };
+    if (credentialEligibility("review", gatewayJwt, gatewayExpiresAt, now) !== "queue_eligible") return { ok: false, status: 401, detail: MESSAGES.signInTooShort };
     if (row.has_state !== 1) {
       return { ok: false, status: 409, detail: "This PDF can no longer be changed in the app. Upload it again." };
     }
@@ -653,7 +702,7 @@ export class JobBoard extends DurableObject<Env> {
       const stored = this.sql.exec(`SELECT u.id FROM uploads u JOIN upload_writes w ON u.id = w.id
         WHERE u.id = ? AND u.owner = ? AND u.state = 'stored' AND u.expires > ? AND w.prefix = ?`,
         action.upload_id, owner, now, prefix).toArray();
-      if (!stored.length) return { ok: false, status: 409, detail: "Repair upload expired" };
+      if (!stored.length) return { ok: false, status: 409, detail: "Your copy took too long to arrive. Send it again." };
       this.sql.exec("DELETE FROM uploads WHERE id = ?", action.upload_id);
       this.sql.exec("DELETE FROM upload_writes WHERE id = ?", action.upload_id);
     }
@@ -704,8 +753,8 @@ export class JobBoard extends DurableObject<Env> {
     const current = this.row(id);
     if (current === null) throw new Error("Cannot end a missing task");
     guardTaskTransition(current, "end");
-    const action = current.task_action_json && reviewActionSchema.parse(JSON.parse(current.task_action_json));
-    if (action && action.type === "check_repair") this.requestCleanup(`jobs/${id}/repairs/${action.upload_id}/`, now);
+    const action = current.task_action_json === null ? undefined : reviewActionSchema.safeParse(JSON.parse(current.task_action_json)).data;
+    if (action?.type === "check_repair") this.requestCleanup(`jobs/${id}/repairs/${action.upload_id}/`, now);
     const artifact = this.sql.exec("SELECT state FROM artifact_attempts WHERE job_id = ? AND rev = ?", id, current.next_rev).toArray()[0];
     if (artifact?.["state"] === "staging") {
       this.artifactTransition(id, current.next_rev, "abandoned");
@@ -739,22 +788,27 @@ export class JobBoard extends DurableObject<Env> {
   }
 
   /**
-   * Give a runner the first task in the line that it can take. A model-led
-   * file waits, and lets others by, while as many as may run are running.
+   * Give a runner the first task in the line that it can take. An upload
+   * waits, and lets others by, while as many as may run are running, in all
+   * or for its owner. A review action added after the first three goes only to
+   * a runner that names it in `reviewActions` (backend/app/runner/client.py).
    */
   async claim(now: number, reviewActions: string[] = []): Promise<ClaimedTask | null> {
+    this.sql.exec("UPDATE runner_contact SET asked_at = ? WHERE asked_at <= ?", now, now - MINUTE);
     const lease = randomToken();
     const leaseHash = await sha256Hex(lease);
     for (;;) {
       const row = this.rows(
         `WITH ${LINE} SELECT queued.* FROM line JOIN jobs AS queued ON queued.id = line.id
-         WHERE (COALESCE(json_extract(queued.task_action_json, '$.type'), '') NOT IN ('batch_edit', 'check_repair')
+         WHERE (COALESCE(json_extract(queued.task_action_json, '$.type'), '') NOT IN ('batch_edit', 'check_repair', 'mark_decorative')
              OR json_extract(queued.task_action_json, '$.type') IN (SELECT value FROM json_each(?)))
            AND (? OR NOT EXISTS (SELECT 1 FROM json_each(queued.files_json) WHERE value = 'repair.pdf'))
-           AND NOT (queued.task_kind = 'process' AND queued.pipeline = 'model_led' AND ? <= (
-             SELECT COUNT(*) FROM jobs AS running WHERE running.task_state = 'claimed' AND running.task_kind = 'process' AND running.pipeline = 'model_led'))
+           AND NOT (queued.task_kind = 'process' AND (
+             SELECT COUNT(*) >= ? OR COUNT(CASE WHEN running.owner = queued.owner THEN 1 END) >= ?
+             FROM jobs AS running WHERE running.task_state = 'claimed' AND running.task_kind = 'process'))
          ORDER BY line.place LIMIT 1`,
-        now + LIMITS.claimMinimumMs, JSON.stringify(reviewActions), Number(reviewActions.includes("check_repair")), LIMITS.modelLedAtOnce,
+        now + LIMITS.claimMinimumMs, JSON.stringify(reviewActions), Number(reviewActions.includes("check_repair")),
+        LIMITS.uploadsAtOnce, LIMITS.uploadsPerPerson,
       )[0];
       if (row === undefined) return null;
       const kind = row.task_kind ?? "process";
@@ -768,10 +822,14 @@ export class JobBoard extends DurableObject<Env> {
         ? Math.min(now + LIMITS.modelsMaxMs, gatewayExp - LIMITS.gatewayMarginMs) + LIMITS.finishMaxMs
         : now + LIMITS.syncMaxMs;
       const status = kind === "process" ? "processing" : row.status;
+      let action: ReviewAction | null;
+      let overrides: Overrides;
       // One bad row must not stall the queue: retire it and claim the next.
       try {
         guardTaskTransition(row, "claim");
         guardJobTransition(row, status);
+        action = row.task_action_json === null ? null : reviewActionSchema.parse(JSON.parse(row.task_action_json));
+        overrides = parseOverrides(row.overrides_json);
       } catch (error) {
         this.failRow(row, MESSAGES.inconsistent, "runner", now);
         console.error(`Retired job ${row.id} at claim: ${String(error)}`);
@@ -791,7 +849,7 @@ export class JobBoard extends DurableObject<Env> {
         deadline,
         nextRev,
         status,
-        now,
+        changedAt(row, now),
         row.id,
       );
       await this.keepSweeping(now);
@@ -803,12 +861,12 @@ export class JobBoard extends DurableObject<Env> {
         deadline,
         original_filename: row.original_filename,
         file_size_bytes: row.file_size_bytes,
-        action: row.task_action_json === null ? null : reviewActionSchema.parse(JSON.parse(row.task_action_json)),
-        overrides: parseOverrides(row.overrides_json),
+        action,
+        overrides,
         overrides_version: row.overrides_version,
         attempt_id: leaseHash,
-        pipeline: row.pipeline,
-      };
+        pipeline: "model_led",
+          };
     }
   }
 
@@ -825,7 +883,7 @@ export class JobBoard extends DurableObject<Env> {
     const row = this.heldRow(id, leaseHash, now);
     if (row === null) return null;
     guardTaskTransition(row, "renew");
-    if (renew) this.sql.exec("UPDATE jobs SET lease_expires = ?, updated_at = ? WHERE id = ?", now + LIMITS.leaseMs, now, id);
+    if (renew) this.sql.exec("UPDATE jobs SET lease_expires = ?, updated_at = ? WHERE id = ?", now + LIMITS.leaseMs, changedAt(row, now), id);
     const action = row.task_action_json && reviewActionSchema.parse(JSON.parse(row.task_action_json));
     return {
       repairUpload: action && action.type === "check_repair" ? action.upload_id : null,
@@ -857,8 +915,13 @@ export class JobBoard extends DurableObject<Env> {
   async release(id: string, lease: string, now: number): Promise<boolean> {
     const row = this.heldRow(id, await sha256Hex(lease), now);
     if (row === null) return false;
-    this.requeue(row, now);
-    this.sql.exec("UPDATE jobs SET attempt = MAX(0, attempt - 1) WHERE id = ?", id);
+    // Return the attempt the claim counted before requeueing: a task on its
+    // last attempt must still be releasable, not refused by the retry limit.
+    const attempt = Math.max(0, row.attempt - 1);
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("UPDATE jobs SET attempt = ? WHERE id = ?", attempt, id);
+      this.requeue({ ...row, attempt }, now);
+    });
     return true;
   }
 
@@ -878,7 +941,7 @@ export class JobBoard extends DurableObject<Env> {
       "UPDATE jobs SET steps_json = ?, lease_expires = ?, updated_at = ? WHERE id = ?",
       JSON.stringify(steps),
       now + LIMITS.leaseMs,
-      now,
+      changedAt(row, now),
       id,
     );
     return { ok: true };
@@ -960,7 +1023,7 @@ export class JobBoard extends DurableObject<Env> {
       result.has_state ? 1 : 0,
       result.overrides_version,
       JSON.stringify(overridesAfter(parseStoredOverrides(row.overrides_json), result.overrides_version)),
-      now,
+      changedAt(row, now),
       id,
     );
     if (OUTPUT_READY_STATUSES.includes(result.job.status) && !result.has_state) {
@@ -974,7 +1037,7 @@ export class JobBoard extends DurableObject<Env> {
     if (row.rev > 0) this.requestCleanup(`jobs/${id}/r${row.rev}/`, now + 5 * MINUTE);
     if (row.task_kind !== "sync") {
       try {
-        await this.logFinished(row, result.job, `jobs/${id}/r${row.next_rev ?? row.rev + 1}/`, files, now);
+        await this.logFinished(row, result, `jobs/${id}/r${row.next_rev ?? row.rev + 1}/`, files, now);
       } catch {
         console.error(JSON.stringify({ event: "outcome_log_failed", job: id }));
       }
@@ -1087,9 +1150,9 @@ export class JobBoard extends DurableObject<Env> {
       : this.sql.exec("SELECT prefix, state FROM cleanup WHERE not_before <= ? AND prefix = ?", now, prefix).toArray();
     for (const item of pending) {
       const entry = z.object({ prefix: z.string(), state: z.string() }).parse(item);
-      guardRetentionTransition(entry.state, "deleting");
-      this.sql.exec("UPDATE cleanup SET state = 'deleting' WHERE prefix = ?", entry.prefix);
       try {
+        guardRetentionTransition(entry.state, "deleting");
+        this.sql.exec("UPDATE cleanup SET state = 'deleting' WHERE prefix = ?", entry.prefix);
         await this.deleteFiles(entry.prefix);
         const outstanding = this.sql.exec("SELECT id FROM upload_writes WHERE substr(prefix, 1, length(?)) = ? LIMIT 1", entry.prefix, entry.prefix).toArray();
         if (outstanding.length === 0) {
@@ -1114,7 +1177,13 @@ export class JobBoard extends DurableObject<Env> {
    * uploaded with it. The event is a report: a view that cannot be read
    * leaves its part empty and does not change what the runner is told.
    */
-  private async logFinished(row: JobRow, job: JobView, prefix: string, files: string[], now: number): Promise<void> {
+  private async logFinished(
+    row: JobRow, result: Extract<CompleteRequest, { job: JobView }>, prefix: string, files: string[], now: number,
+  ): Promise<void> {
+    const job = result.job;
+    // A change that failed left the result before it in place. The event reports the change.
+    const steps = result.review_restored ? (result.failed_steps ?? []) : job.steps;
+    const failed = job.status === "failed" || result.review_restored === true;
     const read = async (name: string): Promise<string | null> => {
       if (!files.includes(name)) return null;
       try {
@@ -1123,34 +1192,35 @@ export class JobBoard extends DurableObject<Env> {
         return null;
       }
     };
-    const [tasks, report] = await Promise.all([read("views/review-tasks.json"), read("views/report.json")]);
+    const [tasks, report] = failed ? [null, null] : await Promise.all([read("views/review-tasks.json"), read("views/report.json")]);
     const event = jobFinished(
       {
         jobId: row.id,
         kind: row.task_kind ?? "process",
         attempt: row.attempt,
         since: taskStart(row),
-        status: job.status,
-        failure: job.status === "failed" ? "pipeline" : null,
+        status: failed ? "failed" : job.status,
+        failure: failed ? "pipeline" : null,
+        detail: result.failure ?? null,
         classification: job.classification,
         pages: job.page_count,
-        validationCompliant: job.validation_compliant,
-        steps: job.steps,
-        stepsBefore: job.steps,
+        validationCompliant: failed ? null : job.validation_compliant,
+        steps,
+        stepsBefore: steps,
         reviewTasks: tasks === null ? [] : parseReviewTasks(tasks),
         checks: report === null ? [] : parseReportChecks(report),
       },
       now,
     );
-    logOutcome(row, event);
+    logOutcome(row, () => event);
   }
 
-  async fail(id: string, lease: string, error: string, now: number): Promise<boolean> {
+  async fail(id: string, lease: string, error: string, now: number, detail: FailureDetail | null = null): Promise<boolean> {
     const leaseHash = await sha256Hex(lease);
     const row = this.heldRow(id, leaseHash, now);
     if (row === null) return false;
     if (row.task_kind === "sync") this.retrySync(row, now);
-    else this.failRow(row, error, "runner", now);
+    else this.failRow(row, error, "runner", now, detail);
     return true;
   }
 
@@ -1165,10 +1235,10 @@ export class JobBoard extends DurableObject<Env> {
     return prior.success && OUTPUT_READY_STATUSES.includes(prior.data.status) ? prior.data : null;
   }
 
-  private failRow(row: JobRow, error: string, reason: FailureReason, now: number): void {
+  private failRow(row: JobRow, error: string, reason: FailureReason, now: number, detail: FailureDetail | null = null): void {
     guardTaskTransition(row, "end");
     const prior = this.priorResult(row);
-    const before = parseSteps(row.steps_json);
+    const before = stepsToEnd(row.steps_json);
     // The event below reports the task that failed, whichever result the job keeps.
     const steps = failSteps(before, error, now);
     if (prior === null) {
@@ -1196,41 +1266,48 @@ export class JobBoard extends DurableObject<Env> {
     this.sql.exec("UPDATE jobs SET pending_review_json = NULL WHERE id = ?", row.id);
     this.endTask(row.id, now);
     // The error is the person's message and may name their document; the
-    // event keeps only the reason.
-    const record = toRecord(row);
-    const event = jobFinished(
-      {
-        jobId: row.id,
-        kind: row.task_kind ?? "process",
-        attempt: row.attempt,
-        since: taskStart(row),
-        status: "failed",
-        failure: reason,
-        classification: record.classification,
-        pages: record.pageCount,
-        validationCompliant: null,
-        steps,
-        stepsBefore: before,
-        reviewTasks: [],
-        checks: [],
-      },
-      now,
-    );
-    logOutcome(row, event);
+    // event keeps only the reason and what the runner said led to it.
+    logOutcome(row, () => {
+      const record = toRecord(row);
+      return jobFinished(
+        {
+          jobId: row.id,
+          kind: row.task_kind ?? "process",
+          attempt: row.attempt,
+          since: taskStart(row),
+          status: "failed",
+          failure: reason,
+          detail,
+          classification: record.classification,
+          pages: record.pageCount,
+          validationCompliant: null,
+          steps,
+          stepsBefore: before,
+          reviewTasks: [],
+          checks: [],
+        },
+        now,
+      );
+    });
   }
 
   /** Requeue or fail tasks whose runner went quiet, end overdue ones, and delete old jobs. */
   override async alarm(): Promise<void> {
     const now = Date.now();
-    await this.sweep(now);
+    try {
+      await this.sweep(now);
+    } finally {
+      // Re-arm even when the sweep throws: lease recovery and retention
+      // deletion must not stop because the platform gave up retrying.
+      const remaining = z.object({ n: z.number() }).parse(this.sql.exec("SELECT (SELECT COUNT(*) FROM jobs) + (SELECT COUNT(*) FROM cleanup) + (SELECT COUNT(*) FROM uploads) + (SELECT COUNT(*) FROM notices) AS n").one()).n;
+      if (remaining > 0) await this.ctx.storage.setAlarm(now + LIMITS.sweepMs);
+    }
     await this.sendNotices(now);
-    const remaining = z.object({ n: z.number() }).parse(this.sql.exec("SELECT (SELECT COUNT(*) FROM jobs) + (SELECT COUNT(*) FROM cleanup) + (SELECT COUNT(*) FROM uploads) + (SELECT COUNT(*) FROM notices) AS n").one()).n;
-    if (remaining > 0) await this.ctx.storage.setAlarm(now + LIMITS.sweepMs);
   }
 
   /**
-   * Writes an email for everyone with something to hear about: one for the
-   * whole batch, when their last PDF ends. It goes sooner when a PDF is on hold
+   * Writes an email for everyone who asked for one and has something to hear
+   * about: one for the whole batch, when their last PDF ends. It goes sooner when a PDF is on hold
    * until they return, or when a finished one has used half its time here.
    */
   private writeNotices(now: number): void {
@@ -1268,10 +1345,12 @@ export class JobBoard extends DurableObject<Env> {
         downloadBy: downloadBy === null ? null : new Date(downloadBy).toISOString(),
         returnBy: returnBy === null ? null : new Date(returnBy).toISOString(),
       };
-      this.sql.exec("INSERT INTO notices (id, notice_json, next_at, expires) VALUES (?, ?, ?, ?)",
-        notice.requestId, JSON.stringify(notice), now, Math.min(downloadBy ?? Infinity, returnBy ?? Infinity, now + LIMITS.retentionMs));
-      this.sql.exec("UPDATE jobs SET mail = NULL WHERE owner = ? AND mail IS NOT NULL AND status IN ('complete', 'manual_remediation', 'failed')", owner);
-      this.sql.exec("UPDATE jobs SET mail = 'paused' WHERE owner = ? AND mail = 'wanted' AND task_state = 'queued' AND task_kind = 'process' AND gateway_exp < ?", owner, signInEnds);
+      this.ctx.storage.transactionSync(() => {
+        this.sql.exec("INSERT INTO notices (id, notice_json, next_at, expires) VALUES (?, ?, ?, ?)",
+          notice.requestId, JSON.stringify(notice), now, Math.min(downloadBy ?? Infinity, returnBy ?? Infinity, now + LIMITS.retentionMs));
+        this.sql.exec("UPDATE jobs SET mail = NULL WHERE owner = ? AND mail IS NOT NULL AND status IN ('complete', 'manual_remediation', 'failed')", owner);
+        this.sql.exec("UPDATE jobs SET mail = 'paused' WHERE owner = ? AND mail = 'wanted' AND task_state = 'queued' AND task_kind = 'process' AND gateway_exp < ?", owner, signInEnds);
+      });
     }
   }
 
@@ -1295,43 +1374,69 @@ export class JobBoard extends DurableObject<Env> {
   async sweep(now: number): Promise<void> {
     this.sql.exec("DELETE FROM upload_writes WHERE expires <= ?", now);
     for (const row of this.rows("SELECT * FROM jobs WHERE task_state = 'queued' AND task_kind != 'sync' AND (gateway_exp IS NULL OR gateway_exp < ?)", now + LIMITS.claimMinimumMs)) {
-      // A waiting PDF is kept for its owner's return, for as long as its file is.
-      // A change to a finished one is not: the result goes back to how it was.
-      if (row.task_kind !== "process") this.failRow(row, MESSAGES.signInEnding, "sign_in_ending", now);
-      else if (row.gateway_exp === null || row.created_at + LIMITS.waitMaxMs <= now) this.failRow(row, MESSAGES.waitedTooLong, "sign_in_ending", now);
+      this.sweepJob(row, now, () => {
+        // A waiting PDF is kept for its owner's return, for as long as its file is.
+        // A change to a finished one is not: the result goes back to how it was.
+        if (row.task_kind !== "process") this.failRow(row, MESSAGES.signInEnding, "sign_in_ending", now);
+        else if (row.gateway_exp === null || row.created_at + LIMITS.waitMaxMs <= now) this.failRow(row, MESSAGES.waitedTooLong, "sign_in_ending", now);
+      });
     }
     for (const row of this.rows("SELECT * FROM jobs WHERE task_state = 'claimed' AND (deadline IS NULL OR deadline <= ? OR lease_expires IS NULL OR lease_expires <= ?)", now, now)) {
-      if ((row.deadline ?? 0) <= now) {
-        if (row.task_kind === "sync") this.stopSync(row, now);
-        else this.failRow(row, MESSAGES.deadline, "deadline", now);
-      } else if ((row.lease_expires ?? 0) <= now) {
-        if (row.task_kind === "sync") this.retrySync(row, now);
-        else if (row.attempt < LIMITS.attempts) {
-          this.requeue(row, now);
-        } else this.failRow(row, MESSAGES.interrupted, "interrupted", now);
-      }
+      this.sweepJob(row, now, () => {
+        if ((row.deadline ?? 0) <= now) {
+          if (row.task_kind === "sync") this.stopSync(row, now);
+          else this.failRow(row, MESSAGES.deadline, "deadline", now);
+        } else if ((row.lease_expires ?? 0) <= now) {
+          if (row.task_kind === "sync") this.retrySync(row, now);
+          else if (row.attempt < LIMITS.attempts) {
+            this.requeue(row, now);
+          } else this.failRow(row, MESSAGES.interrupted, "interrupted", now);
+        }
+      });
     }
     for (const upload of this.sql.exec("SELECT id FROM uploads WHERE expires <= ?", now).toArray()) {
       const id = z.object({ id: z.string() }).parse(upload).id;
-      const state = this.sql.exec("SELECT state FROM uploads WHERE id = ?", id).toArray()[0];
-      guardUploadTransition(z.object({ state: z.string() }).parse(state).state, "abandoned");
-      this.requestCleanup(this.uploadPrefix(id), now);
-      this.sql.exec("DELETE FROM uploads WHERE id = ?", id);
-      // An upload renews its reservation while bytes arrive, so an expired
-      // one has no live writer. Its write marker would otherwise hold this
-      // cleanup, and the alarm that retries it, open for good.
-      this.sql.exec("DELETE FROM upload_writes WHERE id = ?", id);
+      this.sweepRow(id, () => {
+        const state = this.sql.exec("SELECT state FROM uploads WHERE id = ?", id).toArray()[0];
+        guardUploadTransition(z.object({ state: z.string() }).parse(state).state, "abandoned");
+        this.requestCleanup(this.uploadPrefix(id), now);
+        this.sql.exec("DELETE FROM uploads WHERE id = ?", id);
+        // An upload renews its reservation while bytes arrive, so an expired
+        // one has no live writer. Its write marker would otherwise hold this
+        // cleanup, and the alarm that retries it, open for good.
+        this.sql.exec("DELETE FROM upload_writes WHERE id = ?", id);
+      });
     }
     // A waiting PDF has no result yet to have kept long enough: its turn comes, or the sweep above ends it.
     for (const row of this.sql.exec<{ id: string }>(
       "SELECT id FROM jobs WHERE updated_at <= ? AND NOT (COALESCE(task_state, '') = 'queued' AND task_kind != 'sync')", now - LIMITS.retentionMs,
     ).toArray()) {
-      this.requestCleanup(`jobs/${row.id}/`, now);
-      this.sql.exec("DELETE FROM completions WHERE job_id = ?", row.id);
-      this.sql.exec("DELETE FROM jobs WHERE id = ?", row.id);
-      this.sql.exec("DELETE FROM artifact_attempts WHERE job_id = ?", row.id);
+      this.sweepRow(row.id, () => {
+        this.requestCleanup(`jobs/${row.id}/`, now);
+        this.sql.exec("DELETE FROM completions WHERE job_id = ?", row.id);
+        this.sql.exec("DELETE FROM jobs WHERE id = ?", row.id);
+        this.sql.exec("DELETE FROM artifact_attempts WHERE job_id = ?", row.id);
+      });
     }
+    const waiting = this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM jobs WHERE task_state = 'queued'").one().n;
+    if (waiting > 0 && !this.runnerAtWork(now)) console.error(JSON.stringify({ event: "no_runner", waiting }));
     await this.cleanFiles(now);
+  }
+
+  /** One row's part of the sweep, all or nothing. A row that can't be handled must not stop the sweep for everyone. */
+  private sweepRow(id: string, work: () => void): boolean {
+    try {
+      this.ctx.storage.transactionSync(work);
+      return true;
+    } catch (error) {
+      console.error(`Sweep could not handle ${id}: ${String(error)}`);
+      return false;
+    }
+  }
+
+  /** As `sweepRow`, for a job: one that can't be handled is retired, as at claim. */
+  private sweepJob(row: JobRow, now: number, work: () => void): void {
+    if (!this.sweepRow(row.id, work)) this.sweepRow(row.id, () => this.failRow(row, MESSAGES.inconsistent, "runner", now));
   }
 
   /** Back to the line, in the place it had: an interruption costs nobody their turn. */
@@ -1373,9 +1478,9 @@ export class JobBoard extends DurableObject<Env> {
 type ViewSummary = Pick<JobView, "classification" | "ocr_language" | "page_count" | "validation_compliant">;
 
 /** Reporting cannot turn a committed outcome into a failed operation. */
-function logOutcome(row: JobRow, event: ReturnType<typeof jobFinished>): void {
+function logOutcome(row: JobRow, event: () => ReturnType<typeof jobFinished>): void {
   try {
-    console.log(JSON.stringify({ ...event, attempt_id: row.lease_hash, result_id: row.lease_hash === null ? null : `${row.id}/${row.lease_hash}/result` }));
+    console.log(JSON.stringify({ ...event(), attempt_id: row.lease_hash, result_id: row.lease_hash === null ? null : `${row.id}/${row.lease_hash}/result` }));
   } catch {
     return;
   }

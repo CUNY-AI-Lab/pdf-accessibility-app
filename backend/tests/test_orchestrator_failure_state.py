@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models import Base, Job, JobStep
 from app.pipeline import orchestrator
+from app.pipeline.validator import ValidationResult
 from app.services.llm_client import ModelAccessRefused, job_model_access
 
 
@@ -15,15 +16,6 @@ class _RecordingJobManager:
 
     def emit_progress(self, job_id: str, **event_data):
         self.events.append({"job_id": job_id, **event_data})
-
-
-def _pretend_audit(**overrides):
-    return {
-        "applied": False,
-        "applied_count": 0,
-        "llm_usage": orchestrator._empty_llm_usage(),
-        **overrides,
-    }
 
 
 @pytest.mark.asyncio
@@ -39,59 +31,14 @@ async def test_tagging_failure_marks_active_step_failed(tmp_path, monkeypatch):
     output_pdf = tmp_path / "accessible_sample.pdf"
 
     async def _fake_validate_pdf(**_kwargs):
-        return SimpleNamespace(compliant=True, violations=[], raw_report={"report": {}})
+        return ValidationResult(compliant=True, raw_report={"report": {}})
 
     async def _fake_tag_pdf(**_kwargs):
         raise RuntimeError("tagger exploded")
 
-    async def _fake_grounded_text(**kwargs):
-        return kwargs["structure_json"], _pretend_audit(applied_code_text_count=0)
-
-    async def _fake_table_intelligence(**kwargs):
-        return kwargs["structure_json"], _pretend_audit(
-            confirmed_count=0,
-            set_headers_count=0,
-        )
-
-    async def _fake_widget_rationalization(**kwargs):
-        return kwargs["working_pdf"], _pretend_audit()
-
-    async def _fake_form_intelligence(**kwargs):
-        return kwargs["working_pdf"], _pretend_audit()
-
     monkeypatch.setattr(orchestrator, "validate_pdf", _fake_validate_pdf)
     monkeypatch.setattr(orchestrator, "tag_pdf", _fake_tag_pdf)
     monkeypatch.setattr(orchestrator, "get_output_path", lambda *_args: output_pdf)
-    monkeypatch.setattr(
-        orchestrator,
-        "_apply_pretag_grounded_text_resolutions",
-        _fake_grounded_text,
-    )
-    monkeypatch.setattr(
-        orchestrator,
-        "_apply_pretag_table_intelligence",
-        _fake_table_intelligence,
-    )
-    monkeypatch.setattr(
-        orchestrator,
-        "_apply_pretag_widget_rationalization",
-        _fake_widget_rationalization,
-    )
-    monkeypatch.setattr(
-        orchestrator,
-        "_apply_pretag_form_intelligence",
-        _fake_form_intelligence,
-    )
-    monkeypatch.setattr(
-        orchestrator,
-        "docling_pretag_ambiguity_router",
-        lambda **_kwargs: {
-            "plan": {},
-            "table_targets": [],
-            "widget_targets": [],
-            "form_targets": [],
-        },
-    )
 
     job_manager = _RecordingJobManager()
     settings = SimpleNamespace(
@@ -163,7 +110,7 @@ async def test_refused_model_access_fails_the_job_before_tagging(tmp_path, monke
     tagged: list[object] = []
 
     async def _fake_validate_pdf(**_kwargs):
-        return SimpleNamespace(compliant=True, violations=[], raw_report={"report": {}})
+        return ValidationResult(compliant=True, raw_report={"report": {}})
 
     async def _fake_tag_pdf(**kwargs):
         tagged.append(kwargs)

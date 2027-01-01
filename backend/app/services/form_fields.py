@@ -34,10 +34,6 @@ def _resolve_dictionary(obj: Any) -> pikepdf.Dictionary | None:
     return obj if isinstance(obj, pikepdf.Dictionary) else None
 
 
-def _resolve_array(obj: Any) -> pikepdf.Array | None:
-    return obj if isinstance(obj, pikepdf.Array) else None
-
-
 def _normalize_text(value: Any) -> str:
     return " ".join(str(value or "").split())
 
@@ -148,6 +144,17 @@ def field_value(annotation: pikepdf.Dictionary) -> str:
     }
     given = map(pdf_text, value if isinstance(value, pikepdf.Array) else [value])
     return _normalize_text(", ".join(shown.get(one, one) for one in given))
+
+
+def field_state(annotation: pikepdf.Dictionary, kind: str) -> str:
+    """What a screen reader says of a field, of a kind from spoken_field, that
+    holds no words: that a box is checked or not, or that nothing is typed or
+    chosen."""
+    if kind in {"checkbox", "radio button"}:
+        return "not checked" if annotation.get("/AS", "/Off") == "/Off" else "checked"
+    if kind in {"text field", "combo box", "list box"} and not field_value(annotation):
+        return "blank"
+    return ""
 
 
 def is_technical_field_name(value: str) -> bool:
@@ -314,172 +321,3 @@ def extract_widget_fields(pdf_path: Path) -> list[dict[str, Any]]:
                 }
             )
     return fields
-
-
-def apply_field_accessible_names(
-    *,
-    input_pdf: Path,
-    output_pdf: Path,
-    labels_by_review_id: dict[str, str],
-) -> list[str]:
-    normalized_labels = {
-        str(review_id).strip(): _normalize_text(label)
-        for review_id, label in labels_by_review_id.items()
-        if str(review_id).strip() and _normalize_text(label)
-    }
-    if not normalized_labels:
-        output_pdf.write_bytes(input_pdf.read_bytes())
-        return []
-
-    applied: list[str] = []
-    with pikepdf.Pdf.open(input_pdf) as pdf:
-        for entry in _iter_widget_field_entries(pdf):
-            review_id = str(entry["field_review_id"])
-            label = normalized_labels.get(review_id)
-            if not label:
-                continue
-            widget_target = entry["_widget"]
-            field_targets = [
-                target
-                for target in entry.get("_field_entries", [])
-                if isinstance(target, pikepdf.Dictionary)
-            ]
-            # A label for one of several widgets of a field, such as a radio
-            # option, names that widget only, not the group.
-            group = kid_widget_field(widget_target)
-            group_widgets = _resolve_array(group.get("/Kids")) if group is not None else None
-            if group_widgets is not None and len(group_widgets) > 1:
-                field_targets = []
-            try:
-                for field_target in field_targets:
-                    field_target["/TU"] = pikepdf.String(label)
-                widget_target["/TU"] = pikepdf.String(label)
-                applied.append(review_id)
-            except Exception:
-                continue
-        pdf.save(output_pdf)
-    return applied
-
-
-def _same_pdf_object(left: Any, right: Any) -> bool:
-    left_objgen = getattr(left, "objgen", None)
-    right_objgen = getattr(right, "objgen", None)
-    if (
-        isinstance(left_objgen, tuple)
-        and len(left_objgen) == 2
-        and isinstance(right_objgen, tuple)
-        and len(right_objgen) == 2
-    ):
-        return left_objgen == right_objgen
-    return left is right
-
-
-def _remove_object_from_array(container: pikepdf.Array | None, target: Any) -> bool:
-    if not isinstance(container, pikepdf.Array):
-        return False
-    removed_indexes = [
-        idx for idx, item in enumerate(container) if _same_pdf_object(item, target)
-    ]
-    for idx in reversed(removed_indexes):
-        del container[idx]
-    return bool(removed_indexes)
-
-
-def _field_parent(field: pikepdf.Dictionary) -> pikepdf.Dictionary | None:
-    parent = field.get("/Parent")
-    return parent if isinstance(parent, pikepdf.Dictionary) else None
-
-
-def _remove_field_from_tree(
-    *,
-    field: pikepdf.Dictionary,
-    root_fields: pikepdf.Array | None,
-) -> bool:
-    removed = False
-    parent = _field_parent(field)
-    if parent is not None:
-        kids = _resolve_array(parent.get("/Kids"))
-        removed = _remove_object_from_array(kids, field)
-        if removed and isinstance(kids, pikepdf.Array):
-            if len(kids) > 0:
-                return True
-            try:
-                del parent["/Kids"]
-            except Exception:
-                pass
-            _remove_field_from_tree(field=parent, root_fields=root_fields)
-        return removed
-    return _remove_object_from_array(root_fields, field)
-
-
-def _cleanup_empty_acroform(pdf: pikepdf.Pdf) -> None:
-    acroform = _resolve_dictionary(pdf.Root.get("/AcroForm"))
-    if not isinstance(acroform, pikepdf.Dictionary):
-        return
-    fields = _resolve_array(acroform.get("/Fields"))
-    if isinstance(fields, pikepdf.Array) and len(fields) > 0:
-        return
-    try:
-        del pdf.Root["/AcroForm"]
-    except Exception:
-        pass
-
-
-def remove_widget_fields(
-    *,
-    input_pdf: Path,
-    output_pdf: Path,
-    review_ids_to_remove: set[str] | list[str] | tuple[str, ...],
-) -> list[str]:
-    normalized_ids = {
-        str(review_id).strip()
-        for review_id in review_ids_to_remove
-        if str(review_id).strip()
-    }
-    if not normalized_ids:
-        output_pdf.write_bytes(input_pdf.read_bytes())
-        return []
-
-    applied: list[str] = []
-    with pikepdf.Pdf.open(input_pdf) as pdf:
-        entries = list(_iter_widget_field_entries(pdf))
-        acroform = _resolve_dictionary(pdf.Root.get("/AcroForm"))
-        root_fields = (
-            _resolve_array(acroform.get("/Fields"))
-            if isinstance(acroform, pikepdf.Dictionary)
-            else None
-        )
-
-        for entry in entries:
-            review_id = str(entry.get("field_review_id") or "").strip()
-            if review_id not in normalized_ids:
-                continue
-
-            page_number = entry.get("page")
-            if not isinstance(page_number, int) or page_number <= 0 or page_number > len(pdf.pages):
-                continue
-
-            page = pdf.pages[page_number - 1]
-            widget = entry.get("_widget")
-            if not isinstance(widget, pikepdf.Dictionary):
-                continue
-
-            annots = _resolve_array(page.get("/Annots"))
-            _remove_object_from_array(annots, widget)
-            if isinstance(annots, pikepdf.Array) and len(annots) == 0:
-                try:
-                    del page["/Annots"]
-                except Exception:
-                    pass
-
-            terminal_field = entry.get("_field")
-            if isinstance(terminal_field, pikepdf.Dictionary):
-                _remove_field_from_tree(field=terminal_field, root_fields=root_fields)
-            else:
-                _remove_field_from_tree(field=widget, root_fields=root_fields)
-
-            applied.append(review_id)
-
-        _cleanup_empty_acroform(pdf)
-        pdf.save(output_pdf)
-    return applied

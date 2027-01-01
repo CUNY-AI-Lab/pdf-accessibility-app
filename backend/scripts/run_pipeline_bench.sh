@@ -2,8 +2,8 @@
 # Run pipeline_bench.py over one benchmark subset in parallel containers, with
 # structure from a docling-serve on the host (DOCLING_SERVE_URL, as in
 # production).
-#   run_pipeline_bench.sh <candidate> <subset> [--image <name>] [--worktree]
-#     [--gateway-ocr] [--llm <model>] [--cassette-mode <mode>] [--shards N]
+#   run_pipeline_bench.sh <candidate> <subset> --llm <model> [--image <name>]
+#     [--worktree] [--gateway-ocr] [--cassette-mode <mode>] [--shards N]
 #     [--docling-device <device>] [--no-docling-cache]
 # The pipeline runs in pdf-a11y-eval:branch, the production image's recipe
 # built from this checkout:
@@ -15,13 +15,12 @@
 #                leak into a running bench) in that image.
 # --gateway-ocr  recognizes text through the CAIL Gateway (OCR_ENGINE=gateway),
 #                with the key from the Keychain item "cail-gateway".
-# --llm          turns the app's AI steps on with that Gateway model; model
-#                calls go through a cassette in data/eval/cache/llm-cassette,
+# --llm          the Gateway model that fixes and checks the pages; its calls
+#                go through a cassette in data/eval/cache/llm-cassette,
 #                replayed where it has them (--cassette-mode record|replay|strict).
 # --docling-device  the device docling-serve runs on, for capture.json.
-# Without --llm no model is reachable and the AI steps fail at once, so runs
-# compare the deterministic pipeline. Conversions are cached by PDF bytes,
-# request options and Docling version in data/eval/cache/docling-serve.
+# Conversions are cached by PDF bytes, request options and Docling version in
+# data/eval/cache/docling-serve.
 set -euo pipefail
 candidate=$1 subset=$2
 shift 2
@@ -60,26 +59,14 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-# The Gateway key goes to the containers only when they call the Gateway.
-if [ -n "$gateway_ocr" ] || [ -n "$llm" ]; then
-  LLM_API_KEY=$(security find-generic-password -s cail-gateway -w)
-  export LLM_API_KEY
-  env+=(-e LLM_API_KEY)
-fi
+[ -n "$llm" ] || { echo "name the model that fixes the pages: --llm <model>" >&2; exit 2; }
+LLM_API_KEY=$(security find-generic-password -s cail-gateway -w)
+export LLM_API_KEY
+env+=(-e LLM_API_KEY -e "LLM_BASE_URL=$gateway" -e "LLM_MODEL=$llm")
 [ -n "$gateway_ocr" ] && env+=(-e OCR_ENGINE=gateway)
 bench_args=(--bench-dir /bench --candidate "$candidate" --subsets "$subset")
 [ -n "$docling_cache" ] && bench_args+=(--docling-cache /cache/docling-serve)
-if [ -n "$llm" ]; then
-  env+=(-e "LLM_BASE_URL=$gateway" -e "LLM_MODEL=$llm" -e BENCH_AI_STEPS="$llm")
-  bench_args+=(--cassette /cache/llm-cassette --cassette-mode "$cassette_mode")
-else
-  # With Gateway OCR the AI steps reach the Gateway but name no model it
-  # serves, so they fail at once; otherwise nothing listens at the address.
-  base_url=http://127.0.0.1:9/v1
-  [ -n "$gateway_ocr" ] && base_url=$gateway
-  env+=(-e "LLM_BASE_URL=$base_url" -e LLM_MODEL=ai-steps-off -e LLM_MAX_RETRIES=0
-    -e BENCH_AI_STEPS=off)
-fi
+bench_args+=(--cassette /cache/llm-cassette --cassette-mode "$cassette_mode")
 # The commit of the app code that runs: the image's, or this checkout's.
 revision='{{index .Config.Labels "org.opencontainers.image.revision"}}'
 commit=$(docker image inspect -f "$revision" "$image")

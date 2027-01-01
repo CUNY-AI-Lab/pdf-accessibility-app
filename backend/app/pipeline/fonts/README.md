@@ -188,8 +188,7 @@ outlines and hints are kept. The fonts Acrobat's OCR generates for
 recognized text on scanned pages (`*Times New Roman-18786` and the like) give
 some glyphs a negative program advance and record 0 in `/W`. veraPDF reads a
 program advance of exactly -1 as a missing glyph and compares `/DW` instead,
-so copying program advances into `/W` (what the OCR lanes'
-`_sync_pdf_cid_cff_widths` does) cannot clear those glyphs.
+so copying program advances into `/W` cannot clear those glyphs.
 
 ### Invisible OCR fonts
 

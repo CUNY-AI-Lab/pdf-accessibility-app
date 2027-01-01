@@ -42,25 +42,15 @@ Covered areas include:
 Primary implementation:
 - [backend/app/pipeline/orchestrator.py](backend/app/pipeline/orchestrator.py)
 - [backend/app/services/page_intelligence.py](backend/app/services/page_intelligence.py)
-- [backend/app/services/intelligence_pages.py](backend/app/services/intelligence_pages.py)
+- [backend/app/services/model_led_remediation.py](backend/app/services/model_led_remediation.py)
 
-### Semantic adjudication for hard regions
+### A model works on every page
 
-Hard semantic decisions are now grounded against multiple evidence sources and routed through structured outputs from an open-weight vision model on the CAIL Gateway.
-
-Current semantic-unit families:
-- suspicious text blocks
-- tables
-- forms
-- figures
-- TOC groups
-- complex reading-order pages
-
-This is the main product differentiator: the app no longer treats all semantic ambiguity as a pure heuristic problem.
+An open-weight vision model on the CAIL Gateway decides reading order, headings, lists, tables, form labels, figure descriptions, title and bookmarks. It gets the page's picture and what a screen reader would say, and changes the tags with tools. Each page is then read back against its picture twice.
 
 Primary implementation:
-- [backend/app/services/semantic_units.py](backend/app/services/semantic_units.py)
-- [backend/app/services/intelligence_semantics.py](backend/app/services/intelligence_semantics.py)
+- [backend/app/services/model_led_remediation.py](backend/app/services/model_led_remediation.py)
+- [docs/model-led-harness.md](docs/model-led-harness.md)
 
 ### Forms
 
@@ -107,9 +97,7 @@ What is still partial:
 ### Reading order on complex layouts
 
 What is strong:
-- page/block-level semantic adjudication
-- model reading-order decisions on hard pages
-- deterministic structure apply paths before tagging
+- the model sets each page's reading order, and the page is read back against its picture
 
 What is still partial:
 - multi-column pages with dense sidebars or callouts

@@ -168,19 +168,26 @@ Design (2026-10-27), in [architecture.md](architecture.md#version-2):
   job's state (its SQLite file and working files) for later re-runs. The
   Worker serves them; it does not re-implement the pipeline's response code.
 - **Review actions:** undo, revise, and edit queue a `review` task that
-  re-runs tagging, as in v1. Keep and resolve change the status at once in
-  the Durable Object and queue a `sync` task that re-renders the views and
-  report with the new statuses.
+  re-runs tagging, as in v1. Keep, resolve, and reopen change the status at
+  once in the Durable Object and queue a `sync` task that re-renders the views
+  and report with the new statuses. A `sync` changes neither the PDF nor the
+  job's `updated_at`, which edits quote to say which output they were written
+  for, so it never makes a draft out of date. Resolving is a person's note: it
+  leaves the job in `manual_remediation`, and `issues_resolved` says when every
+  blocking issue has one. A runner that can't reopen fails such a `sync`, so
+  release the runner before the Worker.
 - **Limits and deadlines:** uploads stream to R2 one file per request (100
   MB); the page and image preflight runs on the runner before any work. A
   job's models may work until the earlier of three hours after claim and its
   Gateway leg's expiry less ten minutes, and its deadline is an hour after
   that, to finish the file; the Worker refuses to queue work when the
-  leg has under an hour left. Leases last three minutes and are renewed by
-  progress; a job whose host disappears is retried once, then failed. Up to 50
-  files a person wait in one line and take turns with other people's (see
-  "The line" in `architecture.md`). Finished jobs and files are deleted 48
-  hours after the last change, with an R2 lifecycle rule as a backstop.
+  leg has under an hour left, and signing in again only helps after signing
+  out, because Doorway otherwise returns the session it still has. Leases last
+  three minutes and are renewed by progress; a job whose host disappears is
+  retried once, then failed. Up to 50 files a person wait in one line and take
+  turns with other people's (see "The line" in `architecture.md`). Finished
+  jobs and files are deleted 48 hours after the last change, with an R2
+  lifecycle rule as a backstop.
 - **Callers and receivers, in deployment order:** (1) Worker
   `cail-pdf-accessibility` with its R2 bucket, Durable Object, `GATEWAY`
   binding, identity JWKS, and runner token; (2) the runner and docling-serve

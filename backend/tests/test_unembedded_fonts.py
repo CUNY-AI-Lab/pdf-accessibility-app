@@ -13,6 +13,7 @@ import pikepdf
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.orm import selectinload
 
 from app.models import AltTextEntry, Base, Job, JobStep, ReviewTask
 from app.pipeline import orchestrator
@@ -129,28 +130,9 @@ async def _process(tmp_path: Path, monkeypatch) -> tuple[Job, list[ReviewTask], 
         return {"lane": kwargs["lane"], "attempted": True, "success": False,
                 "error": "No embeddable local fonts were found"}
 
-    async def same_structure(**kwargs):
-        return kwargs["structure_json"], {"applied": False, "llm_usage": orchestrator._empty_llm_usage()}
-
-    async def same_pdf(**kwargs):
-        return kwargs["working_pdf"], {"applied": False, "llm_usage": orchestrator._empty_llm_usage()}
-
-    async def no_structure_changes(*, review_tasks, structure_json, **_kwargs):
-        return review_tasks, structure_json, []
-
     monkeypatch.setattr(orchestrator, "validate_pdf", held)
     monkeypatch.setattr(orchestrator, "_attempt_font_lane", no_program)
     monkeypatch.setattr(orchestrator, "get_output_path", lambda _job_id, name: tmp_path / name)
-    monkeypatch.setattr(orchestrator, "_apply_pretag_grounded_text_resolutions", same_structure)
-    monkeypatch.setattr(orchestrator, "_apply_pretag_table_intelligence", same_structure)
-    monkeypatch.setattr(orchestrator, "_apply_pretag_widget_rationalization", same_pdf)
-    monkeypatch.setattr(orchestrator, "_apply_pretag_form_intelligence", same_pdf)
-    monkeypatch.setattr(orchestrator, "auto_apply_structure_tasks", no_structure_changes)
-    monkeypatch.setattr(
-        orchestrator,
-        "docling_pretag_ambiguity_router",
-        lambda **_kwargs: {"plan": {}, "table_targets": [], "widget_targets": [], "form_targets": []},
-    )
     settings = SimpleNamespace(
         verapdf_path="verapdf", verapdf_flavour="ua1", subprocess_timeout_validation=30,
         auto_apply_llm_font_map=False,
@@ -173,7 +155,7 @@ async def _process(tmp_path: Path, monkeypatch) -> tuple[Job, list[ReviewTask], 
             "job-1", db, settings, SimpleNamespace(emit_progress=lambda *_a, **_k: None),
             working_pdf=source, structure_json=structure,
         )
-        job = await db.get(Job, "job-1")
+        job = await db.get(Job, "job-1", options=[selectinload(Job.steps)])
         tasks = list((await db.scalars(select(ReviewTask).where(ReviewTask.job_id == "job-1"))).all())
         step = await db.scalar(
             select(JobStep).where(JobStep.job_id == "job-1", JobStep.step_name == "validation")

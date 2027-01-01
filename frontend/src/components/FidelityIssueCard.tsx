@@ -1,13 +1,14 @@
 import type { ReviewTask } from "../types";
-import { pagePreviewUrl, previewHighlights, previewPagesForTask } from "../pages/reviewHelpers";
+import { pagePreviewUrl, previewHighlights, previewPagesForTask, suspiciousWords, taskDetail } from "../pages/reviewHelpers";
 import PreviewImage from "./PreviewImage";
 
 interface FidelityIssueCardProps {
   jobId: string;
   task: ReviewTask;
-  onResolve?: (taskId: number) => void;
-  resolving?: boolean;
-  disabled?: boolean;
+  /** Marks it as resolved, or puts it back. */
+  onMark: () => void;
+  marking: boolean;
+  disabled: boolean;
 }
 
 function num(task: ReviewTask, key: string): number {
@@ -36,7 +37,7 @@ function strList(task: ReviewTask, key: string): string[] {
 function Stat({ label, value }: { label: string; value: string | number }) {
   return (
     <div>
-      <dt className="text-xs font-medium uppercase tracking-wide text-ink-muted">{label}</dt>
+      <dt className="text-xs font-medium text-ink-muted">{label}</dt>
       <dd className="mt-0.5 text-sm text-ink">{value}</dd>
     </div>
   );
@@ -46,17 +47,15 @@ function ContentFidelityDetails({ task }: { task: ReviewTask }) {
   const similarity = num(task, "similarity");
   const lengthRatio = num(task, "length_ratio");
   const outputChars = num(task, "output_chars");
-  const containment = num(task, "containment");
   const preservation = num(task, "preservation");
-  const hasStats = similarity > 0 || lengthRatio > 0 || outputChars > 0 || containment > 0 || preservation > 0;
+  const hasStats = similarity > 0 || lengthRatio > 0 || outputChars > 0 || preservation > 0;
   if (!hasStats) return null;
   return (
     <dl className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-      {containment > 0 && <Stat label="Text containment" value={`${Math.round(containment)}%`} />}
-      {preservation > 0 && <Stat label="Text preservation" value={pct(preservation)} />}
-      {similarity > 0 && <Stat label="Text similarity" value={pct(similarity)} />}
-      {lengthRatio > 0 && <Stat label="Length ratio" value={lengthRatio.toFixed(2)} />}
-      {outputChars > 0 && <Stat label="Output characters" value={outputChars.toLocaleString()} />}
+      {preservation > 0 && <Stat label="Characters unchanged" value={pct(preservation)} />}
+      {similarity > 0 && <Stat label="Match with the original" value={pct(similarity)} />}
+      {lengthRatio > 0 && <Stat label="Length compared with the original" value={lengthRatio.toFixed(2)} />}
+      {outputChars > 0 && <Stat label="Characters in the new PDF" value={outputChars.toLocaleString()} />}
     </dl>
   );
 }
@@ -68,9 +67,9 @@ function ReadingOrderDetails({ task }: { task: ReviewTask }) {
   if (!hitRate && !orderRate) return null;
   return (
     <dl className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-      {hitRate > 0 && <Stat label="Fragment hit rate" value={pct(hitRate)} />}
-      {orderRate > 0 && <Stat label="Order preservation" value={pct(orderRate)} />}
-      {fragments > 0 && <Stat label="Fragments tested" value={fragments} />}
+      {hitRate > 0 && <Stat label="Text samples found" value={pct(hitRate)} />}
+      {orderRate > 0 && <Stat label="Samples in order" value={pct(orderRate)} />}
+      {fragments > 0 && <Stat label="Samples tested" value={fragments} />}
     </dl>
   );
 }
@@ -84,9 +83,9 @@ function TableSemanticsDetails({ task }: { task: ReviewTask }) {
   if (!detected && !complexTables) return null;
   return (
     <dl className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-      {detected > 0 && <Stat label="Tables detected" value={detected} />}
+      {detected > 0 && <Stat label="Tables found" value={detected} />}
       {tagged > 0 && <Stat label="Tables tagged" value={tagged} />}
-      {coverage > 0 && <Stat label="Coverage" value={pct(coverage)} />}
+      {coverage > 0 && <Stat label="Share tagged" value={pct(coverage)} />}
       {complexTables > 0 && <Stat label="Complex tables" value={complexTables} />}
       {riskScore > 0 && <Stat label="Risk score" value={riskScore.toFixed(1)} />}
     </dl>
@@ -101,8 +100,8 @@ function FormSemanticsDetails({ task }: { task: ReviewTask }) {
   return (
     <dl className="grid grid-cols-2 sm:grid-cols-3 gap-3">
       <Stat label="Form fields" value={fieldCount} />
-      {missingLabels > 0 && <Stat label="Missing labels" value={missingLabels} />}
-      {weakLabels > 0 && <Stat label="Weak labels" value={weakLabels} />}
+      {missingLabels > 0 && <Stat label="Fields without a label" value={missingLabels} />}
+      {weakLabels > 0 && <Stat label="Fields with an unclear label" value={weakLabels} />}
     </dl>
   );
 }
@@ -138,76 +137,38 @@ function MetadataPanel({ task }: { task: ReviewTask }) {
 
 const TASK_TYPE_LABELS: Record<string, string> = {
   content_fidelity: "Content",
-  reading_order: "Reading Order",
+  reading_order: "Reading order",
   table_semantics: "Tables",
   form_semantics: "Forms",
   font_text_fidelity: "Fonts",
   alt_text: "Images",
+  figure_semantics: "Images",
+  annotation_description: "Links",
 };
 
-const SUGGESTED_ACTION_LABELS: Record<string, string> = {
-  mark_decorative: "Hide this content from screen readers (mark as decorative)",
-  manual_only: "Review manually in an external tool like Adobe Acrobat Pro",
-  artifact_if_decorative: "Hide this content from screen readers if it is decorative",
-  actualtext_candidate: "Replace the garbled text with the correct readable text",
-  font_map_candidate: "Fix the font encoding so characters display correctly",
-};
-
-function suggestedActionLabel(action: string): string {
-  return SUGGESTED_ACTION_LABELS[action] ?? "Review manually";
-}
-
-/** Plain-language explanation of what was found, drawn from LLM analysis metadata. */
-function WhatWeFound({ task }: { task: ReviewTask }) {
-  const summary = task.metadata?.llm_summary as string | undefined;
-  const confidence = task.metadata?.llm_confidence as string | undefined;
-  const blocks = task.metadata?.flagged_blocks as Array<Record<string, unknown>> | undefined;
-
-  if (!summary && !blocks?.length) return null;
-
-  // Get the first block's suggested action for the recommendation
-  const firstBlock = blocks?.[0];
-  const suggestedAction = firstBlock?.suggested_action as string | undefined;
-
+function SuspiciousWords({ task }: { task: ReviewTask }) {
+  const words = suspiciousWords(task);
+  if (words.length === 0) return null;
   return (
-    <div className="mt-4 rounded-lg border border-ink/8 bg-white/70 px-4 py-3 space-y-3">
-      <div>
-        <h4 className="text-xs font-semibold uppercase tracking-wide text-ink-muted mb-1">
-          What we found
-        </h4>
-        <p className="text-sm text-ink leading-relaxed">
-          {summary}
-        </p>
-      </div>
-
-      {suggestedAction && (
-        <div>
-          <h4 className="text-xs font-semibold uppercase tracking-wide text-ink-muted mb-1">
-            Suggested fix
-          </h4>
-          <p className="text-sm text-ink">
-            {suggestedActionLabel(suggestedAction)}
-          </p>
-        </div>
-      )}
-
-      {confidence && (
-        <p className="text-xs text-ink-muted">
-          Confidence: <span className="font-medium">{confidence}</span>
-        </p>
-      )}
-    </div>
+    <ul className="mt-4 space-y-3 rounded-lg border border-line bg-page px-4 py-3 text-sm text-ink wrap-anywhere">
+      {words.map(({ page, stored, printed }, index) => (
+        <li key={index}>
+          <p>Page {page}, a screen reader reads: “{stored}”</p>
+          <p>On the page it looks like: “{printed}”</p>
+        </li>
+      ))}
+    </ul>
   );
 }
 
-export default function FidelityIssueCard({ jobId, task, onResolve, resolving, disabled }: FidelityIssueCardProps) {
+export default function FidelityIssueCard({ jobId, task, onMark, marking, disabled }: FidelityIssueCardProps) {
   const previewPages = previewPagesForTask(task);
   const pagesToCheck = pages(task);
   const isResolved = task.status === "resolved";
   const hasMetadata = (() => {
     switch (task.task_type) {
       case "content_fidelity":
-        return num(task, "similarity") > 0 || num(task, "length_ratio") > 0 || num(task, "output_chars") > 0 || num(task, "containment") > 0 || num(task, "preservation") > 0;
+        return num(task, "similarity") > 0 || num(task, "length_ratio") > 0 || num(task, "output_chars") > 0 || num(task, "preservation") > 0;
       case "reading_order":
         return num(task, "hit_rate") > 0 || num(task, "order_rate") > 0;
       case "table_semantics":
@@ -220,38 +181,32 @@ export default function FidelityIssueCard({ jobId, task, onResolve, resolving, d
         return false;
     }
   })();
-  const typeLabel = TASK_TYPE_LABELS[task.task_type] ?? "Fidelity";
+  const typeLabel = TASK_TYPE_LABELS[task.task_type] ?? "Content";
 
   const severityBadge = isResolved ? (
-    <span className="rounded-full bg-success-light px-2 py-1 text-[11px] font-medium text-success">
+    <span className="rounded-full bg-success-light px-2 py-1 text-xs font-medium text-success">
       Resolved
     </span>
   ) : task.blocking ? (
-    <span className="rounded-full bg-error-light px-2 py-1 text-[11px] font-medium text-error">
-      Needs Fix
+    <span className="rounded-full bg-error-light px-2 py-1 text-xs font-medium text-error">
+      Needs fixes
     </span>
   ) : (
-    <span className="rounded-full bg-warning-light px-2 py-1 text-[11px] font-medium text-warning">
-      Advisory
+    <span className="rounded-full bg-warning-light px-2 py-1 text-xs font-medium text-warning">
+      Optional
     </span>
   );
 
   return (
-    <div className={`rounded-xl border p-5 transition-opacity ${
-      isResolved
-        ? "border-ink/6 bg-cream/50 opacity-60"
-        : task.blocking
-          ? "border-error/20 bg-error-light/5"
-          : "border-ink/6 bg-cream"
-    }`}>
+    <div className={`card p-5 ${task.blocking && !isResolved ? "border-error/40" : ""}`}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 flex-1 basis-48 wrap-anywhere">
-          <h3 id={`task-${task.id}`} tabIndex={-1} className="font-display text-lg text-ink">{task.title}</h3>
-          <p className="mt-1 text-sm text-ink-light">{task.detail}</p>
+          <h3 id={`task-${task.id}`} tabIndex={-1} className="text-lg">{task.title}</h3>
+          <p className="mt-1 text-sm text-ink">{taskDetail(task)}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {severityBadge}
-          <span className="rounded-full bg-paper-warm px-2 py-1 text-[11px] text-ink-muted">
+          <span className="rounded-full bg-tint px-2 py-1 text-xs text-ink-muted">
             {typeLabel}
           </span>
         </div>
@@ -275,52 +230,45 @@ export default function FidelityIssueCard({ jobId, task, onResolve, resolving, d
         </div>
       )}
 
-      <WhatWeFound task={task} />
+      <SuspiciousWords task={task} />
 
       {(hasMetadata || pagesToCheck.length > 0) && (
-        <div className="mt-4 rounded-lg border border-ink/8 bg-white/70 px-3 py-3 space-y-3">
+        <div className="mt-4 rounded-lg border border-line bg-page px-3 py-3 space-y-3">
           {hasMetadata && <MetadataPanel task={task} />}
           {pagesToCheck.length > 0 && (
-            <p className="text-xs font-medium uppercase tracking-wide text-ink-muted">
+            <p className="text-xs font-medium text-ink-muted">
               Pages to check: {pagesToCheck.join(", ")}
             </p>
           )}
         </div>
       )}
 
-      {!isResolved && onResolve && (
-        <div className="mt-4 flex items-center gap-3">
-          <button
-            type="button"
-            id={`resolve-${task.id}`}
-            aria-labelledby={`resolve-${task.id} task-${task.id}`}
-            onClick={() => onResolve(task.id)}
-            disabled={resolving || disabled}
-            className="
-              inline-flex items-center gap-1.5 rounded-lg
-              border border-ink/15 bg-white px-3.5 py-2
-              text-sm font-medium text-ink
-              hover:bg-cream hover:border-ink/25
-              disabled:opacity-50 disabled:cursor-not-allowed
-              transition-colors
-            "
-          >
-            {resolving ? (
-              <>
-                <svg aria-hidden="true" className="animate-spin w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path d="M12 2a10 10 0 0 1 10 10" strokeLinecap="round" />
-                </svg>
-                Resolving...
-              </>
-            ) : (
-              "Mark as Resolved"
-            )}
-          </button>
+      <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2">
+        <button
+          type="button"
+          id={`mark-${task.id}`}
+          aria-labelledby={`mark-${task.id} task-${task.id}`}
+          onClick={onMark}
+          disabled={marking || disabled}
+          className="btn btn-secondary"
+        >
+          {marking ? (
+            <>
+              <svg aria-hidden="true" className="animate-spin w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M12 2a10 10 0 0 1 10 10" strokeLinecap="round" />
+              </svg>
+              {isResolved ? "Reopening..." : "Resolving..."}
+            </>
+          ) : (
+            isResolved ? "Reopen" : "Mark as resolved"
+          )}
+        </button>
+        {!isResolved && (
           <span className="text-xs text-ink-muted">
-            I've reviewed this and it's acceptable or I'll fix it externally.
+            For when it's fine as it is, or you'll fix it in another tool.
           </span>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }

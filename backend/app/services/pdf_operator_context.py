@@ -113,7 +113,6 @@ def extract_operator_visual_context(
             int(resolved["operator_index"]),
         )
         operator_index = int(resolved_instruction["text_operator_index"])
-        page = resolved["page"]
         page_number = int(parsed_context.get("page_number") or 1)
 
         ctm = IDENTITY
@@ -176,19 +175,9 @@ def extract_operator_visual_context(
                     font_size,
                 )
 
-            crop_box = page.obj.get("/CropBox") or page.obj.get("/MediaBox")
-            if isinstance(crop_box, pikepdf.Array) and len(crop_box) >= 4:
-                page_width = float(crop_box[2]) - float(crop_box[0])
-                page_height = float(crop_box[3]) - float(crop_box[1])
-            else:
-                page_width = float(page.mediabox[2]) - float(page.mediabox[0])
-                page_height = float(page.mediabox[3]) - float(page.mediabox[1])
-
             return {
                 "page_number": page_number,
                 "bbox": bbox,
-                "page_width": page_width,
-                "page_height": page_height,
                 "decoded_text": text,
                 "supported": True,
                 "reason": "",

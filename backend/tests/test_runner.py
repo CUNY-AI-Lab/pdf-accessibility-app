@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -13,7 +14,7 @@ import httpx
 import pytest
 
 from app.config import Settings, get_settings
-from app.models import AltTextEntry, AppliedChange, Job, ReviewTask
+from app.models import AltTextEntry, AppliedChange, Job, JobStep, ReviewTask
 from app.runner import tasks as runner_tasks
 from app.runner import views as runner_views
 from app.runner.client import (
@@ -25,11 +26,11 @@ from app.runner.client import (
     WorkerClient,
 )
 from app.runner.state import (
+    data_root,
     database_path,
     input_path,
     open_job_database,
     pack_state,
-    remove_job_files,
     unpack_state,
 )
 from app.runner.views import preview_pages_for_task
@@ -114,7 +115,8 @@ class FakeWorker:
             self.completed = json.loads(request.content)
             return httpx.Response(204)
         if action == "/fail":
-            self.failed = json.loads(request.content)["error"]
+            sent = json.loads(request.content)
+            self.failed, self.failure = sent["error"], sent.get("failure")
             return httpx.Response(204)
         raise AssertionError(f"unexpected request {request.method} {path}")
 
@@ -258,29 +260,6 @@ async def test_the_worker_hears_which_conversation_a_request_belongs_to(tmp_path
     assert arrived[0][JOB_TOKEN_HEADER] == "lease-token"
 
 
-@pytest.mark.parametrize("asked", [None, "standard", "model_led"])
-async def test_a_task_is_worked_on_the_way_its_upload_asked(tmp_path, monkeypatch, quiet_previews, asked):
-    worker = FakeWorker()
-    client = worker.client()
-    seen = []
-
-    async def fake_pipeline(job_id, session_maker, settings_arg, sink):
-        seen.append((settings_arg.use_model_led_harness, get_settings().use_model_led_harness))
-        await _finish_as_reviewed(session_maker, settings_arg, job_id)
-
-    monkeypatch.setattr(runner_tasks, "run_pipeline", fake_pipeline)
-    # A Worker from before there was a choice sends none.
-    task = _task(**({"pipeline": asked} if asked else {}))
-    await runner_tasks.run_task(client, task, _settings(tmp_path))
-    await client.close()
-    assert worker.failed is None and seen == [(asked == "model_led",) * 2]
-
-
-def test_a_task_that_asks_for_an_unknown_pipeline_is_refused():
-    with pytest.raises(ValueError, match="pipeline"):
-        _task(pipeline="other")
-
-
 @pytest.mark.asyncio
 async def test_preflight_refusal_fails_the_task_with_its_reason(tmp_path, monkeypatch):
     from app.services.pdf_preflight import PdfUploadPreflightError
@@ -297,6 +276,7 @@ async def test_preflight_refusal_fails_the_task_with_its_reason(tmp_path, monkey
     await client.close()
 
     assert worker.failed == "This PDF has more than 300 pages."
+    assert worker.failure["reason"] == "PdfUploadPreflightError"
     assert worker.completed is None
 
 
@@ -415,7 +395,7 @@ async def _saved_state(settings, *, actual_text=None) -> bytes:
     archive = pack_state(settings, JOB_ID, settings.upload_dir.parent / "saved.tar.gz")
     body = archive.read_bytes()
     archive.unlink()
-    remove_job_files(settings, JOB_ID)
+    shutil.rmtree(data_root(settings))
     return body
 
 
@@ -513,12 +493,8 @@ async def test_refused_review_action_keeps_the_previous_result(
     await client.close()
 
     assert worker.uploads == {}
-    assert worker.completed == {
-        "review_refused": (
-            "This figure decision is no longer pending review. Refresh to see the latest job state."
-        ),
-        "overrides_version": 0,
-    }
+    assert set(worker.completed) == {"review_refused", "overrides_version"}
+    assert worker.completed["review_refused"]
 
 
 @pytest.mark.asyncio
@@ -601,6 +577,7 @@ async def test_deadline_stops_the_pipeline_and_fails_the_job(tmp_path, monkeypat
     await client.close()
 
     assert worker.failed == runner_tasks.DEADLINE_ERROR
+    assert worker.failure["reason"] == "TimeoutError"
 
 
 def test_unpack_refuses_paths_outside_the_job(tmp_path):
@@ -732,7 +709,7 @@ async def test_failure_reporting_keeps_renewing_until_acknowledged(
         if failure_source == "work":
             raise RuntimeError("work failed")
         if failure_source == "outcome":
-            return runner_tasks.Outcome(failed="Preflight refused")
+            return runner_tasks.Outcome(failed="Preflight refused", failure={"reason": "Refused", "where": ""})
         return _publication_outcome()
 
     monkeypatch.setattr(runner_tasks, "_perform", perform)
@@ -744,6 +721,7 @@ async def test_failure_reporting_keeps_renewing_until_acknowledged(
     assert worker.failed == (
         "Preflight refused" if failure_source == "outcome" else runner_tasks.INTERNAL_ERROR
     )
+    assert worker.failure["reason"] == ("Refused" if failure_source == "outcome" else "RuntimeError")
     assert worker.completed is None
     assert execution.phase is runner_tasks.TaskPhase.FAILED
 
@@ -1373,8 +1351,8 @@ def test_claim_protocol_rejects_malformed_fields(field, value):
 async def test_attempt_paths_and_archives_work_in_both_runner_layouts(tmp_path):
     import sqlite3
 
-    from app.config import get_settings, task_settings
-    from app.runner.state import attempt_settings, data_root
+    from app.config import task_settings
+    from app.runner.state import attempt_settings
 
     base = _settings(tmp_path)
     legacy = await _saved_state(base)
@@ -1402,7 +1380,7 @@ async def test_attempt_paths_and_archives_work_in_both_runner_layouts(tmp_path):
         row = db.execute("SELECT input_path, output_path FROM jobs").fetchone()
         assert all(str(data_root(base)) in path for path in row)
         assert all(Path(path).exists() for path in row)
-    remove_job_files(first, JOB_ID)
+    shutil.rmtree(data_root(first))
     assert input_path(second, JOB_ID).exists()
 
 
@@ -1531,6 +1509,8 @@ async def test_failed_review_rerun_publishes_prior_bytes_and_keeps_command_histo
         job.status = "failed"
         job.output_path = None
         job.error = "failed candidate"
+        failure = {"failure": {"reason": "KeyError", "where": "tagger.x:1"}}
+        db.add(JobStep(job_id=job_id, step_name="tagging", status="failed", result_json=json.dumps(failure)))
         await db.commit()
 
     monkeypatch.setattr(runner_tasks, "run_tagging_and_validation", fail_after_edit)
@@ -1539,6 +1519,11 @@ async def test_failed_review_rerun_publishes_prior_bytes_and_keeps_command_histo
     assert worker.completed["review_restored"] is True
     assert worker.failed is None
     assert worker.completed["job"]["status"] == "manual_remediation"
+    # The result is the one from before; why the change failed goes with it.
+    assert "failed" not in {step["status"] for step in worker.completed["job"]["steps"]}
+    tagging = next(step for step in worker.completed["failed_steps"] if step["step_name"] == "tagging")
+    assert (tagging["status"], tagging["result"]["failure"]["reason"]) == ("failed", "KeyError")
+    assert worker.completed["failure"]["reason"] == "RuntimeError"
     assert worker.uploads["output.pdf"][1] == PDF
     changes = json.loads(worker.uploads["views/figure-changes.json"][1])
     assert len(changes) == 1 and changes[0]["review_status"] == "pending_review"
@@ -1578,13 +1563,28 @@ async def test_sync_acknowledgements_are_versioned_and_replay_is_idempotent(tmp_
         assert json.loads(after)["review_tasks"][0]["status"] == "resolved"
 
 
+async def test_a_resolved_issue_can_be_reopened(tmp_path, quiet_previews):
+    settings = _settings(tmp_path)
+    state = await _saved_state(settings)
+    # An issue reopened before any runner saw it resolved is still just open.
+    for version, status in enumerate(["pending_review", "resolved", "pending_review"], start=1):
+        worker = FakeWorker(state=state)
+        client = worker.client()
+        task = _task("sync", overrides={"tasks": {"1": status}}, overrides_version=version)
+        await runner_tasks.run_task(client, task, settings)
+        await client.close()
+        assert worker.failed is None
+        assert json.loads(worker.uploads["views/review-tasks.json"][1])[0]["status"] == status
+        state = worker.uploads["state.tar.gz"][1]
+
+
 async def test_three_reviews_bound_archived_copies_and_failed_review_restores_latest_bytes(
     tmp_path, monkeypatch, quiet_previews,
 ):
     import sqlite3
     from pathlib import Path
 
-    from app.runner.state import attempt_settings, data_root
+    from app.runner.state import attempt_settings
     from app.services.review_revisions import preserve_output
 
     settings = _settings(tmp_path)
@@ -1648,7 +1648,7 @@ async def test_review_compensation_restores_prior_bytes_in_a_different_attempt(
     from pathlib import Path
 
     from app.models import ReviewRevision
-    from app.runner.state import attempt_settings, data_root
+    from app.runner.state import attempt_settings
     from app.services.job_state import clear_terminal_artifacts
     from app.services.review_revisions import preserve_output
 

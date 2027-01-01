@@ -33,7 +33,7 @@ import pikepdf
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import MeasuredGlyph, union_bbox
 from app.pipeline.tagger_ownership import _content_targets, _owner_of
-from app.services.table_decisions import has_headers, header_selection, is_decided, table_action
+from app.services.table_decisions import has_headers, is_decided
 
 # Blocks that can go on a list item, inside its body, after its first words:
 # its later paragraphs, or a picture or formula it holds.
@@ -119,10 +119,8 @@ def _spans(cell: dict, table: dict) -> bool:
 
 def _header_rows(table: dict) -> list[list[tuple[int, int, str]]] | None:
     """The header rows the tagger will give a table, each as its cells'
-    (column, span, text): the rows its extractor or inference marked, the
-    headings recovered above it, or the rows of the first model decision
-    that will set its headers (see _apply_model_table_headers). None when
-    it gets no header row."""
+    (column, span, text): the rows its extractor, a fixer or inference marked,
+    or the headings recovered above it. None when it gets no header row."""
     if table.get("_layout_table") or table.get("_table_readability"):
         return None
     cells = _cells(table)
@@ -131,14 +129,7 @@ def _header_rows(table: dict) -> list[list[tuple[int, int, str]]] | None:
     elif headings := table.get("_external_table_headers"):
         return [[(col, 1, _text(h.get("text"))) for col, h in enumerate(headings)]]
     else:
-        rows = next(
-            (
-                sorted(set(item.get("header_rows") or []))
-                for item in table.get("table_llm_decisions", [])
-                if table_action(item) == "set_table_headers" and header_selection(table, item)
-            ),
-            [],
-        )
+        return None
     header = [_row(cells, row) for row in rows]
     return header if any(text for row in header for _, _, text in row) else None
 
@@ -188,12 +179,6 @@ def _body_blocks(elements: list[dict]) -> list[dict]:
     ]
 
 
-def _page_height(frame: PageFrame) -> float:
-    if frame.rotation in (90, 270):
-        return frame.right - frame.left
-    return frame.top - frame.bottom
-
-
 def table_continued_in(table: dict, before: list[dict]) -> dict | None:
     """The table on the page before that this one, said to go on from there,
     is the rest of: the last in as many columns, as a key or another table
@@ -223,7 +208,7 @@ def tables_in_line(
     if not 2 <= first.get("num_cols", 0) == last.get("num_cols", 0):
         return None
     a, b = previous_frame.to_docling(last["bbox"]), frame.to_docling(first["bbox"])
-    if a["b"] > CONTINUATION_EDGE or _page_height(frame) - b["t"] > CONTINUATION_EDGE:
+    if a["b"] > CONTINUATION_EDGE or frame.height - b["t"] > CONTINUATION_EDGE:
         return None
     if any(abs(a[side] - b[side]) > CONTINUATION_SIDE_SLACK for side in ("l", "r")):
         return None
@@ -365,8 +350,8 @@ def _continued_table(
     if first.get("continues"):
         return root, first
     header = _header_rows(root)
-    # A layout the model made of the table (_model_table_layout) has no header.
-    layout = (root.get("_layout_table") or {}).get("model_kind")
+    # A table said to be a layout (_said_layout_plan) has no header.
+    layout = (root.get("_layout_table") or {}).get("said")
     if (
         (header is None and layout is None)
         or first.get("_table_readability")
@@ -497,10 +482,6 @@ def _plan_external_table_headers(elements: list[dict], glyphs: list[MeasuredGlyp
             <= 4
         ):
             table["_external_table_headers"] = [e for _, e in sorted(candidates)]
-
-
-def _table_has_headers(node) -> bool:
-    return any(c.get("/S") == "/TH" for row in node.K for c in row.K)
 
 
 def _placed_cells(node) -> Iterator[tuple[int, int, int, int, pikepdf.Object]]:

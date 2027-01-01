@@ -92,7 +92,6 @@ export const taskSchema = z.object({
   action: z.object({ type: z.string(), change_id: z.number(), text: z.string().optional() }).nullable(),
   overrides: z.object({ changes: z.record(z.string(), z.string()), tasks: z.record(z.string(), z.string()) }),
   overrides_version: z.number(),
-  pipeline: z.string(),
 });
 export type TestTask = z.infer<typeof taskSchema>;
 
@@ -106,11 +105,13 @@ export const jobSchema = z.object({
   id: z.string(),
   status: z.string(),
   ahead: z.number().nullable(),
+  stalled: z.boolean(),
+  issues_resolved: z.boolean(),
+  updated_at: z.string(),
   error: z.string().nullable(),
   notice: z.string().nullable(),
   original_filename: z.string(),
   has_html: z.boolean(),
-  pipeline: z.string(),
   page_count: z.number().nullable(),
   steps: z.array(z.object({ step_name: z.string(), status: z.string(), result: z.record(z.string(), z.unknown()).nullable() })),
 });
@@ -188,11 +189,11 @@ export async function putFile(task: TestTask, name: string, body: BodyInit, type
 }
 
 /** Run a claimed process task to a reviewable result, as the runner would. */
-export async function finishProcess(task: TestTask, status = "manual_remediation", documentHtml?: string): Promise<Response> {
+export async function finishProcess(task: TestTask, status = "manual_remediation", documentHtml?: string, tasks = TASKS): Promise<Response> {
   const files: [string, string, string][] = [
     ["views/applied-changes.json", JSON.stringify(CHANGES), "application/json"],
     ["views/figure-changes.json", JSON.stringify(CHANGES), "application/json"],
-    ["views/review-tasks.json", JSON.stringify(TASKS), "application/json"],
+    ["views/review-tasks.json", JSON.stringify(tasks), "application/json"],
     ["views/report.json", JSON.stringify({ compliant: false }), "application/json"],
     [
       "views/batch-parts.json",

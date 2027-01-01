@@ -266,6 +266,7 @@ async def test_exit_4_fails_when_retry_output_is_unusable(simulate_ocr, unusable
     assert result.output_path == source
     assert len(calls) == 2
     assert f"after retry (exit {retry_code})" in result.message
+    assert result.code == f"exit_{retry_code}"
     if unusable == 2:
         assert "2 pages; expected 3" in result.message
     else:
@@ -291,6 +292,7 @@ async def test_other_exit_codes_do_not_retry(simulate_ocr, code, mode, success):
     assert result.skipped is (code == 6 and mode == "skip")
     if not success:
         assert f"OCR failed (exit {code})" in result.message
+        assert result.code == f"exit_{code}"
 
 
 @pytest.mark.asyncio

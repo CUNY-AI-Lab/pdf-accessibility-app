@@ -11,16 +11,16 @@ from pathlib import Path
 from typing import Any
 
 import pikepdf
-from docling_parse.pdf_parser import DoclingPdfParser
 from PIL import Image
 
 from app.pipeline.author_structure import apply_author_structure, read_author_structure
+from app.pipeline.docling_pages import open_pages
 from app.pipeline.element_text import accounts_for as accounts_for
 from app.pipeline.element_text import readable as readable
 from app.pipeline.fonts.resources import TAGGER_RESOURCES as TAGGER_RESOURCES
 from app.pipeline.fonts.resources import _has_embedded_font as _has_embedded_font
 from app.pipeline.fonts.resources import _iter_pdf_fonts as _iter_pdf_fonts
-from app.pipeline.form_xobjects import unique_form_instances
+from app.pipeline.form_xobjects import share_equal_forms, unique_form_instances
 from app.pipeline.page_frame import PageFrame
 from app.pipeline.page_glyphs import WORD_MARGIN as WORD_MARGIN
 from app.pipeline.page_glyphs import MeasuredGlyph as MeasuredGlyph
@@ -30,11 +30,9 @@ from app.pipeline.page_glyphs import union_bbox as union_bbox
 from app.pipeline.pdf_repair import add_missing_icc_components as add_missing_icc_components
 from app.pipeline.pdfium_text import PdfiumText
 from app.pipeline.reading_order import choose_order as choose_order
+from app.pipeline.right_to_left import list_lines_as_read, reads_right_to_left
 from app.pipeline.tagger_annotations import (
     _build_docling_parse_page_hyperlinks as _build_docling_parse_page_hyperlinks,
-)
-from app.pipeline.tagger_annotations import (
-    _build_docling_parse_page_widgets as _build_docling_parse_page_widgets,
 )
 from app.pipeline.tagger_annotations import (
     _build_docling_parse_page_words as _build_docling_parse_page_words,
@@ -195,14 +193,11 @@ from app.pipeline.tagger_geometry import _resolve_dictionary as _resolve_diction
 from app.pipeline.tagger_geometry import _safe_float as _safe_float
 from app.pipeline.tagger_geometry import _table_cell_bbox as _table_cell_bbox
 from app.pipeline.tagger_geometry import _transform_point as _transform_point
-from app.pipeline.tagger_layout_tables import CONTENTS, _layout_table_plan
+from app.pipeline.tagger_layout_tables import CONTENTS, _layout_table_plan, _said_layout_plan
 from app.pipeline.tagger_link_labels import (
     _best_annotation_source_element as _best_annotation_source_element,
 )
 from app.pipeline.tagger_link_labels import _infer_link_contents as _infer_link_contents
-from app.pipeline.tagger_link_labels import (
-    _infer_widget_accessible_name as _infer_widget_accessible_name,
-)
 from app.pipeline.tagger_link_labels import (
     _is_safe_inferred_link_label as _is_safe_inferred_link_label,
 )
@@ -300,7 +295,6 @@ from app.pipeline.tagger_semantics import is_placeholder_alt_text as is_placehol
 from app.pipeline.tagger_structure import StructTreeBuilder as StructTreeBuilder
 from app.pipeline.tagger_structure import _source_key as _source_key
 from app.pipeline.tagger_structure import group_lists_in_order
-from app.pipeline.tagger_table_intelligence import _apply_model_table_headers, _model_table_layout
 from app.pipeline.tagger_table_readability import _mark_unreadable_tables
 from app.pipeline.tagger_table_structure import (
     HEADER_FLAGS,
@@ -350,7 +344,6 @@ class TaggingResult:
     # Zero-based page index and unclaimed word counts (including words
     # deliberately left hidden); exact Artifact owners are already claimed.
     unowned_words_by_page: list[dict[str, int]] = field(default_factory=list)
-    table_intelligence_audit: list[dict[str, Any]] = field(default_factory=list)
     table_readability: list[dict[str, Any]] = field(default_factory=list)
     # Indexes of figures tagged as the text they show (see tagger_figure_text).
     figures_read_as_text: list[int] = field(default_factory=list)
@@ -628,14 +621,10 @@ async def tag_pdf(
         parser_doc = None
         docling_parse_word_cache: dict[int, list[dict]] = {}
         docling_parse_hyperlink_cache: dict[int, list[dict]] = {}
-        docling_parse_widget_cache: dict[int, list[dict]] = {}
         document_language = _resolve_document_language(structure_json, language)
 
         try:
-            parser_doc = DoclingPdfParser(loglevel="fatal").load(
-                str(input_path),
-                lazy=True,
-            )
+            parser_doc = open_pages(input_path)
             if hasattr(parser_doc, "unload"):
                 resources.callback(parser_doc.unload)
         except Exception as e:
@@ -788,14 +777,14 @@ async def tag_pdf(
                 )
                 for elem in page_elems:
                     if elem.get("type") == "table":
-                        # The model reviewed this page's part of a continued
-                        # table alone; the table it continues decides.
+                        # What a table is decides what its part on the next
+                        # page is.
                         continues = continued[0] if continued and elem is continued[1] else None
                         elem["_layout_table"] = (
                             None
                             if elem.get("_table_readability")
                             else (
-                                _model_table_layout(elem, continues)
+                                _said_layout_plan(elem, continues)
                                 or _layout_table_plan(
                                     elem,
                                     page_elems,
@@ -886,6 +875,7 @@ async def tag_pdf(
             links_tagged = 0
             annotations_tagged = 0
             decorative_figures_artifacted = 0
+            right_to_left: set[int] = set()
 
             for page_index, page in enumerate(pdf.pages):
                 if page_index not in chosen:
@@ -904,12 +894,6 @@ async def tag_pdf(
                     ),
                     frames[page_index],
                 )
-                page_widgets = _items_in_user_space(
-                    _build_docling_parse_page_widgets(
-                        parser_doc, page_index, docling_parse_widget_cache
-                    ),
-                    frames[page_index],
-                )
                 _ensure_annotation_baseline(page)
                 page["/Tabs"] = pikepdf.Name("/S")
                 page_tagged_elements: list[dict] = []
@@ -918,6 +902,8 @@ async def tag_pdf(
                 field_places: dict[tuple[float, ...], FieldPlace] = {}
                 nonsemantic_page = page_index in nonsemantic_pages
                 has_words = any(op.glyphs for ops in page_glyphs.ops.values() for op in ops)
+                if any(reads_right_to_left(op.text) for ops in page_glyphs.ops.values() for op in ops):
+                    right_to_left.add(page_index)
                 has_semantics = any(
                     elem.get("type") in {"figure", "artifact"}
                     or elem.get("text")
@@ -1082,7 +1068,7 @@ async def tag_pdf(
 
                 # Widgets and links participate in page order; other OBJRs are
                 # attached after ordering. Finalize before adding bookmarks.
-                _tag_widget_annotations(page, page.obj, builder, page_widgets, page_tagged_elements, field_places)
+                _tag_widget_annotations(page, page.obj, builder, page_tagged_elements, field_places)
                 links_tagged += _tag_link_annotations(
                     page,
                     page.obj,
@@ -1101,7 +1087,6 @@ async def tag_pdf(
                 e.get("type") == "heading" and bool(e.get("_table_header_recovered"))
                 for e in elements
             )
-            table_intelligence_audit = _apply_model_table_headers(builder, pages_elements)
             tables_joined = [
                 {
                     "page": elem["page"] + 1,
@@ -1195,6 +1180,9 @@ async def tag_pdf(
                 elif entry["kind"] == "language" and str(pdf.Root.get("/Lang")) == entry["value"]:
                     author_structure_audit.append(entry)
             _apply_harness_pdf_overrides(pdf, structure_json)
+            if right_to_left:
+                list_lines_as_read(pdf, right_to_left)
+            share_equal_forms(pdf)
             _save_pdf_for_viewer_compatibility(pdf, output_path, linearize=only_pages is None)
 
         total_tags = tags_added + builder.struct_elems_created
@@ -1230,7 +1218,6 @@ async def tag_pdf(
             headings=_named(builder.headings),
             pages_tagged=chosen,
             unowned_words_by_page=unowned_words_by_page,
-            table_intelligence_audit=table_intelligence_audit,
             table_readability=table_readability,
             figures_read_as_text=[
                 elem["figure_index"]

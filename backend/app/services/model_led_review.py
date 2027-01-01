@@ -39,8 +39,8 @@ logger = logging.getLogger(__name__)
 ACCESSIBILITY_RULES = """\
 Rules for what a screen reader should speak:
 - Everything real on the page is spoken once. Only three things stay silent: page numbers,
-  running headers and footers that repeat across pages, and pure decoration (rules, borders,
-  backgrounds, ornaments). A table's title or header row printed again where the table goes on
+  running headers and footers after the first page that has them, and pure decoration (rules,
+  borders, backgrounds, ornaments). A table's title or header row printed again where the table goes on
   over a page is such a repeat. Text that appears once is never decoration: cover-page notices,
   contact and copyright lines, dates, captions, photo credits, form instructions.
 - Order follows how a sighted reader takes the page in. Finish a column before the next one.
@@ -70,7 +70,10 @@ Rules for what a screen reader should speak:
   entry and its number is decoration.
 - A data table has its header row and header column marked. A header column says what each row is
   about, in words or in numbers, such as a year. A grid used only for layout is not
-  a table. Cells stay in their own row and column. A table whose words the file has as text is a
+  a table. A table is heard row by row, so the cells of a row belong together. Text that is only
+  printed side by side, such as columns that each run on down the page or several small pages on
+  one sheet, does not: each is heard to its end before the next, as a table of its own if it is one.
+  Cells stay in their own row and column. A table whose words the file has as text is a
   table, even in the middle of a poster, a screenshot or a scan, where a machine may have read them
   off the picture: a description can't be read cell by cell.
 - A picture's description says what it means here, including any words, numbers or web address
@@ -104,7 +107,7 @@ number, letter or box to tick follows it; <new list> between two list items mean
 and not that the first goes on; <list continued> means that a list with items on an earlier
 page goes on here, and is not said of one that was only introduced there; <contents entry>
 begins each entry of a table of contents, set in like a list item; \\- or \\# begins a line
-where a dash or # is only printed; an empty line is where a paragraph, or anything else, ends;
+where a dash or # is only printed, and \\<li> is a tag that is, as on a page about HTML; an empty line is where a paragraph, or anything else, ends;
 <table> marks a table, and <table continued> one that began on the page before; where a
 paragraph, list item or table runs over pages, <continues on a later page> ends its part on one
 and <continued from an earlier page>, or <table continued>, begins the rest, which is heard
@@ -117,9 +120,9 @@ cut inside a list begins with <ul continued> or <ol continued>, inside an item o
 printed, and <li> each item, <h1> to <h6> a heading there, <table> a table printed
 inside it, and <p> each of its paragraphs when it has several;
 [Picture: ...] is a picture's description; [Field 0: ...] is a form field, with its number on the
-page, which is not spoken, its name and what kind it is, at the place where it is announced. The
-file has each of them, also where the page draws no box or line for one; \u25af is a character
-the file gives no meaning, so that nothing is heard for it; <link> marks a link; <lang es> marks a passage,
+page, which is not spoken, its name, what kind it is and what is typed or chosen in it, at the
+place where it is announced. The file has each of them, also where the page draws no box or line
+for one; \u25af is a character the file gives no meaning, so that nothing is heard for it; <link> marks a link; <lang es> marks a passage,
 and lang="es" a table, row or cell, as being in that language. The words come from the file
 itself. Except on a scanned page, its letters and digits are what the author typed, whatever
 small print seems to show in the picture. Files garble symbols, and now and then lose letters."""
@@ -203,7 +206,8 @@ go down the page in the picture and look for the marks of each thing that is set
 means something:
 - Items set in under another item: is their list set in under it?
 - Lines that end where their author ended them: is each heard as a line, or do they run together?
-- A table: are its header row and its header column marked, and is each cell in its place?
+- A table: heard across, does each row say one thing, or are texts that each run on down the page mixed
+  line by line? Are its header row and its header column marked, and is each cell in its place?
 - What works as a heading: is it marked as one, and is nothing else?
 - What stands apart, such as a box, a column or a note: is it heard whole, and where it belongs?
 - A picture or a chart: does its description give a listener what a reader takes from it?
@@ -222,9 +226,12 @@ outline is real text in the file, whatever it looks like in the picture.
 
 You may also be told how each page is put together. Pages that hold the same kind of thing, such
 as the pages of one long list of names, are spoken in the same way: not each name by itself on
-one and all of them in a single paragraph on the next. Look at such pages in the pictures, and
-report each one that is spoken otherwise than most, with the way it should be. Pages that hold
-different things are put together differently, and that is right.
+one and all of them in a single paragraph on the next. Look at such pages in the pictures. Where
+they are spoken in different ways, decide by the rules below which way serves a listener, and
+report each page that isn't spoken so, with the way it should be, even if that is most of them.
+You may be told what was wrong with how a page was put together before it was changed: pages
+like it may still have the same thing wrong. Pages that hold different things are put together
+differently, and that is right.
 
 {ACCESSIBILITY_RULES}
 
@@ -232,10 +239,12 @@ Report a problem only when it would cost a listener something: a title that does
 document (a file name, the wrong title, run-together words), the wrong language, an outline
 where sections of the same rank have different levels or a part sits under the wrong section,
 headings that are clearly not headings, a running header or footer that is listed as spoken
-on some pages and silent on others, or a page that is spoken otherwise than the ones like it. Matters of taste are not problems.
+on some pages and silent on others, or pages alike that are spoken in different ways. Matters of
+taste are not problems.
 
 Reply with only JSON:
-{{"problems": [{{"page": 1, "kind": "title" | "language" | "heading" | "bookmarks" | "other",
+{{"problems": [{{"page": 1, "kind": "title" | "language" | "heading" | "bookmarks" | "order" |
+"list" | "table" | "other",
 "quote": "the exact words it concerns", "problem": "what is wrong", "fix": "what it should be"}}]}}
 An empty list means it passes."""
 
@@ -304,7 +313,7 @@ def _beginning(quote: str) -> str:
 
 
 class ReviewUnreadable(Exception):
-    """No reviewer gave an answer that could be read."""
+    """A reviewer answered each time it was asked, and none could be read."""
 
 
 def _words(text: str) -> str:
@@ -339,15 +348,17 @@ def with_empties_counted(text: str) -> str:
 # The marks the screen reader text (structure_text.py) adds of its own: the
 # tags of tables, of lists in cells, of links and of languages, those where
 # text runs over a page, and the marks that begin heading and list lines.
-_BLOCK_MARK = re.compile(r"\s*</?(?:ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued|new|list)\b[^>]*>\s*|<!-- \d+ more empty (?:cells|rows) -->")
-_INLINE_MARK = re.compile(r"</?link>|<lang [^>]*>|</lang>| ?\[Field \d+: [^\]]*\]")
+# One that is printed has a backslash before it.
+_BLOCK_MARK = re.compile(r"\s*(?<!\\)</?(?:ul|ol|li|p|h[1-6]|table|thead|tbody|tfoot|tr|th|td|continues|continued|new|list|contents)\b[^>]*>\s*|<!-- \d+ more empty (?:cells|rows) -->")
+_INLINE_MARK = re.compile(r"(?<!\\)(?:</?link>|<lang [^>]*>|</lang>)| ?\[Field \d+: [^\]]*\]")
 _LINE_MARK = re.compile(r"^[ \t]*(?:(?:#{1,6}|-) |\\(?=(?:#{1,6}|-) ))", re.MULTILINE)
+_PRINTED_TAG = re.compile(r"\\(?=</?[a-z])")
 
 
 def without_marks(text: str) -> str:
     """Spoken text, or a quote of it, without the marks the reader adds."""
     text = _BLOCK_MARK.sub(" ", _LINE_MARK.sub("", text))
-    return _INLINE_MARK.sub("", text)
+    return _PRINTED_TAG.sub("", _INLINE_MARK.sub("", text))
 
 
 def page_digest(*parts: object) -> str:
@@ -403,14 +414,36 @@ def parse_problems(
     return problems
 
 
-def same_problem(one: Problem, other: Problem) -> bool:
-    """Whether two reports are about the same thing on the same words."""
+# Reports about what the letters on the page are.
+WORD_KINDS = frozenset({"wrong_words", "missing_text", "math"})
+
+
+def alike(one: Problem, other: Problem) -> bool:
+    """Whether two reports say the same kind of thing about the same words.
+    Two about the document may name different pages."""
     if (one.page, one.kind) != (other.page, other.kind):
         return False
     mine, theirs = _words(one.quote), _words(other.quote)
     if not mine or not theirs:
         return mine == theirs and _words(one.problem) == _words(other.problem)
     return mine in theirs or theirs in mine
+
+
+def overlapping(one: Problem, other: Problem) -> bool:
+    """Whether two reports say the same kind of thing about the same words of
+    the same page. A line printed on every page is what reports on quite
+    different things quote, so what was decided for one page says nothing of
+    another."""
+    return one.about == other.about and alike(one, other)
+
+
+def same_problem(one: Problem, other: Problem) -> bool:
+    """Whether two reports are about the same thing. One on the letters of a
+    whole sentence is not one on a single word of it, which can be wrong when
+    the first was mistaken."""
+    return overlapping(one, other) and (
+        one.kind not in WORD_KINDS or _words(one.quote) == _words(other.quote)
+    )
 
 
 def same_words(one: Problem, other: Problem) -> bool:
@@ -422,10 +455,19 @@ def same_words(one: Problem, other: Problem) -> bool:
 
 
 def merge_problems(found: Iterable[Problem]) -> list[Problem]:
-    """One entry for a problem two reviewers describe about the same words."""
+    """One entry for a problem two reviewers describe about the same words. Two
+    that one reviewer reports are two."""
     merged: list[Problem] = []
     for problem in found:
-        match = next((other for other in merged if same_problem(problem, other)), None)
+        match = next(
+            (
+                other
+                for other in merged
+                if same_problem(problem, other)
+                or (overlapping(problem, other) and not problem.models & other.models)
+            ),
+            None,
+        )
         if match is None:
             merged.append(problem)
         else:
@@ -496,7 +538,11 @@ async def review_with(
     effort: str,
     conversation: str | None = None,
 ) -> list[Problem] | None:
-    """One reviewer's problems, or None when it gave no usable answer."""
+    """One reviewer's problems, or None when the service gave no answer.
+
+    ReviewUnreadable is for answers that can't be read. Those are paid for, and
+    asking again about the same page is likely to bring more of them.
+    """
     for attempt in range(READ_ATTEMPTS):
         blocks = content if attempt == 0 else [
             *content,
@@ -514,7 +560,7 @@ async def review_with(
         if problems is not None:
             return problems
     logger.warning("Reviewer %s gave no readable answer", client.model)
-    return None
+    raise ReviewUnreadable(client.model)
 
 
 WHOLE_WORDS_PROMPT = f"""\

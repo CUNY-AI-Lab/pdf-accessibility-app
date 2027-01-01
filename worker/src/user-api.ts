@@ -15,45 +15,38 @@ import {
   editRequestSchema,
   jsonValue,
   OUTPUT_READY_STATUSES,
-  pipelineSchema,
   type ReviewAction,
   reviseRequestSchema,
 } from "./contract";
+import { credentialEligibility } from "./credential";
 import { type Env, jobBoard } from "./env";
 import { attachment, detail, json, noContent, safeFilename } from "./http";
 import type { Person } from "./identity";
+import { readBudget } from "./quota";
 import { appliedChanges, figureChanges, fileKey, jobResponse, readView, reviewTasks } from "./views";
 
 export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 /** How often an upload in progress renews its reservation; well inside the reservation period. */
 const UPLOAD_RENEW_MS = 30_000;
 
-const QUOTA_READ_MS = 5_000;
-/** What this app uses of the Gateway's GET /v1/quota, in millionths of a dollar. */
-const quotaSchema = z.object({
-  unit: z.literal("microdollar"),
-  limit: z.number().nonnegative(),
-  estimated_remaining: z.number().nonnegative(),
-});
-
 const DETAILS = {
-  notFound: "Job not found",
+  notFound: "PDF not found",
   inspection: "Current output is not available for inspection",
-  surface:
-    "In-app review is only available after the app reaches a complete or manual-remediation output.",
-  stale: "This figure decision is no longer pending review. Refresh to see the latest job state.",
+  surface: "This PDF can be reviewed once it has finished.",
+  stale: "This image was changed since the page was opened. Reload the page to see how it is now.",
   perPerson:
     `You already have ${LIMITS.activePerPerson} PDFs waiting or being worked on. Upload more as those finish.`,
   global: "The line is full right now. Try again after some PDFs finish.",
-  signInEnding: "Your sign-in ends soon. Sign in again, then upload the PDF.",
+  signInEnding: "Your sign-in ends too soon for this PDF to finish. Sign out, sign in again, then upload it.",
   uploadExpired: "The upload did not finish in time. Try again.",
-  newVersionOff: "The new version is turned off right now. Upload the PDF without it.",
+
 };
 
 const ACTION_REPLIES = {
-  undo: { status: "undone", message: "Undid the applied figure decision and restarted accessibility processing." },
-  revise: { status: "reopened", message: "Retried the figure decision and restarted accessibility processing." },
-  edit: { status: "edited", message: "Saved the edited figure description and restarted accessibility processing." },
+  undo: { status: "undone", message: "Put the image back as it was before. The PDF is being updated." },
+  revise: { status: "reopened", message: "Asked the AI again. The PDF is being updated." },
+  edit: { status: "edited", message: "Saved the description. The PDF is being updated." },
+  mark_decorative: { status: "edited", message: "Marked the image as decorative. The PDF is being updated." },
 };
 
 function outputReady(job: JobRecord): boolean {
@@ -70,7 +63,7 @@ export async function handleApi(request: Request, env: Env, path: string, person
 
   if (parts.length === 1) {
     if (method === "POST") return upload(request, env, person, now);
-    if (method === "GET") return listJobs(request, env, person);
+    if (method === "GET") return listJobs(env, person);
     return detail(405, "Method Not Allowed");
   }
   if (parts.length === 3 && parts[1] === "download" && parts[2] === "batch-report.html" && method === "GET") {
@@ -104,7 +97,7 @@ export async function handleApi(request: Request, env: Env, path: string, person
   const rest = parts.slice(2);
 
   if (rest.length === 0) {
-    if (method === "GET") return json(jobResponse(job, true));
+    if (method === "GET") return json(await jobResponse(env, job, true));
     if (method === "DELETE") {
       await board.deleteJob(person.subject, jobId);
       return noContent();
@@ -202,8 +195,8 @@ export async function handleApi(request: Request, env: Env, path: string, person
   if (method === "POST" && rest[0] === "applied-changes" && rest.length === 3) {
     return changeAction(request, env, person, job, Number(rest[1]), rest[2] ?? "", now);
   }
-  if (method === "POST" && rest[0] === "review-tasks" && rest[2] === "resolve" && rest.length === 3) {
-    return resolveTask(env, person, job, Number(rest[1]), now);
+  if (method === "POST" && rest[0] === "review-tasks" && (rest[2] === "resolve" || rest[2] === "reopen") && rest.length === 3) {
+    return markTask(env, person, job, Number(rest[1]), rest[2], now);
   }
   return detail(405, "Method Not Allowed");
 }
@@ -229,31 +222,22 @@ function signIn({ gatewayJwt, gatewayExpiresAt }: Person): SignIn {
   return { gatewayJwt, gatewayExpiresAt };
 }
 
-async function listJobs(request: Request, env: Env, person: Person): Promise<Response> {
-  const status = new URL(request.url).searchParams.get("status");
-  const jobs = (await jobBoard(env).listJobs(person.subject, signIn(person))).filter((job) => status === null || job.status === status);
-  return json({ jobs: jobs.map((job) => jobResponse(job, false)), total: jobs.length });
+async function listJobs(env: Env, person: Person): Promise<Response> {
+  const records = await jobBoard(env).listJobs(person.subject, signIn(person));
+  const jobs = await Promise.all(records.map((job) => jobResponse(env, job, false)));
+  const signInEnding = credentialEligibility("process", person.gatewayJwt, person.gatewayExpiresAt, Date.now()) !== "queue_eligible";
+  return json({ jobs, total: jobs.length, sign_in_ending: signInEnding });
 }
 
 /**
  * What is left of the person's model budget, and the pages their PDFs still
- * have to spend it on. For showing only: the Gateway decides what may run. Its
- * figure can lag, and when there is none the page says nothing about money.
+ * have to spend it on. Without a figure the page says nothing about money.
  */
 async function budget(env: Env, person: Person): Promise<Response> {
-  const read = async () => {
-    const response = await env.GATEWAY.fetch(
-      new Request(`${env.CAIL_API_BASE}/v1/quota`, {
-        headers: { "x-cail-identity-jwt": person.gatewayJwt },
-        signal: AbortSignal.timeout(QUOTA_READ_MS),
-      }),
-    );
-    return response.ok ? quotaSchema.parse(await response.json()) : null;
-  };
-  const [quota, pages] = await Promise.all([read().catch(() => null), jobBoard(env).pagesUnderWay(person.subject)]);
+  const [left, pages] = await Promise.all([readBudget(env, person.gatewayJwt), jobBoard(env).pagesUnderWay(person.subject)]);
   return json({
-    limit_usd: quota === null ? null : quota.limit / 1e6,
-    remaining_usd: quota === null ? null : quota.estimated_remaining / 1e6,
+    limit_usd: left?.limitUsd ?? null,
+    remaining_usd: left?.remainingUsd ?? null,
     pages_under_way: pages,
   });
 }
@@ -303,9 +287,6 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
   const length = Number(declared);
   if (!Number.isInteger(length) || length <= 0 || request.body === null) return detail(400, "File is empty");
   if (length > MAX_UPLOAD_BYTES) return detail(413, "File too large");
-  const pipeline = pipelineSchema.safeParse(new URL(request.url).searchParams.get("pipeline") ?? "standard");
-  if (!pipeline.success) return detail(422, "Unknown pipeline");
-  if (pipeline.data === "model_led" && env.MODEL_LED_JOBS !== "on") return detail(409, DETAILS.newVersionOff);
 
   // A wrong or missing count only makes the budget warning less exact.
   const pages = z.coerce.number().int().min(1).max(100_000).safeParse(new URL(request.url).searchParams.get("pages"));
@@ -377,7 +358,6 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
       owner: person.subject,
       originalFilename: filename,
       fileSizeBytes: length,
-      pipeline: pipeline.data,
       pages: pages.success ? pages.data : null,
       emailWhenDone: env.PDF_NOTICES !== undefined && new URL(request.url).searchParams.get("email") === "1",
       gatewayJwt: person.gatewayJwt,
@@ -388,7 +368,7 @@ async function upload(request: Request, env: Env, person: Person, now: number, r
       await board.abandonUpload(id, Date.now());
       return refused(created.admission.ok ? "global" : created.admission.reason);
     }
-    return json({ jobs: [jobResponse(created.record, true)] }, 201);
+    return json({ jobs: [await jobResponse(env, created.record, true)] }, 201);
   } catch {
     await board.abandonUpload(id, Date.now(), repairJob?.id);
     return detail(503, "The upload could not be saved. Try again.");
@@ -415,14 +395,16 @@ async function changeAction(
   verb: string,
   now: number,
 ): Promise<Response> {
-  if (!["keep", "undo", "revise", "edit"].includes(verb)) return detail(404, "Not Found");
+  if (!["keep", "undo", "revise", "edit", "mark-decorative"].includes(verb)) return detail(404, "Not Found");
   if (!outputReady(job)) return detail(409, DETAILS.surface);
   const change =
     findChange(await appliedChanges(env, job), changeId) ?? findChange(await figureChanges(env, job), changeId);
-  if (change === null) return detail(404, "Applied change not found");
+  if (change === null) return detail(404, DETAILS.stale);
   const board = jobBoard(env);
 
-  if (verb === "edit") {
+  // A person may settle an image themselves whether or not it waits for review.
+  const settles = verb === "edit" || verb === "mark-decorative";
+  if (settles) {
     if (change.review_status !== "pending_review" && change.review_status !== "kept") return detail(409, DETAILS.stale);
   } else if (change.review_status !== "pending_review") {
     return detail(409, DETAILS.stale);
@@ -430,15 +412,12 @@ async function changeAction(
 
   if (verb === "keep") {
     const updated = await board.setOverride(person.subject, job.id, "changes", changeId, now);
-    return json({ status: "kept", message: "Kept this figure decision.", job_status: updated?.status ?? job.status });
+    return json({ status: "kept", message: "Kept.", job_status: updated?.status ?? job.status });
   }
 
   let action: ReviewAction = { type: "undo", change_id: changeId };
-  if (verb === "revise" || verb === "edit") {
-    if (change.change_type !== "figure_semantics") {
-      return detail(400, `This change type cannot be ${verb === "edit" ? "edited" : "revised"} in the app.`);
-    }
-  }
+  if (verb !== "undo" && change.change_type !== "figure_semantics") return detail(400, "This change cannot be made in the app.");
+  if (verb === "mark-decorative") action = { type: "mark_decorative", change_id: changeId };
   if (verb === "revise") {
     const body = reviseRequestSchema.safeParse(await request.json().catch(() => null));
     if (!body.success) return detail(422, "Invalid request body");
@@ -449,7 +428,7 @@ async function changeAction(
     const body = editRequestSchema.safeParse(await request.json().catch(() => null));
     if (!body.success) return detail(422, "Invalid request body");
     const text = body.data.text.trim();
-    if (text === "") return detail(400, "Alt text cannot be empty.");
+    if (text === "") return detail(400, "Write what the image shows first.");
     action = { type: "edit", change_id: changeId, text };
   }
 
@@ -459,11 +438,17 @@ async function changeAction(
   return json({ ...reply, job_status: "processing" });
 }
 
-async function resolveTask(env: Env, person: Person, job: JobRecord, taskId: number, now: number): Promise<Response> {
+/** Mark an issue as resolved, or put it back. */
+async function markTask(env: Env, person: Person, job: JobRecord, taskId: number, verb: "resolve" | "reopen", now: number): Promise<Response> {
   if (!outputReady(job)) return detail(409, DETAILS.surface);
   const task = (await reviewTasks(env, job)).find((candidate) => candidate.id === taskId);
   if (task === undefined) return detail(404, "Review task not found");
-  if (task.status === "resolved") return detail(409, "This task is already resolved.");
-  const updated = await jobBoard(env).setOverride(person.subject, job.id, "tasks", taskId, now);
-  return json({ status: "resolved", message: "Marked this issue as resolved.", job_status: updated?.status ?? job.status });
+  const resolving = verb === "resolve";
+  if ((task.status === "resolved") === resolving) return detail(409, resolving ? "This issue is already resolved." : "This issue is already open.");
+  const updated = await jobBoard(env).setOverride(person.subject, job.id, resolving ? "tasks" : "reopened", taskId, now);
+  return json({
+    status: resolving ? "resolved" : "pending_review",
+    message: resolving ? "Marked this issue as resolved." : "Reopened this issue.",
+    job_status: updated?.status ?? job.status,
+  });
 }

@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pikepdf
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.models import AltTextEntry, AppliedChange, Base, Job, JobStep, ReviewRevision, ReviewTask
@@ -38,7 +39,7 @@ from app.services.review_revisions import (
 from app.services.review_state import transition_review
 
 
-@pytest.mark.parametrize("current,target", itertools.product(JobStatus, repeat=2))
+@pytest.mark.parametrize("current,target", list(itertools.product(JobStatus, repeat=2)))
 def test_job_edges(current, target):
     allowed = {
         "queued": {"processing", "failed"},
@@ -54,7 +55,7 @@ def test_job_edges(current, target):
             guard_transition(current, target, JOB_TRANSITIONS, entity="job")
 
 
-@pytest.mark.parametrize("current,target", itertools.product(StepStatus, repeat=2))
+@pytest.mark.parametrize("current,target", list(itertools.product(StepStatus, repeat=2)))
 def test_step_edges(current, target):
     allowed = {
         "pending": {"running", "complete", "skipped", "failed"},
@@ -95,24 +96,20 @@ def test_figure_approved_requires_usable_description():
         set_figure_status(row, "reclassified")
 
 
-@pytest.mark.parametrize(
-    "compliant,nonregressing,improvement", itertools.product((True, False), repeat=3)
-)
-def test_candidate_selection_contract(compliant, nonregressing, improvement):
-    result = candidate_decision(
-        compliant=compliant, nonregressing=nonregressing, improvement=improvement
-    )
-    assert (result == CandidateDecision.ACCEPTED) == (compliant and nonregressing and improvement)
+@pytest.mark.parametrize("compliant,nonregressing", list(itertools.product((True, False), repeat=2)))
+def test_candidate_selection_contract(compliant, nonregressing):
+    result = candidate_decision(compliant=compliant, nonregressing=nonregressing)
+    assert (result == CandidateDecision.ACCEPTED) == (compliant and nonregressing)
 
 
-@pytest.mark.parametrize("current,target", itertools.product(CandidatePhase, repeat=2))
+@pytest.mark.parametrize("current,target", list(itertools.product(CandidatePhase, repeat=2)))
 def test_candidate_phases(current, target):
     allowed = {
         "inputs": {"tagged"},
         "tagged": {"validated"},
         "validated": {"assessing"},
         "assessing": {"assessed"},
-        "assessed": {"assessing", "published"},
+        "assessed": {"published"},
         "published": set(),
     }
     if current == target or target in allowed[current]:
@@ -194,7 +191,7 @@ async def test_review_rerun_keeps_edits_other_pending_changes_and_old_output(ses
         assert [row.review_status for row in changes] == [
             "undone",
             "pending_review",
-            "pending_review",
+            "kept",
         ]
         assert {row.id for row in await list_figure_changes(db=db, job_id="j")} == {2, 3}
         assert json.loads(revision.edits_json)["alt_texts"][0]["edited_text"] == action["text"]
@@ -279,7 +276,7 @@ async def test_unknown_legacy_state_is_readable_but_cannot_transition(sessions, 
 
 
 @pytest.mark.parametrize(
-    "current,target", itertools.product(("pending_review", "kept", "undone"), repeat=2)
+    "current,target", list(itertools.product(("pending_review", "kept", "undone"), repeat=2))
 )
 async def test_change_disposition_edges(sessions, tmp_path, current, target):
     async with sessions() as db:
@@ -301,7 +298,7 @@ async def test_change_disposition_edges(sessions, tmp_path, current, target):
 
 
 @pytest.mark.parametrize(
-    "current,target", itertools.product(("pending_review", "resolved"), repeat=2)
+    "current,target", list(itertools.product(("pending_review", "resolved"), repeat=2))
 )
 async def test_acknowledgement_edges(sessions, tmp_path, current, target):
     async with sessions() as db:
@@ -311,11 +308,15 @@ async def test_acknowledgement_edges(sessions, tmp_path, current, target):
         )
         db.add(row)
         await db.flush()
-        if current == target or (current, target) == ("pending_review", "resolved"):
+        # A person may change their mind, but asking twice for the same thing is refused
+        # unless it repeats an action that was already applied.
+        if current == target:
+            with pytest.raises(ReviewRefusal):
+                await transition_review(db, row, target)
             await transition_review(db, row, target, replay=True)
         else:
-            with pytest.raises(ReviewRefusal):
-                await transition_review(db, row, target, replay=True)
+            await transition_review(db, row, target)
+        assert row.status == target
 
 
 def test_running_clears_legacy_completion_time_and_empty_success_clears_results():
@@ -372,7 +373,7 @@ def test_saved_release_decisions_and_reasons_are_identical():
 
 
 @pytest.mark.parametrize(
-    "current,target", itertools.product(("prepared", "running", "published", "failed"), repeat=2)
+    "current,target", list(itertools.product(("prepared", "running", "published", "failed"), repeat=2))
 )
 def test_revision_phase_edges(current, target):
     from app.services.review_revisions import advance_revision
@@ -392,7 +393,7 @@ def test_revision_phase_edges(current, target):
 
 
 @pytest.mark.parametrize(
-    "current,target", itertools.product(("approved", "pending_review", "rejected"), repeat=2)
+    "current,target", list(itertools.product(("approved", "pending_review", "rejected"), repeat=2))
 )
 def test_persisted_figure_edges(current, target):
     row = AltTextEntry(status=current, generated_text="A chart of enrollment by year")
@@ -411,34 +412,6 @@ def test_unknown_check_verdict_cannot_be_written():
         set_check_verdict({"status": "pass"}, "unknown")
 
 
-@pytest.mark.parametrize(
-    "result,expected",
-    [
-        (None, "not_requested"),
-        ({"blocks": []}, "cleared"),
-        ({"blocks": [{"should_block_accessibility": True}]}, "confirmed"),
-    ],
-)
-def test_absent_empty_and_confirmed_adjudication_are_distinct(result, expected):
-    from app.services.grounded_text_intelligence import apply_grounded_text_adjudication
-
-    tasks = [
-        {
-            "task_type": "content_fidelity",
-            "source": "fidelity",
-            "blocking": True,
-            "metadata": {
-                "grounded_text_candidate": True,
-                "flagged_blocks": [],
-                "grounded_text_llm_error": "old error",
-            },
-        }
-    ]
-    remaining, report = apply_grounded_text_adjudication(tasks, {"checks": []}, result)
-    assert report["adjudication_state"] == expected
-    assert all("grounded_text_llm_error" not in task["metadata"] for task in remaining)
-
-
 async def test_failed_command_can_be_retried_as_a_new_revision(sessions, tmp_path):
     async with sessions() as db:
         job, _ = await seed(db, tmp_path)
@@ -453,18 +426,8 @@ async def test_failed_command_can_be_retried_as_a_new_revision(sessions, tmp_pat
         assert retry.command_id != (await db.get(ReviewRevision, ("j", 1))).command_id
 
 
-@pytest.mark.parametrize("covered", [[], [7]])
-def test_reclassified_figure_is_omitted_only_with_verified_replacement(covered):
-    from app.services.figure_state import resolve_figure_for_storage
-
-    row = SimpleNamespace(status="reclassified", figure_index=7, generated_text="")
-    assert resolve_figure_for_storage(row, covered) == (not covered)
-    if not covered:
-        assert row.status == "pending_review"
-
-
 @pytest.mark.parametrize(
-    "current,target", itertools.product(("pass", "fail", "warning", "skip", "error"), repeat=2)
+    "current,target", list(itertools.product(("pass", "fail", "warning", "skip", "error"), repeat=2))
 )
 def test_check_verdict_edges(current, target):
     from app.services.candidate_state import set_check_verdict
@@ -472,29 +435,6 @@ def test_check_verdict_edges(current, target):
     row = {"status": current}
     set_check_verdict(row, target)
     assert row["status"] == target
-
-
-@pytest.mark.parametrize(
-    "current,target",
-    itertools.product(("not_requested", "pending", "confirmed", "cleared", "error"), repeat=2),
-)
-def test_adjudication_edges(current, target):
-    from app.services.candidate_state import set_adjudication_state
-
-    allowed = {
-        "not_requested": {"pending"},
-        "pending": {"not_requested", "confirmed", "cleared", "error"},
-        "confirmed": {"pending"},
-        "cleared": {"pending"},
-        "error": {"pending"},
-    }
-    report = {"adjudication_state": current}
-    if current == target or target in allowed[current]:
-        set_adjudication_state(report, target)
-        assert report["adjudication_state"] == target
-    else:
-        with pytest.raises(ValueError):
-            set_adjudication_state(report, target)
 
 
 async def test_stale_rerun_reservation_cannot_reopen_processing_job(sessions, tmp_path):
@@ -521,6 +461,12 @@ async def test_undo_edit_keeps_restored_figure_visible_without_reopening_history
         job, _ = await seed(db, tmp_path)
         await apply_review_action(
             job=job, db=db, action="edit", change_id=1, text="New description"
+        )
+        # Earlier runners put a person's own edit up for review.
+        await db.execute(
+            update(AppliedChange)
+            .where(AppliedChange.id == 3)
+            .values(reviewable=True, review_status="pending_review")
         )
         await apply_review_action(job=job, db=db, action="undo", change_id=3)
         current = await list_figure_changes(db=db, job_id="j")
@@ -680,7 +626,7 @@ _ORM_EDGES = {
         "review_status",
         {"pending_review": {"kept", "undone"}, "kept": {"undone"}, "undone": set()},
     ),
-    ReviewTask: ("status", {"pending_review": {"resolved"}, "resolved": set()}),
+    ReviewTask: ("status", {"pending_review": {"resolved"}, "resolved": {"pending_review"}}),
 }
 
 
@@ -740,6 +686,9 @@ async def test_failure_after_committed_skipped_step_does_not_mask_original_error
     monkeypatch.setattr(orchestrator, "classify_pdf", classify)
     monkeypatch.setattr(orchestrator, "create_job_dir", lambda _job_id: tmp_path)
     monkeypatch.setattr(orchestrator, "read_author_structure", lambda _path: {})
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    pdf.save(tmp_path / "input.pdf")
     async with sessions() as db:
         db.add(
             Job(
@@ -752,7 +701,7 @@ async def test_failure_after_committed_skipped_step_does_not_mask_original_error
         )
         await db.commit()
     await orchestrator.run_pipeline(
-        "j", sessions, SimpleNamespace(ocr_language="eng"), FailingProgress()
+        "j", sessions, SimpleNamespace(ocr_language="eng", upload_dir=tmp_path), FailingProgress()
     )
     async with sessions() as db:
         job = await db.get(Job, "j")

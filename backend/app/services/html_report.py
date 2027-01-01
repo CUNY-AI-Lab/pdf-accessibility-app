@@ -8,18 +8,21 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.models import AltTextEntry, Job, ReviewTask
+from app.pipeline.editable_copy import RESTRICTIONS, SIGNATURE
 
 # ---------------------------------------------------------------------------
 # Palette (matches the frontend Tailwind theme)
 # ---------------------------------------------------------------------------
-_INK = "#1B2A4A"
-_INK_MUTED = "#475569"
-_ACCENT = "#3B6BCC"
-_TEAL = "#2DC4C4"
-_CREAM = "#FAF8F5"
-_SUCCESS = "#166534"
-_WARNING = "#92400E"
-_ERROR = "#991B1B"
+_INK = "#1A1D26"
+_HEADING = "#001F4C"
+_INK_MUTED = "#545C70"
+_ACCENT = "#003DA5"
+_LINE = "#D1D5DE"
+_TINT = "#EEF1F6"
+_SUCCESS = "#0B6B4B"
+_WARNING = "#7A5200"
+_ERROR = "#A61E2B"
+_SANS = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif'
 
 
 def _e(text: str | None) -> str:
@@ -41,7 +44,7 @@ def _render_styles() -> str:
     <style>
       *, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
       body {{
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        font-family: {_SANS};
         color: {_INK};
         background: #fff;
         line-height: 1.6;
@@ -50,27 +53,27 @@ def _render_styles() -> str:
         max-width: 900px;
         margin: 0 auto;
       }}
-      h1 {{ font-size: 1.6rem; font-weight: 700; margin-bottom: .25rem; }}
-      h2 {{ font-size: 1.15rem; font-weight: 600; margin: 2rem 0 .75rem; padding-bottom: .4rem; border-bottom: 2px solid {_ACCENT}; }}
-      h3 {{ font-size: 1rem; font-weight: 600; margin: 1.25rem 0 .5rem; }}
+      h1, h2, h3 {{ font-family: Georgia, serif; font-weight: 600; color: {_HEADING}; }}
+      h1 {{ font-size: 1.75rem; margin-bottom: .25rem; }}
+      h2 {{ font-size: 1.25rem; margin: 2rem 0 .75rem; padding-bottom: .4rem; border-bottom: 1px solid {_LINE}; }}
+      h3 {{ font-size: 1.05rem; margin: 1.25rem 0 .5rem; }}
       .subtitle {{ color: {_INK_MUTED}; font-size: .85rem; }}
       .brand {{ display: flex; align-items: center; gap: .6rem; margin-bottom: 1.5rem; }}
       .brand svg {{ flex-shrink: 0; }}
-      .brand-text {{ font-size: .75rem; color: {_INK_MUTED}; text-transform: uppercase; letter-spacing: .05em; font-weight: 600; }}
+      .brand-text {{ font-size: .8125rem; color: {_INK_MUTED}; font-weight: 600; }}
 
       /* Status badges */
       .badge {{
+        font-family: {_SANS};
         display: inline-block;
         padding: .15rem .6rem;
         border-radius: 999px;
-        font-size: .75rem;
+        font-size: .8125rem;
         font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: .03em;
       }}
-      .badge-success {{ background: #DCFCE7; color: {_SUCCESS}; }}
-      .badge-warning {{ background: #FEF3C7; color: {_WARNING}; }}
-      .badge-error {{ background: #FEE2E2; color: {_ERROR}; }}
+      .badge-success {{ background: #E6F4EE; color: {_SUCCESS}; }}
+      .badge-warning {{ background: #FFF5DC; color: {_WARNING}; }}
+      .badge-error {{ background: #FBEAEC; color: {_ERROR}; }}
 
       /* Summary grid */
       .stats {{
@@ -80,12 +83,12 @@ def _render_styles() -> str:
         margin: 1rem 0;
       }}
       .stat {{
-        background: {_CREAM};
+        background: {_TINT};
         border-radius: .5rem;
         padding: .75rem 1rem;
       }}
       .stat-value {{ font-size: 1.4rem; font-weight: 700; }}
-      .stat-label {{ font-size: .75rem; color: {_INK_MUTED}; text-transform: uppercase; letter-spacing: .04em; }}
+      .stat-label {{ font-size: .8125rem; color: {_INK_MUTED}; }}
 
       /* Tables */
       table {{
@@ -97,14 +100,12 @@ def _render_styles() -> str:
       th, td {{
         text-align: left;
         padding: .5rem .75rem;
-        border-bottom: 1px solid #E5E7EB;
+        border-bottom: 1px solid {_LINE};
       }}
       th {{
-        background: {_CREAM};
+        background: {_TINT};
         font-weight: 600;
-        font-size: .75rem;
-        text-transform: uppercase;
-        letter-spacing: .04em;
+        font-size: .8125rem;
         color: {_INK_MUTED};
       }}
       tr:last-child td {{ border-bottom: none; }}
@@ -112,7 +113,7 @@ def _render_styles() -> str:
 
       /* Issues */
       .issue {{
-        background: {_CREAM};
+        background: {_TINT};
         border-radius: .5rem;
         padding: .75rem 1rem;
         margin: .5rem 0;
@@ -126,15 +127,15 @@ def _render_styles() -> str:
 
       /* Batch summary */
       .batch-summary {{ margin: 1.5rem 0; }}
-      .job-section {{ page-break-inside: avoid; margin-bottom: 2rem; padding-top: 1rem; border-top: 2px solid #E5E7EB; }}
+      .job-section {{ page-break-inside: avoid; margin-bottom: 2rem; padding-top: 1rem; border-top: 2px solid {_LINE}; }}
       .job-section:first-of-type {{ border-top: none; padding-top: 0; }}
 
       /* Footer */
       .footer {{
         margin-top: 3rem;
         padding-top: 1rem;
-        border-top: 1px solid #E5E7EB;
-        font-size: .75rem;
+        border-top: 1px solid {_LINE};
+        font-size: .8125rem;
         color: {_INK_MUTED};
       }}
 
@@ -176,13 +177,13 @@ def _render_brand_header() -> str:
 # ---------------------------------------------------------------------------
 def _status_badge(status: str, validation: dict[str, Any]) -> str:
     if status == "complete" and validation.get("compliant") is False:
-        return '<span class="badge badge-warning">Needs Fixes</span>'
+        return '<span class="badge badge-warning">Needs fixes</span>'
     if status == "complete" and validation.get("compliant") is True:
         return '<span class="badge badge-success">Compliant</span>'
     if status == "complete":
         return '<span class="badge">Validation unavailable</span>'
     if status in ("manual_remediation",):
-        return '<span class="badge badge-warning">Needs Fixes</span>'
+        return '<span class="badge badge-warning">Needs fixes</span>'
     if status in ("failed",):
         return '<span class="badge badge-error">Failed</span>'
     return f'<span class="badge">{_e(status)}</span>'
@@ -200,6 +201,23 @@ def _review_status_label(status: str) -> str:
     return labels.get(status, _e(status))
 
 
+def _changed_number(change: dict[str, Any]) -> str:
+    """One entry of ``changed_numbers``, in the words the job's page uses for it."""
+    was, now = _e(change.get("was")), _e(change.get("now"))
+    said = (
+        f"“{was}” is now <strong>“{now}”</strong>" if was and now
+        else f"<strong>“{now}”</strong> was added" if now
+        else f"<strong>“{was}”</strong> is no longer read"
+    )
+    if change.get("row"):
+        said += f", in row {_e(change['row'])}, column {_e(change.get('column'))} of a table"
+    if change.get("before") or change.get("after"):
+        around = " ".join(part for part in (change.get("before"), change.get("now"), change.get("after")) if part)
+        said += f", in “{_e(around)}”"
+    times = change.get("times", 1)
+    return f"Page {_e(change.get('page'))}: {said}" + (f" ({_e(times)} times)" if times > 1 else "")
+
+
 def _parse_metadata(task: ReviewTask) -> dict[str, Any]:
     if task.metadata_json:
         try:
@@ -207,6 +225,23 @@ def _parse_metadata(task: ReviewTask) -> dict[str, Any]:
         except json.JSONDecodeError:
             pass
     return {}
+
+
+REMOVED_PROTECTION = {
+    SIGNATURE: (
+        "The digital signature was removed, because it does not hold once a file is changed. "
+        "Keep your original if you need a signed copy."
+    ),
+    RESTRICTIONS: "The limits on printing, copying or editing the file were removed.",
+}
+
+
+def removed_protection(job: Job) -> list[str]:
+    """What the upload was protected with that the result is not, as its first step recorded it."""
+    for step in job.steps:
+        if step.step_name == "classify" and step.result_json:
+            return json.loads(step.result_json).get("removed_protection") or []
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +263,7 @@ def _render_job_section(
     parts.append(f"""
     <{h}>{_e(job.original_filename)} {_status_badge(job.status, validation)}</{h}>
     <p class="subtitle">
-      Processed {_e(job.updated_at.strftime("%B %d, %Y at %I:%M %p") if job.updated_at else "—")}
+      Processed {_e(job.updated_at.strftime("%B %d, %Y at %I:%M %p UTC") if job.updated_at else "—")}
       &middot; {job.page_count or "?"} pages
       &middot; {_e(_format_classification(job.classification))} document
     </p>
@@ -246,7 +281,7 @@ def _render_job_section(
     ]
     has_tagging = any(v for _, v in tag_items)
     if has_tagging:
-        parts.append(f"<{h_sub}>What was done</{h_sub}>")
+        parts.append(f"<{h_sub}>What we did</{h_sub}>")
         parts.append('<div class="stats">')
         for label, value in tag_items:
             if value:
@@ -267,9 +302,7 @@ def _render_job_section(
     semantic_coverage: dict[str, Any] = validation.get("semantic_coverage", {})
     if semantic_coverage.get("available"):
         interesting_tags = semantic_coverage.get("interesting_tags", {})
-        list_numbering = semantic_coverage.get("list_numbering", {})
         semantic_items = [
-            ("Struct elements", semantic_coverage.get("total_struct_elems", 0)),
             ("Headings", sum((semantic_coverage.get("heading_tags") or {}).values())),
             ("Lists", interesting_tags.get("L", 0)),
             ("Tables", interesting_tags.get("Table", 0)),
@@ -278,8 +311,8 @@ def _render_job_section(
             ("Bibliography entries", interesting_tags.get("BibEntry", 0)),
             ("References", interesting_tags.get("Reference", 0)),
         ]
-        if any(value for _, value in semantic_items) or list_numbering:
-            parts.append(f"<{h_sub}>Semantic coverage</{h_sub}>")
+        if any(value for _, value in semantic_items):
+            parts.append(f"<{h_sub}>What the PDF's tags mark</{h_sub}>")
             parts.append('<div class="stats">')
             for label, value in semantic_items:
                 if value:
@@ -289,17 +322,6 @@ def _render_job_section(
                       <div class="stat-label">{label}</div>
                     </div>
                     """)
-            if list_numbering:
-                numbering_text = ", ".join(
-                    f"{_e(str(name))}: {_e(str(count))}"
-                    for name, count in sorted(list_numbering.items())
-                )
-                parts.append(f"""
-                <div class="stat">
-                  <div class="stat-value">{len(list_numbering)}</div>
-                  <div class="stat-label">List numbering ({numbering_text})</div>
-                </div>
-                """)
             parts.append("</div>")
 
     # --- Remediation results ---
@@ -310,48 +332,68 @@ def _render_job_section(
     baseline_issues = remediation.get("baseline_error_rules", 0)
     post_issues = remediation.get("post_error_rules", 0)
     auto_fixed_issues = remediation.get("auto_remediated_errors", 0)
-    auto_fixed = remediation.get("auto_remediated", 0)
 
-    if baseline_issues or post_issues or auto_fixed:
-        parts.append(f"<{h_sub}>Remediation results</{h_sub}>")
+    if baseline_issues or post_issues:
+        parts.append(f"<{h_sub}>Accessibility check (PDF/UA)</{h_sub}>")
         parts.append('<div class="stats">')
         parts.append(f"""
         <div class="stat">
           <div class="stat-value">{baseline_issues} &rarr; {post_issues}</div>
-          <div class="stat-label">Accessibility issues</div>
+          <div class="stat-label">Issues before and after</div>
         </div>
         <div class="stat">
           <div class="stat-value">{auto_fixed_issues}</div>
           <div class="stat-label">Fixed automatically</div>
         </div>
-        <div class="stat">
-          <div class="stat-value">{auto_fixed}</div>
-          <div class="stat-label">Total rules auto-remediated</div>
-        </div>
         """)
         parts.append("</div>")
 
-    # --- Figure descriptions ---
+    # --- What a screen reader says that the page does not, and the reverse ---
+    read_aloud: dict[str, Any] = remediation.get("model_led_harness") or {}
+    if numbers := read_aloud.get("changed_numbers"):
+        parts.append(f"<{h_sub}>Numbers to check ({len(numbers)})</{h_sub}>")
+        parts.append(
+            "<p>The AI changed how a screen reader says these. The pages look the same as before. "
+            "Check that each new number matches what the page shows.</p>"
+        )
+        parts.append(f"<ul>{''.join(f'<li>{_changed_number(one)}</li>' for one in numbers)}</ul>")
+    if silent := read_aloud.get("left_silent"):
+        parts.append(f"<{h_sub}>Text a screen reader skips on purpose</{h_sub}>")
+        parts.append(
+            "<ul>"
+            + "".join(
+                f"<li>Page {_e(one.get('page'))}: “{_e(one.get('text'))}”. {_e(one.get('reason'))}</li>"
+                for one in silent
+            )
+            + "</ul>"
+        )
+
+    # --- Protection the result does not have ---
+    if removed := [REMOVED_PROTECTION[one] for one in removed_protection(job) if one in REMOVED_PROTECTION]:
+        parts.append(f"<{h_sub}>Changes to the file's protection</{h_sub}>")
+        parts.append(f"<ul>{''.join(f'<li>{_e(line)}</li>' for line in removed)}</ul>")
+
+    # --- Image descriptions ---
     if alt_texts:
-        parts.append(f"<{h_sub}>Figure descriptions</{h_sub}>")
+        parts.append(f"<{h_sub}>Image descriptions</{h_sub}>")
         parts.append("""
         <table>
           <thead>
-            <tr><th>Figure</th><th>Description</th><th>Status</th></tr>
+            <tr><th>Image</th><th>Description</th><th>Status</th></tr>
           </thead>
           <tbody>
         """)
         for entry in sorted(alt_texts, key=lambda e: e.figure_index):
             desc = entry.edited_text or entry.generated_text
             if entry.status == "rejected" or desc == "decorative":
-                display = "<em>Decorative (no alt text)</em>"
+                display = "<em>Decorative, so screen readers skip it</em>"
             elif desc:
                 display = _e(desc)
             else:
                 display = "<em>No description</em>"
             parts.append(f"""
             <tr>
-              <td>Figure {entry.figure_index + 1}</td>
+              <td>Image {entry.figure_index + 1}</td>
               <td class="alt-text-cell">{display}</td>
               <td>{_review_status_label(entry.status)}</td>
             </tr>
@@ -368,12 +410,8 @@ def _render_job_section(
         if v.get("remediation_status") == "needs_remediation"
     ]
 
-    has_issues = blocking_tasks or advisory_tasks or unresolved_violations
-    if has_issues:
-        parts.append(f"<{h_sub}>Remaining issues</{h_sub}>")
-
     if blocking_tasks:
-        parts.append(f"<{h_sub}>Blocking issues ({len(blocking_tasks)})</{h_sub}>")
+        parts.append(f"<{h_sub}>Issues to review ({len(blocking_tasks)})</{h_sub}>")
         for task in blocking_tasks:
             metadata = _parse_metadata(task)
             pages = metadata.get("pages_to_check", [])
@@ -389,7 +427,7 @@ def _render_job_section(
             """)
 
     if advisory_tasks:
-        parts.append(f"<{h_sub}>Advisory ({len(advisory_tasks)})</{h_sub}>")
+        parts.append(f"<{h_sub}>Optional checks ({len(advisory_tasks)})</{h_sub}>")
         for task in advisory_tasks:
             metadata = _parse_metadata(task)
             pages = metadata.get("pages_to_check", [])
@@ -402,7 +440,7 @@ def _render_job_section(
             """)
 
     if unresolved_violations:
-        parts.append(f"<{h_sub}>Unresolved validation violations ({len(unresolved_violations)})</{h_sub}>")
+        parts.append(f"<{h_sub}>PDF/UA rules it still breaks ({len(unresolved_violations)})</{h_sub}>")
         parts.append("""
         <table>
           <thead>
@@ -557,7 +595,7 @@ def render_batch_html_report(
   <main>
   <h1>Batch Accessibility Report</h1>
   <p class="subtitle">{len(job_reports)} {
-    "document" if len(job_reports) == 1 else "documents"
+    "PDF" if len(job_reports) == 1 else "PDFs"
   } &middot; {now}</p>
 
   <h2>Summary</h2>

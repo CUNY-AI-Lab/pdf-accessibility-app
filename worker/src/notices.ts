@@ -1,5 +1,5 @@
 /**
- * The email that says how a person's PDFs stand. This Worker knows nobody's
+ * The email that says how a person's PDFs stand, for those who asked for one. This Worker knows nobody's
  * address: it sends Admission the person's subject with counts and times, and
  * Admission looks up the address and writes the message. The method and its
  * rules are Admission's `AdmissionPdfNotices`.
@@ -32,13 +32,16 @@ export interface PdfNoticesService {
 
 export type NoticeOutcome = { done: true; outcome: string } | { done: false; outcome: string; retryAfterMs: number };
 
+/** Only one alarm runs at a time, so a call that hangs would hold up the next sweep. */
+const ANSWER_MS = 30_000;
+
 /**
  * Sends one notice. Admission sends one email for a request ID however often
  * it is asked, so a call that broke off can be made again.
  */
 export async function sendNotice(service: PdfNoticesService, notice: PdfNotice): Promise<NoticeOutcome> {
   try {
-    const answer = answerSchema.parse(await service.sendPdfNotice(notice));
+    const answer = answerSchema.parse(await Promise.race([service.sendPdfNotice(notice), scheduler.wait(ANSWER_MS)]));
     if (answer.status === "rejected" && answer.retryable) {
       return { done: false, outcome: answer.code, retryAfterMs: (answer.retryAfter ?? 0) * 1000 };
     }

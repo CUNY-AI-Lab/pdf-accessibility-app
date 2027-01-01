@@ -125,6 +125,18 @@ async def _tag(tmp_path, rows, **kwargs):
     return tagged
 
 
+# What a fixer writes on a table that only places text on the page.
+LAYOUT = [{"resolved_kind": "layout_grid"}]
+
+
+def give_headers(table, *, rows=(), cols=()):
+    """Mark a table's header cells as a fixer does."""
+    for cell in table["cells"]:
+        cell["column_header"], cell["row_header"] = cell["row"] in rows, cell["col"] in cols
+        cell["is_header"] = cell["column_header"] or cell["row_header"]
+    return table
+
+
 def _tables(node):
     if isinstance(node, pikepdf.Array):
         for kid in node:

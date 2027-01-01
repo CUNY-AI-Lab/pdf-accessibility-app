@@ -11,6 +11,7 @@ from app.pipeline.fonts import lanes, programs
 from app.pipeline.fonts.embedding import _embed_system_fonts_sync
 from app.pipeline.fonts.hidden import simple_font_uses
 from app.pipeline.fonts.rules import FONT_LANE_EMBED
+from app.pipeline.validator import ValidationResult
 from tests.pdf_fixtures import rendered
 from tests.test_font_substitution import _install_test_font
 
@@ -281,7 +282,7 @@ async def test_embed_lane_keeps_unseen_programs_without_ghostscript(tmp_path, mo
         raise AssertionError("Ghostscript should not rewrite a document the local pass completed")
 
     async def fake_validate(pdf_path, verapdf_path, flavour, **kwargs):
-        return SimpleNamespace(compliant=True, violations=[], raw_report={})
+        return ValidationResult(compliant=True, raw_report={})
 
     monkeypatch.setattr(lanes, "create_job_dir", lambda job_id: tmp_path)
     monkeypatch.setattr(lanes, "_rewrite_pdf_with_ghostscript_embed", no_ghostscript)

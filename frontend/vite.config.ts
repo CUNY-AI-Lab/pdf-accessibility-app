@@ -20,14 +20,9 @@ export default defineConfig({
   server: {
     proxy: {
       "/api": `${devProxyTarget}/pdf-accessibility`,
-      "/health": `${devProxyTarget}/pdf-accessibility`,
       ...(appBasePrefix
         ? {
             [`${appBasePrefix}/api`]: {
-              target: devProxyTarget,
-              changeOrigin: true,
-            },
-            [`${appBasePrefix}/health`]: {
               target: devProxyTarget,
               changeOrigin: true,
             },

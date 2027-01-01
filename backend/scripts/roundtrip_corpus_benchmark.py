@@ -23,11 +23,9 @@ from app.services.roundtrip_compare import (
     render_roundtrip_markdown,
 )
 from scripts.corpus_benchmark import (
-    BENCHMARK_PROFILE_ASSISTIVE_CORE,
-    BENCHMARK_PROFILE_CHOICES,
     OUTPUT_ROOT,
     _init_workflow_db,
-    benchmark_runner_for_profile,
+    benchmark_one_workflow,
 )
 from scripts.strip_accessibility import strip_accessibility
 
@@ -88,10 +86,6 @@ UNIVERSAL_INVARIANTS: tuple[tuple[str, Callable[[RoundtripCorpusRow], bool]], ..
     ("document_language_restored", lambda row: row.document_lang_match),
     ("title_restored", lambda row: row.title_match),
 )
-
-
-def resolve_workflow_runner(profile: str):
-    return benchmark_runner_for_profile(profile)
 
 
 def discover_manifests(*, roots: list[Path], explicit: list[Path]) -> list[Path]:
@@ -397,7 +391,7 @@ async def run_roundtrip_case(
     job_manager: ProgressReporter,
     workflow_runner: Callable[..., Awaitable[Any]] | None = None,
 ) -> RoundtripCorpusRow:
-    runner = workflow_runner or resolve_workflow_runner(BENCHMARK_PROFILE_ASSISTIVE_CORE)
+    runner = workflow_runner or benchmark_one_workflow
     manifest = load_roundtrip_manifest(manifest_path)
     case_id = str(manifest.get("id") or manifest_path.stem).strip() or manifest_path.stem
     gold_pdf = _resolve_manifest_path(manifest_path, str(manifest["gold_pdf"]))
@@ -508,16 +502,6 @@ async def run_roundtrip_case_isolated(
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--workflow-profile",
-        choices=BENCHMARK_PROFILE_CHOICES,
-        default=BENCHMARK_PROFILE_ASSISTIVE_CORE,
-        help=(
-            "Benchmark execution profile for the remediation pass. "
-            "`assistive-core` is the default and skips only figure alt-text generation. "
-            "Use `full` to include that branch as well."
-        ),
-    )
-    parser.add_argument(
         "--root",
         action="append",
         default=[],
@@ -562,7 +546,7 @@ async def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     settings = get_settings()
-    workflow_runner = resolve_workflow_runner(args.workflow_profile)
+    workflow_runner = benchmark_one_workflow
     max_jobs = max(1, int(args.jobs or 1))
 
     rows: list[RoundtripCorpusRow] = []

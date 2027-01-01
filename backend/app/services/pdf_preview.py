@@ -1,16 +1,19 @@
 import base64
 import subprocess
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 
 import pikepdf
+import pypdfium2 as pdfium
 from PIL import Image, ImageDraw
 
 from app.config import get_settings
+from app.pdfium_guard import PDFIUM_LOCK
+from app.pipeline.page_frame import PageFrame
 from app.pipeline.subprocess_utils import run_bounded
 from app.services.pdf_operator_context import extract_operator_visual_context
 from app.services.runtime_paths import enriched_subprocess_env, resolve_binary
@@ -187,12 +190,12 @@ def render_page_jpeg_data_url(
     return f"data:image/jpeg;base64,{encoded}"
 
 
-def _page_dimensions_points(pdf_path: Path, page_number: int) -> tuple[float, float]:
-    with pikepdf.Pdf.open(pdf_path) as pdf:
-        if page_number < 1 or page_number > len(pdf.pages):
+def _page_frame(pdf_path: Path, page_number: int) -> PageFrame:
+    with PDFIUM_LOCK, closing(pdfium.PdfDocument(pdf_path)) as document:
+        if page_number < 1 or page_number > len(document):
             raise ValueError("page_number is out of range for this PDF")
-        mediabox = pdf.pages[page_number - 1].mediabox
-        return float(mediabox[2]) - float(mediabox[0]), float(mediabox[3]) - float(mediabox[1])
+        with closing(document[page_number - 1]) as page:
+            return PageFrame.of(page)
 
 
 def _clamp_box(box: tuple[int, int, int, int], width: int, height: int) -> tuple[int, int, int, int]:
@@ -295,76 +298,18 @@ def render_target_preview_png_bytes(
 ) -> bytes:
     visual = extract_operator_visual_context(pdf_path=pdf_path, context_path=context_path)
     page_number = int(visual.get("page_number") or 1)
-    page_bytes = render_page_png_bytes(pdf_path, page_number, dpi=dpi, max_width=max_width)
-
     bbox = visual.get("bbox")
-    page_width = float(visual.get("page_width") or 0.0)
-    page_height = float(visual.get("page_height") or 0.0)
-    if not isinstance(bbox, dict) or page_width <= 0 or page_height <= 0:
-        return page_bytes
-
-    scale_x = dpi / 72.0
-    scale_y = dpi / 72.0
-    if page_width * scale_x > max_width:
-        resize_scale = max_width / max(page_width * scale_x, 1.0)
-        scale_x *= resize_scale
-        scale_y *= resize_scale
-
-    margin_x = crop_margin_points * scale_x
-    margin_y = crop_margin_points * scale_y
-
-    with Image.open(BytesIO(page_bytes)) as image:
-        rendered = image.convert("RGB")
-        image_width, image_height = rendered.size
-        exact_box = _clamp_box(
-            (
-                int(round(bbox["l"] * scale_x)),
-                int(round((page_height - bbox["t"]) * scale_y)),
-                int(round(bbox["r"] * scale_x)),
-                int(round((page_height - bbox["b"]) * scale_y)),
-            ),
-            image_width,
-            image_height,
-        )
-        focus_box = _expand_focus_box(
-            exact_box,
-            width=image_width,
-            height=image_height,
-        )
-
-        x0 = max(0, int(round(focus_box[0] - margin_x)))
-        x1 = min(image_width, int(round(focus_box[2] + margin_x)))
-        y0 = max(0, int(round(focus_box[1] - margin_y)))
-        y1 = min(image_height, int(round(focus_box[3] + margin_y)))
-
-        if x1 <= x0 or y1 <= y0:
-            crop = _draw_target_focus(
-                rendered,
-                exact_box=exact_box,
-                focus_box=focus_box,
-            )
-        else:
-            exact_crop_box = (
-                exact_box[0] - x0,
-                exact_box[1] - y0,
-                exact_box[2] - x0,
-                exact_box[3] - y0,
-            )
-            focus_crop_box = (
-                focus_box[0] - x0,
-                focus_box[1] - y0,
-                focus_box[2] - x0,
-                focus_box[3] - y0,
-            )
-            crop = _draw_target_focus(
-                rendered.crop((x0, y0, x1, y1)),
-                exact_box=exact_crop_box,
-                focus_box=focus_crop_box,
-            )
-
-        output = BytesIO()
-        crop.save(output, format="PNG")
-        return output.getvalue()
+    if not isinstance(bbox, dict):
+        return render_page_png_bytes(pdf_path, page_number, dpi=dpi, max_width=max_width)
+    # The operator's box is in the page's own space, not as the page is shown.
+    return render_bbox_preview_png_bytes(
+        pdf_path,
+        page_number,
+        _page_frame(pdf_path, page_number).to_docling(bbox),
+        dpi=dpi,
+        max_width=max_width,
+        crop_margin_points=crop_margin_points,
+    )
 
 
 def render_target_preview_png_data_url(pdf_path: Path, context_path: str) -> str:
@@ -382,31 +327,26 @@ def render_bbox_preview_png_bytes(
     crop_margin_points: float = 24.0,
     highlight: bool = True,
 ) -> bytes:
+    """Crop to ``bbox``, a box on the page as it is shown (see PageFrame)."""
     if not isinstance(bbox, dict):
         raise ValueError("bbox must be a mapping")
 
-    page_width, page_height = _page_dimensions_points(pdf_path, page_number)
+    frame = _page_frame(pdf_path, page_number)
     page_bytes = render_page_png_bytes(pdf_path, page_number, dpi=dpi, max_width=max_width)
-
-    scale_x = dpi / 72.0
-    scale_y = dpi / 72.0
-    if page_width * scale_x > max_width:
-        resize_scale = max_width / max(page_width * scale_x, 1.0)
-        scale_x *= resize_scale
-        scale_y *= resize_scale
-
-    margin_x = crop_margin_points * scale_x
-    margin_y = crop_margin_points * scale_y
 
     with Image.open(BytesIO(page_bytes)) as image:
         rendered = image.convert("RGB")
         image_width, image_height = rendered.size
+        scale_x = image_width / max(frame.width, 1.0)
+        scale_y = image_height / max(frame.height, 1.0)
+        margin_x = crop_margin_points * scale_x
+        margin_y = crop_margin_points * scale_y
         exact_box = _clamp_box(
             (
                 int(round(float(bbox["l"]) * scale_x)),
-                int(round((page_height - float(bbox["t"])) * scale_y)),
+                int(round((frame.height - float(bbox["t"])) * scale_y)),
                 int(round(float(bbox["r"]) * scale_x)),
-                int(round((page_height - float(bbox["b"])) * scale_y)),
+                int(round((frame.height - float(bbox["b"])) * scale_y)),
             ),
             image_width,
             image_height,

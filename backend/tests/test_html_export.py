@@ -501,3 +501,87 @@ async def test_figure_actual_text_replaces_alt_once_and_keeps_language(tmp_path)
     wrapper = next(span for span in document.body.all("span") if "Un carr\u00e9 rouge" in span.text)
     assert wrapper.attrs["lang"] == "fr"
     assert wrapper.all("img")[0].attrs["alt"] == ""
+
+
+def _answered_form(path):
+    """A tagged page with answered and empty fields, typed-on text, a link on a picture, and a hidden note."""
+    name = pikepdf.Name
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(612, 792))
+    page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=helvetica(pdf)))
+    page.Contents = pdf.make_stream(b"/P <</MCID 0>> BDC BT /F1 12 Tf 40 700 Td (Name:) Tj ET EMC")
+    root = pdf.make_indirect(pikepdf.Dictionary(Type=name.StructTreeRoot))
+    document = pdf.make_indirect(pikepdf.Dictionary(S=name.Document, P=root, K=pikepdf.Array()))
+    root.K = document
+    pdf.Root.StructTreeRoot, pdf.Root.Lang = root, "en"
+
+    def tag(role, kids):
+        return pdf.make_indirect(pikepdf.Dictionary(S=pikepdf.Name(f"/{role}"), Pg=page.obj, K=kids))
+
+    def on_page(role, **annotation):
+        made = pdf.make_indirect(pikepdf.Dictionary(Type=name.Annot, Rect=[40, 40, 90, 60], **annotation))
+        return tag(role, pikepdf.Dictionary(Type=name.OBJR, Obj=made))
+
+    def field(kind, label, **more):
+        return on_page("Form", Subtype=name.Widget, FT=pikepdf.Name(kind), TU=label, **more)
+
+    document.K = pikepdf.Array([
+        tag("P", pikepdf.Array([0, field("/Tx", "Full name", V="Maria Lopez")])),
+        field("/Tx", "Phone"),
+        field("/Btn", "Enrolled", AS=name.Yes),
+        field("/Btn", "On leave", AS=name.Off),
+        field("/Ch", "Campus", V="gc", Opt=pikepdf.Array([pikepdf.Array(["gc", "Graduate Center"])])),
+        on_page("Annot", Subtype=name.FreeText, Contents="Received May 4"),
+        on_page("Annot", Subtype=name.Text, Contents="A private note", F=2),
+        on_page("Link", Subtype=name.Link, Contents="Apply now",
+                A=pikepdf.Dictionary(S=name.URI, URI="https://example.edu/apply")),
+    ])
+    pdf.save(path)
+
+
+def test_what_people_filled_in_and_typed_on_the_page_is_kept(tmp_path):
+    path = tmp_path / "form.pdf"
+    _answered_form(path)
+    body = Document(export_html(path)).body
+    paragraphs = [" ".join(p.text.split()) for p in body.all("p")]
+    assert paragraphs[0].startswith("Name: Full name") and paragraphs[0].endswith("Maria Lopez")
+    phone, enrolled, leave, campus, typed = paragraphs[1:]
+    assert "Phone" in phone and "blank" in phone
+    assert "Enrolled" in enrolled and "not checked" not in enrolled
+    assert "On leave" in leave and "not checked" in leave
+    assert campus.endswith("Graduate Center")
+    assert typed == "Received May 4"
+    assert "private" not in body.text
+    (link,) = body.all("a")
+    assert (link.text.strip(), link.attrs["href"]) == ("Apply now", "https://example.edu/apply")
+
+
+@pytest.mark.parametrize("described", [True, False])
+@pytest.mark.parametrize("within", ["Document", "P"])
+def test_a_caption_inside_a_figure_is_read_and_a_missing_description_is_said(tmp_path, described, within):
+    path = tmp_path / "figure.pdf"
+    name = pikepdf.Name
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(612, 792))
+    page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=helvetica(pdf)))
+    page.Contents = pdf.make_stream(
+        b"/P <</MCID 0>> BDC BT /F1 10 Tf 40 480 Td (Figure 2. Enrollment by year) Tj ET EMC\n"
+        b"/P <</MCID 1>> BDC BT /F1 10 Tf 50 550 Td (Axis label) Tj ET 0 0 1 rg 40 520 100 20 re f EMC"
+    )
+    root = pdf.make_indirect(pikepdf.Dictionary(Type=name.StructTreeRoot))
+    caption = pdf.make_indirect(pikepdf.Dictionary(S=name.Caption, Pg=page.obj, K=0))
+    figure = pdf.make_indirect(pikepdf.Dictionary(S=name.Figure, Pg=page.obj, K=pikepdf.Array([1, caption])))
+    if described:
+        figure.Alt = "A bar chart"
+    root.K = pdf.make_indirect(pikepdf.Dictionary(S=pikepdf.Name(f"/{within}"), P=root, Pg=page.obj, K=figure))
+    pdf.Root.StructTreeRoot = root
+    pdf.save(path)
+
+    body = Document(export_html(path)).body
+
+    (image,) = body.all("img")
+    assert "Figure 2. Enrollment by year" in body.text
+    # The description stands for the words in the picture.
+    assert ("Axis label" in body.text) is not described
+    assert (image.attrs["alt"] == "A bar chart") is described
+    assert image.attrs["alt"]

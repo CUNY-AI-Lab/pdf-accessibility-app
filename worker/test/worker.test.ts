@@ -1,13 +1,12 @@
 import { canonicalTestSubject } from "@cuny-ai-lab/cail-identity/testing";
-import { runInDurableObject, SELF } from "cloudflare:test";
+import { evictDurableObject, runInDurableObject, SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { JobBoard, LIMITS, MESSAGES } from "../src/board";
 import { jobBoard } from "../src/env";
 import { authenticate } from "../src/identity";
-import { type PdfNotice, pdfNoticeSchema } from "../src/notices";
-import { handleApi } from "../src/user-api";
+import { type PdfNotice, pdfNoticeSchema, sendNotice } from "../src/notices";
 import {
   alice,
   api,
@@ -25,6 +24,7 @@ import {
   runner,
   sign,
   signedIn,
+  TASKS,
   testKey,
   upload,
 } from "./helpers";
@@ -38,12 +38,20 @@ const relayedSchema = z.object({
   }),
 });
 
+/** Set when a runner last asked for work. */
+async function lastAsked(when: number): Promise<void> {
+  await runInDurableObject(jobBoard(env), (_board, state) => {
+    state.storage.sql.exec("UPDATE runner_contact SET asked_at = ?", when);
+  });
+}
+
 beforeEach(async () => {
   await runInDurableObject(jobBoard(env), (_board, state) => {
     for (const table of ["jobs", "completions", "artifact_attempts", "cleanup", "uploads", "upload_writes", "notices"]) {
       state.storage.sql.exec(`DELETE FROM ${table}`);
     }
   });
+  await lastAsked(Date.now());
   const stored = await env.FILES.list();
   if (stored.objects.length > 0) await env.FILES.delete(stored.objects.map((object) => object.key));
 });
@@ -158,6 +166,9 @@ describe("uploads", () => {
   });
 
   it("refuses work when the Gateway leg is about to expire", async () => {
+    const ending = async (seconds: number) => z.object({ sign_in_ending: z.boolean() }).parse(await (await api("/jobs", { as: await signedIn(alice, seconds) })).json()).sign_in_ending;
+    expect(await ending(30 * 60)).toBe(true);
+    expect(await ending(2 * 3600)).toBe(false);
     const response = await upload(await signedIn(alice, 30 * 60));
     expect(response.status).toBe(401);
   });
@@ -168,7 +179,7 @@ describe("uploads", () => {
     expect((await api(`/jobs/${id}`, { as: asBob })).status).toBe(404);
     expect((await api(`/jobs/${id}`, { method: "DELETE", as: asBob, headers: { origin: ORIGIN } })).status).toBe(404);
     const listed = await (await api("/jobs", { as: asBob })).json();
-    expect(listed).toEqual({ jobs: [], total: 0 });
+    expect(listed).toMatchObject({ jobs: [], total: 0 });
   });
 });
 
@@ -176,11 +187,10 @@ describe("the budget", () => {
   const read = async (as?: Headers) => (await api("/budget", as === undefined ? {} : { as })).json();
 
   it("shows what is left, and the pages still to be spent on", async () => {
-    await createdJobId(await upload(undefined, "a.pdf", PDF, "&pipeline=model_led&pages=12"));
-    await createdJobId(await upload(undefined, "b.pdf", PDF, "&pipeline=model_led&pages=30"));
-    await createdJobId(await upload(undefined, "standard.pdf", PDF, "&pages=500"));
-    await createdJobId(await upload(undefined, "uncounted.pdf", PDF, "&pipeline=model_led&pages=lots"));
-    await createdJobId(await upload(await signedIn(bob), "c.pdf", PDF, "&pipeline=model_led&pages=7"));
+    await createdJobId(await upload(undefined, "a.pdf", PDF, "&pages=12"));
+    await createdJobId(await upload(undefined, "b.pdf", PDF, "&pages=30"));
+    await createdJobId(await upload(undefined, "uncounted.pdf", PDF, "&pages=lots"));
+    await createdJobId(await upload(await signedIn(bob), "c.pdf", PDF, "&pages=7"));
     expect(await read()).toEqual({ limit_usd: 5, remaining_usd: 3.75, pages_under_way: 42 });
     const task = await claim();
     await runner(`/tasks/${task?.job_id}/fail`, { method: "POST", lease: task?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
@@ -189,6 +199,16 @@ describe("the budget", () => {
 
   it("answers without a figure when the Gateway has none", async () => {
     expect(await read(await signedIn(bob))).toEqual({ limit_usd: null, remaining_usd: null, pages_under_way: 0 });
+  });
+});
+
+describe("a runner image from before the old pipeline was removed", () => {
+  it("is told to work as today's does", async () => {
+    await createdJobId(await upload());
+    const answer = await runner("/claim", { method: "POST", body: JSON.stringify({ runner: "put-back" }) });
+    // What such an image reads from a claim; without it, it runs its old pipeline.
+    const { task } = z.object({ task: z.object({ pipeline: z.string().default("standard") }) }).parse(await answer.json());
+    expect(task.pipeline).toBe("model_led");
   });
 });
 
@@ -259,44 +279,15 @@ describe("the runner", () => {
     expect((await claim())?.job_id).toBe(first);
   });
 
-  it("gives the runner the way of working an upload asked for, and keeps it", async () => {
-    const plain = await createdJobId(await upload());
-    const asked = await createdJobId(await upload(undefined, "new.pdf", PDF, "&pipeline=model_led"));
-    expect((await claim())?.pipeline).toBe("standard");
-    const task = await claim();
-    expect([task?.job_id, task?.pipeline]).toEqual([asked, "model_led"]);
-    expect([(await job(plain)).pipeline, (await job(asked)).pipeline]).toEqual(["standard", "model_led"]);
-    if (task === null) return;
-    // An interrupted job is tried again the same way.
-    expect((await runner(`/tasks/${asked}/release`, { method: "POST", lease: task.lease })).status).toBe(204);
-    expect((await claim())?.pipeline).toBe("model_led");
-    expect((await upload(undefined, "x.pdf", PDF, "&pipeline=other")).status).toBe(422);
-  });
-
-  it("runs a few model-led jobs at a time, and lets other jobs by", async () => {
-    const led: string[] = [];
-    for (let i = 0; i <= LIMITS.modelLedAtOnce; i += 1) led.push(await createdJobId(await upload(undefined, `${i}.pdf`, PDF, "&pipeline=model_led")));
-    const plain = await createdJobId(await upload(undefined, "plain.pdf"));
-    await runInDurableObject(jobBoard(env), (_board, state) => {
-      for (const [order, id] of [...led, plain].entries()) {
-        state.storage.sql.exec("UPDATE jobs SET task_queued_at = ? WHERE id = ?", 1_000 + order, id);
-      }
-    });
-    const running = [];
-    for (let i = 0; i < LIMITS.modelLedAtOnce; i += 1) running.push(await claim());
-    expect(running.map((task) => task?.job_id)).toEqual(led.slice(0, -1));
-    expect((await claim())?.job_id).toBe(plain);
+  it("works on one person's uploads a few at a time, and leaves places for other people", async () => {
+    const mine: string[] = [];
+    for (let i = 0; i <= LIMITS.uploadsPerPerson; i += 1) mine.push(await createdJobId(await upload(undefined, `${i}.pdf`)));
+    const taken = [];
+    for (let i = 0; i < LIMITS.uploadsPerPerson; i += 1) taken.push((await claim())?.job_id);
+    expect(mine).toEqual(expect.arrayContaining(taken));
     expect(await claim()).toBeNull();
-    await runner(`/tasks/${led[0]}/fail`, { method: "POST", lease: running[0]?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
-    expect((await claim())?.job_id).toBe(led.at(-1));
-  });
-
-  it("refuses the model-led way of working while it is off", async () => {
-    const response = await handleApi(
-      new Request(`${ORIGIN}/jobs?filename=a.pdf&pipeline=model_led`, { method: "POST", headers: { "content-length": "5" }, body: "%PDF-" }),
-      { ...env, MODEL_LED_JOBS: "off" }, "/jobs", { subject: alice, gatewayJwt: "token", gatewayExpiresAt: Date.now() + 24 * 3600_000 },
-    );
-    expect(response.status).toBe(409);
+    const theirs = await createdJobId(await upload(await signedIn(bob), "theirs.pdf"));
+    expect((await claim())?.job_id).toBe(theirs);
   });
 
   it("takes a job, relays its model calls as the person, and returns the result", async () => {
@@ -367,6 +358,20 @@ describe("the runner", () => {
     });
     expect(refused.status).toBe(429);
     expect(refused.headers.get("x-should-retry")).toBe("false");
+    // The limit was not this person's: they have money left.
+    expect(refused.headers.get("x-pdf-budget-left-usd")).toBe("3.75");
+  });
+
+  it("passes on a refusal for money when nobody can say what is left", async () => {
+    await createdJobId(await upload(await signedIn(bob)));
+    const task = await claim();
+    const refused = await runner(`/tasks/${task?.job_id}/v1/chat/completions`, {
+      method: "POST",
+      lease: task?.lease ?? "",
+      body: JSON.stringify({ model: "budget-spent", messages: [] }),
+    });
+    expect(refused.status).toBe(429);
+    expect(refused.headers.has("x-pdf-budget-left-usd")).toBe(false);
   });
 
   it("stops model calls when their time is over, and still takes the finished file", async () => {
@@ -537,6 +542,81 @@ describe("accessible HTML downloads", () => {
 });
 
 describe("leases and retention", () => {
+  it("releases a task on its last attempt instead of failing it", async () => {
+    const id = await createdJobId(await upload());
+    await claim();
+    await jobBoard(env).sweep(Date.now() + LIMITS.leaseMs + 1000);
+    const second = await claim();
+    if (second === null) throw new Error("no retry");
+    expect(second.attempt).toBe(2);
+    expect((await runner(`/tasks/${id}/release`, { method: "POST", lease: second.lease })).status).toBe(204);
+    expect((await job(id)).status).toBe("queued");
+    expect((await claim())?.attempt).toBe(2);
+  });
+
+  it.each([
+    ["a kind of task it doesn't know", "task_kind = 'unknown'"],
+    ["steps it can't read", "steps_json = '{}'"],
+  ])("retires a job with %s, and still sweeps everyone else's", async (_damage, change) => {
+    const broken = await createdJobId(await upload());
+    const healthy = await createdJobId(await upload());
+    const expired = await createdJobId(await upload());
+    for (let taken = 0; taken < 2; taken += 1) expect(await claim()).not.toBeNull();
+    await runInDurableObject(jobBoard(env), (_board, state) => {
+      state.storage.sql.exec(`UPDATE jobs SET ${change} WHERE id = ?`, broken);
+      state.storage.sql.exec("UPDATE jobs SET status = 'complete', task_kind = NULL, task_state = NULL, updated_at = 0 WHERE id = ?", expired);
+    });
+    await jobBoard(env).sweep(Date.now() + LIMITS.leaseMs + 1000);
+    expect((await job(healthy)).status).toBe("queued");
+    expect((await api(`/jobs/${expired}`)).status).toBe(404);
+    expect(await job(broken)).toMatchObject({ status: "failed", error: MESSAGES.inconsistent });
+    expect((await claim())?.job_id).toBe(healthy);
+  });
+
+  it("schedules the next sweep even when a sweep fails", async () => {
+    await createdJobId(await upload());
+    await runInDurableObject(jobBoard(env), async (board, state) => {
+      await state.storage.deleteAlarm();
+      const failing = vi.spyOn(board, "sweep").mockRejectedValue(new Error("sweep failed"));
+      try {
+        await expect(board.alarm()).rejects.toThrow("sweep failed");
+      } finally {
+        failing.mockRestore();
+      }
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+  });
+
+  it("keeps files waiting while no runner is at work, and says so until one is", async () => {
+    const id = await createdJobId(await upload());
+    expect((await job(id)).stalled).toBe(false);
+    await lastAsked(Date.now() - LIMITS.leaseMs);
+    // What it knows about runners outlives the object, which is put to sleep when idle.
+    await evictDurableObject(jobBoard(env));
+    expect(await job(id)).toMatchObject({ status: "queued", stalled: true });
+    const listed = z.object({ jobs: z.array(jobSchema) }).parse(await (await api("/jobs")).json());
+    expect(listed.jobs.map(({ stalled }) => stalled)).toEqual([true]);
+    await jobBoard(env).sweep(Date.now() + 12 * 3600_000);
+    expect((await claim())?.job_id).toBe(id);
+    const next = await createdJobId(await upload());
+    expect((await job(id)).stalled).toBe(false);
+    expect((await job(next)).stalled).toBe(false);
+  });
+
+  it("counts a runner that is too busy to ask for work as at work", async () => {
+    await upload();
+    const waiting = await createdJobId(await upload());
+    const task = await claim();
+    if (task === null) throw new Error("no task");
+    await lastAsked(Date.now() - 2 * 3600_000);
+    expect((await runner(`/tasks/${task.job_id}/progress`, { method: "POST", lease: task.lease, body: "{}" })).status).toBe(200);
+    expect((await job(waiting)).stalled).toBe(false);
+    await runInDurableObject(jobBoard(env), (_board, state) => {
+      state.storage.sql.exec("UPDATE jobs SET lease_expires = ? WHERE id = ?", Date.now() - 1, task.job_id);
+    });
+    expect((await job(waiting)).stalled).toBe(true);
+  });
+
   it("retries a job whose runner went quiet once, then fails it", async () => {
     const id = await createdJobId(await upload());
     const board = jobBoard(env);
@@ -637,6 +717,16 @@ describe("the email when PDFs are done", () => {
     expect(kept).toBeLessThanOrEqual(Date.now());
   });
 
+  it("goes to nobody who did not ask for it", async () => {
+    await createdJobId(await upload());
+    await createdJobId(await upload(await signedIn(bob, 2 * 3600)));
+    await end("complete");
+    const later = Date.now() + 3 * 3600_000;
+    await jobBoard(env).sweep(later);
+    await jobBoard(env).sendNotices(later);
+    expect(await asked()).toEqual([]);
+  });
+
   it("goes only to the person whose PDFs ended", async () => {
     await uploadAsking();
     await uploadAsking(await signedIn(bob));
@@ -688,6 +778,13 @@ describe("the email when PDFs are done", () => {
     const [first, second, ...more] = await asked();
     expect(second).toEqual(first);
     expect(more).toEqual([]);
+  });
+
+  it("does not wait for an answer that never comes", async () => {
+    const wait = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+    const notice = { subject: alice, requestId: crypto.randomUUID(), ready: 1, review: 0, failed: 0, working: 0, paused: 0, downloadBy: new Date().toISOString(), returnBy: null };
+    expect(await sendNotice({ sendPdfNotice: () => new Promise(() => undefined) }, notice)).toMatchObject({ done: false });
+    wait.mockRestore();
   });
 
   it("is given up when the PDFs it is about are gone", async () => {
@@ -765,13 +862,91 @@ describe("review", () => {
     expect(figures[0]?.review_status).toBe("undone");
   });
 
-  it("resolves a task once", async () => {
+  const mark = (id: string, task: number, verb: "resolve" | "reopen") =>
+    api(`/jobs/${id}/review-tasks/${task}/${verb}`, { method: "POST", headers: { origin: ORIGIN } });
+  async function taskStatuses(id: string): Promise<string[]> {
+    return z.array(z.object({ status: z.string() })).parse(await (await api(`/jobs/${id}/review-tasks`)).json()).map((task) => task.status);
+  }
+
+  it("resolves a task once, and reopens it", async () => {
     const id = await reviewable();
-    const resolve = () => api(`/jobs/${id}/review-tasks/7/resolve`, { method: "POST", headers: { origin: ORIGIN } });
-    expect((await resolve()).status).toBe(200);
-    expect((await resolve()).status).toBe(409);
-    const tasks = z.array(z.object({ status: z.string() })).parse(await (await api(`/jobs/${id}/review-tasks`)).json());
-    expect(tasks[0]?.status).toBe("resolved");
+    expect((await mark(id, 7, "reopen")).status).toBe(409);
+    expect((await mark(id, 7, "resolve")).status).toBe(200);
+    expect((await mark(id, 7, "resolve")).status).toBe(409);
+    expect(await taskStatuses(id)).toEqual(["resolved"]);
+    expect((await mark(id, 7, "reopen")).status).toBe(200);
+    expect(await taskStatuses(id)).toEqual(["pending_review"]);
+    // The runner is told which of the two came last.
+    expect((await claim())?.overrides.tasks).toEqual({ "7": "pending_review" });
+    expect((await mark(id, 7, "resolve")).status).toBe(200);
+    expect(await taskStatuses(id)).toEqual(["resolved"]);
+  });
+
+  it("says when every issue holding a PDF has been marked as resolved", async () => {
+    const issues = [7, 8].map((task) => ({ ...TASKS[0]!, id: task, blocking: true }));
+    const finish = async (tasks: typeof TASKS): Promise<string> => {
+      const id = await createdJobId(await upload());
+      const task = await claim();
+      if (task === null) throw new Error("no task");
+      await finishProcess(task, "manual_remediation", undefined, tasks);
+      return id;
+    };
+    const id = await finish([...issues, { ...TASKS[0]!, id: 9 }]);
+    await mark(id, 7, "resolve");
+    expect(await job(id)).toMatchObject({ status: "manual_remediation", issues_resolved: false });
+    await mark(id, 8, "resolve");
+    // The PDF is as it was, so its status stays; it no longer asks for work.
+    expect(await job(id)).toMatchObject({ status: "manual_remediation", issues_resolved: true });
+    await mark(id, 8, "reopen");
+    expect((await job(id)).issues_resolved).toBe(false);
+
+    // Settling the optional checks says nothing about a PDF whose hold has no issue to mark.
+    const unexplained = await finish(TASKS);
+    await mark(unexplained, 7, "resolve");
+    expect((await job(unexplained)).issues_resolved).toBe(false);
+  });
+
+  it("takes drafts begun before a re-render of the report finished", async () => {
+    const id = await reviewable();
+    await api(`/jobs/${id}/applied-changes/1/keep`, { method: "POST", headers: { origin: ORIGIN } });
+    const { updated_at } = await job(id);
+    const board = jobBoard(env);
+    const now = Date.now();
+    const sync = await board.claim(now + 1000);
+    if (sync === null) throw new Error("no sync task");
+    expect(sync.kind).toBe("sync");
+    await board.progress(id, sync.lease, "{}", now + 2000);
+    await board.checkLease(id, sync.lease, now + 3000, true);
+    const result = { job: finishedJob("manual_remediation"), figures: [], previews: [], files: ["views/figure-changes.json"], has_state: true, overrides_version: sync.overrides_version };
+    await putFile({ ...sync, action: null }, "state.tar.gz", "state-bytes", "application/gzip");
+    await putFile({ ...sync, action: null }, "views/figure-changes.json", JSON.stringify([{ ...CHANGES[0], review_status: "kept" }]), "application/json");
+    expect(await board.complete(id, sync.lease, JSON.stringify(result), now + 4000)).toEqual({ ok: true });
+    expect((await job(id)).updated_at).toBe(updated_at);
+    const applied = await api(`/jobs/${id}/figure-edits`, {
+      method: "POST",
+      headers: { origin: ORIGIN },
+      body: JSON.stringify({ type: "batch_edit", updated_at, edits: [{ change_id: 1, text: "Revised description" }] }),
+    });
+    expect(applied.status).toBe(200);
+  });
+
+  it("starts a change while as many uploads as may run are running, and no more uploads", async () => {
+    const id = await reviewable();
+    const uploads: string[] = [];
+    // Two people take turns, and neither has more than one person may.
+    for (let i = 0; i <= LIMITS.uploadsAtOnce; i += 1) uploads.push(await createdJobId(await upload(await signedIn(i % 2 === 0 ? alice : bob), `${i}.pdf`)));
+    await runInDurableObject(jobBoard(env), (_board, state) => {
+      for (const [order, upload] of uploads.entries()) state.storage.sql.exec("UPDATE jobs SET task_queued_at = ? WHERE id = ?", 1_000 + order, upload);
+    });
+    const running = [];
+    for (let i = 0; i < LIMITS.uploadsAtOnce; i += 1) running.push(await claim());
+    expect(running.map((task) => task?.job_id)).toEqual(uploads.slice(0, -1));
+    expect(await claim()).toBeNull();
+    await api(`/jobs/${id}/applied-changes/1/edit`, { method: "POST", headers: { origin: ORIGIN }, body: JSON.stringify({ text: "Enrollment by year" }) });
+    expect(await claim()).toMatchObject({ job_id: id, kind: "review" });
+    expect(await claim()).toBeNull();
+    await runner(`/tasks/${uploads[0]}/fail`, { method: "POST", lease: running[0]?.lease ?? "", body: JSON.stringify({ error: "stopped" }) });
+    expect((await claim())?.job_id).toBe(uploads.at(-1));
   });
 
   it("queues an edit as a re-run and returns to the result when the runner refuses it", async () => {
@@ -799,6 +974,19 @@ describe("review", () => {
     expect(after.status).toBe("manual_remediation");
     expect(after.notice).toBe("No longer pending.");
     expect(after.steps.find((step) => step.step_name === "tagging")?.status).toBe("complete");
+  });
+
+  it("keeps a decorative image back from a runner that does not know the action", async () => {
+    const id = await reviewable();
+    // Settled ones too, as a description can be rewritten after it was kept.
+    await api(`/jobs/${id}/applied-changes/1/keep`, { method: "POST", headers: { origin: ORIGIN } });
+    const marked = await api(`/jobs/${id}/applied-changes/1/mark-decorative`, { method: "POST", headers: { origin: ORIGIN } });
+    expect(marked.status).toBe(200);
+    const claimWith = async (review_actions: string[]) =>
+      runner("/claim", { method: "POST", body: JSON.stringify({ runner: "runner", review_actions }) });
+    expect((await claimWith(["batch_edit", "check_repair"])).status).toBe(204);
+    const claimed = await claimWith(["batch_edit", "check_repair", "mark_decorative"]);
+    expect(await claimed.json()).toMatchObject({ task: { kind: "review", action: { type: "mark_decorative", change_id: 1 } } });
   });
 
   /** A finished job with an edit queued against it, plus the download path. */
@@ -839,6 +1027,16 @@ describe("review", () => {
       now += LIMITS.leaseMs + 1;
       await jobBoard(env).sweep(now);
     }
+    await expectResultKept(id, MESSAGES.reviewNotApplied);
+  });
+
+  it("keeps the finished result and the line moving when a queued review can't be read", async () => {
+    const id = await editQueued();
+    const next = await createdJobId(await upload());
+    await runInDurableObject(jobBoard(env), (_board, state) => {
+      state.storage.sql.exec(`UPDATE jobs SET task_action_json = '{"type":"retired"}' WHERE id = ?`, id);
+    });
+    expect((await claim())?.job_id).toBe(next);
     await expectResultKept(id, MESSAGES.reviewNotApplied);
   });
 
@@ -1204,14 +1402,14 @@ describe("attempt artifacts and durable deletion", () => {
     expect(next?.attempt).toBe(task.attempt);
   });
 
-  it("resumes a persisted failed deletion", async () => {
+  it.each([["failed", 1], ["unknown", 2]])("resumes a persisted deletion whose state is %s", async (state, sweeps) => {
     const { id } = await start();
     // A persisted failed cleanup is the crash/retry boundary; no mock of R2 is needed.
-    await runInDurableObject(jobBoard(env), (_board, state) => {
-      state.storage.sql.exec("INSERT INTO cleanup VALUES (?, 'delete_failed', 0)", `jobs/${id}/`);
-      state.storage.sql.exec("DELETE FROM jobs WHERE id = ?", id);
+    await runInDurableObject(jobBoard(env), (_board, { storage }) => {
+      storage.sql.exec("INSERT INTO cleanup VALUES (?, ?, 0)", `jobs/${id}/`, state === "failed" ? "delete_failed" : state);
+      storage.sql.exec("DELETE FROM jobs WHERE id = ?", id);
     });
-    await jobBoard(env).sweep(Date.now());
+    for (let sweep = 0; sweep < sweeps; sweep += 1) await jobBoard(env).sweep(Date.now());
     expect((await env.FILES.list({ prefix: `jobs/${id}/` })).objects).toHaveLength(0);
   });
 
@@ -1244,7 +1442,7 @@ describe("attempt artifacts and durable deletion", () => {
     expect(await board.renewUpload("slow-link", now + LIMITS.leaseMs - 1)).toBe(true);
     await board.sweep(now + LIMITS.leaseMs + 1);
     expect((await board.markUploadStored("slow-link")).ok).toBe(true);
-    const created = await board.createJob({ id: "slow-link", owner: alice, originalFilename: "x.pdf", fileSizeBytes: 1, gatewayJwt: "token", gatewayExpiresAt: now + 24 * 3600_000, now: now + LIMITS.leaseMs + 2 });
+    const created = await board.createJob({ id: "slow-link", owner: alice, originalFilename: "x.pdf", fileSizeBytes: 1, emailWhenDone: false, gatewayJwt: "token", gatewayExpiresAt: now + 24 * 3600_000, now: now + LIMITS.leaseMs + 2 });
     expect(created.admission.ok).toBe(true);
   });
 
@@ -1261,7 +1459,7 @@ describe("attempt artifacts and durable deletion", () => {
     const now = Date.now();
     await board.reserveUpload("slow", now);
     await board.markUploadStored("slow");
-    const data = { id: "slow", owner: alice, originalFilename: "x.pdf", fileSizeBytes: 1, gatewayJwt: "token", gatewayExpiresAt: now + LIMITS.queueMinimumMs, now: now + 1 };
+    const data = { id: "slow", owner: alice, originalFilename: "x.pdf", fileSizeBytes: 1, emailWhenDone: false, gatewayJwt: "token", gatewayExpiresAt: now + LIMITS.queueMinimumMs, now: now + 1 };
     expect((await board.createJob(data)).admission.ok).toBe(false);
     expect((await board.createJob({ ...data, gatewayExpiresAt: now + 24 * 3600_000, now: now + LIMITS.leaseMs })).admission.ok).toBe(false);
   });

@@ -1,17 +1,18 @@
 """Pipeline orchestrator: runs all steps in sequence with progress events."""
 
-import asyncio
 import copy
 import json
 import logging
 import re
 import shutil
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any
 
 import pikepdf
 from sqlalchemy import select
@@ -20,16 +21,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import Settings
 from app.models import AltTextEntry, Job, JobStep
 from app.pipeline.alt_text import (
-    AltTextResult,
-    describe_unresolved_figures,
     figure_applied_change_specs,
-    generate_alt_text,
 )
 from app.pipeline.author_repairs import author_table_readability, repair_author_pdf
 from app.pipeline.author_structure import apply_author_structure, read_author_structure
 from app.pipeline.classify import OCR_TEXT_CLASSIFICATIONS, classify_pdf
 from app.pipeline.corrected_text import finish_corrections
-from app.pipeline.fidelity import _table_semantics_risk, assess_fidelity
+from app.pipeline.editable_copy import is_signed, make_editable
+from app.pipeline.fidelity import assess_fidelity
 
 # Keep the former font entry points importable; dependency patches belong in fonts.*.
 from app.pipeline.fonts.diagnostics import _inspect_font_diagnostics as _inspect_font_diagnostics
@@ -37,131 +36,29 @@ from app.pipeline.fonts.diagnostics import _inspect_pdf_features as _inspect_pdf
 from app.pipeline.fonts.diagnostics import (
     _unicode_repair_gate_from_diagnostics as _unicode_repair_gate_from_diagnostics,
 )
-from app.pipeline.fonts.embedding import (
-    GHOSTSCRIPT_ALWAYS_EMBED_FONTS as GHOSTSCRIPT_ALWAYS_EMBED_FONTS,
-)
-from app.pipeline.fonts.embedding import _embed_system_fonts as _embed_system_fonts
-from app.pipeline.fonts.embedding import _embed_system_fonts_sync as _embed_system_fonts_sync
-from app.pipeline.fonts.embedding import _ghostscript_embed_command as _ghostscript_embed_command
-from app.pipeline.fonts.embedding import (
-    _rewrite_pdf_with_ghostscript_embed as _rewrite_pdf_with_ghostscript_embed,
-)
-from app.pipeline.fonts.encoding import HEX_STR_RE as HEX_STR_RE
-from app.pipeline.fonts.encoding import MAX_TOUNICODE_BFRANGE_SPAN as MAX_TOUNICODE_BFRANGE_SPAN
-from app.pipeline.fonts.encoding import (
-    SAFE_IMPLICIT_STANDARD_BASEFONTS as SAFE_IMPLICIT_STANDARD_BASEFONTS,
-)
-from app.pipeline.fonts.encoding import _cff_builtin_encoding_map as _cff_builtin_encoding_map
-from app.pipeline.fonts.encoding import _collect_gid_to_unicode as _collect_gid_to_unicode
-from app.pipeline.fonts.encoding import _decode_tounicode_hex as _decode_tounicode_hex
-from app.pipeline.fonts.encoding import _encoding_differences_map as _encoding_differences_map
-from app.pipeline.fonts.encoding import _glyph_name_to_unicode as _glyph_name_to_unicode
-from app.pipeline.fonts.encoding import _is_valid_unicode_text as _is_valid_unicode_text
-from app.pipeline.fonts.encoding import _merge_tounicode_maps as _merge_tounicode_maps
-from app.pipeline.fonts.encoding import _named_simple_encoding_map as _named_simple_encoding_map
-from app.pipeline.fonts.encoding import _parse_tounicode_map as _parse_tounicode_map
-from app.pipeline.fonts.encoding import _parse_tounicode_map_details as _parse_tounicode_map_details
-from app.pipeline.fonts.encoding import _raw_text_bytes as _raw_text_bytes
-from app.pipeline.fonts.encoding import _render_tounicode_cmap as _render_tounicode_cmap
-from app.pipeline.fonts.encoding import (
-    _sanitize_text_showing_zero_bytes as _sanitize_text_showing_zero_bytes,
-)
-from app.pipeline.fonts.encoding import (
-    _simple_font_auto_unicode_policy as _simple_font_auto_unicode_policy,
-)
-from app.pipeline.fonts.encoding import _simple_font_unicode_map as _simple_font_unicode_map
-from app.pipeline.fonts.encoding import (
-    _simple_font_zero_byte_repair_candidate as _simple_font_zero_byte_repair_candidate,
-)
 from app.pipeline.fonts.lanes import _attempt_font_lane as _attempt_font_lane
-from app.pipeline.fonts.lanes import _embed_lane_should_skip_local as _embed_lane_should_skip_local
 from app.pipeline.fonts.lanes import _font_remediation_lanes as _font_remediation_lanes
 from app.pipeline.fonts.lanes import _has_font_errors as _has_font_errors
-from app.pipeline.fonts.lanes import _join_messages as _join_messages
-from app.pipeline.fonts.lanes import _ocr_lane_skip_reasons as _ocr_lane_skip_reasons
-from app.pipeline.fonts.names import FONT_NAME_RE as FONT_NAME_RE
-from app.pipeline.fonts.names import FONT_SUBSET_RE as FONT_SUBSET_RE
-from app.pipeline.fonts.names import _base_font_name as _base_font_name
-from app.pipeline.fonts.names import _looks_like_ocr_overlay_font as _looks_like_ocr_overlay_font
-from app.pipeline.fonts.names import _normalize_font_name as _normalize_font_name
-from app.pipeline.fonts.names import _strip_subset_prefix as _strip_subset_prefix
-from app.pipeline.fonts.programs import (
-    GHOSTSCRIPT_TYPE1_DESCRIPTOR_SPECS as GHOSTSCRIPT_TYPE1_DESCRIPTOR_SPECS,
-)
-from app.pipeline.fonts.programs import (
-    GHOSTSCRIPT_TYPE1_SUBSTITUTES as GHOSTSCRIPT_TYPE1_SUBSTITUTES,
-)
-from app.pipeline.fonts.programs import SYSTEM_FONT_DIRS as SYSTEM_FONT_DIRS
-from app.pipeline.fonts.programs import SYSTEM_FONT_EXTENSIONS as SYSTEM_FONT_EXTENSIONS
-from app.pipeline.fonts.programs import _coerce_metric_int as _coerce_metric_int
-from app.pipeline.fonts.programs import _font_name_keys as _font_name_keys
-from app.pipeline.fonts.programs import _font_name_metadata as _font_name_metadata
-from app.pipeline.fonts.programs import (
-    _ghostscript_font_metrics_dir as _ghostscript_font_metrics_dir,
-)
-from app.pipeline.fonts.programs import (
-    _ghostscript_resource_font_dir as _ghostscript_resource_font_dir,
-)
-from app.pipeline.fonts.programs import (
-    _ghostscript_type1_descriptor as _ghostscript_type1_descriptor,
-)
-from app.pipeline.fonts.programs import (
-    _ghostscript_type1_font_program as _ghostscript_type1_font_program,
-)
-from app.pipeline.fonts.programs import _local_embed_support_kind as _local_embed_support_kind
-from app.pipeline.fonts.programs import _local_font_program as _local_font_program
-from app.pipeline.fonts.programs import _system_font_index as _system_font_index
-from app.pipeline.fonts.programs import _system_font_program as _system_font_program
-from app.pipeline.fonts.repair import _cid_cff_width_key as _cid_cff_width_key
-from app.pipeline.fonts.repair import _collect_cid_cff_widths as _collect_cid_cff_widths
-from app.pipeline.fonts.repair import _parse_cid_widths_array as _parse_cid_widths_array
-from app.pipeline.fonts.repair import _render_cid_widths_array as _render_cid_widths_array
-from app.pipeline.fonts.repair import _repair_pdf_font_dicts as _repair_pdf_font_dicts
-from app.pipeline.fonts.repair import _repair_pdf_font_dicts_sync as _repair_pdf_font_dicts_sync
-from app.pipeline.fonts.repair import _sync_pdf_cid_cff_widths as _sync_pdf_cid_cff_widths
-from app.pipeline.fonts.repair import _sync_pdf_cid_cff_widths_sync as _sync_pdf_cid_cff_widths_sync
-from app.pipeline.fonts.resources import _is_form_xobject as _is_form_xobject
-from app.pipeline.fonts.resources import _is_pdf_mapping as _is_pdf_mapping
-from app.pipeline.fonts.resources import _obj_key as _obj_key
-from app.pipeline.fonts.resources import _resolve_dictionary as _resolve_dictionary
-from app.pipeline.fonts.resources import _walk_pdf_resource_graph as _walk_pdf_resource_graph
 from app.pipeline.fonts.result import FontRemediation
-from app.pipeline.fonts.rules import FONT_DICT_REPAIR_RULE_MARKERS as FONT_DICT_REPAIR_RULE_MARKERS
-from app.pipeline.fonts.rules import FONT_EMBED_RULE_MARKERS as FONT_EMBED_RULE_MARKERS
-from app.pipeline.fonts.rules import FONT_LANE_EMBED as FONT_LANE_EMBED
-from app.pipeline.fonts.rules import FONT_LANE_OCR_FORCE as FONT_LANE_OCR_FORCE
-from app.pipeline.fonts.rules import FONT_LANE_OCR_REDO as FONT_LANE_OCR_REDO
-from app.pipeline.fonts.rules import FONT_LANE_REPAIR_DICTS as FONT_LANE_REPAIR_DICTS
-from app.pipeline.fonts.rules import FONT_LANE_REPAIR_TOUNICODE as FONT_LANE_REPAIR_TOUNICODE
 from app.pipeline.fonts.rules import FONT_NOT_EMBEDDED_RULE_MARKER
-from app.pipeline.fonts.rules import FONT_RULE_FRAGMENT as FONT_RULE_FRAGMENT
 from app.pipeline.fonts.rules import FONT_UNICODE_RULE_MARKERS as FONT_UNICODE_RULE_MARKERS
-from app.pipeline.fonts.tounicode import _repair_pdf_tounicode as _repair_pdf_tounicode
-from app.pipeline.fonts.tounicode import _repair_pdf_tounicode_sync as _repair_pdf_tounicode_sync
 from app.pipeline.fonts.tounicode import with_readable_characters
 from app.pipeline.fonts.unembedded import unembedded_fonts
 from app.pipeline.language import bcp47_to_tesseract, tesseract_languages_to_bcp47
-from app.pipeline.llm_operations import (
-    await_llm_operation as _await_llm_operation,
-)
 from app.pipeline.llm_operations import (
     empty_llm_usage as _empty_llm_usage,
 )
 from app.pipeline.llm_operations import (
     llm_usage_snapshot as _llm_usage_snapshot,
 )
-from app.pipeline.llm_operations import (
-    make_pretag_llm_client as _make_pretag_llm_client,
+from app.pipeline.ocr import (
+    FORCED_OCR_PAGES_KEY,
+    REREAD_PAGES_KEY,
+    OcrFailed,
+    read_again,
+    run_ocr,
 )
-from app.pipeline.llm_operations import (
-    pretag_llm_fallback_operation_timeout_seconds as _pretag_llm_fallback_operation_timeout_seconds,
-)
-from app.pipeline.llm_operations import (
-    pretag_llm_operation_timeout_seconds as _pretag_llm_operation_timeout_seconds,
-)
-from app.pipeline.ocr import FORCED_OCR_PAGES_KEY, REREAD_PAGES_KEY, read_again, run_ocr
-from app.pipeline.page_frame import PageFrame
-from app.pipeline.pdfium_text import PdfiumText
+from app.pipeline.step_work import StepWork, describe_failure
 from app.pipeline.structure import (
     docling_table_cell_matching,
     ensure_figure_images,
@@ -169,68 +66,21 @@ from app.pipeline.structure import (
 )
 from app.pipeline.tagger import TaggingResult, tag_pdf
 from app.pipeline.validator import ValidationResult, validate_pdf
-from app.services.alt_text_cache import usable_description
 from app.services.applied_changes import add_applied_change
-from app.services.auto_structure_apply import auto_apply_structure_tasks
-from app.services.bookmark_intelligence import enhance_bookmark_structure_with_intelligence
 from app.services.candidate_state import (
-    AdjudicationState,
     CandidateDecision,
     CandidatePhase,
     advance_candidate,
     candidate_decision,
     candidate_phase,
 )
-from app.services.docling_escalation import (
-    docling_pretag_ambiguity_router,
-    docling_structure_escalation_plan,
-)
-from app.services.early_pages_intelligence import (
-    enhance_document_title_and_front_matter_with_intelligence,
-)
-from app.services.figure_state import resolve_figure_for_storage, set_figure_status
+from app.services.figure_state import usable_description
 from app.services.file_storage import create_job_dir, get_output_path
 from app.services.font_intelligence_auto import (
     attempt_auto_llm_font_map as _attempt_auto_llm_font_map,
 )
 from app.services.font_intelligence_auto import (
     fidelity_not_worse as _fidelity_not_worse,
-)
-from app.services.form_fields import (
-    apply_field_accessible_names,
-    extract_widget_fields,
-    remove_widget_fields,
-)
-from app.services.grounded_text_apply import (
-    PRETAG_GROUNDED_TEXT_TARGET_LIMIT,
-)
-from app.services.grounded_text_apply import (
-    apply_grounded_text_resolutions_to_structure as _apply_grounded_text_resolutions_to_structure,
-)
-from app.services.grounded_text_apply import (
-    collect_safe_grounded_text_resolutions as _collect_safe_grounded_text_resolutions,
-)
-from app.services.grounded_text_apply import (
-    has_grounded_text_candidate_task as _has_grounded_text_candidate_task,
-)
-from app.services.grounded_text_intelligence import (
-    adjudicate_grounded_text_candidates as _adjudicate_grounded_text_candidates,
-)
-from app.services.grounded_text_intelligence import (
-    recalculate_fidelity_summary as _recalculate_fidelity_summary,
-)
-from app.services.intelligence_forms import (
-    generate_form_intelligence,
-    generate_form_intelligence_for_page,
-)
-from app.services.intelligence_pages import generate_suspicious_text_intelligence
-from app.services.intelligence_tables import (
-    generate_table_intelligence,
-    generate_table_intelligence_for_page,
-)
-from app.services.intelligence_widgets import (
-    generate_widget_intelligence,
-    generate_widget_intelligence_for_page,
 )
 from app.services.job_state import clear_terminal_artifacts
 from app.services.job_transitions import set_job_status, set_step_status
@@ -241,7 +91,6 @@ from app.services.llm_client import (
     track_llm_usage,
 )
 from app.services.model_led_remediation import remediate_with_harness
-from app.services.page_intelligence import collect_grounded_text_candidates
 from app.services.pipeline_progress import ProgressReporter
 from app.services.release_policy import apply_release_policy
 from app.services.review_revisions import preserve_output, reconcile_review_tasks
@@ -249,44 +98,9 @@ from app.services.review_surface import (
     filter_user_visible_review_tasks,
     is_user_visible_applied_change_type,
 )
-from app.services.semantic_pretag_policy import (
-    form_targets_for_intelligence as _form_targets_for_intelligence,
-)
-from app.services.semantic_pretag_policy import (
-    should_auto_apply_form_intelligence as _should_auto_apply_form_intelligence,
-)
-from app.services.semantic_pretag_policy import (
-    should_auto_apply_table_intelligence as _should_auto_apply_table_intelligence,
-)
-from app.services.semantic_pretag_policy import (
-    should_auto_remove_widget as _should_auto_remove_widget,
-)
-from app.services.semantic_pretag_policy import (
-    should_retry_table_intelligence_aggressively as _should_retry_table_intelligence_aggressively,
-)
-from app.services.semantic_pretag_policy import (
-    should_retry_table_intelligence_confirm_existing as _should_retry_table_intelligence_confirm_existing,
-)
-from app.services.semantic_pretag_policy import (
-    table_intelligence_resolves as _table_intelligence_resolves,
-)
-from app.services.semantic_pretag_policy import (
-    table_page_structure_fragments as _table_page_structure_fragments,
-)
-from app.services.semantic_pretag_policy import (
-    table_targets_with_cells as _table_targets_with_cells,
-)
-from app.services.semantic_pretag_policy import (
-    widget_targets_for_rationalization as _widget_targets_for_rationalization,
-)
+from app.services.settled_plan import sounds_the_same
 from app.services.structure_text import screen_reader_text
-from app.services.table_decisions import (
-    queue_table_decision,
-    queue_table_decisions,
-    unsupported_region_kind,
-)
 from app.services.thread_work import to_thread
-from app.services.title_intelligence import enhance_document_title_with_intelligence
 from app.services.toc_intelligence import enhance_toc_structure_with_intelligence
 from app.services.validation_compare import is_better_validation as _is_better_validation
 from app.services.visual_figure_rationalization import synthesize_missing_visual_figures
@@ -333,70 +147,21 @@ SEMANTIC_COVERAGE_INTERESTING_TAGS = (
 )
 
 
-def _accumulate_llm_usage(
-    total: dict[str, float | int],
-    delta: dict[str, float | int] | None,
-) -> dict[str, float | int]:
-    if not delta:
-        return total
-    total["request_count"] = int(total.get("request_count", 0) or 0) + int(
-        delta.get("request_count", 0) or 0
-    )
-    total["prompt_tokens"] = int(total.get("prompt_tokens", 0) or 0) + int(
-        delta.get("prompt_tokens", 0) or 0
-    )
-    total["completion_tokens"] = int(total.get("completion_tokens", 0) or 0) + int(
-        delta.get("completion_tokens", 0) or 0
-    )
-    total["total_tokens"] = int(total.get("total_tokens", 0) or 0) + int(
-        delta.get("total_tokens", 0) or 0
-    )
-    total["cost_usd"] = float(total.get("cost_usd", 0.0) or 0.0) + float(
-        delta.get("cost_usd", 0.0) or 0.0
-    )
-    return total
-
-
 def _alt_text_step_result(
     *,
     count: int,
-    approved: int,
-    rejected: int,
+    outcomes: Counter[str],
     reviewable_changes: int,
-    reclassified: int,
-    auto_approve_enabled: bool,
-    llm_usage: dict[str, float | int] | None = None,
-    reason: str | None = None,
-    skipped_figure_count: int | None = None,
-    figure_reclassification: dict[str, object] | None = None,
-    needs_description: int = 0,
-    service_failures: list[dict[str, object]] | None = None,
+    llm_usage: dict[str, float | int],
 ) -> dict[str, object]:
-    """approved + rejected + reclassified + needs_description + service_failed == count.
-
-    needs_description counts figures a model answered for but did not describe;
-    service_failures lists those left undescribed because no model answered.
-    """
-    service_failures = list(service_failures or [])
-    result: dict[str, object] = {
+    return {
         "count": count,
-        "approved": approved,
-        "rejected": rejected,
-        "needs_description": needs_description,
-        "service_failed": len(service_failures),
-        "service_failures": service_failures,
+        "approved": outcomes["approved"],
+        "rejected": outcomes["rejected"],
+        "needs_description": outcomes["pending_review"],
         "reviewable_changes": reviewable_changes,
-        "reclassified": reclassified,
-        "auto_approve_enabled": auto_approve_enabled,
-        "llm_usage": dict(llm_usage or _empty_llm_usage()),
+        "llm_usage": llm_usage,
     }
-    if reason is not None:
-        result["reason"] = reason
-    if skipped_figure_count is not None:
-        result["skipped_figure_count"] = skipped_figure_count
-    if figure_reclassification is not None:
-        result["figure_reclassification"] = figure_reclassification
-    return result
 
 
 def _aggregate_violations(violations) -> dict[str, dict]:
@@ -647,9 +412,10 @@ def _build_validation_payload(
             "review": model_led_harness_audit.get("review"),
             "unresolved": model_led_harness_audit.get("unresolved", []),
             "left_silent": model_led_harness_audit.get("left_silent", []),
+            "changed_numbers": model_led_harness_audit.get("changed_numbers", []),
             "total_edits": model_led_harness_audit.get("total_edits", 0),
-            "headings": sr.get("headings", [])[:30],
-            "figures": sr.get("figures", [])[:20],
+            "headings": sr.get("headings", []),
+            "figures": sr.get("figures", []),
         }
 
     claims_payload: dict[str, object] = {
@@ -663,6 +429,8 @@ def _build_validation_payload(
 
     return {
         "compliant": selected_validation.compliant,
+        # Why the validator gave no answer, if it did not.
+        "error": selected_validation.error,
         "profile": settings.verapdf_flavour,
         "standard": "PDF/UA",
         "validator": validator_name,
@@ -709,7 +477,6 @@ def _build_validation_payload(
             "bookmarks_added": tagging_result.bookmarks_added,
             "title_set": tagging_result.title_set,
             "reading_order_diagnostics": getattr(tagging_result, "reading_order_diagnostics", []),
-            "table_decisions": getattr(tagging_result, "table_intelligence_audit", []),
             "table_readability": getattr(tagging_result, "table_readability", []),
             "tables_joined": getattr(tagging_result, "tables_joined", []),
             "figures_read_as_text": getattr(tagging_result, "figures_read_as_text", []),
@@ -726,47 +493,6 @@ def _blocking_task_count(review_tasks: list[dict[str, object]]) -> int:
     return len([task for task in review_tasks if bool(task.get("blocking"))])
 
 
-def _grounded_text_confirmed_block_count(
-    review_tasks: list[dict[str, object]],
-) -> int:
-    confirmed_count = 0
-    for task in review_tasks:
-        if not bool(task.get("blocking")):
-            continue
-        if str(task.get("task_type") or "") != "content_fidelity":
-            continue
-        if str(task.get("source") or "fidelity") != "fidelity":
-            continue
-        metadata = task.get("metadata")
-        if not isinstance(metadata, dict) or not bool(metadata.get("grounded_text_candidate")):
-            continue
-        grounded_target_count = metadata.get("grounded_target_count")
-        if isinstance(grounded_target_count, int):
-            confirmed_count += max(0, grounded_target_count)
-            continue
-        flagged_blocks = metadata.get("flagged_blocks")
-        if isinstance(flagged_blocks, list):
-            confirmed_count += len(flagged_blocks)
-            continue
-        confirmed_count += 1
-    return confirmed_count
-
-
-def _grounded_text_retry_improved(
-    current_review_tasks: list[dict[str, object]],
-    retry_review_tasks: list[dict[str, object]],
-) -> bool:
-    current_blocking_count = _blocking_task_count(current_review_tasks)
-    retry_blocking_count = _blocking_task_count(retry_review_tasks)
-    if retry_blocking_count < current_blocking_count:
-        return True
-    if retry_blocking_count > current_blocking_count:
-        return False
-    return _grounded_text_confirmed_block_count(
-        retry_review_tasks
-    ) < _grounded_text_confirmed_block_count(current_review_tasks)
-
-
 def _prepare_user_review_surface(
     review_tasks: list[dict[str, object]],
     fidelity_report: dict[str, object],
@@ -774,9 +500,15 @@ def _prepare_user_review_surface(
     compliant: bool = True,
 ) -> tuple[list[dict[str, object]], dict[str, object]]:
     apply_release_policy(fidelity_report, review_tasks, compliant=compliant)
-    updated_fidelity_report = _recalculate_fidelity_summary(fidelity_report, review_tasks)
+    blocking_tasks = _blocking_task_count(review_tasks)
+    fidelity_report["passed"] = blocking_tasks == 0
+    fidelity_report["summary"] = {
+        "blocking_tasks": blocking_tasks,
+        "advisory_tasks": len(review_tasks) - blocking_tasks,
+        "total_tasks": len(review_tasks),
+    }
     user_visible_review_tasks = filter_user_visible_review_tasks(review_tasks)
-    return user_visible_review_tasks, updated_fidelity_report
+    return user_visible_review_tasks, fidelity_report
 
 
 def _merge_review_task_metadata(
@@ -801,90 +533,36 @@ def _merge_review_task_metadata(
     return review_tasks
 
 
-def _alt_text_entry_state(
-    alt,
-    *,
-    caption: str | None,
-    auto_approve: bool,
-) -> tuple[str, str]:
+def _alt_text_entry_state(alt) -> tuple[str, str]:
     """Return the (status, text) to store for one figure's generated alt text.
 
     An empty or placeholder description is never approved: the figure keeps
-    no alt text and stays "pending_review" until a person describes it, unless
-    its visible caption can stand in. A figure the model judged a table or
-    form region but that was kept (see _apply_figure_reclassification) needs
-    a grounded description: a caption alone does not describe its content.
+    no alt text and stays "pending_review" until a person describes it. Its
+    caption is heard by itself, and does not say what the picture shows.
     """
     generated_text = (alt.generated_text or "").strip()
-    status = alt.status
-    caption_fallback = (caption or "").strip()
 
-    if auto_approve and generated_text.lower() == "decorative":
+    if generated_text.lower() == "decorative":
         return "rejected", ""
-    if status == "rejected":
-        return status, generated_text
-    if (
-        status == "pending_review"
-        and not usable_description(generated_text)
-        and getattr(alt, "resolved_kind", None) in ("table", "form_region")
-    ):
-        return "pending_review", ""
-    if not usable_description(generated_text):
-        if usable_description(caption_fallback):
-            return "approved", caption_fallback
-        return "pending_review", ""
-    if auto_approve:
+    if alt.status == "rejected":
+        return "rejected", generated_text
+    if usable_description(generated_text):
         return "approved", generated_text
-    return status, generated_text
-
-
-def _model_led(settings: Settings) -> bool:
-    """Whether models fix and review the whole document (model_led_remediation)."""
-    return settings.use_model_led_harness and not settings.skip_alt_text_generation
-
-
-class _FigureOutcomes(TypedDict):
-    approved: int
-    rejected: int
-    reclassified: int
-    needs_description: int
-    service_failures: list[dict[str, object]]
+    return "pending_review", ""
 
 
 def _record_figure_decisions(
-    db: AsyncSession,
-    job_id: str,
-    alt_texts: list,
-    figures: list,
-    *,
-    removed_indexes: list[int],
-    auto_approve: bool,
-) -> _FigureOutcomes:
-    """Add one AltTextEntry per kept figure and count where each figure ended."""
-    outcomes = _FigureOutcomes(
-        approved=0, rejected=0, reclassified=0, needs_description=0, service_failures=[],
-    )
+    db: AsyncSession, job_id: str, alt_texts: list, figures: list
+) -> Counter[str]:
+    """Add one AltTextEntry per figure, and count how many ended in each status."""
+    outcomes: Counter[str] = Counter()
     figures_by_index = {figure.index: figure for figure in figures}
     for alt in alt_texts:
         fig = figures_by_index.get(alt.figure_index)
         if fig is None:
             continue
-        if not resolve_figure_for_storage(alt, removed_indexes):
-            outcomes["reclassified"] += 1
-            continue
-        status, generated_text = _alt_text_entry_state(
-            alt, caption=fig.caption, auto_approve=auto_approve,
-        )
-        if status == "approved":
-            outcomes["approved"] += 1
-        elif status == "rejected":
-            outcomes["rejected"] += 1
-        elif alt.service_failure:
-            outcomes["service_failures"].append(
-                {"figure_index": alt.figure_index, **alt.service_failure}
-            )
-        else:
-            outcomes["needs_description"] += 1
+        status, generated_text = _alt_text_entry_state(alt)
+        outcomes[status] += 1
         db.add(
             AltTextEntry(
                 job_id=job_id,
@@ -895,1105 +573,6 @@ def _record_figure_decisions(
             )
         )
     return outcomes
-
-
-# A reclassified figure's region is covered by a Docling table only when the
-# table holds this share of the figure's box ...
-RECLASSIFIED_FIGURE_TABLE_CONTAINMENT = 0.8
-# ... and this share of the table's words is real text inside the box: the
-# tagger tags a table from the text drawn on the page, never from pixels.
-RECLASSIFIED_FIGURE_TABLE_TEXT_SHARE = 0.5
-_WORD_RE = re.compile(r"\w+")
-
-
-def _box_containment(inner: dict, outer: dict) -> float:
-    """The share of ``inner``'s area inside ``outer`` (boxes l, b, r, t)."""
-    try:
-        il, ir = sorted((float(inner["l"]), float(inner["r"])))
-        ib, it = sorted((float(inner["b"]), float(inner["t"])))
-        ol, orr = sorted((float(outer["l"]), float(outer["r"])))
-        ob, ot = sorted((float(outer["b"]), float(outer["t"])))
-    except (KeyError, TypeError, ValueError):
-        return 0.0
-    area = (ir - il) * (it - ib)
-    if area <= 0:
-        return 0.0
-    width = max(0.0, min(ir, orr) - max(il, ol))
-    height = max(0.0, min(it, ot) - max(ib, ob))
-    return width * height / area
-
-
-def _reclassified_figure_cover(
-    figure: dict,
-    kind: str,
-    elements: list[object],
-    working_pdf: Path | None,
-) -> str | None:
-    """What carries a reclassified figure's content once the figure is gone.
-
-    Deleting the figure turns its pixels into an artifact, so its content
-    survives only in what the tagger tags in the same region: the text drawn
-    there, as the cells of a Docling table that holds the region, or the form
-    fields there (widgets are tagged as Form). Returns "table" or "form_field",
-    or None when nothing tagged covers the region (or it cannot be checked).
-    """
-    page = figure.get("page")
-    bbox = figure.get("bbox")
-    if (kind not in {"table", "form_region"} or working_pdf is None
-            or not isinstance(page, int) or not isinstance(bbox, dict)):
-        return None
-    tables = [
-        element
-        for element in elements
-        if isinstance(element, dict)
-        and element.get("type") == "table"
-        and element.get("page") == page
-        and isinstance(element.get("bbox"), dict)
-        and _box_containment(bbox, element["bbox"]) >= RECLASSIFIED_FIGURE_TABLE_CONTAINMENT
-    ]
-    try:
-        with PdfiumText(working_pdf) as pdfium_text:
-            if page >= len(pdfium_text.document):
-                return None
-            user_box = PageFrame.of(pdfium_text.document[page]).to_user_space(bbox)
-            region_words = set(_WORD_RE.findall(pdfium_text.in_boxes(page, [user_box]).lower()))
-        if kind == "form_region":
-            for field in extract_widget_fields(working_pdf):
-                field_box = field.get("bbox")
-                if (
-                    field.get("page") == page + 1
-                    and isinstance(field_box, dict)
-                    and _box_containment(field_box, user_box) >= 0.5
-                ):
-                    return "form_field"
-    except Exception:
-        logger.warning("Could not check what covers a reclassified figure", exc_info=True)
-        return None
-    for table in tables:
-        cell_words = [
-            word
-            for cell in table.get("cells") or []
-            if isinstance(cell, dict)
-            for word in _WORD_RE.findall(str(cell.get("text") or "").lower())
-        ]
-        if cell_words and (
-            sum(1 for word in cell_words if word in region_words) / len(cell_words)
-            >= RECLASSIFIED_FIGURE_TABLE_TEXT_SHARE
-        ):
-            return "table"
-    return None
-
-
-def _apply_figure_reclassification(
-    structure_json: dict[str, object],
-    alt_texts: list[AltTextResult],
-    *,
-    working_pdf: Path | None = None,
-) -> tuple[dict[str, object], dict[str, object]]:
-    """Act on the figures the model reclassified.
-
-    A figure judged a table or part of a form is removed only when a tagged
-    table or form field covers its region (see _reclassified_figure_cover).
-    Otherwise it stays a figure, retaining any grounded description for use
-    before the targeted description recovery step. A figure judged an artifact
-    is kept and marked decorative, as the model's mark_decorative decision is,
-    so a person can review it.
-    The kept figures' results in ``alt_texts`` are updated in place.
-    """
-    audit: dict[str, object] = {
-        "attempted": False,
-        "applied": False,
-        "reason": "",
-        "candidate_count": 0,
-        "removed_count": 0,
-        "removed_indexes": [],
-        "removed_kinds": {},
-        "covered_by": {},
-        "kept_for_review_indexes": [],
-        "decorative_indexes": [],
-        "pages": [],
-        "artifact_pages": [],
-    }
-    if not isinstance(structure_json, dict):
-        audit["reason"] = "missing_structure"
-        return structure_json, audit
-
-    reclassified: dict[int, AltTextResult] = {}
-    for item in alt_texts:
-        figure_index = getattr(item, "figure_index", None)
-        status = str(getattr(item, "status", "") or "").strip()
-        if (
-            isinstance(figure_index, int)
-            and status == "reclassified"
-        ):
-            reclassified[figure_index] = item
-
-    if not reclassified:
-        audit["reason"] = "no_candidates"
-        return structure_json, audit
-
-    elements = structure_json.get("elements")
-    if not isinstance(elements, list):
-        audit["reason"] = "missing_elements"
-        return structure_json, audit
-
-    audit["attempted"] = True
-    audit["candidate_count"] = len(reclassified)
-    updated = copy.deepcopy(structure_json)
-    updated_elements: list[object] = []
-    removed_indexes: list[int] = []
-    removed_pages: set[int] = set()
-    removed_kinds: dict[str, int] = {}
-    covered_by: dict[str, str] = {}
-    kept_for_review: list[int] = []
-    decorative: list[int] = []
-    artifact_pages: set[int] = set()
-    for element in elements:
-        if not isinstance(element, dict):
-            updated_elements.append(element)
-            continue
-        if element.get("type") == "figure" and isinstance(element.get("figure_index"), int):
-            figure_index = int(element["figure_index"])
-            result = reclassified.get(figure_index)
-            if result is not None:
-                resolved_kind = str(result.resolved_kind)
-                page = element.get("page")
-                if resolved_kind == "artifact":
-                    if (
-                        isinstance(page, int)
-                        and page >= 0
-                        and bool(element.get("synthetic_figure"))
-                    ):
-                        artifact_pages.add(page + 1)
-                    set_figure_status(result, "rejected", persistent=False)
-                    result.generated_text = ""
-                    result.suggested_action = "mark_decorative"
-                    result.reviewable = True
-                    decorative.append(figure_index)
-                    updated_elements.append(element)
-                    continue
-                cover = _reclassified_figure_cover(element, resolved_kind, elements, working_pdf)
-                if cover is None:
-                    set_figure_status(result, "pending_review", persistent=False)
-                    if usable_description(result.generated_text):
-                        set_figure_status(result, "approved", persistent=False)
-                        result.suggested_action = "set_alt_text"
-                    else:
-                        result.generated_text = ""
-                        result.suggested_action = "manual_only"
-                    result.reviewable = True
-                    result.importance = "high"
-                    if result.status == "pending_review":
-                        kept_for_review.append(figure_index)
-                    updated_elements.append(element)
-                    continue
-                removed_indexes.append(figure_index)
-                covered_by[str(figure_index)] = cover
-                if isinstance(page, int) and page >= 0:
-                    removed_pages.add(page + 1)
-                removed_kinds[resolved_kind] = removed_kinds.get(resolved_kind, 0) + 1
-                continue
-        updated_elements.append(element)
-
-    audit["removed_count"] = len(removed_indexes)
-    audit["removed_indexes"] = sorted(removed_indexes)
-    audit["removed_kinds"] = removed_kinds
-    audit["covered_by"] = covered_by
-    audit["kept_for_review_indexes"] = sorted(kept_for_review)
-    audit["decorative_indexes"] = sorted(decorative)
-    audit["pages"] = sorted(removed_pages)
-    audit["artifact_pages"] = sorted(artifact_pages)
-    if not removed_indexes and not artifact_pages:
-        audit["reason"] = (
-            "kept_figures" if kept_for_review or decorative else "no_matching_structure_elements"
-        )
-        return structure_json, audit
-
-    updated["elements"] = updated_elements
-    if artifact_pages:
-        existing_ignored = updated.get("visual_meaning_ignored_pages")
-        ignored_pages: set[int] = set()
-        if isinstance(existing_ignored, list):
-            ignored_pages.update(
-                int(page) for page in existing_ignored if isinstance(page, int) and page > 0
-            )
-        ignored_pages.update(artifact_pages)
-        updated["visual_meaning_ignored_pages"] = sorted(ignored_pages)
-    audit["applied"] = True
-    audit["reason"] = "applied"
-    return updated, audit
-
-
-async def _apply_pretag_grounded_text_resolutions(
-    *,
-    job: Job,
-    settings: Settings,
-    working_pdf: Path,
-    structure_json: dict[str, object],
-) -> tuple[dict[str, object], dict[str, object]]:
-    audit: dict[str, object] = {
-        "enabled": bool(settings.auto_apply_grounded_text),
-        "attempted": False,
-        "applied": False,
-        "reason": "",
-        "candidate_count": 0,
-        "applied_count": 0,
-        "applied_actual_text_count": 0,
-        "applied_code_text_count": 0,
-        "applied_artifact_count": 0,
-        "pages": [],
-        "review_ids": [],
-        "llm_usage": _empty_llm_usage(),
-    }
-    if not settings.auto_apply_grounded_text:
-        audit["reason"] = "disabled"
-        return structure_json, audit
-    if not isinstance(structure_json, dict):
-        audit["reason"] = "missing_structure"
-        return structure_json, audit
-
-    grounded = collect_grounded_text_candidates(
-        working_pdf,
-        structure_json,
-        target_limit=PRETAG_GROUNDED_TEXT_TARGET_LIMIT,
-        ocr_language=job.ocr_language,
-    )
-    suspicious_blocks = grounded.get("targets")
-    if not isinstance(suspicious_blocks, list) or not suspicious_blocks:
-        audit["reason"] = "no_candidates"
-        return structure_json, audit
-    pages_to_check = sorted(
-        {
-            int(block["page"])
-            for block in suspicious_blocks
-            if isinstance(block, dict) and isinstance(block.get("page"), int)
-        }
-    )
-    if not pages_to_check:
-        audit["reason"] = "no_candidate_pages"
-        return structure_json, audit
-
-    audit["attempted"] = True
-    audit["candidate_count"] = len(suspicious_blocks)
-
-    llm_client = _make_pretag_llm_client(settings)
-    pretag_timeout = _pretag_llm_operation_timeout_seconds(settings)
-    with track_llm_usage() as usage:
-        try:
-            adjudication = await _await_llm_operation(
-                settings=settings,
-                label="grounded_text_intelligence",
-                timeout_seconds=pretag_timeout,
-                awaitable=generate_suspicious_text_intelligence(
-                    job=job,
-                    page_numbers=pages_to_check,
-                    suspicious_blocks=suspicious_blocks,
-                    llm_client=llm_client,
-                ),
-            )
-        except Exception as exc:
-            raise_if_model_access_refused()
-            audit["reason"] = f"llm_failed: {exc}"
-            return structure_json, audit
-        finally:
-            audit["llm_usage"] = _llm_usage_snapshot(usage)
-            await llm_client.close()
-
-    approved_by_key = _collect_safe_grounded_text_resolutions(adjudication)
-    updated_structure, apply_audit = _apply_grounded_text_resolutions_to_structure(
-        structure_json,
-        approved_by_key,
-    )
-    audit.update(apply_audit)
-    updated_structure, queued = queue_table_decisions(
-        updated_structure, adjudication.get("table_intelligence", [])
-    )
-    audit["table_decisions_queued"] = queued
-    return updated_structure, audit
-
-
-async def _apply_pretag_table_intelligence(
-    *,
-    job: Job,
-    settings: Settings,
-    structure_json: dict[str, object],
-    targets: list[dict[str, object]] | None = None,
-) -> tuple[dict[str, object], dict[str, object]]:
-    audit: dict[str, object] = {
-        "enabled": bool(settings.auto_apply_table_intelligence),
-        "attempted": False,
-        "applied": False,
-        "reason": "",
-        "candidate_count": 0,
-        "applied_count": 0,
-        "page_batch_count": 0,
-        "page_batch_resolved_count": 0,
-        "page_batch_failed_count": 0,
-        "individual_fallback_count": 0,
-        "individual_fallback_failed_count": 0,
-        "pages": [],
-        "review_ids": [],
-        "confirmed_count": 0,
-        "set_headers_count": 0,
-        "aggressive_retry_count": 0,
-        "confirm_existing_retry_count": 0,
-        "retry_failed_count": 0,
-        "llm_usage": _empty_llm_usage(),
-    }
-    if not settings.auto_apply_table_intelligence:
-        audit["reason"] = "disabled"
-        return structure_json, audit
-    if not isinstance(structure_json, dict):
-        audit["reason"] = "missing_structure"
-        return structure_json, audit
-
-    precomputed_targets = targets
-    if precomputed_targets is None:
-        table_risk = _table_semantics_risk(structure_json)
-        targets = table_risk.get("targets")
-    else:
-        targets = precomputed_targets
-    if not isinstance(targets, list) or not targets:
-        audit["reason"] = "no_candidates"
-        return structure_json, audit
-    if precomputed_targets is None:
-        detailed_targets = _table_targets_with_cells(
-            structure_json,
-            {
-                str(target.get("table_review_id") or "").strip()
-                for target in targets
-                if isinstance(target, dict)
-            },
-        )
-    else:
-        detailed_targets = {
-            str(target.get("table_review_id") or "").strip(): dict(target)
-            for target in targets
-            if isinstance(target, dict) and str(target.get("table_review_id") or "").strip()
-        }
-    audit["attempted"] = True
-    audit["candidate_count"] = len(targets)
-
-    llm_client = _make_pretag_llm_client(settings)
-    pretag_timeout = _pretag_llm_operation_timeout_seconds(settings)
-    fallback_timeout = _pretag_llm_fallback_operation_timeout_seconds(settings)
-    with track_llm_usage() as usage:
-        try:
-            intelligence_items: list[dict[str, object]] = []
-            targets_by_review_id = {
-                str(target.get("table_review_id") or "").strip(): target
-                for target in targets
-                if isinstance(target, dict) and str(target.get("table_review_id") or "").strip()
-            }
-            detailed_targets_by_review_id: dict[str, dict[str, object]] = {}
-            targets_by_page: dict[int, list[dict[str, object]]] = {}
-            page_fragments_by_page: dict[int, list[dict[str, object]]] = {}
-            for target in targets:
-                if not isinstance(target, dict):
-                    continue
-                review_id = str(target.get("table_review_id") or "").strip()
-                if not review_id:
-                    continue
-                page = target.get("page")
-                page_number = int(page) if isinstance(page, int) else None
-                page_fragments = _table_page_structure_fragments(
-                    structure_json,
-                    page_numbers=[page_number] if page_number is not None else [],
-                )
-                detailed_target = dict(detailed_targets.get(review_id) or target)
-                if isinstance(target.get("risk_reasons"), list):
-                    detailed_target["risk_reasons"] = list(target.get("risk_reasons") or [])
-                if isinstance(target.get("risk_score"), (int, float)):
-                    detailed_target["risk_score"] = float(target.get("risk_score"))
-                detailed_targets_by_review_id[review_id] = detailed_target
-                if page_number is None or page_number <= 0:
-                    continue
-                targets_by_page.setdefault(page_number, []).append(detailed_target)
-                if page_number not in page_fragments_by_page:
-                    page_fragments_by_page[page_number] = page_fragments
-
-            audit["page_batch_count"] = len(targets_by_page)
-            page_items_by_id: dict[str, dict[str, object]] = {}
-            page_slots = asyncio.Semaphore(max(1, settings.llm_max_concurrency))
-
-            async def table_page_items(page_number, page_targets):
-                try:
-                    async with page_slots:
-                        return await _await_llm_operation(
-                            settings=settings,
-                            label=f"table_page_intelligence[{page_number}]",
-                            timeout_seconds=pretag_timeout,
-                            awaitable=generate_table_intelligence_for_page(
-                                job=job,
-                                page_number=page_number,
-                                targets=page_targets,
-                                page_structure_fragments=page_fragments_by_page.get(page_number) or [],
-                                llm_client=llm_client,
-                            ),
-                        )
-                except Exception:
-                    raise_if_model_access_refused()
-                    return None
-
-            async with asyncio.TaskGroup() as group:
-                batches = [group.create_task(table_page_items(page, fields))
-                           for page, fields in sorted(targets_by_page.items())]
-            for batch in batches:
-                page_items = batch.result()
-                if page_items is None:
-                    audit["page_batch_failed_count"] += 1
-                    continue
-                for item in page_items:
-                    if not isinstance(item, dict):
-                        continue
-                    review_id = str(item.get("table_review_id") or "").strip()
-                    if review_id:
-                        page_items_by_id[review_id] = item
-                    intelligence_items.append(item)
-
-            resolved = {
-                review_id
-                for review_id, target in detailed_targets_by_review_id.items()
-                if _table_intelligence_resolves(page_items_by_id.get(review_id, {}), target)
-            }
-            audit["page_batch_resolved_count"] = len(resolved)
-
-            unresolved_targets = [
-                target
-                for review_id, target in detailed_targets_by_review_id.items()
-                if review_id not in resolved
-            ]
-            audit["individual_fallback_count"] = len(unresolved_targets)
-            for target in unresolved_targets:
-                review_id = str(target.get("table_review_id") or "").strip()
-                page = target.get("page")
-                page_number = int(page) if isinstance(page, int) else None
-                try:
-                    intelligence = await _await_llm_operation(
-                        settings=settings,
-                        label=f"table_intelligence[{review_id or '?'}]",
-                        timeout_seconds=fallback_timeout,
-                        awaitable=generate_table_intelligence(
-                            job=job,
-                            target=target,
-                            page_structure_fragments=page_fragments_by_page.get(page_number or -1)
-                            or [],
-                            llm_client=llm_client,
-                        ),
-                    )
-                except Exception:
-                    raise_if_model_access_refused()
-                    # One table's failed call leaves the other tables' decisions
-                    # standing, as in the widget and form passes.
-                    audit["individual_fallback_failed_count"] = (
-                        int(audit.get("individual_fallback_failed_count", 0)) + 1
-                    )
-                    continue
-                page_items_by_id[review_id] = intelligence
-
-            intelligence_items = list(page_items_by_id.values())
-            retried = 0
-            for idx, item in enumerate(list(intelligence_items)):
-                if not isinstance(item, dict):
-                    continue
-                review_id = str(item.get("table_review_id") or "").strip()
-                target = targets_by_review_id.get(review_id)
-                if not _should_retry_table_intelligence_aggressively(target or {}, item):
-                    continue
-                if not target:
-                    continue
-                detailed_target = detailed_targets_by_review_id.get(review_id) or dict(
-                    detailed_targets.get(review_id) or target
-                )
-                page = detailed_target.get("page")
-                page_number = int(page) if isinstance(page, int) else None
-                try:
-                    retried_item = await _await_llm_operation(
-                        settings=settings,
-                        label=f"table_intelligence[{review_id or '?'}].aggressive",
-                        timeout_seconds=fallback_timeout,
-                        awaitable=generate_table_intelligence(
-                            job=job,
-                            target=detailed_target,
-                            page_structure_fragments=page_fragments_by_page.get(page_number or -1)
-                            or [],
-                            llm_client=llm_client,
-                            aggressive=True,
-                        ),
-                    )
-                except Exception:
-                    raise_if_model_access_refused()
-                    # The table keeps the decision it had.
-                    audit["retry_failed_count"] = int(audit.get("retry_failed_count", 0)) + 1
-                    continue
-                intelligence_items[idx] = retried_item
-                retried += 1
-            audit["aggressive_retry_count"] = retried
-            confirm_existing_retried = 0
-            for idx, item in enumerate(list(intelligence_items)):
-                if not isinstance(item, dict):
-                    continue
-                review_id = str(item.get("table_review_id") or "").strip()
-                target = targets_by_review_id.get(review_id)
-                if not _should_retry_table_intelligence_confirm_existing(target or {}, item):
-                    continue
-                if not target:
-                    continue
-                detailed_target = detailed_targets_by_review_id.get(review_id) or dict(
-                    detailed_targets.get(review_id) or target
-                )
-                page = detailed_target.get("page")
-                page_number = int(page) if isinstance(page, int) else None
-                try:
-                    retried_item = await _await_llm_operation(
-                        settings=settings,
-                        label=f"table_intelligence[{review_id or '?'}].confirm_existing",
-                        timeout_seconds=fallback_timeout,
-                        awaitable=generate_table_intelligence(
-                            job=job,
-                            target=detailed_target,
-                            page_structure_fragments=page_fragments_by_page.get(page_number or -1)
-                            or [],
-                            llm_client=llm_client,
-                            aggressive=True,
-                            confirm_existing=True,
-                        ),
-                    )
-                except Exception:
-                    raise_if_model_access_refused()
-                    # The table keeps the decision it had.
-                    audit["retry_failed_count"] = int(audit.get("retry_failed_count", 0)) + 1
-                    continue
-                intelligence_items[idx] = retried_item
-                confirm_existing_retried += 1
-            audit["confirm_existing_retry_count"] = confirm_existing_retried
-        except Exception as exc:
-            raise_if_model_access_refused()
-            audit["reason"] = f"llm_failed: {exc}"
-            return structure_json, audit
-        finally:
-            audit["llm_usage"] = _llm_usage_snapshot(usage)
-            await llm_client.close()
-
-    approved_by_id: dict[str, dict[str, object]] = {}
-    for item in intelligence_items:
-        # A kind nothing applies is kept for the decision audit (queue_table_decision).
-        if not isinstance(item, dict) or not (
-            _should_auto_apply_table_intelligence(item) or unsupported_region_kind(item)
-        ):
-            continue
-        table_review_id = str(item.get("table_review_id") or "").strip()
-        if table_review_id:
-            approved_by_id[table_review_id] = item
-    if not approved_by_id:
-        audit["reason"] = "no_safe_resolutions"
-        return structure_json, audit
-
-    updated_structure = copy.deepcopy(structure_json)
-    elements = updated_structure.get("elements")
-    if not isinstance(elements, list):
-        audit["reason"] = "missing_elements"
-        return structure_json, audit
-
-    applied_pages: set[int] = set()
-    applied_review_ids: list[str] = []
-    applied_count = 0
-    confirmed_count = 0
-    set_headers_count = 0
-    recorded_count = 0
-    confirmed_no_headers_count = 0
-    for index, element in enumerate(elements):
-        if not isinstance(element, dict) or element.get("type") != "table":
-            continue
-        review_id = str(element.get("review_id") or f"review-{index}").strip()
-        approved = approved_by_id.get(review_id)
-        if not approved:
-            continue
-        action = str(approved.get("suggested_action") or "").strip()
-        headerless = not any(
-            c.get(f)
-            for c in element.get("cells", [])
-            for f in ("is_header", "column_header", "row_header")
-        )
-        if action == "confirm_current_headers" and headerless:
-            # With the schema stated, the model answers "this is not a data
-            # table" as a confident confirmation of headers it lacks, where it
-            # used to reclassify the region as a layout grid. Apply that
-            # layout. Only high-confidence confirmations are approved (see
-            # should_auto_apply_table_intelligence); others leave it held.
-            approved = {
-                **approved,
-                "suggested_action": "reclassify_region",
-                "resolved_kind": "layout_grid",
-                "confirmed_no_headers": True,
-            }
-            action = "reclassify_region"
-            if not queue_table_decision(element, approved):
-                continue
-            confirmed_no_headers_count += 1
-        elif action != "confirm_current_headers" and not queue_table_decision(element, approved):
-            if unsupported_region_kind(approved):
-                element["review_id"] = review_id
-                recorded_count += 1
-            continue
-        element["review_id"] = review_id
-        element["table_llm_confirmed"] = action == "confirm_current_headers"
-        element["table_llm_confidence"] = (
-            str(approved.get("confidence") or "").strip() or "unspecified"
-        )
-        element["table_llm_action"] = action
-        element["table_llm_reason"] = str(approved.get("reason") or "").strip()
-        element["table_llm_summary"] = str(approved.get("summary") or "").strip()
-        page_number = element.get("page")
-        if isinstance(page_number, int) and page_number >= 0:
-            applied_pages.add(page_number + 1)
-        applied_review_ids.append(review_id)
-        applied_count += 1
-        if action == "confirm_current_headers":
-            confirmed_count += 1
-        elif action == "set_table_headers":
-            set_headers_count += 1
-
-    audit["unsupported_kind_count"] = recorded_count
-    audit["confirmed_no_headers_layout_count"] = confirmed_no_headers_count
-    if applied_count <= 0:
-        audit["reason"] = "no_matching_structure_elements"
-        if recorded_count:
-            audit["reason"] = "unsupported_kinds_only"
-            return updated_structure, audit
-        return structure_json, audit
-
-    audit["applied"] = bool(confirmed_count)
-    audit["applied_count"] = confirmed_count
-    audit["queued_count"] = applied_count - confirmed_count
-    audit["confirmed_count"] = confirmed_count
-    audit["set_headers_count"] = 0
-    audit["pages"] = sorted(applied_pages)
-    audit["review_ids"] = applied_review_ids
-    audit["reason"] = "queued_for_tagger" if audit["queued_count"] else "confirmed"
-    return updated_structure, audit
-
-
-def _preview_job_for_pdf(job: Job, pdf_path: Path) -> Job:
-    preview_job = copy.copy(job)
-    preview_job.input_path = str(pdf_path)
-    preview_job.output_path = str(pdf_path)
-    return preview_job
-
-
-async def _apply_pretag_widget_rationalization(
-    *,
-    job: Job,
-    settings: Settings,
-    working_pdf: Path,
-    structure_json: dict[str, object],
-    targets: list[dict[str, object]] | None = None,
-) -> tuple[Path, dict[str, object]]:
-    audit: dict[str, object] = {
-        "enabled": bool(settings.auto_apply_form_intelligence),
-        "attempted": False,
-        "applied": False,
-        "reason": "",
-        "candidate_count": 0,
-        "applied_count": 0,
-        "page_batch_count": 0,
-        "page_batch_resolved_count": 0,
-        "page_batch_failed_count": 0,
-        "individual_fallback_count": 0,
-        "individual_fallback_failed_count": 0,
-        "pages": [],
-        "review_ids": [],
-        "llm_usage": _empty_llm_usage(),
-    }
-    if not settings.auto_apply_form_intelligence:
-        audit["reason"] = "disabled"
-        return working_pdf, audit
-    if not working_pdf.exists():
-        audit["reason"] = "missing_pdf"
-        return working_pdf, audit
-    if not isinstance(structure_json, dict):
-        audit["reason"] = "missing_structure"
-        return working_pdf, audit
-
-    if targets is None:
-        targets = _widget_targets_for_rationalization(
-            working_pdf=working_pdf,
-            structure_json=structure_json,
-        )
-    if not targets:
-        audit["reason"] = "no_candidates"
-        return working_pdf, audit
-
-    audit["attempted"] = True
-    audit["candidate_count"] = len(targets)
-    preview_job = _preview_job_for_pdf(job, working_pdf)
-    llm_client = _make_pretag_llm_client(settings)
-    pretag_timeout = _pretag_llm_operation_timeout_seconds(settings)
-    fallback_timeout = _pretag_llm_fallback_operation_timeout_seconds(settings)
-    with track_llm_usage() as usage:
-        try:
-            semaphore = asyncio.Semaphore(max(1, settings.llm_max_concurrency))
-            targets_by_review_id = {
-                str(target.get("field_review_id") or "").strip(): target
-                for target in targets
-                if str(target.get("field_review_id") or "").strip()
-            }
-            targets_by_page: dict[int, list[dict[str, object]]] = {}
-            for target in targets:
-                page = target.get("page")
-                if not isinstance(page, int) or page <= 0:
-                    continue
-                targets_by_page.setdefault(page, []).append(target)
-            audit["page_batch_count"] = len(targets_by_page)
-
-            async def _generate(target: dict[str, object]) -> dict[str, object]:
-                async with semaphore:
-                    review_id = str(target.get("field_review_id") or "?").strip() or "?"
-                    return await _await_llm_operation(
-                        settings=settings,
-                        label=f"widget_intelligence[{review_id}]",
-                        timeout_seconds=fallback_timeout,
-                        awaitable=generate_widget_intelligence(
-                            job=preview_job,
-                            target=target,
-                            llm_client=llm_client,
-                        ),
-                    )
-
-            async def _generate_page(
-                page_number: int, page_targets: list[dict[str, object]]
-            ) -> list[dict[str, object]]:
-                async with semaphore:
-                    return await _await_llm_operation(
-                        settings=settings,
-                        label=f"widget_page_intelligence[{page_number}]",
-                        timeout_seconds=pretag_timeout,
-                        awaitable=generate_widget_intelligence_for_page(
-                            job=preview_job,
-                            page_number=page_number,
-                            targets=page_targets,
-                            llm_client=llm_client,
-                        ),
-                    )
-
-            intelligence_items: list[dict[str, object]] = []
-            page_items_by_id: dict[str, dict[str, object]] = {}
-            async def form_page_items(page: int, fields: list[dict[str, object]]):
-                try:
-                    return await _generate_page(page, fields)
-                except Exception:
-                    raise_if_model_access_refused()
-                    return None
-
-            async with asyncio.TaskGroup() as group:
-                batches = [group.create_task(form_page_items(page, fields))
-                           for page, fields in sorted(targets_by_page.items())]
-            for batch in batches:
-                page_items = batch.result()
-                if page_items is None:
-                    audit["page_batch_failed_count"] += 1
-                    continue
-                for item in page_items:
-                    if not isinstance(item, dict):
-                        continue
-                    review_id = str(item.get("field_review_id") or "").strip()
-                    if review_id:
-                        page_items_by_id[review_id] = item
-                    intelligence_items.append(item)
-
-            resolved_page_results = sum(
-                1
-                for item in page_items_by_id.values()
-                if str(item.get("suggested_action") or "").strip()
-                in {"preserve_control", "remove_static_widget"}
-            )
-            audit["page_batch_resolved_count"] = resolved_page_results
-
-            unresolved_targets = [
-                target
-                for review_id, target in targets_by_review_id.items()
-                if str(page_items_by_id.get(review_id, {}).get("suggested_action") or "").strip()
-                not in {"preserve_control", "remove_static_widget"}
-            ]
-            audit["individual_fallback_count"] = len(unresolved_targets)
-            if unresolved_targets:
-                fallback_items = await asyncio.gather(
-                    *[_generate(target) for target in unresolved_targets],
-                    return_exceptions=True,
-                )
-                for item in fallback_items:
-                    if isinstance(item, Exception):
-                        audit["individual_fallback_failed_count"] = (
-                            int(audit.get("individual_fallback_failed_count", 0)) + 1
-                        )
-                        continue
-                    if not isinstance(item, dict):
-                        continue
-                    review_id = str(item.get("field_review_id") or "").strip()
-                    if review_id:
-                        page_items_by_id[review_id] = item
-                intelligence_items = list(page_items_by_id.values())
-        except Exception as exc:
-            raise_if_model_access_refused()
-            audit["reason"] = f"llm_failed: {exc}"
-            return working_pdf, audit
-        finally:
-            audit["llm_usage"] = _llm_usage_snapshot(usage)
-            await llm_client.close()
-
-    remove_review_ids = [
-        str(item.get("field_review_id") or "").strip()
-        for item in intelligence_items
-        if isinstance(item, dict) and _should_auto_remove_widget(item)
-    ]
-    if not remove_review_ids:
-        audit["reason"] = "no_safe_resolutions"
-        return working_pdf, audit
-
-    patched_pdf = get_output_path(
-        job.id,
-        f"pretag_widget_rationalization_{job.original_filename}",
-    )
-    try:
-        applied_review_ids = await to_thread(
-            remove_widget_fields,
-            input_pdf=working_pdf,
-            output_pdf=patched_pdf,
-            review_ids_to_remove=set(remove_review_ids),
-        )
-    except Exception as exc:
-        raise_if_model_access_refused()
-        audit["reason"] = f"apply_failed: {exc}"
-        return working_pdf, audit
-    if not applied_review_ids:
-        audit["reason"] = "no_matching_fields"
-        return working_pdf, audit
-
-    applied_pages = {
-        int(target.get("page"))
-        for target in targets
-        if str(target.get("field_review_id") or "").strip() in set(applied_review_ids)
-        and isinstance(target.get("page"), int)
-        and int(target.get("page")) > 0
-    }
-    audit["applied"] = True
-    audit["applied_count"] = len(applied_review_ids)
-    audit["pages"] = sorted(applied_pages)
-    audit["review_ids"] = applied_review_ids
-    audit["reason"] = "applied"
-    return patched_pdf, audit
-
-
-async def _apply_pretag_form_intelligence(
-    *,
-    job: Job,
-    settings: Settings,
-    working_pdf: Path,
-    structure_json: dict[str, object],
-    targets: list[dict[str, object]] | None = None,
-) -> tuple[Path, dict[str, object]]:
-    audit: dict[str, object] = {
-        "enabled": bool(settings.auto_apply_form_intelligence),
-        "attempted": False,
-        "applied": False,
-        "reason": "",
-        "candidate_count": 0,
-        "applied_count": 0,
-        "page_batch_count": 0,
-        "page_batch_resolved_count": 0,
-        "page_batch_failed_count": 0,
-        "individual_fallback_count": 0,
-        "individual_fallback_failed_count": 0,
-        "pages": [],
-        "review_ids": [],
-        "llm_usage": _empty_llm_usage(),
-    }
-    if not settings.auto_apply_form_intelligence:
-        audit["reason"] = "disabled"
-        return working_pdf, audit
-    if not working_pdf.exists():
-        audit["reason"] = "missing_pdf"
-        return working_pdf, audit
-    if not isinstance(structure_json, dict):
-        audit["reason"] = "missing_structure"
-        return working_pdf, audit
-
-    if targets is None:
-        targets = _form_targets_for_intelligence(
-            working_pdf=working_pdf,
-            structure_json=structure_json,
-        )
-    if not targets:
-        audit["reason"] = "no_candidates"
-        return working_pdf, audit
-
-    audit["attempted"] = True
-    audit["candidate_count"] = len(targets)
-    preview_job = _preview_job_for_pdf(job, working_pdf)
-    llm_client = _make_pretag_llm_client(settings)
-    pretag_timeout = _pretag_llm_operation_timeout_seconds(settings)
-    fallback_timeout = _pretag_llm_fallback_operation_timeout_seconds(settings)
-    with track_llm_usage() as usage:
-        try:
-            semaphore = asyncio.Semaphore(max(1, settings.llm_max_concurrency))
-
-            targets_by_review_id = {
-                str(target.get("field_review_id") or "").strip(): target
-                for target in targets
-                if str(target.get("field_review_id") or "").strip()
-            }
-            targets_by_page: dict[int, list[dict[str, object]]] = {}
-            for target in targets:
-                page = target.get("page")
-                if not isinstance(page, int) or page <= 0:
-                    continue
-                targets_by_page.setdefault(page, []).append(target)
-            audit["page_batch_count"] = len(targets_by_page)
-
-            async def _generate(target: dict[str, object]) -> dict[str, object]:
-                async with semaphore:
-                    review_id = str(target.get("field_review_id") or "?").strip() or "?"
-                    return await _await_llm_operation(
-                        settings=settings,
-                        label=f"form_intelligence[{review_id}]",
-                        timeout_seconds=fallback_timeout,
-                        awaitable=generate_form_intelligence(
-                            job=preview_job,
-                            target={
-                                key: value
-                                for key, value in target.items()
-                                if key != "nearby_blocks"
-                            },
-                            nearby_blocks=list(target.get("nearby_blocks") or []),
-                            llm_client=llm_client,
-                        ),
-                    )
-
-            async def _generate_page(
-                page_number: int, page_targets: list[dict[str, object]]
-            ) -> list[dict[str, object]]:
-                async with semaphore:
-                    return await _await_llm_operation(
-                        settings=settings,
-                        label=f"form_page_intelligence[{page_number}]",
-                        timeout_seconds=pretag_timeout,
-                        awaitable=generate_form_intelligence_for_page(
-                            job=preview_job,
-                            page_number=page_number,
-                            targets=page_targets,
-                            llm_client=llm_client,
-                        ),
-                    )
-
-            intelligence_items: list[dict[str, object]] = []
-            page_items_by_id: dict[str, dict[str, object]] = {}
-            async def form_page_items(page: int, fields: list[dict[str, object]]):
-                try:
-                    return await _generate_page(page, fields)
-                except Exception:
-                    raise_if_model_access_refused()
-                    return None
-
-            async with asyncio.TaskGroup() as group:
-                batches = [group.create_task(form_page_items(page, fields))
-                           for page, fields in sorted(targets_by_page.items())]
-            for batch in batches:
-                page_items = batch.result()
-                if page_items is None:
-                    audit["page_batch_failed_count"] += 1
-                    continue
-                for item in page_items:
-                    if not isinstance(item, dict):
-                        continue
-                    review_id = str(item.get("field_review_id") or "").strip()
-                    if review_id:
-                        page_items_by_id[review_id] = item
-                    intelligence_items.append(item)
-            safe_page_results = sum(
-                1
-                for item in page_items_by_id.values()
-                if _should_auto_apply_form_intelligence(item)
-            )
-            audit["page_batch_resolved_count"] = safe_page_results
-
-            unresolved_targets = [
-                target
-                for review_id, target in targets_by_review_id.items()
-                if not _should_auto_apply_form_intelligence(page_items_by_id.get(review_id, {}))
-            ]
-            audit["individual_fallback_count"] = len(unresolved_targets)
-            if unresolved_targets:
-                fallback_items = await asyncio.gather(
-                    *[_generate(target) for target in unresolved_targets],
-                    return_exceptions=True,
-                )
-                for item in fallback_items:
-                    if isinstance(item, Exception):
-                        audit["individual_fallback_failed_count"] = (
-                            int(audit.get("individual_fallback_failed_count", 0)) + 1
-                        )
-                        continue
-                    if not isinstance(item, dict):
-                        continue
-                    review_id = str(item.get("field_review_id") or "").strip()
-                    if review_id:
-                        page_items_by_id[review_id] = item
-                intelligence_items = list(page_items_by_id.values())
-        except Exception as exc:
-            raise_if_model_access_refused()
-            audit["reason"] = f"llm_failed: {exc}"
-            return working_pdf, audit
-        finally:
-            audit["llm_usage"] = _llm_usage_snapshot(usage)
-            await llm_client.close()
-
-    approved_labels: dict[str, str] = {}
-    approved_pages: set[int] = set()
-    for item in intelligence_items:
-        if not isinstance(item, dict) or not _should_auto_apply_form_intelligence(item):
-            continue
-        review_id = str(item.get("field_review_id") or "").strip()
-        label = str(item.get("accessible_label") or "").strip()
-        if not review_id or not label:
-            continue
-        approved_labels[review_id] = label
-        page = item.get("page")
-        if isinstance(page, int) and page > 0:
-            approved_pages.add(page)
-
-    if not approved_labels:
-        audit["reason"] = "no_safe_resolutions"
-        return working_pdf, audit
-
-    patched_pdf = get_output_path(
-        job.id,
-        f"pretag_form_intelligence_{job.original_filename}",
-    )
-    try:
-        applied_review_ids = await to_thread(
-            apply_field_accessible_names,
-            input_pdf=working_pdf,
-            output_pdf=patched_pdf,
-            labels_by_review_id=approved_labels,
-        )
-    except Exception as exc:
-        raise_if_model_access_refused()
-        audit["reason"] = f"apply_failed: {exc}"
-        return working_pdf, audit
-    if not applied_review_ids:
-        audit["reason"] = "no_matching_fields"
-        return working_pdf, audit
-
-    audit["applied"] = True
-    audit["applied_count"] = len(applied_review_ids)
-    audit["pages"] = sorted(approved_pages)
-    audit["review_ids"] = applied_review_ids
-    audit["reason"] = (
-        "applied_with_fallback_failures"
-        if int(audit.get("individual_fallback_failed_count", 0)) > 0
-        else "applied"
-    )
-    return patched_pdf, audit
 
 
 def _tagging_regressions(candidate, current) -> list[str]:
@@ -2084,6 +663,57 @@ async def _update_step(
     await db.commit()
 
 
+async def _fail_job(
+    db: AsyncSession,
+    job_id: str,
+    job_manager: ProgressReporter,
+    work: StepWork,
+    error: Exception,
+    user_error: str,
+    *,
+    job_error: str,
+) -> None:
+    """End the job, keeping why it failed and what its step had found and used."""
+    if work.step:
+        saved = await db.scalar(
+            select(JobStep.result_json).where(JobStep.job_id == job_id, JobStep.step_name == work.step)
+        )
+        await _update_step(
+            db,
+            job_id,
+            work.step,
+            "failed",
+            result={
+                **work.so_far(json.loads(saved) if saved else None),
+                "failure": describe_failure(error),
+            },
+            error=user_error or str(error),
+        )
+    job = await db.get(Job, job_id)
+    if job:
+        set_job_status(job, "failed")
+        job.error = job_error
+        clear_terminal_artifacts(job)
+        await db.commit()
+    job_manager.emit_progress(
+        job_id,
+        step=work.step or "error",
+        status="failed",
+        message=user_error,
+    )
+
+
+async def _open_for_changes(job: Job, settings: Settings) -> list[str]:
+    """Go on with a copy of the upload that can be changed, if it is not one
+    itself. Returns the protections the copy does not have."""
+    copy = settings.upload_dir / f"{job.id}.pdf"
+    lost = await to_thread(make_editable, Path(job.input_path), copy)
+    if lost is None:
+        return []
+    job.input_path = str(copy)
+    return lost
+
+
 async def run_pipeline(
     job_id: str,
     db_session_maker,
@@ -2091,7 +721,7 @@ async def run_pipeline(
     job_manager: ProgressReporter,
 ):
     """Execute the full PDF accessibility pipeline for a job."""
-    with job_model_access():
+    with job_model_access(), track_llm_usage():
         await _run_pipeline(job_id, db_session_maker, settings, job_manager)
 
 
@@ -2109,16 +739,22 @@ async def _run_pipeline(
 
         input_path = Path(job.input_path)
         job_dir = create_job_dir(job_id)
-        current_step = None
+        work = StepWork()
 
         try:
             set_job_status(job, "processing")
             await db.commit()
 
             # ── Step 1: Classify ──
-            current_step = "classify"
+            work.begin("classify")
             await _update_step(db, job_id, "classify", "running")
             job_manager.emit_progress(job_id, step="classify", status="running")
+
+            # Any change breaks a signature, so a signed file is changed only if
+            # it does not pass as it is.
+            signed = await to_thread(is_signed, input_path)
+            removed_protection = [] if signed else await _open_for_changes(job, settings)
+            input_path = Path(job.input_path)
 
             classification = await classify_pdf(input_path)
 
@@ -2131,23 +767,19 @@ async def _run_pipeline(
                 )
             elif not job.ocr_language:
                 job.ocr_language = settings.ocr_language
-            await _update_step(
-                db,
-                job_id,
-                "classify",
-                "complete",
-                result={
-                    "type": classification.type,
-                    "confidence": classification.confidence,
-                    "pages_with_text": classification.pages_with_text,
-                    "total_pages": classification.total_pages,
-                    "image_heavy_pages": classification.image_heavy_pages,
-                    "total_image_pixels": classification.total_image_pixels,
-                    "ocr_scan_like": classification.ocr_scan_like,
-                    "detected_language": classification.detected_language,
-                    "ocr_language": job.ocr_language,
-                },
-            )
+            classified = {
+                "type": classification.type,
+                "confidence": classification.confidence,
+                "pages_with_text": classification.pages_with_text,
+                "total_pages": classification.total_pages,
+                "image_heavy_pages": classification.image_heavy_pages,
+                "total_image_pixels": classification.total_image_pixels,
+                "ocr_scan_like": classification.ocr_scan_like,
+                "detected_language": classification.detected_language,
+                "ocr_language": job.ocr_language,
+                "removed_protection": removed_protection,
+            }
+            await _update_step(db, job_id, "classify", "complete", result=classified)
             job_manager.emit_progress(
                 job_id,
                 step="classify",
@@ -2160,10 +792,19 @@ async def _run_pipeline(
             except Exception as exc:
                 logger.warning("Could not recover author evidence", exc_info=True)
                 author_evidence = {"elements": [], "author_read_error": type(exc).__name__}
-            if author_evidence and not author_evidence.get("author_read_error"):
+            needs_ocr = classification.type in ("scanned", "mixed")
+            # What a page says in a picture is not in its tags, nor in the
+            # text they are checked against, until it has been read.
+            if (
+                author_evidence
+                and not author_evidence.get("author_read_error")
+                and not needs_ocr
+                and not classification.misread_pages
+            ):
                 preserved = await _preserve_author_candidate(
                     job=job, settings=settings, evidence=author_evidence,
-                    output_path=get_output_path(job_id, f"accessible_{job.original_filename}"),
+                    output_path=get_output_path(job_id, f"accessible_{job_id}.pdf"),
+                    repair=not signed,
                 )
                 if preserved is not None:
                     for step in ("ocr", "structure", "alt_text", "tagging"):
@@ -2176,16 +817,19 @@ async def _run_pipeline(
                         alt_entries=[], review_task_metadata_overrides={},
                     )
                     return
+            if signed:
+                classified["removed_protection"] = await _open_for_changes(job, settings)
+                input_path = Path(job.input_path)
+                await _update_step(db, job_id, "classify", "complete", result=classified)
 
             # ── Step 2: OCR (conditional) ──
-            current_step = "ocr"
+            work.begin("ocr")
             working_pdf = input_path
             # 1-based pages whose text forced OCR recovered from drawn letters.
             forced_ocr_pages: list[int] = []
             # 1-based pages whose misread OCR layer was replaced.
             reread_ocr_pages: list[int] = []
             ocr_output = job_dir / "ocred.pdf"
-            needs_ocr = classification.type in ("scanned", "mixed")
 
             if needs_ocr or classification.misread_pages:
                 await _update_step(db, job_id, "ocr", "running")
@@ -2246,8 +890,9 @@ async def _run_pipeline(
                         status="failed",
                         message=ocr_result.message,
                     )
-                    raise RuntimeError(
-                        f"OCR failed for {classification.type} document: {ocr_result.message}"
+                    raise OcrFailed(
+                        f"OCR failed for {classification.type} document: {ocr_result.message}",
+                        ocr_result.code,
                     )
             elif classification.misread_pages:
                 await _update_step(
@@ -2288,12 +933,11 @@ async def _run_pipeline(
                 job_manager.emit_progress(job_id, step="ocr", status="skipped")
 
             raise_if_model_access_refused()
-            if _model_led(settings):
-                # Models can only judge and mend the words they are shown.
-                working_pdf = await with_readable_characters(working_pdf, job_dir / "readable.pdf")
+            # Models can only judge and mend the words they are shown.
+            working_pdf = await with_readable_characters(working_pdf, job_dir / "readable.pdf")
 
             # ── Step 3: Structure Extraction ──
-            current_step = "structure"
+            work.begin("structure")
             await _update_step(db, job_id, "structure", "running")
             job_manager.emit_progress(job_id, step="structure", status="running")
 
@@ -2310,9 +954,6 @@ async def _run_pipeline(
                 classified_language=classification.detected_language if ocr_text else None,
             )
             structure.document_json = apply_author_structure(structure.document_json, author_evidence)
-            if structure.processed_pdf_path:
-                working_pdf = structure.processed_pdf_path
-            docling_escalation_plan = docling_structure_escalation_plan(structure.document_json)
 
             toc_intelligence_assist = {
                 "attempted": False,
@@ -2322,187 +963,32 @@ async def _run_pipeline(
                 "groups_applied": 0,
                 "llm_usage": _empty_llm_usage(),
             }
-            title_intelligence_assist = {
-                "attempted": False,
-                "applied": False,
-                "reason": "disabled",
-                "llm_usage": _empty_llm_usage(),
-            }
-            bookmark_intelligence_assist = {
-                "attempted": False,
-                "applied": False,
-                "reason": "disabled",
-                "selected_heading_count": 0,
-                "llm_usage": _empty_llm_usage(),
-            }
-            structure_intelligence_llm_usage = _empty_llm_usage()
-            if (
-                settings.assist_toc_with_llm
-                or settings.assist_title_with_llm
-                or settings.assist_bookmarks_with_llm
-            ):
+            if settings.assist_toc_with_llm:
                 llm_client = make_llm_client(settings)
                 try:
-                    combined_early_pages_used = False
-                    prefetched_front_matter_entries: list[dict[str, Any]] | None = None
-                    prefetched_front_matter_audit: dict[str, Any] | None = None
-                    if settings.assist_toc_with_llm:
-                        with track_llm_usage() as usage:
-                            try:
-                                (
-                                    structure.document_json,
-                                    toc_intelligence_assist,
-                                ) = await enhance_toc_structure_with_intelligence(
-                                    pdf_path=working_pdf,
-                                    structure_json=structure.document_json,
-                                    original_filename=job.original_filename or input_path.name,
-                                    llm_client=llm_client,
-                                )
-                            except Exception as exc:
-                                logger.warning(
-                                    f"TOC intelligence assist failed for {job.original_filename}: {exc}"
-                                )
-                                toc_intelligence_assist = {
-                                    "attempted": True,
-                                    "applied": False,
-                                    "reason": str(exc),
-                                    "groups_considered": 0,
-                                    "groups_applied": 0,
-                                }
-                            toc_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
-                            _accumulate_llm_usage(
-                                structure_intelligence_llm_usage,
-                                toc_intelligence_assist.get("llm_usage"),
+                    with track_llm_usage() as usage:
+                        try:
+                            (
+                                structure.document_json,
+                                toc_intelligence_assist,
+                            ) = await enhance_toc_structure_with_intelligence(
+                                pdf_path=working_pdf,
+                                structure_json=structure.document_json,
+                                original_filename=job.original_filename or input_path.name,
+                                llm_client=llm_client,
                             )
-                    # The model-led loop sets the title and the outline itself.
-                    title_needs_llm = not _model_led(settings) and (
-                        docling_escalation_plan.get("title", {}).get("decision") != "docling"
-                    )
-                    bookmarks_need_llm = not _model_led(settings) and (
-                        docling_escalation_plan.get("bookmarks", {}).get("decision") != "docling"
-                    )
-                    if settings.assist_title_with_llm and not title_needs_llm:
-                        title_intelligence_assist = {
-                            "attempted": False,
-                            "applied": False,
-                            "reason": docling_escalation_plan.get("title", {}).get(
-                                "reason", "docling"
-                            ),
-                            "llm_usage": _empty_llm_usage(),
-                        }
-                    if settings.assist_bookmarks_with_llm and not bookmarks_need_llm:
-                        bookmark_intelligence_assist = {
-                            "attempted": False,
-                            "applied": False,
-                            "reason": docling_escalation_plan.get("bookmarks", {}).get(
-                                "reason", "docling"
-                            ),
-                            "selected_heading_count": 0,
-                            "llm_usage": _empty_llm_usage(),
-                        }
-                    if (
-                        settings.assist_title_with_llm
-                        and settings.assist_bookmarks_with_llm
-                        and title_needs_llm
-                        and bookmarks_need_llm
-                    ):
-                        with track_llm_usage() as usage:
-                            try:
-                                (
-                                    structure.document_json,
-                                    combined_title_assist,
-                                    prefetched_front_matter_entries,
-                                    prefetched_front_matter_audit,
-                                ) = await enhance_document_title_and_front_matter_with_intelligence(
-                                    pdf_path=working_pdf,
-                                    structure_json=structure.document_json,
-                                    original_filename=job.original_filename or input_path.name,
-                                    llm_client=llm_client,
-                                )
-                                combined_early_pages_used = bool(
-                                    combined_title_assist.get("attempted", False)
-                                ) or bool(
-                                    (prefetched_front_matter_audit or {}).get("attempted", False)
-                                )
-                                if combined_early_pages_used:
-                                    title_intelligence_assist = combined_title_assist
-                            except Exception as exc:
-                                logger.warning(
-                                    f"Early-pages intelligence assist failed for {job.original_filename}: {exc}"
-                                )
-                                combined_early_pages_used = False
-                                prefetched_front_matter_entries = None
-                                prefetched_front_matter_audit = None
-                            if combined_early_pages_used:
-                                title_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
-                                _accumulate_llm_usage(
-                                    structure_intelligence_llm_usage,
-                                    title_intelligence_assist.get("llm_usage"),
-                                )
-                    if settings.assist_title_with_llm:
-                        if title_needs_llm and not combined_early_pages_used:
-                            with track_llm_usage() as usage:
-                                try:
-                                    (
-                                        structure.document_json,
-                                        title_intelligence_assist,
-                                    ) = await enhance_document_title_with_intelligence(
-                                        pdf_path=working_pdf,
-                                        structure_json=structure.document_json,
-                                        original_filename=job.original_filename or input_path.name,
-                                        llm_client=llm_client,
-                                    )
-                                except Exception as exc:
-                                    logger.warning(
-                                        f"Title intelligence assist failed for {job.original_filename}: {exc}"
-                                    )
-                                    title_intelligence_assist = {
-                                        "attempted": True,
-                                        "applied": False,
-                                        "reason": str(exc),
-                                    }
-                                title_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
-                                _accumulate_llm_usage(
-                                    structure_intelligence_llm_usage,
-                                    title_intelligence_assist.get("llm_usage"),
-                                )
-                    if settings.assist_bookmarks_with_llm and bookmarks_need_llm:
-                        with track_llm_usage() as usage:
-                            try:
-                                (
-                                    structure.document_json,
-                                    bookmark_intelligence_assist,
-                                ) = await enhance_bookmark_structure_with_intelligence(
-                                    pdf_path=working_pdf,
-                                    structure_json=structure.document_json,
-                                    original_filename=job.original_filename or input_path.name,
-                                    llm_client=llm_client,
-                                    prefetched_front_matter_entries=(
-                                        prefetched_front_matter_entries
-                                        if combined_early_pages_used
-                                        else None
-                                    ),
-                                    prefetched_front_matter_audit=(
-                                        prefetched_front_matter_audit
-                                        if combined_early_pages_used
-                                        else None
-                                    ),
-                                )
-                            except Exception as exc:
-                                logger.warning(
-                                    f"Bookmark intelligence assist failed for {job.original_filename}: {exc}"
-                                )
-                                bookmark_intelligence_assist = {
-                                    "attempted": True,
-                                    "applied": False,
-                                    "reason": str(exc),
-                                    "selected_heading_count": 0,
-                                }
-                            bookmark_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
-                            _accumulate_llm_usage(
-                                structure_intelligence_llm_usage,
-                                bookmark_intelligence_assist.get("llm_usage"),
+                        except Exception as exc:
+                            logger.warning(
+                                f"TOC intelligence assist failed for job {job_id}: {exc}"
                             )
+                            toc_intelligence_assist = {
+                                "attempted": True,
+                                "applied": False,
+                                "reason": str(exc),
+                                "groups_considered": 0,
+                                "groups_applied": 0,
+                            }
+                        toc_intelligence_assist["llm_usage"] = _llm_usage_snapshot(usage)
                 finally:
                     await llm_client.close()
 
@@ -2552,11 +1038,8 @@ async def _run_pipeline(
                     "figures": structure.figures_count,
                     "toc_captions": toc_caption_count,
                     "toc_items": toc_item_count,
+                    "llm_usage": toc_intelligence_assist["llm_usage"],
                     "toc_intelligence_assist": toc_intelligence_assist,
-                    "title_intelligence_assist": title_intelligence_assist,
-                    "bookmark_intelligence_assist": bookmark_intelligence_assist,
-                    "structure_intelligence_llm_usage": structure_intelligence_llm_usage,
-                    "docling_escalation_plan": docling_escalation_plan,
                     "synthetic_figure_rationalization": synthetic_figure_rationalization,
                     "table_model": table_model_audit,
                     "author_structure": structure.document_json.get("author_structure_audit", []),
@@ -2573,15 +1056,6 @@ async def _run_pipeline(
                     "toc_intelligence_assist_applied": bool(
                         toc_intelligence_assist.get("applied", False)
                     ),
-                    "title_intelligence_assist_applied": bool(
-                        title_intelligence_assist.get("applied", False)
-                    ),
-                    "bookmark_intelligence_assist_applied": bool(
-                        bookmark_intelligence_assist.get("applied", False)
-                    ),
-                    "structure_intelligence_llm_request_count": int(
-                        structure_intelligence_llm_usage.get("request_count", 0) or 0
-                    ),
                     "synthetic_figure_count": int(
                         synthetic_figure_rationalization.get("applied_count", 0) or 0
                     ),
@@ -2590,213 +1064,70 @@ async def _run_pipeline(
 
             raise_if_model_access_refused()
 
-            # ── Step 4: Model-Led Remediation Harness (feature-flagged) or Alt Text ──
-            current_step = "alt_text"
-            if _model_led(settings):
-                await _update_step(db, job_id, "alt_text", "running")
-                job_manager.emit_progress(job_id, step="alt_text", status="running")
-                def _emit_harness_progress(payload: dict[str, Any]) -> None:
-                    job_manager.emit_progress(
-                        job_id,
-                        step="alt_text",
-                        status="running",
-                        result={"phase": payload.get("phase"), "phase_message": payload.get("message")},
-                    )
-
-                with track_llm_usage() as usage:
-                    harness_result = await remediate_with_harness(
-                        input_pdf=working_pdf,
-                        structure_json=structure.document_json,
-                        original_filename=job.original_filename or "",
-                        settings=settings,
-                        on_progress=_emit_harness_progress,
-                    )
-                alt_text_llm_usage = _llm_usage_snapshot(usage)
-                structure.document_json = harness_result.structure_json
-                job.structure_json = json.dumps(structure.document_json)
-                # A picture the loop found gets an image, so a person can
-                # check its description like any other.
-                structure.figures = await to_thread(
-                    ensure_figure_images, working_pdf, structure.document_json,
-                    structure.figures, job_dir / "figures",
-                )
-                figure_outcomes = _record_figure_decisions(
-                    db,
-                    job_id,
-                    harness_result.alt_texts,
-                    structure.figures,
-                    removed_indexes=[],
-                    auto_approve=settings.auto_approve_generated_alt_text,
-                )
-                await db.commit()
-                figure_change_specs = figure_applied_change_specs(
-                    figures=structure.figures, alt_texts=harness_result.alt_texts,
-                )
-                harness_step_result = _alt_text_step_result(
-                    count=len(harness_result.alt_texts),
-                    approved=figure_outcomes["approved"],
-                    rejected=figure_outcomes["rejected"],
-                    reviewable_changes=len(figure_change_specs),
-                    reclassified=figure_outcomes["reclassified"],
-                    auto_approve_enabled=settings.auto_approve_generated_alt_text,
-                    llm_usage=alt_text_llm_usage,
-                )
-                await _update_step(
-                    db,
-                    job_id,
-                    "alt_text",
-                    "complete",
-                    result=harness_step_result,
-                )
+            # ── Step 4: Models fix every page and check it ──
+            work.begin("alt_text")
+            await _update_step(db, job_id, "alt_text", "running")
+            job_manager.emit_progress(job_id, step="alt_text", status="running")
+            def _emit_harness_progress(payload: dict[str, Any]) -> None:
+                # The Worker keeps the last of these if the runner is lost.
                 job_manager.emit_progress(
                     job_id,
                     step="alt_text",
-                    status="complete",
-                    result=harness_step_result,
-                )
-                await run_tagging_and_validation(
-                    job_id, db, settings, job_manager, working_pdf, structure.document_json,
-                    pre_applied_change_specs=figure_change_specs,
-                )
-                return
-
-            if structure.figures:
-                if settings.skip_alt_text_generation:
-                    skip_result = _alt_text_step_result(
-                        count=0,
-                        approved=0,
-                        rejected=0,
-                        reviewable_changes=0,
-                        reclassified=0,
-                        auto_approve_enabled=settings.auto_approve_generated_alt_text,
-                        llm_usage=_empty_llm_usage(),
-                        reason="disabled_by_settings",
-                        skipped_figure_count=len(structure.figures),
-                    )
-                    await _update_step(
-                        db,
-                        job_id,
-                        "alt_text",
-                        "skipped",
-                        result=skip_result,
-                    )
-                    job_manager.emit_progress(
-                        job_id,
-                        step="alt_text",
-                        status="skipped",
-                        result=skip_result,
-                    )
-                    await run_tagging_and_validation(
-                        job_id, db, settings, job_manager, working_pdf, structure.document_json
-                    )
-                    return
-
-                await _update_step(db, job_id, "alt_text", "running")
-                job_manager.emit_progress(job_id, step="alt_text", status="running")
-
-                llm_client = make_llm_client(settings)
-                alt_text_llm_usage = _empty_llm_usage()
-
-                try:
-                    with track_llm_usage() as usage:
-                        alt_texts = await generate_alt_text(
-                            structure.figures,
-                            llm_client,
-                            job=job,
-                            original_filename=job.original_filename,
-                            settings=settings,
-                            structure=structure.document_json,
-                            pdf_path=working_pdf,
-                        )
-                        structure.document_json, figure_reclassification = _apply_figure_reclassification(
-                            structure.document_json, alt_texts, working_pdf=working_pdf,
-                        )
-                        await describe_unresolved_figures(
-                            structure.figures, alt_texts, llm_client,
-                            structure=structure.document_json, job=job,
-                            original_filename=job.original_filename,
-                        )
-                    alt_text_llm_usage = _llm_usage_snapshot(usage)
-                finally:
-                    await llm_client.close()
-                if figure_reclassification.get("applied"):
-                    job.structure_json = json.dumps(structure.document_json)
-                    await db.commit()
-
-                # Save figure semantics to database and continue directly into tagging.
-                figure_outcomes = _record_figure_decisions(
-                    db,
-                    job_id,
-                    alt_texts,
-                    structure.figures,
-                    removed_indexes=figure_reclassification.get("removed_indexes", []),
-                    auto_approve=settings.auto_approve_generated_alt_text,
-                )
-                await db.commit()
-                figure_change_specs = figure_applied_change_specs(
-                    figures=structure.figures,
-                    alt_texts=alt_texts,
+                    status="running",
+                    result={
+                        "phase": payload.get("phase"),
+                        "phase_message": payload.get("message"),
+                        **work.so_far(),
+                    },
                 )
 
-                await _update_step(
-                    db,
-                    job_id,
-                    "alt_text",
-                    "complete",
-                    result=_alt_text_step_result(
-                        count=len(alt_texts),
-                        **figure_outcomes,
-                        reviewable_changes=len(figure_change_specs),
-                        auto_approve_enabled=settings.auto_approve_generated_alt_text,
-                        llm_usage=alt_text_llm_usage,
-                        figure_reclassification=figure_reclassification,
-                    ),
+            with track_llm_usage() as usage:
+                harness_result = await remediate_with_harness(
+                    input_pdf=working_pdf,
+                    structure_json=structure.document_json,
+                    original_filename=job.original_filename or "",
+                    settings=settings,
+                    on_progress=_emit_harness_progress,
+                    found=work.found,
                 )
-                job_manager.emit_progress(
-                    job_id,
-                    step="alt_text",
-                    status="complete",
-                    result=_alt_text_step_result(
-                        count=len(alt_texts),
-                        **figure_outcomes,
-                        reviewable_changes=len(figure_change_specs),
-                        auto_approve_enabled=settings.auto_approve_generated_alt_text,
-                        llm_usage=alt_text_llm_usage,
-                    ),
-                )
-
-                # All generated alt entries are actionable (approved/rejected), continue directly.
-                await run_tagging_and_validation(
-                    job_id,
-                    db,
-                    settings,
-                    job_manager,
-                    working_pdf,
-                    structure.document_json,
-                    pre_applied_change_specs=figure_change_specs,
-                )
-                return
-
-            else:
-                skip_result = _alt_text_step_result(
-                    count=0,
-                    approved=0,
-                    rejected=0,
-                    reviewable_changes=0,
-                    reclassified=0,
-                    auto_approve_enabled=settings.auto_approve_generated_alt_text,
-                    llm_usage=_empty_llm_usage(),
-                    reason="no_figures",
-                )
-                await _update_step(db, job_id, "alt_text", "skipped", result=skip_result)
-                job_manager.emit_progress(
-                    job_id, step="alt_text", status="skipped", result=skip_result
-                )
-
-            # No figures = skip review, go straight to tagging
-            raise_if_model_access_refused()
+            alt_text_llm_usage = _llm_usage_snapshot(usage)
+            structure.document_json = harness_result.structure_json
+            job.structure_json = json.dumps(structure.document_json)
+            # A picture the loop found gets an image, so a person can
+            # check its description like any other.
+            structure.figures = await to_thread(
+                ensure_figure_images, working_pdf, structure.document_json,
+                structure.figures, job_dir / "figures",
+            )
+            figure_outcomes = _record_figure_decisions(
+                db, job_id, harness_result.alt_texts, structure.figures
+            )
+            await db.commit()
+            figure_change_specs = figure_applied_change_specs(
+                figures=structure.figures, alt_texts=harness_result.alt_texts,
+            )
+            harness_step_result = _alt_text_step_result(
+                count=len(harness_result.alt_texts),
+                outcomes=figure_outcomes,
+                reviewable_changes=len(figure_change_specs),
+                llm_usage=alt_text_llm_usage,
+            )
+            await _update_step(
+                db,
+                job_id,
+                "alt_text",
+                "complete",
+                result=harness_step_result,
+            )
+            job_manager.emit_progress(
+                job_id,
+                step="alt_text",
+                status="complete",
+                result=harness_step_result,
+            )
             await run_tagging_and_validation(
-                job_id, db, settings, job_manager, working_pdf, structure.document_json
+                job_id, db, settings, job_manager, working_pdf, structure.document_json,
+                pre_applied_change_specs=figure_change_specs,
             )
 
         except Exception as e:
@@ -2805,25 +1136,9 @@ async def _run_pipeline(
             # Sanitize error: strip filesystem paths (multi-segment, e.g. /home/user/...)
             # but preserve single-segment PDF names like /Font, /Subtype
             user_error = re.sub(r"/(?:[^\s/]+/)+[^\s]*", "", str(e)).strip(": ")
-            if current_step:
-                await _update_step(
-                    db,
-                    job_id,
-                    current_step,
-                    "failed",
-                    error=user_error or str(e),
-                )
-            job = await db.get(Job, job_id)
-            if job:
-                set_job_status(job, "failed")
-                job.error = user_error or f"Pipeline failed at step: {current_step}"
-                clear_terminal_artifacts(job)
-                await db.commit()
-            job_manager.emit_progress(
-                job_id,
-                step=current_step or "error",
-                status="failed",
-                message=user_error,
+            await _fail_job(
+                db, job_id, job_manager, work, e, user_error,
+                job_error=user_error or f"Pipeline failed at step: {work.step}",
             )
 
 
@@ -2837,7 +1152,7 @@ async def run_tagging_and_validation(
     pre_applied_change_specs: list[dict[str, object]] | None = None,
 ):
     """Run steps 5-6 (tagging + validation), after alt text or a review action."""
-    with job_model_access():
+    with job_model_access(), track_llm_usage():
         await _run_tagging_and_validation(
             job_id,
             db,
@@ -2847,6 +1162,11 @@ async def run_tagging_and_validation(
             structure_json,
             pre_applied_change_specs,
         )
+
+
+# In a saved structure: which file in the job's folder it was made from, when
+# that is not the upload.
+WORKING_PDF_KEY = "working_pdf"
 
 
 @dataclass
@@ -2865,8 +1185,6 @@ class Candidate:
     alt_entries: list[dict[str, object]]
     review_tasks: list[dict[str, object]] = dataclass_field(default_factory=list)
     applied_change_specs: list[dict[str, object]] = dataclass_field(default_factory=list)
-    grounded_text_adjudication: dict[str, object] | None = None
-    adjudicated: bool = False
     phase: CandidatePhase = CandidatePhase.VALIDATED
 
 
@@ -2881,8 +1199,6 @@ async def _assess_candidate_fidelity(
     candidate: Candidate,
     *,
     job: Job,
-    settings: Settings,
-    adjudicate: bool = True,
 ) -> None:
     advance_candidate(candidate, CandidatePhase.ASSESSING)
     candidate.fidelity_report, candidate.review_tasks = await to_thread(
@@ -2899,23 +1215,10 @@ async def _assess_candidate_fidelity(
         classification=job.classification,
         ocr_language=job.ocr_language,
     )
-    candidate.fidelity_report["adjudication_state"] = AdjudicationState.NOT_REQUESTED
-    if adjudicate:
-        (
-            candidate.review_tasks,
-            candidate.fidelity_report,
-            candidate.grounded_text_adjudication,
-        ) = await _adjudicate_grounded_text_candidates(
-            job=_candidate_job(job, candidate),
-            settings=settings,
-            review_tasks=candidate.review_tasks,
-            fidelity_report=candidate.fidelity_report,
-        )
     apply_release_policy(
         candidate.fidelity_report, candidate.review_tasks, compliant=candidate.validation.compliant
     )
 
-    candidate.adjudicated = adjudicate
     advance_candidate(candidate, CandidatePhase.ASSESSED)
 
 
@@ -2939,10 +1242,8 @@ async def evaluate_candidate(
     remediate_fonts: bool = False,
     on_tagged=None,
     on_validated=None,
-    adjudicate: bool = True,
-    figure_service_failures: dict[int, dict[str, object]] | None = None,
 ) -> Candidate:
-    """Tag, validate, build the report, assess fidelity, then adjudicate if needed.
+    """Tag, validate, build the report and assess fidelity.
 
     Font-map and font-lane helpers already tag/patch and validate their outputs;
     accept those results without re-tagging away the repairs.
@@ -2973,7 +1274,6 @@ async def evaluate_candidate(
             validation,
             output_path,
             input_path,
-            structure_json,
             fidelity_source_pdf,
         ) = await _select_font_lanes(
             job=job,
@@ -3020,11 +1320,6 @@ async def evaluate_candidate(
                 "generated_text": entry.generated_text,
                 "edited_text": entry.edited_text,
                 "status": entry.status,
-                **(
-                    {"service_failure": figure_service_failures[entry.figure_index]}
-                    if figure_service_failures and entry.figure_index in figure_service_failures
-                    else {}
-                ),
             }
             for entry in alt_entries
         ],
@@ -3032,7 +1327,7 @@ async def evaluate_candidate(
     )
     if on_validated is not None:
         await on_validated(candidate)
-    await _assess_candidate_fidelity(candidate, job=job, settings=settings, adjudicate=adjudicate)
+    await _assess_candidate_fidelity(candidate, job=job)
     return candidate
 
 
@@ -3067,7 +1362,6 @@ async def _evaluate_author_candidate(
         font_remediation=FontRemediation(), llm_font_map_auto={},
         produced_by=produced_by, fidelity_source_pdf=Path(job.input_path),
         applied_change_specs=[], tagging_result=tagging, validation=validation,
-        adjudicate=False,
     )
     if readability_error:
         candidate.fidelity_report["checks"] = [*candidate.fidelity_report.get("checks", []), {
@@ -3084,21 +1378,9 @@ def _prefer_author_candidate(original: Candidate | None, retagged: Candidate | N
     return retagged
 
 
-async def _preserve_author_candidate(
-    *, job: Job, settings: Settings, evidence: dict, output_path: Path,
+async def _repaired_author_candidate(
+    original: Candidate, *, job: Job, settings: Settings, evidence: dict, output_path: Path, selection: dict,
 ) -> Candidate | None:
-    if not evidence:
-        return None
-    original = await _evaluate_author_candidate(
-        job=job, settings=settings, path=Path(job.input_path), evidence=evidence,
-    )
-    selection = {
-        "original_passed": bool(original.fidelity_report.get("passed")),
-        "original_checks": original.fidelity_report.get("checks", []),
-    }
-    evidence["author_candidate_audit"] = selection
-    if _prefer_author_candidate(original, None) is None:
-        return None
     # Repair only a passing original. Re-evaluate the exact repaired file;
     # failure or an exception can never displace the passing source bytes.
     try:
@@ -3124,6 +1406,31 @@ async def _preserve_author_candidate(
     except Exception as exc:
         logger.warning("Author-only repairs failed; retaining passing original", exc_info=True)
         selection["repair_error"] = type(exc).__name__
+    return None
+
+
+async def _preserve_author_candidate(
+    *, job: Job, settings: Settings, evidence: dict, output_path: Path, repair: bool = True,
+) -> Candidate | None:
+    if not evidence:
+        return None
+    original = await _evaluate_author_candidate(
+        job=job, settings=settings, path=Path(job.input_path), evidence=evidence,
+    )
+    selection = {
+        "original_passed": bool(original.fidelity_report.get("passed")),
+        "original_checks": original.fidelity_report.get("checks", []),
+    }
+    evidence["author_candidate_audit"] = selection
+    if _prefer_author_candidate(original, None) is None:
+        return None
+    if repair:
+        repaired = await _repaired_author_candidate(
+            original, job=job, settings=settings, evidence=evidence,
+            output_path=output_path, selection=selection,
+        )
+        if repaired is not None:
+            return repaired
     # Copy without serialization: fallback is the unrepaired original, byte for byte.
     fallback = output_path.with_name("author-original.pdf")
     await to_thread(shutil.copyfile, original.output_path, fallback)
@@ -3133,111 +1440,12 @@ async def _preserve_author_candidate(
     return original
 
 
-def _candidate_is_acceptable(
-    candidate: Candidate,
-    current: Candidate,
-    *,
-    require_improvement: bool = False,
-    grounded_text: bool = False,
-) -> bool:
-    """Adopt only compliant, non-regressing candidates under the existing policy."""
-    improvement = True
-    if grounded_text:
-        improvement = _grounded_text_retry_improved(current.review_tasks, candidate.review_tasks)
-    elif require_improvement:
-        improvement = _blocking_task_count(candidate.review_tasks) < _blocking_task_count(current.review_tasks)
+def _candidate_is_acceptable(candidate: Candidate, current: Candidate) -> bool:
+    """Adopt only compliant, non-regressing candidates."""
     return candidate_decision(
         compliant=candidate.validation.compliant,
         nonregressing=_fidelity_not_worse(candidate.fidelity_report, current.fidelity_report),
-        improvement=improvement,
     ) == CandidateDecision.ACCEPTED
-
-
-async def _retry_grounded_candidate(
-    candidate: Candidate,
-    *,
-    job: Job,
-    settings: Settings,
-    evaluate,
-) -> Candidate:
-    safe_resolutions = _collect_safe_grounded_text_resolutions(candidate.grounded_text_adjudication)
-    if not _blocking_task_count(candidate.review_tasks):
-        return candidate
-    retry_structure, retry_audit = _apply_grounded_text_resolutions_to_structure(
-        candidate.structure_json,
-        safe_resolutions,
-    )
-    table_items = (candidate.grounded_text_adjudication or {}).get("table_intelligence", [])
-    retry_structure, queued = queue_table_decisions(retry_structure, table_items)
-    if not bool(retry_audit.get("applied")) and not queued:
-        return candidate
-    retry = await evaluate(
-        input_path=candidate.working_pdf,
-        output_path=get_output_path(job.id, f"accessible_grounded_retry_{job.original_filename}"),
-        structure_json=retry_structure,
-        fidelity_source_pdf=candidate.fidelity_source_pdf,
-        applied_change_specs=candidate.applied_change_specs,
-        produced_by="grounded_text",
-        adjudicate=False,
-    )
-    if _candidate_is_acceptable(
-        retry, candidate, require_improvement=True
-    ) and not _has_grounded_text_candidate_task(retry.review_tasks):
-        return retry
-    (
-        retry.review_tasks,
-        retry.fidelity_report,
-        retry.grounded_text_adjudication,
-    ) = await _adjudicate_grounded_text_candidates(
-        job=_candidate_job(job, retry),
-        settings=settings,
-        review_tasks=retry.review_tasks,
-        fidelity_report=retry.fidelity_report,
-    )
-    apply_release_policy(
-        retry.fidelity_report, retry.review_tasks, compliant=retry.validation.compliant
-    )
-    retry.adjudicated = True
-    if _candidate_is_acceptable(retry, candidate, grounded_text=True):
-        return retry
-    if retry.output_path == get_output_path(job.id, f"accessible_grounded_retry_{job.original_filename}"):
-        retry.output_path.unlink(missing_ok=True)
-    return candidate
-
-
-async def _retry_structure_candidate(
-    candidate: Candidate,
-    *,
-    job: Job,
-    settings: Settings,
-    evaluate,
-) -> Candidate:
-    has_blocking_tasks = bool(_blocking_task_count(candidate.review_tasks))
-    has_table_tasks = any(t.get("task_type") == "table_semantics" for t in candidate.review_tasks)
-    if not candidate.structure_json or not (has_blocking_tasks or has_table_tasks):
-        return candidate
-    suggested_tasks, structure, applied_specs = await auto_apply_structure_tasks(
-        job=_candidate_job(job, candidate),
-        settings=settings,
-        review_tasks=candidate.review_tasks,
-        structure_json=candidate.structure_json,
-    )
-    if not applied_specs or structure == candidate.structure_json:
-        candidate.review_tasks = suggested_tasks
-        return candidate
-    retry = await evaluate(
-        input_path=candidate.working_pdf,
-        output_path=get_output_path(job.id, f"accessible_auto_review_{job.original_filename}"),
-        structure_json=structure,
-        fidelity_source_pdf=candidate.fidelity_source_pdf,
-        applied_change_specs=[*candidate.applied_change_specs, *applied_specs],
-        produced_by="auto_structure",
-    )
-    if _candidate_is_acceptable(retry, candidate, require_improvement=has_blocking_tasks):
-        return retry
-    if retry.output_path == get_output_path(job.id, f"accessible_auto_review_{job.original_filename}"):
-        retry.output_path.unlink(missing_ok=True)
-    return candidate
 
 
 async def _retry_font_map_candidate(
@@ -3269,15 +1477,18 @@ async def _retry_font_map_candidate(
             produced_by="font_map",
             tagging_result=candidate.tagging_result,
             validation=validation,
-            adjudicate=False,
         )
-        if _candidate_is_acceptable(retry, candidate):
+        acceptable = _candidate_is_acceptable(retry, candidate)
+        if acceptable and await to_thread(sounds_the_same, retry.output_path, candidate.output_path):
             return retry, metadata_overrides
         if output_pdf != candidate.output_path and output_pdf != candidate.working_pdf:
             Path(output_pdf).unlink(missing_ok=True)
-        rejection_reason = (
-            "fidelity_regression" if retry.validation.compliant else "noncompliant_candidate"
-        )
+        if acceptable:
+            rejection_reason = "reviewed_reading_changed"
+        else:
+            rejection_reason = (
+                "fidelity_regression" if retry.validation.compliant else "noncompliant_candidate"
+            )
         llm_font_map_auto["applied"] = False
         llm_font_map_auto["reason"] = rejection_reason
         for metadata in metadata_overrides.values():
@@ -3302,140 +1513,28 @@ async def _retry_font_map_candidate(
     return candidate, metadata_overrides
 
 
-async def _prepare_tagging_inputs(
-    job: Job,
-    db: AsyncSession,
-    settings: Settings,
-    working_pdf: Path,
-    structure_json: dict,
-):
-    """Apply the existing pretag policies and collect figure decisions once."""
-    evidence = {}
-    # A decided plan has been reviewed as it stands. The steps below would
-    # change its tables, words and labels after the fact.
-    decided = bool(structure_json.get("plan_decided"))
-    if decided:
-        settings = settings.model_copy(
-            update={
-                "auto_apply_grounded_text": False,
-                "auto_apply_table_intelligence": False,
-                "auto_apply_form_intelligence": False,
-            }
-        )
-    else:
-        try:
-            evidence = await to_thread(read_author_structure, Path(job.input_path))
-            structure_json = apply_author_structure(structure_json, evidence)
-        except Exception:
-            logger.warning("Could not recover author evidence for re-tagging", exc_info=True)
-    # Approved and rejected figure decisions go to the tagger; fidelity also
-    # sees the figures still waiting for a description.
-    result = await db.execute(select(AltTextEntry).where(AltTextEntry.job_id == job.id))
-    alt_entries = result.scalars().all()
-    reviewed_alt_entries = [
-        entry for entry in alt_entries if entry.status in ("approved", "rejected")
-    ]
-    reviewed_alts = [
+async def _figure_decisions(
+    db: AsyncSession, job_id: str
+) -> tuple[Sequence[AltTextEntry], list[dict[str, object]]]:
+    """Every figure, for fidelity, and the settled ones, for the tagger."""
+    alt_entries = (
+        await db.execute(select(AltTextEntry).where(AltTextEntry.job_id == job_id))
+    ).scalars().all()
+    return alt_entries, [
         {
-            "figure_index": a.figure_index,
-            "text": a.edited_text or a.generated_text,
-            "status": a.status,
-            "decorative": a.status == "rejected",
+            "figure_index": entry.figure_index,
+            "text": entry.edited_text or entry.generated_text,
+            "status": entry.status,
+            "decorative": entry.status == "rejected",
         }
-        for a in reviewed_alt_entries
+        for entry in alt_entries
+        if entry.status in ("approved", "rejected")
     ]
 
-    structure_json, pretag_grounded_text = await _apply_pretag_grounded_text_resolutions(
-        job=job,
-        settings=settings,
-        working_pdf=working_pdf,
-        structure_json=structure_json,
-    )
-    before_tables = structure_json
-    docling_pretag_router = await to_thread(
-        docling_pretag_ambiguity_router,
-        working_pdf=working_pdf,
-        structure_json=structure_json,
-    )
-    structure_json, pretag_table_intelligence = await _apply_pretag_table_intelligence(
-        job=job,
-        settings=settings,
-        structure_json=structure_json,
-        targets=list(docling_pretag_router.get("table_targets") or []),
-    )
-    before_widgets = working_pdf
-    working_pdf, pretag_widget_rationalization = await _apply_pretag_widget_rationalization(
-        job=job,
-        settings=settings,
-        working_pdf=working_pdf,
-        structure_json=structure_json,
-        targets=list(docling_pretag_router.get("widget_targets") or []),
-    )
-    docling_form_router = docling_pretag_router
-    if before_widgets != working_pdf or before_tables is not structure_json:
-        docling_form_router = await to_thread(
-            docling_pretag_ambiguity_router, working_pdf=working_pdf, structure_json=structure_json,
-        )
-    docling_pretag_plan = dict(docling_pretag_router.get("plan") or {})
-    docling_pretag_plan["forms"] = dict((docling_form_router.get("plan") or {}).get("forms") or {})
-    working_pdf, pretag_form_intelligence = await _apply_pretag_form_intelligence(
-        job=job,
-        settings=settings,
-        working_pdf=working_pdf,
-        structure_json=structure_json,
-        targets=list(docling_form_router.get("form_targets") or []),
-    )
 
-    pretag_llm_usage = _empty_llm_usage()
-    for audit in (
-        pretag_grounded_text,
-        pretag_table_intelligence,
-        pretag_widget_rationalization,
-        pretag_form_intelligence,
-    ):
-        _accumulate_llm_usage(pretag_llm_usage, audit.get("llm_usage"))
-
-    pretag_details = {
-        "pretag_llm_usage": pretag_llm_usage,
-        "docling_pretag_plan": docling_pretag_plan,
-        "pretag_grounded_text": pretag_grounded_text,
-        "pretag_table_intelligence": pretag_table_intelligence,
-        "pretag_widget_rationalization": pretag_widget_rationalization,
-        "pretag_form_intelligence": pretag_form_intelligence,
-    }
-    if evidence:
-        structure_json = apply_author_structure(structure_json, evidence)
-    pretag_details["author_structure"] = structure_json.get("author_structure_audit", [])
-    return working_pdf, structure_json, alt_entries, reviewed_alts, pretag_details
-
-
-def _tagging_step_result(tagging_result, pretag_details):
-    pretag_grounded_text = pretag_details["pretag_grounded_text"]
-    pretag_table_intelligence = pretag_details["pretag_table_intelligence"]
-    pretag_widget_rationalization = pretag_details["pretag_widget_rationalization"]
-    pretag_form_intelligence = pretag_details["pretag_form_intelligence"]
-    pretag_llm_usage = pretag_details["pretag_llm_usage"]
-    docling_pretag_plan = pretag_details["docling_pretag_plan"]
-    decisions = getattr(tagging_result, "table_intelligence_audit", [])
-    actual = [d for d in decisions if d.get("status") in {"applied_headers", "applied_layout"}]
-    pretag_table_intelligence = {
-        **pretag_table_intelligence,
-        "applied": bool(actual),
-        "applied_count": len(actual),
-        "pretag_reason": pretag_table_intelligence.get("reason"),
-        "reason": "applied"
-        if actual
-        else (
-            "no_safe_resolutions"
-            if pretag_table_intelligence.get("queued_count")
-            else pretag_table_intelligence.get("reason")
-        ),
-        "set_headers_count": sum(d.get("status") == "applied_headers" for d in actual),
-        "layout_count": sum(d.get("status") == "applied_layout" for d in actual),
-    }
+def _tagging_step_result(tagging_result) -> dict[str, object]:
     return {
-        "author_structure": getattr(tagging_result, "author_structure_audit", []),
-        "matched_author_evidence": pretag_details.get("author_structure", []),
+        "author_structure": tagging_result.author_structure_audit,
         "tags_added": tagging_result.tags_added,
         "lang_set": tagging_result.lang_set,
         "struct_elems": tagging_result.struct_elems_created,
@@ -3447,41 +1546,8 @@ def _tagging_step_result(tagging_result, pretag_details):
         "links_tagged": tagging_result.links_tagged,
         "bookmarks_added": tagging_result.bookmarks_added,
         "title_set": tagging_result.title_set,
-        "reading_order_diagnostics": getattr(tagging_result, "reading_order_diagnostics", []),
-        "table_decisions": getattr(tagging_result, "table_intelligence_audit", []),
-        "table_readability": getattr(tagging_result, "table_readability", []),
-        "grounded_text_auto_applied": bool(pretag_grounded_text.get("applied")),
-        "grounded_text_auto_applied_count": int(pretag_grounded_text.get("applied_count", 0) or 0),
-        "grounded_text_code_auto_applied_count": int(
-            pretag_grounded_text.get("applied_code_text_count", 0) or 0
-        ),
-        "table_intelligence_auto_applied": bool(pretag_table_intelligence.get("applied")),
-        "table_intelligence_auto_applied_count": int(
-            pretag_table_intelligence.get("applied_count", 0) or 0
-        ),
-        "table_intelligence_confirmed_count": int(
-            pretag_table_intelligence.get("confirmed_count", 0) or 0
-        ),
-        "table_intelligence_set_headers_count": int(
-            pretag_table_intelligence.get("set_headers_count", 0) or 0
-        ),
-        "widget_rationalization_auto_applied": bool(pretag_widget_rationalization.get("applied")),
-        "widget_rationalization_auto_applied_count": int(
-            pretag_widget_rationalization.get("applied_count", 0) or 0
-        ),
-        "form_intelligence_auto_applied": bool(pretag_form_intelligence.get("applied")),
-        "form_intelligence_auto_applied_count": int(
-            pretag_form_intelligence.get("applied_count", 0) or 0
-        ),
-        "pretag_llm_usage": pretag_llm_usage,
-        "docling_pretag_ambiguity_plan": docling_pretag_plan,
-        "grounded_text_audit": pretag_grounded_text,
-        "table_intelligence_audit": {
-            **pretag_table_intelligence,
-            "decisions": getattr(tagging_result, "table_intelligence_audit", []),
-        },
-        "widget_rationalization_audit": pretag_widget_rationalization,
-        "form_intelligence_audit": pretag_form_intelligence,
+        "reading_order_diagnostics": tagging_result.reading_order_diagnostics,
+        "table_readability": tagging_result.table_readability,
     }
 
 
@@ -3549,9 +1615,7 @@ async def _select_font_lanes(
         font_remediation.unicode_gate = unicode_gate
         planned_lanes, skipped_lanes = _font_remediation_lanes(
             validation.violations,
-            classification=job.classification,
             pdf_features=remediation_pdf_features,
-            settings=settings,
             unicode_gate=unicode_gate,
         )
         font_remediation.lanes_planned = planned_lanes
@@ -3566,12 +1630,9 @@ async def _select_font_lanes(
                 best_validation = selected_validation
                 best_tagging_result = selected_tagging_result
                 best_working_pdf = working_pdf
-                best_structure_json = structure_json
                 best_tagged_pdf = selected_output_path
                 best_output_path = str(best_tagged_pdf)
                 selected_lanes: list[str] = []
-                ocr_messages: list[str] = []
-                ocr_skipped = False
 
                 for lane in planned_lanes:
                     attempt = await _attempt_font_lane(
@@ -3580,7 +1641,7 @@ async def _select_font_lanes(
                         settings=settings,
                         working_pdf=best_working_pdf,
                         tagged_pdf=best_tagged_pdf,
-                        structure_json=best_structure_json,
+                        structure_json=structure_json,
                         reviewed_alts=reviewed_alts,
                         lane=lane,
                         current_tagging_result=best_tagging_result,
@@ -3596,11 +1657,6 @@ async def _select_font_lanes(
                     if isinstance(details, dict) and details:
                         lane_result["details"] = details
 
-                    ocr_message = str(attempt.get("ocr_message", "")).strip()
-                    if ocr_message:
-                        ocr_messages.append(ocr_message)
-                    ocr_skipped = ocr_skipped or bool(attempt.get("ocr_skipped", False))
-
                     if attempt.get("success"):
                         candidate_validation = attempt["validation"]
                         candidate_tagging_result = attempt["tagging_result"]
@@ -3614,6 +1670,10 @@ async def _select_font_lanes(
                         lane_result["errors"] = candidate_errors
                         lane_result["warnings"] = candidate_warnings
                         lane_result["improved"] = improved
+                        if improved and not await to_thread(
+                            sounds_the_same, Path(attempt["output_path"]), best_tagged_pdf
+                        ):
+                            regressions.append("the document no longer sounds as reviewed")
                         if regressions:
                             lane_result["regressions"] = regressions
 
@@ -3633,9 +1693,6 @@ async def _select_font_lanes(
                                 best_tagged_pdf = attempt["output_path"]
                             else:
                                 best_tagged_pdf = Path(str(attempt["output_path"]))
-                            candidate_structure_json = attempt.get("structure_json")
-                            if isinstance(candidate_structure_json, dict):
-                                best_structure_json = candidate_structure_json
                             best_output_path = str(best_tagged_pdf)
                             selected_lanes.append(lane)
 
@@ -3648,8 +1705,6 @@ async def _select_font_lanes(
                 if not any(bool(r.get("success")) for r in font_remediation.lane_results):
                     font_remediation.error = "All font remediation lanes failed"
 
-                font_remediation.ocr_message = " | ".join(ocr_messages)
-                font_remediation.ocr_skipped = ocr_skipped
                 font_remediation.second_pass_errors = _error_count(best_validation)
                 font_remediation.second_pass_warnings = _warning_count(best_validation)
 
@@ -3658,8 +1713,6 @@ async def _select_font_lanes(
                     selected_tagging_result = best_tagging_result
                     selected_output_path = Path(best_output_path)
                     working_pdf = best_working_pdf
-                    if isinstance(best_structure_json, dict):
-                        structure_json = best_structure_json
                     font_remediation.selected_lane = selected_lanes[-1]
                     font_remediation.selected_lanes = selected_lanes
                     if fidelity_source_pdf != Path(job.input_path):
@@ -3680,7 +1733,6 @@ async def _select_font_lanes(
         selected_validation,
         selected_output_path,
         working_pdf,
-        structure_json,
         fidelity_source_pdf,
     )
 
@@ -3738,31 +1790,18 @@ async def _store_candidate_result(
         after = change_spec.get("after")
         if not isinstance(after, dict):
             after = {}
-        undo_payload = change_spec.get("undo_payload")
-        if not isinstance(undo_payload, dict):
-            undo_payload = {}
         if task_type == "figure_semantics":
-            figure_index_raw = metadata.get("figure_index", undo_payload.get("figure_index"))
+            figure_index_raw = metadata.get("figure_index")
             try:
                 figure_index = int(figure_index_raw)
             except (TypeError, ValueError):
                 figure_index = -1
             entry = alt_entry_by_index.get(figure_index)
             if entry is not None:
-                before = {
-                    "generated_text": undo_payload.get("generated_text"),
-                    "edited_text": undo_payload.get("edited_text"),
-                    "status": undo_payload.get("status"),
-                }
                 after = {
                     "generated_text": entry.generated_text,
                     "edited_text": entry.edited_text,
                     "status": entry.status,
-                }
-                undo_payload = {
-                    **undo_payload,
-                    "entry_id": entry.id,
-                    "figure_index": figure_index,
                 }
         await add_applied_change(
             db=db,
@@ -3776,7 +1815,6 @@ async def _store_candidate_result(
             metadata=metadata,
             before=before,
             after=after,
-            undo_payload=undo_payload,
         )
     blocking_task_count = _blocking_task_count(review_tasks)
     await _update_step(
@@ -3815,23 +1853,6 @@ async def _store_candidate_result(
     logger.info(f"Pipeline complete for job {job_id} with status={final_status}")
 
 
-async def _figure_service_failures(db: AsyncSession, job_id: str) -> dict[int, dict[str, object]]:
-    """Figures the alt-text step left undescribed because no model answered."""
-    step = await db.scalar(
-        select(JobStep).where(JobStep.job_id == job_id, JobStep.step_name == "alt_text")
-    )
-    try:
-        result = json.loads(step.result_json) if step is not None and step.result_json else None
-    except json.JSONDecodeError:
-        result = None
-    failures = result.get("service_failures") if isinstance(result, dict) else None
-    return {
-        failure["figure_index"]: {key: value for key, value in failure.items() if key != "figure_index"}
-        for failure in failures or []
-        if isinstance(failure, dict) and isinstance(failure.get("figure_index"), int)
-    }
-
-
 async def _run_tagging_and_validation(
     job_id: str,
     db: AsyncSession,
@@ -3845,10 +1866,6 @@ async def _run_tagging_and_validation(
     if not job:
         return
 
-    if working_pdf is None:
-        # Check if an OCR'd version exists in the processing directory
-        ocred_path = settings.processing_dir / job_id / "ocred.pdf"
-        working_pdf = ocred_path if ocred_path.exists() else Path(job.input_path)
     if structure_json is None:
         if job.structure_json:
             structure_json = json.loads(
@@ -3856,8 +1873,16 @@ async def _run_tagging_and_validation(
             )  # let JSONDecodeError propagate — fail the job
         else:
             structure_json = {}
+    if working_pdf is None:
+        # After a person's change: the file this structure was made from, or
+        # the one text recognition made.
+        saved = settings.processing_dir / job_id / (structure_json.get(WORKING_PDF_KEY) or "ocred.pdf")
+        working_pdf = saved if saved.exists() else Path(job.input_path)
+    elif working_pdf != Path(job.input_path):
+        structure_json = {**structure_json, WORKING_PDF_KEY: working_pdf.name}
 
-    current_step = "validation"
+    work = StepWork()
+    work.begin("validation")
     try:
         set_job_status(job, "processing")
         await db.commit()
@@ -3872,36 +1897,28 @@ async def _run_tagging_and_validation(
         raise_if_model_access_refused()
 
         # ── Step 5: Tagging ──
-        current_step = "tagging"
+        work.begin("tagging")
         await _update_step(db, job_id, "tagging", "running")
         job_manager.emit_progress(job_id, step="tagging", status="running")
 
-        (
-            working_pdf,
-            structure_json,
-            alt_entries,
-            reviewed_alts,
-            pretag_details,
-        ) = await _prepare_tagging_inputs(job, db, settings, working_pdf, structure_json)
+        alt_entries, reviewed_alts = await _figure_decisions(db, job_id)
 
         async def on_tagged(tagging_result):
-            nonlocal current_step
             await _update_step(
                 db,
                 job_id,
                 "tagging",
                 "complete",
-                result=_tagging_step_result(tagging_result, pretag_details),
+                result=_tagging_step_result(tagging_result),
             )
             job_manager.emit_progress(job_id, step="tagging", status="complete")
-            current_step = "validation"
+            work.begin("validation")
             await _update_step(db, job_id, "validation", "running")
             job_manager.emit_progress(job_id, step="validation", status="running")
 
         font_remediation = FontRemediation()
 
         async def on_validated(candidate):
-            nonlocal current_step
             result = {
                 "compliant": candidate.validation.compliant,
                 "font_remediation_attempted": bool(font_remediation.attempted),
@@ -3916,7 +1933,7 @@ async def _run_tagging_and_validation(
                 result={**result, "violations_count": len(candidate.validation.violations)},
             )
             job_manager.emit_progress(job_id, step="validation", status="complete", result=result)
-            current_step = "fidelity"
+            work.begin("fidelity")
             await _update_step(db, job_id, "fidelity", "running")
             job_manager.emit_progress(job_id, step="fidelity", status="running")
 
@@ -3935,11 +1952,10 @@ async def _run_tagging_and_validation(
             baseline_validation=baseline_validation,
             font_remediation=font_remediation,
             llm_font_map_auto=llm_font_map_auto,
-            figure_service_failures=await _figure_service_failures(db, job_id),
         )
         candidate = await evaluate(
             input_path=working_pdf,
-            output_path=get_output_path(job_id, f"accessible_{job.original_filename}"),
+            output_path=get_output_path(job_id, f"accessible_{job_id}.pdf"),
             structure_json=structure_json,
             fidelity_source_pdf=Path(job.input_path),
             applied_change_specs=pre_applied_change_specs or [],
@@ -3948,13 +1964,6 @@ async def _run_tagging_and_validation(
             on_tagged=on_tagged,
             on_validated=on_validated,
         )
-        candidate = await _retry_grounded_candidate(
-            candidate, job=job, settings=settings, evaluate=evaluate
-        )
-        candidate = await _retry_structure_candidate(
-            candidate, job=job, settings=settings, evaluate=evaluate
-        )
-        # The font-map patch must inherit the selected structure retry's bytes.
         candidate, metadata_overrides = await _retry_font_map_candidate(
             candidate,
             job=job,
@@ -3964,8 +1973,6 @@ async def _run_tagging_and_validation(
             font_remediation=font_remediation,
             llm_font_map_auto=llm_font_map_auto,
         )
-        if not candidate.adjudicated:
-            await _assess_candidate_fidelity(candidate, job=job, settings=settings)
         await _store_candidate_result(
             db=db,
             job=job,
@@ -3979,22 +1986,7 @@ async def _run_tagging_and_validation(
         logger.exception(f"Tagging/validation failed for job {job_id}")
         await db.rollback()
         user_error = re.sub(r"/\S*", "", str(e)).strip(": ")
-        await _update_step(
-            db,
-            job_id,
-            current_step,
-            "failed",
-            error=user_error or str(e),
-        )
-        job = await db.get(Job, job_id)
-        if job:
-            set_job_status(job, "failed")
-            job.error = user_error or "Tagging/validation failed"
-            clear_terminal_artifacts(job)
-            await db.commit()
-        job_manager.emit_progress(
-            job_id,
-            step=current_step,
-            status="failed",
-            message=user_error,
+        await _fail_job(
+            db, job_id, job_manager, work, e, user_error,
+            job_error=user_error or "Tagging/validation failed",
         )
